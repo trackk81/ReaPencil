@@ -2,9 +2,9 @@
 
 Maya 2025 / Windows x64용 선 렌더링 플러그인입니다. 뷰포트 프리뷰와 최종 CPU 렌더, 라인셋, 독립 브러시, Merge Groups, 렌더 요소와 PNG·SVG·EPS 출력을 지원합니다.
 
-## 0.8.83 업데이트
+## 0.8.84 업데이트
 
-일반 **ReaPencil Preview**에 Arnold `aiToon` 실시간 뷰포트 면 쉐이딩(`reaPencilToon.mll` + `ai_toon_surface.ogsfx`)을 추가하고, VRAM 자동 해제·절감, 대형 씬 초기 전환 가속, 리깅/선택 프리징 제거, 스무스(`1`/`3`번 키) 전환 외곽선 동기화, 뷰포트 프레임 최적화를 적용했습니다. [변경 사항과 지원 범위](docs/release_083.md)를 확인하세요.
+오브젝트·그룹 숨김(`H`/`Ctrl+H`), 다시 표시(`Shift+H`), Display Layer 숨김, `Isolate Select` 전환 시 발생하던 뷰포트 프리징을 GPU `scopeTexture` 즉시 마스킹으로 해결해 550개 이상 메시 씬에서도 수 ms 만에 즉시 반응합니다. 이전 0.8.83의 Arnold `aiToon` 실시간 뷰포트 면 쉐이딩, VRAM 자동 해제·절감, 초기 전환 가속, 리깅/스무스 동기화 최적화를 모두 포함합니다. [변경 사항과 지원 범위](docs/release_084.md)를 확인하세요.
 
 ## 설치
 
@@ -33,6 +33,6 @@ PSOFT 원본 플러그인·바이너리·셰이더·라이선스 코드는 배�
 
 ## 소스와 빌드
 
-릴리스 ZIP에는 파일별 SHA-256 목록이 포함됩니다. 0.8.83 런타임은 검증된 로컬 후보와 동일합니다. [런타임 해시 목록](docs/runtime_083_sha256.json)을 제공합니다. 사용자 장면과 내부 검증 데이터는 포함하지 않습니다.
+릴리스 ZIP에는 파일별 SHA-256 목록이 포함됩니다. 0.8.84 런타임은 검증된 로컬 후보와 동일합니다. [런타임 해시 목록](docs/runtime_084_sha256.json)을 제공합니다. 사용자 장면과 내부 검증 데이터는 포함하지 않습니다.
 
 네이티브 Maya 모듈을 다시 빌드하려면 Maya 2025 SDK와 MSVC가 필요합니다. 일반 프리뷰 외곽선은 `tools/build_draw227.ps1`, `aiToon` 실시간 면 쉐이딩은 `tools/build_toon.ps1`, CPU 알파 커널은 `tools/build_alpha219.ps1`, CPU 선 커널은 `tools/build_segments222.ps1`, 맵 브러시는 `tools/build_brush223.ps1`로 빌드합니다. 고속 프리뷰는 기존 `tools/build_fast159.ps1`을 사용합니다.

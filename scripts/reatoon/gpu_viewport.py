@@ -106,6 +106,20 @@ class LiveScene:
                                             include_materials=False,as_arrays=True,
                                             mesh_filter=None if retained else camera.get('_viewport_mesh_filter'),geometry_cache=geometry_cache,alpha_configuration=viewport_alpha.configuration,alpha_transform=viewport_alpha.transform_mesh)
         exported=time.perf_counter()
+        self.mesh_names=frozenset(m['name'] for m in self.scene['meshes'])
+        # Snapshot every visible non-intermediate mesh seen at build time so
+        # empty/0-poly or fully-transparent meshes do not trigger false rebuilds
+        # when other objects are hidden/unhidden.
+        seen_vis=set(self.mesh_names)
+        it_dag=om.MItDag(om.MItDag.kDepthFirst,om.MFn.kMesh)
+        while not it_dag.isDone():
+            d_path=it_dag.getPath()
+            d_name=d_path.fullPathName()
+            if d_name not in seen_vis:
+                if not om.MFnDagNode(d_path).isIntermediateObject and d_path.isVisible():
+                    seen_vis.add(d_name)
+            it_dag.next()
+        self.initially_visible_meshes=frozenset(seen_vis)
         self.empty=not self.scene['meshes']
         if retained and len(self.scene['meshes'])<=256:
             for mesh in self.scene['meshes']:mesh['_retain_topology']=True

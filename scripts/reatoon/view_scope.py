@@ -1,6 +1,36 @@
 """Per-panel object visibility, independent of DG visibility and final renders."""
 import numpy as np
 _cache={}
+_dag_path_cache_key=None
+_dag_path_cache=()
+
+def dag_visibility_mask(names):
+    """Fast OpenMaya DAG visibility check (covers .visibility, ancestors, lodVisibility & display layers)."""
+    global _dag_path_cache_key, _dag_path_cache
+    from maya.api import OpenMaya as om
+    sig = tuple(names)
+    if _dag_path_cache_key != sig:
+        paths = []
+        for name in sig:
+            try:
+                sel = om.MSelectionList()
+                sel.add(name)
+                paths.append(sel.getDagPath(0))
+            except RuntimeError:
+                paths.append(None)
+        _dag_path_cache = tuple(paths)
+        _dag_path_cache_key = sig
+    out = np.ones(len(sig), bool)
+    for i, path in enumerate(_dag_path_cache):
+        if path is None:
+            out[i] = False
+            continue
+        try:
+            if not path.isValid() or not path.isVisible():
+                out[i] = False
+        except RuntimeError:
+            out[i] = False
+    return out
 
 def member_mask(names,members):
     prefixes={s.split('.',1)[0].rstrip('|') for s in members}
@@ -36,23 +66,34 @@ def snapshots(destination=''):
 def sync(lib,names,destination=''):
     import ctypes as c
     signature=tuple(names)
+    dag_visible=dag_visibility_mask(names)
+    dag_key=dag_visible.tobytes()
     states=snapshots(destination)
     states['__all__']=(False,True,())
     counts={}
     for panel,state in states.items():
-        key=(signature,state)
-        if _cache.get(panel)==key:continue
         isolated,polygons,members=state
-        visible=member_mask(names,members) if isolated else np.ones(len(names),bool)
-        if not polygons:visible[:]=False
-        values=np.ascontiguousarray(np.r_[1,visible],np.float32)
-        lib.rt_scope(panel.encode('utf-8'),c.c_void_p(values.ctypes.data),len(values))
-        _cache[panel]=key
-    for panel,(isolated,polygons,members) in states.items():
-        counts[panel]=dict(isolated=isolated,visible_meshes=(int(member_mask(names,members).sum()) if isolated else len(names)) if polygons else 0)
+        key=(signature,dag_key,state)
+        visible=None
+        if _cache.get(panel)!=key:
+            visible=(dag_visible & member_mask(names,members)) if isolated else dag_visible.copy()
+            if not polygons:visible[:]=False
+            values=np.ascontiguousarray(np.r_[1,visible],np.float32)
+            lib.rt_scope(panel.encode('utf-8'),c.c_void_p(values.ctypes.data),len(values))
+            _cache[panel]=key
+        if visible is None:
+            visible=(dag_visible & member_mask(names,members)) if isolated else dag_visible
+            vis_count=int(visible.sum()) if polygons else 0
+        else:
+            vis_count=int(visible.sum())
+        counts[panel]=dict(isolated=isolated,visible_meshes=vis_count)
     return counts
 
-def reset():_cache.clear()
+def reset():
+    global _dag_path_cache_key, _dag_path_cache
+    _cache.clear()
+    _dag_path_cache_key=None
+    _dag_path_cache=()
 
 def is_display_set(name):
     from maya import cmds

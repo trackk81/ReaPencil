@@ -64,6 +64,7 @@ _geometry_dirty_all=False
 _selection_callbacks=[]
 _rig_drag_dirty=False
 _smooth_rebuild_only=False
+_visibility_dirty=False
 
 
 _fast_target_revision=0
@@ -174,6 +175,21 @@ def request_refresh(graph_changed=False,style_changed=False):
     utils.executeDeferred(redraw)
 
 
+def _mark_visibility_dirty(*_):
+    global _visibility_dirty
+    _visibility_dirty = True
+    try:
+        from . import retained_viewport
+        retained_viewport.mark_dirty()
+    except Exception:
+        pass
+    try:
+        from . import toon_viewport
+        toon_viewport._invalidate_shadows()
+    except Exception:
+        pass
+
+
 def _invalidate(*_):
     global _generation, _geometry_dirty_all
     _generation += 1
@@ -188,10 +204,18 @@ def _invalidate(*_):
         pass
 
 
+_VISIBILITY_ATTR_NAMES = frozenset((
+    'visibility', 'lodVisibility', 'overrideVisibility', 'overrideEnabled', 'drawOverride',
+))
+
+
 def _node_dirty_plug(node, plug, *_):
     try:
         if plug is not None and not plug.isNull:
             base_name = plug.partialName(useLongNames=True).split('.', 1)[0].split('[', 1)[0]
+            if base_name in _VISIBILITY_ATTR_NAMES:
+                _mark_visibility_dirty()
+                return
             if base_name in _IGNORED_ATTR_NAMES:
                 return
     except RuntimeError:
@@ -288,10 +312,16 @@ def _node_changed(node,*_):
     global _watchers_stale,_graph_mode
     try:kind=om.MFnDependencyNode(node).typeName
     except RuntimeError:return _scene_changed()
+    if kind=='displayLayer':
+        _watchers_stale=True
+        _mark_visibility_dirty()
+        return
     if _is_non_geometry_node(node, kind) or _is_internal_preview_geom(node):
         return
     if kind=='objectSet':
-        if is_display_set(om.MFnDependencyNode(node).name()):return
+        if is_display_set(om.MFnDependencyNode(node).name()):
+            _mark_visibility_dirty()
+            return
         _watchers_stale=True
         request_refresh(graph_changed=True)
         return
@@ -325,9 +355,18 @@ def _attribute_changed(message, *args):
             plug=args[0]
             name=plug.partialName(useLongNames=True)
             base_name=name.split('.',1)[0].split('[',1)[0]
+            if base_name in ('visibility', 'lodVisibility', 'overrideVisibility', 'overrideEnabled'):
+                _mark_visibility_dirty()
+                return
+            if base_name == 'drawOverride':
+                if message & (om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken):
+                    _mark_visibility_dirty()
+                return
             if base_name in _IGNORED_ATTR_NAMES:
                 return
             kind=om.MFnDependencyNode(plug.node()).typeName
+            if kind=='displayLayer':
+                return
             if kind=='shadingEngine' and base_name in ('dagSetMembers','dnSetMembers','groupNodes','memberWireframeColor'):
                 conn_flags = om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken
                 if not (message & conn_flags):
@@ -357,7 +396,7 @@ def _attribute_changed(message, *args):
             if kind=='network' and cmds.attributeQuery('reaPencilSurfaceStroke',node=om.MFnDependencyNode(plug.node()).name(),exists=True):_scene_changed()
             if (kind=='shadingEngine' and (message & (om.MNodeMessage.kConnectionMade|om.MNodeMessage.kConnectionBroken))) or (kind=='objectSet' and cmds.attributeQuery('reaToonKind',node=om.MFnDependencyNode(plug.node()).name(),exists=True)):
                 _gpu_rebuild=True;_smooth_rebuild_only=False
-            if name in ('reaPencilAlphaBoundary','uvSet','visibility','intermediateObject','edgeSmoothing','enabledSmoothMesh',
+            if name in ('reaPencilAlphaBoundary','uvSet','intermediateObject','edgeSmoothing','enabledSmoothMesh',
                         'displaySmoothMesh','smoothLevel','renderSmoothLevel','useSmoothPreviewForRender',
                         'smoothDrawType','useGlobalSmoothDrawType','boundaryRule','keepHardEdge',
                         'keepBorder','propagateEdgeHardness','keepMapBorders','smoothUVs') or name.startswith(('osd','uvSet')):
@@ -377,7 +416,10 @@ def _targets_changed(*_):
         try:
             obj = _[0]
             set_name = om.MFnDependencyNode(obj).name()
-            if is_display_set(set_name) or set_name in ('defaultLightSet', 'defaultObjectSet'):
+            if is_display_set(set_name):
+                _mark_visibility_dirty()
+                return
+            if set_name in ('defaultLightSet', 'defaultObjectSet'):
                 return
             if obj.hasFn(om.MFn.kSet):
                 sg_key = om.MObjectHandle(obj).hashCode()
@@ -460,11 +502,16 @@ def _watch_scene():
         if node_type in cmds.allNodeTypes():names.update(cmds.ls(type=node_type) or [])
     names.update(cmds.ls('*.revToonGraphOwned',objectsOnly=True) or [])
     names.update(cmds.ls("*.reaToonKind", objectsOnly=True,recursive=True) or [])
+    display_layers = set(cmds.ls(type='displayLayer') or [])
     seen = set()
     for name in names:
         try:
             if cmds.nodeType(name)=='objectSet':
-                if is_display_set(name):continue
+                if is_display_set(name):
+                    sel_ds = om.MSelectionList(); sel_ds.add(name)
+                    ds_obj = sel_ds.getDependNode(0)
+                    _node_callbacks.append(om.MObjectSetMessage.addSetMembersModifiedCallback(ds_obj, _targets_changed))
+                    continue
             selection = om.MSelectionList()
             selection.add(name)
             obj = selection.getDependNode(0)
@@ -488,6 +535,17 @@ def _watch_scene():
                 _node_callbacks.append(om.MObjectSetMessage.addSetMembersModifiedCallback(obj,_targets_changed))
         except RuntimeError:
             continue
+    for layer_name in display_layers:
+        try:
+            sel_dl = om.MSelectionList(); sel_dl.add(layer_name)
+            dl_obj = sel_dl.getDependNode(0)
+            key = om.MObjectHandle(dl_obj).hashCode()
+            if key in seen:
+                continue
+            seen.add(key)
+            _node_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(dl_obj, _attribute_changed))
+        except RuntimeError:
+            continue
     _watchers_stale = False
 
 
@@ -499,6 +557,9 @@ def _on_selected_attr_changed(message, *args):
         try:
             plug = args[0]
             base_name = plug.partialName(useLongNames=True).split('.', 1)[0].split('[', 1)[0]
+            if base_name in _VISIBILITY_ATTR_NAMES:
+                _mark_visibility_dirty()
+                return
             if base_name in _IGNORED_ATTR_NAMES:
                 return
         except RuntimeError:
@@ -565,6 +626,7 @@ def _on_undo_redo(*_):
     # nodeDirty, and attributeChanged callbacks synchronously during Undo/Redo.
     # Avoid throwing away the entire GPU scene cache on transform/selection Undo!
     from . import retained_viewport
+    _mark_visibility_dirty()
     _invalidate()
     retained_viewport.on_drag_release()
     request_refresh()
@@ -593,9 +655,11 @@ def _start_callbacks():
 
 
 def _release_gpu_scene(*_):
-    global _gpu_scene,_gpu_rebuild,_native_last_groups,_graph_mode
-    from . import preview_maps, retained_viewport
+    global _gpu_scene,_gpu_rebuild,_native_last_groups,_graph_mode,_visibility_dirty
+    from . import preview_maps, retained_viewport, view_scope
     preview_maps.reset_scene()
+    view_scope.reset()
+    _visibility_dirty = False
     retained_viewport._intersections_deferred = False
     retained_viewport._flush_intersections = False
     scene=_gpu_scene;_gpu_scene=None;_gpu_rebuild=True;_native_last_groups=None

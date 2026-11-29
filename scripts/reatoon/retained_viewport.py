@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
 from maya import cmds
+from maya.api import OpenMaya as om
 from . import viewport as vp,maya_scene,line_graph,renderer,retained_geometry
 from .gpu_viewport import LiveScene
 
@@ -236,6 +237,30 @@ def _fallback(camera_name,aspect,reason,destination=''):
     _fallback_generation=vp._generation;_fallback_reason=reason
     vp._last_report['retained_fallback_reason']=reason
 
+def _has_newly_visible_mesh():
+    """Return True if any non-intermediate mesh that was hidden at LiveScene build time is now visible."""
+    live=vp._gpu_scene
+    if live is None:
+        return False
+    known=getattr(live,'initially_visible_meshes',None)
+    if known is None:
+        known=frozenset(m['name'] for m in live.scene['meshes'])
+    it=om.MItDag(om.MItDag.kDepthFirst,om.MFn.kMesh)
+    while not it.isDone():
+        path=it.getPath()
+        name=path.fullPathName()
+        if name not in known:
+            try:
+                fn=om.MFnDagNode(path)
+                if not fn.isIntermediateObject and path.isVisible() and not vp._is_internal_preview_geom(path.node()):
+                    if om.MFnMesh(path).numPolygons > 0:
+                        return True
+            except RuntimeError:
+                pass
+        it.next()
+    return False
+
+
 def prepare(camera_name,aspect,draw_api=4,destination=''):
     global _last_api,_fallback_generation
     api_changed=_last_api!=draw_api
@@ -244,6 +269,13 @@ def prepare(camera_name,aspect,draw_api=4,destination=''):
         _library.rt_begin();_library.rt_end();return
     if draw_api!=4:return _fallback(camera_name,aspect,'Retained drawing requires OpenGL Core Profile',destination)
     if _device_error:return _fallback(camera_name,aspect,_device_error,destination)
+    if vp._visibility_dirty:
+        vp._visibility_dirty=False
+        if _mode=='legacy':
+            vp._gpu_rebuild=True
+        elif vp._gpu_scene is not None and not vp._gpu_rebuild and _has_newly_visible_mesh():
+            vp._smooth_rebuild_only=True
+            vp._gpu_rebuild=True
     # Vertex animation does not turn non-manifold topology into manifold
     # topology. Keep its live GPU scene instead of rebuilding both backends.
     if _mode=='legacy' and not api_changed and not (vp._gpu_rebuild or vp._gpu_graph_dirty or vp._gpu_style_dirty):
@@ -263,6 +295,7 @@ def prepare(camera_name,aspect,draw_api=4,destination=''):
                 and not vp._gpu_rebuild
                 and not vp._gpu_graph_dirty
                 and not vp._gpu_style_dirty
+                and not vp._visibility_dirty
                 and not (_key and _key[-1] is not None)
                 and not (vp._gpu_scene and any(m.get('_surface_strokes') for m in vp._gpu_scene.scene['meshes']))
             )
