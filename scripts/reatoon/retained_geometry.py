@@ -11,14 +11,67 @@ class UnsupportedRetained(ValueError):
     """Use the complete legacy GPU viewport for this topology or style."""
 
 
+def prepare_retained_topology(mesh):
+    """Pure-NumPy (GIL-releasing) topology + triangle-edge incidence preparation."""
+    p = mesh.get('_gpu_topology')
+    if p is None:
+        p = prepare(mesh)
+        mesh['_gpu_topology'] = p
+    if 'retained_incidence' not in p:
+        num_edges = len(p['pairs']) + len(p['diagonal_pairs'])
+        locations = p['outline_indices'].reshape(-1)
+        counts = np.bincount(locations, minlength=num_edges).astype(np.int32)
+        tri_ids = np.repeat(np.arange(len(p['triangles']), dtype=np.int32), 3)
+        first_tri = np.full(num_edges, -1, np.int32)
+        second_tri = np.full(num_edges, -1, np.int32)
+        second_tri[locations] = tri_ids
+        first_tri[locations[::-1]] = tri_ids[::-1]
+        nm_tri = None
+        if num_edges and int(counts.max()) > 2:
+            nm_mask = counts[locations] > 2
+            nm_loc = locations[nm_mask]
+            nm_tid = tri_ids[nm_mask]
+            nm_ord = np.argsort(nm_loc, kind='stable')
+            nm_sorted_loc = nm_loc[nm_ord]
+            nm_sorted_tid = nm_tid[nm_ord]
+            nm_edges = np.flatnonzero(counts > 2)
+            nm_starts = np.searchsorted(nm_sorted_loc, nm_edges)
+            nm_ends = np.searchsorted(nm_sorted_loc, nm_edges, side='right')
+            nm_tri = (nm_edges, nm_starts, nm_ends, nm_sorted_tid)
+        p['retained_incidence'] = (counts, first_tri, second_tri, nm_tri)
+    verts_obj = mesh.get('vertices')
+    if verts_obj is not None:
+        cached_n = p.get('retained_normals')
+        if cached_n is None or cached_n[0] != id(verts_obj):
+            counts, first_tri, second_tri, _ = p['retained_incidence']
+            num_edges = len(counts)
+            v = np.asarray(verts_obj, np.float64)
+            tri = p['triangles']
+            a = v[tri[:, 0]]
+            normals = np.cross(v[tri[:, 1]] - a, v[tri[:, 2]] - a)
+            nonmanifold = np.r_[p['counts'] > 2, np.zeros(len(p['diagonal_pairs']), bool)] | (counts > 2)
+            raw_normals = normals.copy() if np.any(nonmanifold) else None
+            origins = a if raw_normals is not None else None
+            norm = np.linalg.norm(normals, axis=1)
+            normals /= np.maximum(norm[:, None], 1e-30)
+            plane0 = np.zeros((num_edges, 3), np.float64)
+            plane1 = np.zeros((num_edges, 3), np.float64)
+            present = counts > 0; plane0[present] = normals[first_tri[present]]
+            present1 = counts > 1; plane1[present1] = normals[second_tri[present1]]
+            dots = np.einsum('ij,ij->i', plane0, plane1)
+            p['retained_normals'] = (id(verts_obj), plane0.astype(np.float32), plane1.astype(np.float32), dots, raw_normals, origins)
+    return p
+
+
 def candidates(mesh,face_styles,styles,selected_edges=None,cache=None,defer_nonmanifold=False):
     if cache is not None and 'evaluate' in cache and 'template' in cache:
         data=cache['template'];cache['evaluate'](mesh,data)
         return data
-    p=cache.get('topology',mesh.get('_gpu_topology')) if cache is not None else None
+    p=(cache.get('topology') if cache is not None else None) or mesh.get('_gpu_topology')
     if p is None:
         p=prepare(mesh)
-        if cache is not None:cache['topology']=p
+    if cache is not None and 'topology' not in cache:
+        cache['topology']=p
     v=np.asarray(mesh['vertices'],np.float64)
     n=len(p['pairs']);pairs=np.concatenate((p['pairs'],p['diagonal_pairs']))
     num_edges=len(pairs)
@@ -50,14 +103,22 @@ def candidates(mesh,face_styles,styles,selected_edges=None,cache=None,defer_nonm
     nonmanifold=np.r_[p['counts']>2,np.zeros(len(p['diagonal_pairs']),bool)]|(counts>2)
     if np.any(nonmanifold) and not defer_nonmanifold:
         raise UnsupportedRetained('Retained edge shader requires at most two incident triangles (polygon maximum %d, triangle maximum %d)'%(p['counts'].max(),counts.max()))
-    tri=p['triangles'];a=v[tri[:,0]];normals=np.cross(v[tri[:,1]]-a,v[tri[:,2]]-a)
-    raw_normals=normals.copy() if defer_nonmanifold and np.any(nonmanifold) else None
-    norm=np.linalg.norm(normals,axis=1);normals/=np.maximum(norm[:,None],1e-30)
-    # Maya can omit degenerate source polygons from its triangulation. Their
-    # incidence contributes no front-facing triangle, as in the OpenCL path.
-    plane0=np.zeros((num_edges,3),np.float64);plane1=np.zeros((num_edges,3),np.float64)
-    present=counts>0;plane0[present]=normals[first_tri[present]]
-    present1=counts>1;plane1[present1]=normals[second_tri[present1]]
+    tri=p['triangles']
+    cached_n=p.get('retained_normals')
+    if cached_n is not None and cached_n[0]==id(mesh['vertices']):
+        _,plane0,plane1,pre_dots,raw_normals,a=cached_n
+        if raw_normals is None and defer_nonmanifold and np.any(nonmanifold):
+            a=v[tri[:,0]];raw_normals=np.cross(v[tri[:,1]]-a,v[tri[:,2]]-a)
+    else:
+        a=v[tri[:,0]];normals=np.cross(v[tri[:,1]]-a,v[tri[:,2]]-a)
+        raw_normals=normals.copy() if defer_nonmanifold and np.any(nonmanifold) else None
+        norm=np.linalg.norm(normals,axis=1);normals/=np.maximum(norm[:,None],1e-30)
+        # Maya can omit degenerate source polygons from its triangulation. Their
+        # incidence contributes no front-facing triangle, as in the OpenCL path.
+        plane0=np.zeros((num_edges,3),np.float64);plane1=np.zeros((num_edges,3),np.float64)
+        present=counts>0;plane0[present]=normals[first_tri[present]]
+        present1=counts>1;plane1[present1]=normals[second_tri[present1]]
+        pre_dots=None
     fs=np.asarray(face_styles,np.int32)
     if len(fs) and int(fs.min())==int(fs.max()):
         val=int(fs[0])
@@ -143,6 +204,7 @@ def candidates(mesh,face_styles,styles,selected_edges=None,cache=None,defer_nonm
     if defer_nonmanifold:dynamic[nonmanifold&(static==0)]=False
     if cache is not None and 'evaluate' in cache and not np.any(nonmanifold) and not any(s.get('crease') for s in styles):
         keep=(owners>=0)&((static!=0)|dynamic)
+        present=counts>0;present1=counts>1
         triangles=np.full((num_edges,6),-1,np.int32)
         triangles[present,:3]=tri[first_tri[present]]
         triangles[present1,3:]=tri[second_tri[present1]]
@@ -157,7 +219,7 @@ def candidates(mesh,face_styles,styles,selected_edges=None,cache=None,defer_nonm
     # candidates; static edges (hard/open/crease/material) are never pruned.
     if np.any(dynamic):
         dyn_ids = np.flatnonzero(dynamic)
-        dots = np.einsum('ij,ij->i', plane0[dyn_ids], plane1[dyn_ids])
+        dots = pre_dots[dyn_ids] if pre_dots is not None else np.einsum('ij,ij->i', plane0[dyn_ids], plane1[dyn_ids])
         is_diag = dyn_ids >= n
         # 0.9999619 = cos(0.5 deg) for internal quad diagonals; 0.99999998 = cos(0.01 deg) for real edges
         flat = np.where(is_diag, dots >= 0.9999619, dots >= 0.99999998)

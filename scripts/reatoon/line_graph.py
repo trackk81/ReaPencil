@@ -419,6 +419,9 @@ def refresh_scene(scene):
                 incoming = _incoming(om.MFnDependencyNode(sg).name() + ".surfaceShader")
                 shaders.append(incoming[0] if incoming else "")
             passes, selected = resolve_mesh(path, mesh.get("base_face_count", len(mesh["faces"])), shaders, ids, graph)
+            if (mesh.get("_native_evaluated") or {}).get("uniform_style_provenance"):
+                if any(len(set(item["face_line_sets"])) > 1 for item in passes):
+                    scene["_needs_provenance_rebuild"] = True
             mesh["line_passes"] = smooth_geometry.remap_passes(mesh, passes)
             mesh.pop("line_set", None)
         else:

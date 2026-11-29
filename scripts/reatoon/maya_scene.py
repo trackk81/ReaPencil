@@ -454,7 +454,7 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
         crease_only_provenance = (not need_edge_provenance and not alpha_config and not surface_records.get(name)
                                   and bool(base_crease_pairs) and divisions > 0)
         mesh_edge_provenance = need_edge_provenance or (bool(base_crease_pairs) and divisions > 0)
-        uniform=(geometry_purpose=='render' and not mesh_edge_provenance and not alpha_config and not surface_records.get(name)
+        uniform=(not mesh_edge_provenance and not alpha_config and not surface_records.get(name)
                  and (not len(ids) or (ids.min()==ids.max() if isinstance(ids,np.ndarray) else min(ids)==max(ids)))
                  and all(len(set(item['face_line_sets']))<=1 for item in (passes or [])))
         evaluated=None
@@ -468,7 +468,7 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
                     from . import render_geometry_cache
                     evaluated=render_geometry_cache.evaluate(path,divisions,uniform=uniform,exporter_ready=True,global_smooth_type=global_smooth_type)
                 else:
-                    evaluated=native_mesh.evaluate(path,divisions,purpose=geometry_purpose,exporter_ready=True)
+                    evaluated=native_mesh.evaluate(path,divisions,purpose=geometry_purpose,uniform=uniform,exporter_ready=True)
             except RuntimeError as error:
                 if 'exporter is unavailable' not in str(error):raise
                 warnings.append(str(error)+'; using Maya Python geometry evaluation')

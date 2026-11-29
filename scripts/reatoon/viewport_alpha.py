@@ -96,7 +96,7 @@ def sources(shape):
     _discoveries+=1
     return alpha.material_sources(shape)
 
-def dependencies(shape):
+def dependencies(shape, sg_cache=None):
     # Watch graphs once, not per camera frame. Include all shaders so adding
     # a new opacity connection to an initially opaque material is detected.
     result=set()
@@ -106,21 +106,37 @@ def dependencies(shape):
     if fn is None:return result
     engines,_=fn.getConnectedShaders(path.instanceNumber())
     for engine in engines:
-        shaders=cmds.listConnections(om.MFnDependencyNode(engine).name()+'.surfaceShader',s=True,d=False) or []
+        sg_name=om.MFnDependencyNode(engine).name()
+        if sg_cache is not None and sg_name in sg_cache:
+            result.update(sg_cache[sg_name])
+            continue
+        sg_deps=set()
+        shaders=cmds.listConnections(sg_name+'.surfaceShader',s=True,d=False) or []
         for shader in shaders:
-            result.add(shader)
+            sg_deps.add(shader)
             for attr in ('opacity','transparency'):
                 if not cmds.attributeQuery(attr,node=shader,exists=True):continue
                 for root in cmds.listConnections(shader+'.'+attr,s=True,d=False) or []:
-                    result.add(root);result.update(cmds.listHistory(root,pruneDagObjects=True) or [])
+                    sg_deps.add(root);sg_deps.update(cmds.listHistory(root,pruneDagObjects=True) or [])
+        if sg_cache is not None:
+            sg_cache[sg_name]=sg_deps
+        result.update(sg_deps)
     return result
 
-def configuration(shape):
+def configuration(shape, dependency_node=None):
     global _configurations
     _configurations+=1
     # Explicit settings (including a disabled setting) keep their original meaning.
-    if cmds.attributeQuery(alpha.ATTRIBUTE,node=shape,exists=True):
-        config=alpha.configuration(shape)
+    if dependency_node is None:
+        try:
+            sel=om.MSelectionList();sel.add(shape)
+            dependency_node=om.MFnDependencyNode(sel.getDependNode(0))
+        except RuntimeError:
+            dependency_node=None
+    has_attr=(dependency_node.hasAttribute(alpha.ATTRIBUTE) if dependency_node is not None else
+              cmds.attributeQuery(alpha.ATTRIBUTE,node=shape,exists=True))
+    if has_attr:
+        config=alpha.configuration(shape,dependency_node)
         if config:
             from . import viewport_alpha_gpu
             if viewport_alpha_gpu.enabled():config=dict(config,_gpu_alpha=True)

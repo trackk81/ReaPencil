@@ -1,6 +1,8 @@
 """Maya adapter for GPU geometry. Does not change the CPU render adapter."""
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import json
+import os
 import time
 import numpy as np
 from maya import cmds, OpenMaya as om1
@@ -100,11 +102,26 @@ class _NullRetainedGPU:
 class LiveScene:
     def __init__(self, camera_path, settings, camera,retained=False,geometry_cache=None):
         started=time.perf_counter()
-        from . import viewport_alpha, retained_viewport
-        self.scene = maya_scene.export_scene(camera_path.fullPathName(),settings,camera_override=camera,
-                                            include_normals=False,geometry_purpose='viewport',
-                                            include_materials=False,as_arrays=True,
-                                            mesh_filter=None if retained else camera.get('_viewport_mesh_filter'),geometry_cache=geometry_cache,alpha_configuration=viewport_alpha.configuration,alpha_transform=viewport_alpha.transform_mesh)
+        from . import viewport_alpha, retained_viewport, retained_geometry
+        self._topo_pool = None
+        self._topo_futures = []
+        mesh_ready_cb = None
+        if retained:
+            # Pipeline-overlap pure-NumPy topology + incidence prep on worker threads
+            # while Maya's main thread runs revToonExportMesh for subsequent meshes.
+            self._topo_pool = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+            def _on_mesh_ready(m):
+                if '_gpu_topology' not in m and len(m.get('triangles', ())) > 0:
+                    self._topo_futures.append(self._topo_pool.submit(retained_geometry.prepare_retained_topology, m))
+            mesh_ready_cb = _on_mesh_ready
+        try:
+            self.scene = maya_scene.export_scene(camera_path.fullPathName(),settings,camera_override=camera,
+                                                include_normals=False,geometry_purpose='viewport',
+                                                include_materials=False,as_arrays=True,
+                                                mesh_filter=None if retained else camera.get('_viewport_mesh_filter'),geometry_cache=geometry_cache,mesh_ready=mesh_ready_cb,alpha_configuration=viewport_alpha.configuration,alpha_transform=viewport_alpha.transform_mesh)
+        except Exception:
+            self.finish_topology_precompute()
+            raise
         exported=time.perf_counter()
         self.mesh_names=frozenset(m['name'] for m in self.scene['meshes'])
         # Snapshot every visible non-intermediate mesh seen at build time so
@@ -133,7 +150,7 @@ class LiveScene:
             triangles=sum(len(m['triangles']) for m in self.scene['meshes'])
             # A medium scene fits one bounded page; avoid a second BVH query
             # and transfers for contacts crossing an arbitrary page boundary.
-            target=750000 if retained and triangles<=750000 else 400000
+            target=1500000 if retained else 400000
             self.gpu=PagedGPUScene(self.scene['meshes'],page_triangle_target=target,retain_planes=retained)
         else:
             try:self.gpu = GPUScene(self.scene['meshes'])
@@ -178,19 +195,9 @@ class LiveScene:
             self.functions.append(fn)
             self.counts.append((fn.numVertices(),fn.numPolygons()))
             self.smooth_levels.append(int(mesh.get('smooth_level',0)))
-            plug=None
-            if self.smooth_levels[-1] and is_def:
-                # Only deformable smooth meshes need outSmoothMesh verification;
-                # rigid smooth meshes transform via cached affine smooth_local.
-                candidate=om1.MFnDependencyNode(old_path.node()).findPlug('outSmoothMesh',False)
-                owner=candidate.asMObject()
-                preview=om1.MFnMesh(owner)
-                world=_raw_world(preview,path)
-                expected=np.asarray(mesh['vertices'],np.float64)
-                if world.shape==expected.shape and np.allclose(world,expected,rtol=0,atol=1e-10):
-                    p2=om.MFnDependencyNode(path.node()).findPlug('outSmoothMesh',False).asMObject()
-                    _,tri2=om.MFnMesh(p2).getTriangles()
-                    if np.array_equal(np.asarray(tri2).reshape(-1,3),mesh['triangles']):plug=candidate
+            # Defer outSmoothMesh plug verification until the first frame this deformable
+            # smooth mesh actually updates, avoiding expensive DG evaluation at startup.
+            plug='unprobed' if (self.smooth_levels[-1] and is_def) else None
             self.smooth_plugs.append(plug)
             sm_in=_smooth_input(fn,path,fn2) if (self.smooth_levels[-1] and is_def) else None
             self.smooth_inputs.append(sm_in)
@@ -207,13 +214,25 @@ class LiveScene:
             gpu_scene_build_ms=(constructed-exported)*1000,
             live_binding_ms=(time.perf_counter()-constructed)*1000,
             construction_ms=(time.perf_counter()-started)*1000,
-            cached_preview_meshes=sum(p is not None for p in self.smooth_plugs))
+            cached_preview_meshes=sum(p is not None and p!='unprobed' for p in self.smooth_plugs))
         self.startup_report['reused_mesh_exports']=len(geometry_cache or {})
         from . import viewport
         viewport._geometry_dirty_objects.clear()
         viewport._geometry_dirty_all=False
 
+    def finish_topology_precompute(self):
+        futures = getattr(self, '_topo_futures', None)
+        pool = getattr(self, '_topo_pool', None)
+        if futures:
+            for f in futures:
+                f.result()
+            futures.clear()
+        if pool is not None:
+            pool.shutdown(wait=True)
+            self._topo_pool = None
+
     def close(self):
+        self.finish_topology_precompute()
         if self.gpu is not None:self.gpu.close()
 
     def smooth_rebuild_cache(self):
@@ -319,6 +338,15 @@ class LiveScene:
                     self.smooth_local[i]=None
                 if world is None:
                     plug=self.smooth_plugs[i]
+                    if plug=='unprobed':
+                        try:
+                            candidate=om1.MFnDependencyNode(fn.object()).findPlug('outSmoothMesh',False)
+                            p2=om.MFnDependencyNode(path.node()).findPlug('outSmoothMesh',False).asMObject()
+                            _,tri2=om.MFnMesh(p2).getTriangles()
+                            plug=candidate if np.array_equal(np.asarray(tri2).reshape(-1,3),self.scene['meshes'][i]['triangles']) else None
+                        except RuntimeError:
+                            plug=None
+                        self.smooth_plugs[i]=plug
                     if plug is not None:
                         owner=plug.asMObject()
                         world=_raw_world(om1.MFnMesh(owner),path)

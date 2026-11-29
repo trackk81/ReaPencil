@@ -6,11 +6,13 @@ every relevant page. Evicted static GPU arrays are backed by private temp files.
 The CPU final renderer does not import this module.
 """
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import tempfile
 import time
 import numpy as np
-from .gpu_geometry import GPUScene, SOURCE, morton_order
+from .gpu_geometry import GPUScene, SOURCE, morton_order, prepare_intersections_arrays
 from .gpu_paged_kernels import SOURCE as PAGE_SOURCE
 from .opencl_runtime import Runtime, Buffer
 
@@ -92,6 +94,7 @@ class _Page:
         self.gpu=None;self.frozen=None;self.style_key=None
         self.dirty=False;self.changed=set();self.backing_bytes=0
         self.geometry_version=0;self.backing_versions={}
+        self._precomputed=None
 
     def freeze(self,keep_core=False):
         gpu=self.gpu
@@ -120,10 +123,12 @@ class _Page:
         gpu.hint_key=None
         self.backing_bytes=sum(size for _,size,path in self.frozen if path is not None)
 
-    def thaw(self,runtime,mode='full'):
+    def thaw(self,runtime,mode='full',shared_scratch=None):
         full=mode=='full' or self.dirty
         if self.gpu is None:
-            self.gpu=GPUScene(self.meshes,max_intersections=(262144 if any(m.get("_retain_topology") for m in self.meshes) else 32768),runtime=runtime,intersections_only=self.intersections_only)
+            pre=self._precomputed;self._precomputed=None
+            self.gpu=GPUScene(self.meshes,max_intersections=(262144 if (shared_scratch is not None or any(m.get("_retain_topology") for m in self.meshes)) else 32768),
+                              runtime=runtime,intersections_only=self.intersections_only,shared_scratch=shared_scratch,precomputed=pre)
             self.gpu.clip_edges=True
         elif self.frozen is not None:
             entries=self.frozen
@@ -157,17 +162,28 @@ class PagedGPUScene:
         if self.retain_planes:
             from .gpu_retained_kernels import SOURCE as extra
         self.meshes=meshes;self.runtime=r=Runtime();r.build(SOURCE+PAGE_SOURCE+extra)
-        self.memory_budget=min(2*1024**3,int(r.global_memory_bytes*.25))
-        self.resident_limit=int(self.memory_budget*.80)
+        self.memory_budget=min(4*1024**3,int(r.global_memory_bytes*(.40 if self.retain_planes else .25)))
+        self.resident_limit=int(self.memory_budget*(.85 if self.retain_planes else .80))
         self.offsets=np.cumsum([0]+[len(m['vertices']) for m in meshes])
         self.triangle_count=sum(len(m['triangles']) for m in meshes)
         self._temp=tempfile.TemporaryDirectory(prefix='ReaPencilGPUPage_')
         self._hint_buffers=(r.buffer(2048*2048*8),r.buffer(13*8)) if 'cl_khr_int64_extended_atomics' in r.extensions else ()
+        if self.retain_planes:
+            cap=262144;cand_cap=8000000;st_cap=max(64,len(meshes))
+            self._shared_scratch=dict(
+                capacity=cap,candidate_capacity=cand_cap,style_capacity=st_cap,
+                cross_output=r.buffer(cap*64),cross_output_owners=r.buffer(cap*4),
+                cross_mesh_pairs=r.buffer(cap*8),cross_sourceplanes=r.buffer(cap*32),
+                counter=r.buffer(np.zeros(1,np.int32)),candidates=r.buffer(cand_cap*8),
+                modes=r.buffer(st_cap*8),
+            )
+        else:
+            self._shared_scratch=None
         self._resident=OrderedDict();self.pages=[];self.cross_cache=None
         self.bounds=np.asarray([[np.min(m['vertices'],axis=0),np.max(m['vertices'],axis=0)] for m in meshes],np.float64)
         # Group nearby complete meshes. Splitting polygons would introduce false
         # open edges at page seams; complete adjacency is intentionally retained.
-        target=max(1,min(int(page_triangle_target),self.memory_budget//3000))
+        target=max(1,min(int(page_triangle_target),self.memory_budget//(1800 if self.retain_planes else 3000)))
         order=morton_order(self.bounds.mean(axis=1))
         group=[];count=0
         for index in order:
@@ -195,7 +211,8 @@ class PagedGPUScene:
         self.active=active
 
     def _bytes(self):
-        return sum(sum(b.size for b in p.gpu.buffers) for p in self.pages if p.gpu is not None)+sum(b.size for b in self._hint_buffers)
+        shared=sum(b.size for b in self._shared_scratch.values() if isinstance(b,Buffer)) if self._shared_scratch else 0
+        return sum(sum(b.size for b in p.gpu.buffers) for p in self.pages if p.gpu is not None)+sum(b.size for b in self._hint_buffers)+shared
 
     def _load(self,index,protect=(),mode='full'):
         page=self.pages[index]
@@ -205,7 +222,10 @@ class PagedGPUScene:
             # pages are pinned only during cross-page intersection queries.
             full=mode=='full' or page.dirty or page.gpu is None
             triangles=sum(len(m['triangles']) for m in page.meshes)
-            reserve=max(192*1024**2,triangles*850) if full else max(16*1024**2,triangles*180)
+            if page.intersections_only and self._shared_scratch is not None:
+                reserve=max(32*1024**2,triangles*170) if full else max(16*1024**2,triangles*130)
+            else:
+                reserve=max(192*1024**2,triangles*850) if full else max(16*1024**2,triangles*180)
             while self._resident and self._bytes()+reserve>self.resident_limit:
                 eligible=[i for i in self._resident if i not in protect and i!=index]
                 # Prefer discarding outline/intersection scratch while retaining
@@ -216,13 +236,16 @@ class PagedGPUScene:
                 victim=next(iter(eligible),None)
                 if victim is None:break
                 self.pages[victim].freeze();del self._resident[victim]
-            page.thaw(self.runtime,mode=mode);self._resident[index]=None;self.page_loads+=1
+            page.thaw(self.runtime,mode=mode,shared_scratch=self._shared_scratch);self._resident[index]=None;self.page_loads+=1
         else:
-            page.thaw(self.runtime,mode=mode);self._resident.move_to_end(index)
+            page.thaw(self.runtime,mode=mode,shared_scratch=self._shared_scratch);self._resident.move_to_end(index)
         self.peak_resident_bytes=max(self.peak_resident_bytes,self._bytes())
         if self._bytes()>self.memory_budget:
             raise RuntimeError('A GPU page exceeds the available device budget; reduce a single oversized mesh or its subdivision.')
         gpu=page.gpu
+        if self._shared_scratch is not None:
+            gpu.modes=self._shared_scratch['modes']
+            gpu._style_capacity=self._shared_scratch['style_capacity']
         if self._hint_buffers:
             gpu.hint_pixels,gpu.hint_view=self._hint_buffers
             gpu.hint_key=None
@@ -455,6 +478,14 @@ class PagedGPUScene:
                 masks=(key[0],mask(0),mask(1))
                 if self._pass_cache is not None:self._pass_cache['mode_masks']=masks
             _,cross_pages,self_pages=masks
+            if self.retain_planes:
+                unbuilt=[int(i) for i in self.active if (cross_pages[i] or self_pages[i]) and self.pages[i].gpu is None and self.pages[i]._precomputed is None]
+                if len(unbuilt)>=2:
+                    workers=min(8,os.cpu_count() or 4,len(unbuilt))
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        pre_list=list(pool.map(lambda idx: prepare_intersections_arrays(self.pages[idx].meshes),unbuilt))
+                    for idx,pre in zip(unbuilt,pre_list):
+                        self.pages[idx]._precomputed=pre
             for i in self.active:
                 if not cross_pages[i] and not self_pages[i]:continue
                 dirty=self._pass_cache.get('dirty',{}).pop(i,set()) if self._pass_cache else set()
@@ -598,6 +629,10 @@ class PagedGPUScene:
         for page in getattr(self,'pages',[]):
             if page.gpu is not None:page.gpu.close()
         for buffer in getattr(self,'_hint_buffers',()):buffer.close()
+        if getattr(self,'_shared_scratch',None) is not None:
+            for val in self._shared_scratch.values():
+                if isinstance(val,Buffer):val.close()
+            self._shared_scratch=None
         if hasattr(self,'runtime'):self.runtime.close()
         if hasattr(self,'_temp') and self._temp is not None:
             if Path is not None and tempfile is not None:

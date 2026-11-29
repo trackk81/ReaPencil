@@ -92,10 +92,13 @@ def _is_internal_preview_geom(obj):
         if obj.hasFn(om.MFn.kDagNode):
             dag = om.MFnDagNode(obj)
             full_path = dag.fullPathName()
+            if _scene_mesh_paths and full_path in _scene_mesh_paths:
+                return False
             full_l = full_path.lower()
             if any(tok in full_l for tok in ('shaderball', 'materialviewer', 'swatch')):
                 return True
             cur = obj
+            check_hidden = bool(_scene_mesh_paths)
             for _ in range(16):
                 if cur is None or cur.isNull() or cur.hasFn(om.MFn.kWorld):
                     break
@@ -103,11 +106,12 @@ def _is_internal_preview_geom(obj):
                 p_cw = getattr(p_fn, 'canBeWritten', None)
                 if p_cw is not None and not (p_cw() if callable(p_cw) else p_cw):
                     return True
-                try:
-                    if _scene_mesh_paths and p_fn.findPlug('hiddenInOutliner', False).asBool() and full_path not in _scene_mesh_paths:
-                        return True
-                except RuntimeError:
-                    pass
+                if check_hidden:
+                    try:
+                        if p_fn.findPlug('hiddenInOutliner', False).asBool():
+                            return True
+                    except RuntimeError:
+                        pass
                 if not cur.hasFn(om.MFn.kDagNode):
                     break
                 p_dag = om.MFnDagNode(cur)
@@ -494,35 +498,41 @@ def _watch_scene():
     _scene_mesh_paths.clear()
     _sg_member_snapshots.clear()
     _watched_display_set_hashes.clear()
-    for mesh in cmds.ls(type="mesh", long=True, allPaths=True) or []:
-        try:
-            m_sel = om.MSelectionList(); m_sel.add(mesh)
-            if _is_internal_preview_geom(m_sel.getDependNode(0)):
-                continue
-        except RuntimeError:
-            pass
-        _scene_mesh_paths.add(mesh)
-        names.add(mesh)
-        parent = mesh.rsplit("|", 1)[0]
-        while parent:
-            names.add(parent)
-            parent = parent.rsplit("|", 1)[0]
     _alpha_dependency_hashes.clear()
     alpha_names=set()
-    from . import alpha_boundary
-    for mesh in cmds.ls(type='mesh',long=True) or []:
-        from . import viewport_alpha
-        if cmds.getAttr(mesh+'.intermediateObject'):continue
-        if viewport_alpha.enabled():
-            try:alpha_names.update(viewport_alpha.dependencies(mesh))
-            except RuntimeError:pass
-            continue
-        elif not cmds.attributeQuery(alpha_boundary.ATTRIBUTE,node=mesh,exists=True):continue
-        try:sources=alpha_boundary.material_sources(mesh)
-        except (ValueError,RuntimeError):sources={}
-        for source in sources.values():
-            alpha_names.update((source['file_node'],source['shader']))
-            alpha_names.update(cmds.listConnections(source['file_node'],source=True,destination=False,type='place2dTexture') or [])
+    from . import alpha_boundary, viewport_alpha
+    va_enabled = viewport_alpha.enabled()
+    va_sg_cache = {}
+    seen_mesh_nodes = set()
+    it_mesh = om.MItDag(om.MItDag.kDepthFirst, om.MFn.kMesh)
+    while not it_mesh.isDone():
+        try:
+            m_path = it_mesh.getPath()
+            m_node = m_path.node()
+            if not _is_internal_preview_geom(m_node):
+                mesh = m_path.fullPathName()
+                _scene_mesh_paths.add(mesh)
+                names.add(mesh)
+                parent = mesh.rsplit("|", 1)[0]
+                while parent:
+                    names.add(parent)
+                    parent = parent.rsplit("|", 1)[0]
+                h_key = om.MObjectHandle(m_node).hashCode()
+                if h_key not in seen_mesh_nodes:
+                    seen_mesh_nodes.add(h_key)
+                    if not om.MFnDagNode(m_path).isIntermediateObject:
+                        if va_enabled:
+                            try:alpha_names.update(viewport_alpha.dependencies(mesh, sg_cache=va_sg_cache))
+                            except RuntimeError:pass
+                        elif om.MFnDependencyNode(m_node).hasAttribute(alpha_boundary.ATTRIBUTE):
+                            try:sources=alpha_boundary.material_sources(mesh)
+                            except (ValueError,RuntimeError):sources={}
+                            for source in sources.values():
+                                alpha_names.update((source['file_node'],source['shader']))
+                                alpha_names.update(cmds.listConnections(source['file_node'],source=True,destination=False,type='place2dTexture') or [])
+        except RuntimeError:
+            pass
+        it_mesh.next()
     from . import surface_lines
     surface_nodes=set(surface_lines.nodes())
     names.update(surface_nodes)

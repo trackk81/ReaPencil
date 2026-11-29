@@ -630,12 +630,19 @@ def _decode_u8_rgba_to_linear(u8_rgba, cs, acescg):
     h, w, _ = u8_rgba.shape
     arr = np.empty((h, w, 4), dtype=np.float32)
     if 'srgb' in cs:
-        arr[..., 0] = _SRGB_U8_LUT[u8_rgba[..., 0]]
-        arr[..., 1] = _SRGB_U8_LUT[u8_rgba[..., 1]]
-        arr[..., 2] = _SRGB_U8_LUT[u8_rgba[..., 2]]
-        arr[..., 3] = _LINEAR_U8_LUT[u8_rgba[..., 3]]
+        r = _SRGB_U8_LUT[u8_rgba[..., 0]]
+        g = _SRGB_U8_LUT[u8_rgba[..., 1]]
+        b = _SRGB_U8_LUT[u8_rgba[..., 2]]
         if acescg and 'acescg' not in cs:
-            arr[..., :3] = np.matmul(arr[..., :3], _REC709_TO_ACESCG.T)
+            m = _REC709_TO_ACESCG
+            arr[..., 0] = m[0, 0] * r + m[0, 1] * g + m[0, 2] * b
+            arr[..., 1] = m[1, 0] * r + m[1, 1] * g + m[1, 2] * b
+            arr[..., 2] = m[2, 0] * r + m[2, 1] * g + m[2, 2] * b
+        else:
+            arr[..., 0] = r
+            arr[..., 1] = g
+            arr[..., 2] = b
+        arr[..., 3] = _LINEAR_U8_LUT[u8_rgba[..., 3]]
     else:
         arr[..., 0] = _LINEAR_U8_LUT[u8_rgba[..., 0]]
         arr[..., 1] = _LINEAR_U8_LUT[u8_rgba[..., 1]]
@@ -668,7 +675,7 @@ def _decode_image_worker(path_str, cs, acescg):
         if scale < 0.999:
             nw = max(1, int(round(w * scale)))
             nh = max(1, int(round(h * scale)))
-            qimg = qimg.scaled(nw, nh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            qimg = qimg.scaled(nw, nh, Qt.IgnoreAspectRatio, Qt.FastTransformation)
             w, h = nw, nh
         qimg = qimg.convertToFormat(QImage.Format_RGBA8888)
         bpl = qimg.bytesPerLine()
@@ -680,13 +687,21 @@ def _decode_image_worker(path_str, cs, acescg):
         return None
 
 
-def _predecode_scene_textures():
-    """Decode all uncached scene file textures in parallel before sync() walks shading graphs."""
+def _predecode_scene_textures(used_sgs=None):
+    """Decode uncached file textures referenced by active shadingEngines in parallel."""
     import stat as _stat
     from concurrent.futures import ThreadPoolExecutor
     acescg = _is_acescg_workspace()
+    if used_sgs:
+        try:
+            hist = cmds.listHistory(list(used_sgs), pruneDagObjects=True) or []
+            file_nodes = [n for n in dict.fromkeys(hist) if cmds.nodeType(n) == 'file']
+        except Exception:
+            file_nodes = cmds.ls(type='file') or []
+    else:
+        file_nodes = cmds.ls(type='file') or []
     jobs = {}
-    for fnode in cmds.ls(type='file') or []:
+    for fnode in file_nodes:
         try:
             path = cmds.getAttr(f'{fnode}.fileTextureName') or ''
             if not path:
@@ -1169,6 +1184,191 @@ def _eval_scalar_curve(node, attr, values):
     return lut[idx_f]
 
 
+def _blend_layered_2d(active_layers, target_h, target_w):
+    """Pure-NumPy (GIL-releasing) float32 in-place layeredTexture compositor."""
+    out = np.empty((target_h, target_w, 4), dtype=np.float32)
+    out[..., 3] = np.float32(1.0)
+    accum = out[..., :3]
+    zero32 = np.float32(0.0)
+    one32 = np.float32(1.0)
+    first_layer = True
+    for idx, bm, c_const, c_arr, _, a_const, a_arr, _ in active_layers:
+        if c_arr is not None:
+            top = c_arr[..., :3]
+            if top.shape[0] != target_h or top.shape[1] != target_w:
+                yi = np.linspace(0, top.shape[0] - 1, target_h).astype(np.int32)
+                xi = np.linspace(0, top.shape[1] - 1, target_w).astype(np.int32)
+                top = top[np.ix_(yi, xi)]
+        else:
+            top = np.asarray(c_const, dtype=np.float32)
+
+        if a_arr is not None:
+            alpha = a_arr[..., 3:4]
+            if alpha.shape[0] != target_h or alpha.shape[1] != target_w:
+                yi = np.linspace(0, alpha.shape[0] - 1, target_h).astype(np.int32)
+                xi = np.linspace(0, alpha.shape[1] - 1, target_w).astype(np.int32)
+                alpha = alpha[np.ix_(yi, xi)]
+            scalar_alpha = None
+        else:
+            scalar_alpha = float(a_const)
+            alpha = np.float32(scalar_alpha)
+
+        if bm != 0 and scalar_alpha == 0.0:
+            continue
+
+        if bm == 0:  # None (replace)
+            accum[...] = top
+        elif first_layer:
+            if bm in (5, 6):  # Subtract / Multiply against 0 -> 0
+                accum.fill(zero32)
+            elif bm == 9:  # Darken against 0 -> min(0, top) * alpha
+                np.minimum(zero32, top, out=accum)
+                if scalar_alpha != 1.0:
+                    accum *= alpha
+            else:
+                if scalar_alpha == 1.0:
+                    accum[...] = top
+                else:
+                    np.multiply(top, alpha, out=accum)
+        elif bm == 6:  # Multiply
+            if scalar_alpha == 1.0:
+                accum *= top
+            elif c_arr is None and a_arr is None:
+                accum *= (top * alpha + np.float32(1.0 - scalar_alpha))
+            else:
+                factor = np.empty((target_h, target_w, 3), dtype=np.float32)
+                np.multiply(top, alpha, out=factor)
+                factor += (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
+                accum *= factor
+        elif bm == 4:  # Add
+            if scalar_alpha == 1.0:
+                accum += top
+            elif c_arr is None and a_arr is None:
+                accum += (top * alpha)
+            else:
+                accum += top * alpha
+        elif bm == 5:  # Subtract
+            if scalar_alpha == 1.0:
+                accum -= top
+            elif c_arr is None and a_arr is None:
+                accum -= (top * alpha)
+            else:
+                accum -= top * alpha
+            np.maximum(accum, zero32, out=accum)
+        elif bm == 7:  # Difference
+            tmp = accum - top
+            np.abs(tmp, out=tmp)
+            if scalar_alpha == 1.0:
+                accum[...] = tmp
+            else:
+                inv = (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
+                accum *= inv
+                tmp *= alpha
+                accum += tmp
+        elif bm == 8:  # Lighten
+            if scalar_alpha == 1.0:
+                np.maximum(accum, top, out=accum)
+            else:
+                tmp = np.maximum(accum, top)
+                inv = (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
+                accum *= inv
+                tmp *= alpha
+                accum += tmp
+        elif bm == 9:  # Darken
+            if scalar_alpha == 1.0:
+                np.minimum(accum, top, out=accum)
+            else:
+                tmp = np.minimum(accum, top)
+                inv = (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
+                accum *= inv
+                tmp *= alpha
+                accum += tmp
+        else:  # Over (mode 1 and fallback)
+            if scalar_alpha == 1.0:
+                accum[...] = top
+            else:
+                inv = (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
+                accum *= inv
+                if c_arr is None and a_arr is None:
+                    accum += (top * alpha)
+                else:
+                    accum += top * alpha
+        first_layer = False
+    if first_layer:
+        accum.fill(zero32)
+    return out
+
+
+def _collect_layered_texture(node, depth=0):
+    """Read Maya attributes of a layeredTexture on the main thread."""
+    indices = cmds.getAttr(f'{node}.inputs', multiIndices=True) or []
+    active_layers = []
+    any_2d = False
+    target_h = DEFAULT_TEX_RES
+    target_w = DEFAULT_TEX_RES
+
+    for idx in sorted(indices, reverse=True):
+        if not _get_bool(node, f'inputs[{idx}].isVisible', True):
+            continue
+        bm = int(_get_float(node, f'inputs[{idx}].blendMode', 1.0))
+
+        c_src, _ = _source_node(node, f'inputs[{idx}].color')
+        if c_src:
+            c_const, c_arr, c_sig = _evaluate_color_source(c_src, depth + 1)
+        else:
+            c_const = _get_rgb(node, f'inputs[{idx}].color', (0.0, 0.0, 0.0))
+            c_arr, c_sig = None, ('c', tuple(round(x, 5) for x in c_const))
+
+        a_src, a_plug = _source_node(node, f'inputs[{idx}].alpha')
+        if a_src:
+            a_const_rgb, a_arr, a_sig = _evaluate_color_source(a_src, depth + 1)
+            a_const = a_const_rgb[0]
+        else:
+            a_const = _get_float(node, f'inputs[{idx}].alpha', 1.0)
+            a_arr, a_sig = None, ('a', round(a_const, 5))
+
+        if c_arr is not None:
+            any_2d = True
+            target_h, target_w = c_arr.shape[0], c_arr.shape[1]
+        if a_arr is not None:
+            any_2d = True
+        active_layers.append((idx, bm, c_const, c_arr, c_sig, a_const, a_arr, a_sig))
+    return active_layers, any_2d, target_h, target_w
+
+
+def _preblend_layered_textures(used_sgs):
+    """Evaluate all uncached 2D layeredTextures referenced by active shadingEngines in parallel."""
+    from concurrent.futures import ThreadPoolExecutor
+    if not used_sgs:
+        return
+    try:
+        hist = cmds.listHistory(list(used_sgs), pruneDagObjects=True) or []
+    except Exception:
+        hist = cmds.ls(type='layeredTexture') or []
+    lt_nodes = [n for n in dict.fromkeys(hist) if cmds.nodeType(n) == 'layeredTexture']
+    if len(lt_nodes) < 2:
+        return
+    jobs = {}
+    for node in lt_nodes:
+        try:
+            active_layers, any_2d, th, tw = _collect_layered_texture(node, depth=0)
+            if not active_layers or not any_2d:
+                continue
+            sig = ('layeredTexture', tuple((i, bm, cs, asig) for i, bm, _, _, cs, _, _, asig in active_layers))
+            if sig not in _subgraph_cache and sig not in jobs:
+                jobs[sig] = (active_layers, th, tw)
+        except Exception:
+            continue
+    if len(jobs) < 2:
+        return
+    items = list(jobs.items())
+    workers = min(8, os.cpu_count() or 4, len(items))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(lambda kv: _blend_layered_2d(*kv[1]), items))
+    for (sig, _), out in zip(items, results):
+        _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out)
+
+
 def _evaluate_color_source(node, depth=0):
     """Resolve a color/texture subgraph into (const_rgb, rgba_2d_or_None, signature).
 
@@ -1248,40 +1448,7 @@ def _evaluate_color_source(node, depth=0):
         return (1.0, 1.0, 1.0), out_arr, sig
 
     if ntype == 'layeredTexture':
-        indices = cmds.getAttr(f'{node}.inputs', multiIndices=True) or []
-        active_layers = []
-        any_2d = False
-        target_h = DEFAULT_TEX_RES
-        target_w = DEFAULT_TEX_RES
-
-        # In Maya layeredTexture, lowest index is topmost; evaluate bottom-up (reversed sorted indices)
-        for idx in sorted(indices, reverse=True):
-            if not _get_bool(node, f'inputs[{idx}].isVisible', True):
-                continue
-            bm = int(_get_float(node, f'inputs[{idx}].blendMode', 1.0))
-
-            c_src, _ = _source_node(node, f'inputs[{idx}].color')
-            if c_src:
-                c_const, c_arr, c_sig = _evaluate_color_source(c_src, depth + 1)
-            else:
-                c_const = _get_rgb(node, f'inputs[{idx}].color', (0.0, 0.0, 0.0))
-                c_arr, c_sig = None, ('c', tuple(round(x, 5) for x in c_const))
-
-            a_src, a_plug = _source_node(node, f'inputs[{idx}].alpha')
-            if a_src:
-                a_const_rgb, a_arr, a_sig = _evaluate_color_source(a_src, depth + 1)
-                a_const = a_const_rgb[0]
-            else:
-                a_const = _get_float(node, f'inputs[{idx}].alpha', 1.0)
-                a_arr, a_sig = None, ('a', round(a_const, 5))
-
-            if c_arr is not None:
-                any_2d = True
-                target_h, target_w = c_arr.shape[0], c_arr.shape[1]
-            if a_arr is not None:
-                any_2d = True
-            active_layers.append((idx, bm, c_const, c_arr, c_sig, a_const, a_arr, a_sig))
-
+        active_layers, any_2d, target_h, target_w = _collect_layered_texture(node, depth)
         if not active_layers:
             return (0.0, 0.0, 0.0), None, ('lt_empty',)
 
@@ -1316,120 +1483,7 @@ def _evaluate_color_source(node, depth=0):
                 accum = _blend_scalar(accum, top, float(a_const), bm)
             return (float(accum[0]), float(accum[1]), float(accum[2])), None, sig
 
-        # Allocate final RGBA output once and blend RGB in-place in float32 to avoid
-        # 4x full-resolution temporaries and float64 promotion on 2K/4K textures.
-        out = np.empty((target_h, target_w, 4), dtype=np.float32)
-        out[..., 3] = np.float32(1.0)
-        accum = out[..., :3]
-        accum.fill(np.float32(0.0))
-        zero32 = np.float32(0.0)
-        one32 = np.float32(1.0)
-        first_layer = True
-        for idx, bm, c_const, c_arr, _, a_const, a_arr, _ in active_layers:
-            if c_arr is not None:
-                top = c_arr[..., :3]
-                if top.shape[0] != target_h or top.shape[1] != target_w:
-                    yi = np.linspace(0, top.shape[0] - 1, target_h).astype(np.int32)
-                    xi = np.linspace(0, top.shape[1] - 1, target_w).astype(np.int32)
-                    top = top[np.ix_(yi, xi)]
-            else:
-                top = np.asarray(c_const, dtype=np.float32)
-
-            if a_arr is not None:
-                alpha = a_arr[..., 3:4]
-                if alpha.shape[0] != target_h or alpha.shape[1] != target_w:
-                    yi = np.linspace(0, alpha.shape[0] - 1, target_h).astype(np.int32)
-                    xi = np.linspace(0, alpha.shape[1] - 1, target_w).astype(np.int32)
-                    alpha = alpha[np.ix_(yi, xi)]
-                scalar_alpha = None
-            else:
-                scalar_alpha = float(a_const)
-                alpha = np.float32(scalar_alpha)
-
-            if bm != 0 and scalar_alpha == 0.0:
-                continue
-
-            if bm == 0:  # None (replace)
-                accum[...] = top
-            elif first_layer:
-                if bm in (1, 4, 7, 8) or bm not in (5, 6, 9):
-                    if scalar_alpha == 1.0:
-                        accum[...] = top
-                    else:
-                        np.multiply(top, alpha, out=accum)
-                elif bm == 5:  # Subtract from 0 -> clamped at 0
-                    pass
-                elif bm == 6:  # Multiply against 0 -> 0
-                    pass
-                elif bm == 9:  # Darken against 0 -> min(0, top) * alpha
-                    np.minimum(zero32, top, out=accum)
-                    if scalar_alpha != 1.0:
-                        accum *= alpha
-            elif bm == 6:  # Multiply
-                if scalar_alpha == 1.0:
-                    accum *= top
-                elif c_arr is None and a_arr is None:
-                    accum *= (top * alpha + np.float32(1.0 - scalar_alpha))
-                else:
-                    factor = np.empty((target_h, target_w, 3), dtype=np.float32)
-                    np.multiply(top, alpha, out=factor)
-                    factor += (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
-                    accum *= factor
-            elif bm == 4:  # Add
-                if scalar_alpha == 1.0:
-                    accum += top
-                elif c_arr is None and a_arr is None:
-                    accum += (top * alpha)
-                else:
-                    accum += top * alpha
-            elif bm == 5:  # Subtract
-                if scalar_alpha == 1.0:
-                    accum -= top
-                elif c_arr is None and a_arr is None:
-                    accum -= (top * alpha)
-                else:
-                    accum -= top * alpha
-                np.maximum(accum, zero32, out=accum)
-            elif bm == 7:  # Difference
-                tmp = accum - top
-                np.abs(tmp, out=tmp)
-                if scalar_alpha == 1.0:
-                    accum[...] = tmp
-                else:
-                    inv = (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
-                    accum *= inv
-                    tmp *= alpha
-                    accum += tmp
-            elif bm == 8:  # Lighten
-                if scalar_alpha == 1.0:
-                    np.maximum(accum, top, out=accum)
-                else:
-                    tmp = np.maximum(accum, top)
-                    inv = (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
-                    accum *= inv
-                    tmp *= alpha
-                    accum += tmp
-            elif bm == 9:  # Darken
-                if scalar_alpha == 1.0:
-                    np.minimum(accum, top, out=accum)
-                else:
-                    tmp = np.minimum(accum, top)
-                    inv = (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
-                    accum *= inv
-                    tmp *= alpha
-                    accum += tmp
-            else:  # Over (mode 1 and fallback)
-                if scalar_alpha == 1.0:
-                    accum[...] = top
-                else:
-                    inv = (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
-                    accum *= inv
-                    if c_arr is None and a_arr is None:
-                        accum += (top * alpha)
-                    else:
-                        accum += top * alpha
-            first_layer = False
-
+        out = _blend_layered_2d(active_layers, target_h, target_w)
         _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out)
         return (1.0, 1.0, 1.0), out, sig
 
@@ -2175,9 +2229,7 @@ def sync(force=False):
     if not force and not _dirty:
         return _last_summary
 
-    _predecode_scene_textures()
-
-    # Scan scene meshes first via MItDag so we only extract shadingEngines actually assigned to geometry.
+    # Scan scene meshes first via MItDag so we only decode/extract shadingEngines actually assigned to geometry.
     mesh_records = []
     used_sgs = set()
     it = om.MItDag(om.MItDag.kDepthFirst, om.MFn.kMesh)
@@ -2195,6 +2247,9 @@ def sync(force=False):
         except Exception:
             pass
         it.next()
+
+    _predecode_scene_textures(used_sgs)
+    _preblend_layered_textures(used_sgs)
 
     sg_specs = {}
     for sg in used_sgs:

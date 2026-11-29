@@ -442,6 +442,11 @@ def _prepare(camera_name,aspect,destination=""):
     graph_dirty=vp._gpu_graph_dirty
     if graph_dirty:
         line_graph.refresh_scene(live.scene);_passes=None;vp._gpu_graph_dirty=False
+        if live.scene.pop('_needs_provenance_rebuild',False):
+            if vp._gpu_scene is not None:vp._gpu_scene.close()
+            vp._gpu_scene=LiveScene(path,settings,camera,retained=True)
+            vp._gpu_scene.generation=vp._generation;_passes=None
+            live=vp._gpu_scene;rebuilt=True;changed=False
     if vp._gpu_style_dirty:
         # Retain face target arrays on a brush-only edit.
         table={target['node']:target['settings'] for line in line_graph.snapshot() for target in line['sets']}
@@ -626,6 +631,8 @@ def _prepare(camera_name,aspect,destination=""):
                                           cross_owners_count,report)
                 _intersections_deferred=False
             meshes=live.scene['meshes']
+            if hasattr(live, 'finish_topology_precompute'):
+                live.finish_topology_precompute()
             # Pre-compute retained_geometry.candidates in parallel across dirty blocks
             # when rebuilding >= 8 meshes (NumPy releases GIL -> ~3.7x faster startup!).
             precomputed_candidates={}
@@ -742,12 +749,14 @@ def _prepare(camera_name,aspect,destination=""):
                 added,draws=_draw_deferred(camera,_deferred_entries[deferred_first:])
                 deferred_count+=added;deferred_batches+=draws
     _fixed_segments=total;_fixed_batches=batch_count
+    if not live.empty and not cache_topology:
+        for m in live.scene['meshes']:
+            m.pop('_gpu_topology', None)
     total+=deferred_count;batch_count+=deferred_batches;edge_total+=deferred_count
     _deferred_camera_key=camera_key
     native_groups=_library.rt_group_count();_library.rt_end()
-    # Release OpenCL GPU page buffers once retained VBOs are uploaded; pages stay backed on disk.
-    if not _defer_intersections_active() and hasattr(live.gpu, 'release_device_memory'):
-        live.gpu.release_device_memory()
+    # Keep OpenCL pages resident within PagedGPUScene's VRAM budget so timeline/edit
+    # frames avoid full disk freeze/thaw thrashing; pages are released on close/rebuild.
     _geometry_style_key=geometry_style_key
     _key=(vp._generation,vp._gpu_rebuild,vp._gpu_graph_dirty,vp._gpu_style_dirty,surface_lines.preview_revision(),_preset_token(camera_name,aspect,destination))
     navigation.end(_key,complete=not reuse)

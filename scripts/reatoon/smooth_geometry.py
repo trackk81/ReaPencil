@@ -30,11 +30,13 @@ def _source_face(values, face_count):
 def level(path, enabled=True, purpose="render"):
     if purpose not in ("render", "viewport"):
         raise ValueError("Geometry purpose must be render or viewport")
-    node = path.fullPathName()
-    if not enabled or not cmds.getAttr(node + ".displaySmoothMesh"):
+    if not enabled:
         return 0
-    attr = "smoothLevel" if purpose == "viewport" or cmds.getAttr(node + ".useSmoothPreviewForRender") else "renderSmoothLevel"
-    return max(0, int(cmds.getAttr(node + "." + attr)))
+    dep = om.MFnDependencyNode(path.node())
+    if not dep.findPlug("displaySmoothMesh", False).asInt():
+        return 0
+    attr = "smoothLevel" if purpose == "viewport" or dep.findPlug("useSmoothPreviewForRender", False).asBool() else "renderSmoothLevel"
+    return max(0, dep.findPlug(attr, False).asInt())
 
 
 def _options(fn, divisions):

@@ -75,42 +75,78 @@ def prepare(mesh):
     t0,t1,t2=triangles[:,0],triangles[:,1],triangles[:,2]
     key_dtype=np.uint32 if use_u32 else np.uint64
     shift=np.uint32(16) if use_u32 else np.uint64(32)
+    mask=np.uint32(0xffff) if use_u32 else np.uint64(0xffffffff)
     ea=np.empty(n_tris*3,dtype=key_dtype)
     eb=np.empty(n_tris*3,dtype=key_dtype)
     ea[0::3]=t0;eb[0::3]=t1
     ea[1::3]=t1;eb[1::3]=t2
     ea[2::3]=t2;eb[2::3]=t0
     triangle_keys=(np.minimum(ea,eb)<<shift)|np.maximum(ea,eb)
-    locations=np.searchsorted(keys,triangle_keys)
-    original=locations<len(keys)
-    original[original]=keys[locations[original]]==triangle_keys[original]
-    diagonal_indices=np.flatnonzero(~original)
-    diagonal_faces=triangle_faces[diagonal_indices//3]
-    diagonal_keys=triangle_keys[diagonal_indices]
-    # Group a diagonal by both endpoints AND its polygon owner. Coincident
-    # triangulations of distinct polygons must never cancel one another.
-    if len(diagonal_keys):
-        if use_u32:
-            # Pack (diagonal_key: u32, diagonal_face: u32) into one u64 -> single radixsort!
-            combined=(diagonal_keys.astype(np.uint64)<<np.uint64(32))|diagonal_faces.astype(np.uint64)
-            diagonal_order=np.argsort(combined,kind='stable')
-            cs=combined[diagonal_order]
-            diff=np.r_[True,cs[1:]!=cs[:-1]]
-            dfirst=np.flatnonzero(diff)
-            groups=np.cumsum(diff)-1
-            locations[diagonal_indices[diagonal_order]]=len(keys)+groups
-            dkeys=diagonal_keys[diagonal_order][dfirst];dfaces=diagonal_faces[diagonal_order][dfirst]
-            dpairs=np.column_stack((dkeys>>np.uint32(16),dkeys&np.uint32(0xffff))).astype(np.int32)
-        else:
-            diagonal_order=np.lexsort((diagonal_faces,diagonal_keys))
-            dk=diagonal_keys[diagonal_order];df=diagonal_faces[diagonal_order]
-            diff=np.r_[True,(dk[1:]!=dk[:-1])|(df[1:]!=df[:-1])]
-            dfirst=np.flatnonzero(diff)
-            groups=np.cumsum(diff)-1
-            locations[diagonal_indices[diagonal_order]]=len(keys)+groups
-            dkeys=dk[dfirst];dfaces=df[dfirst]
-            dpairs=np.column_stack((dkeys>>np.uint64(32),dkeys&np.uint64(0xffffffff))).astype(np.int32)
-    else:dpairs=np.empty((0,2),np.int32);dfaces=np.empty(0,np.int32)
+    # Fast O(N) path for pure-quad meshes (e.g. subdivided smooth meshes): match
+    # each triangle edge directly against its owning quad's 4 outer edges without
+    # binary-searching 3*T triangle edges or sorting T diagonal half-edges.
+    quad_fast=False
+    if uniform_k==4 and n_tris==2*len(counts):
+        face_arange=np.arange(len(counts),dtype=np.int32)
+        if np.array_equal(triangle_faces[0::2],face_arange) and np.array_equal(triangle_faces[1::2],face_arange):
+            edge_of_half=np.empty(len(codes),dtype=np.int32)
+            edge_of_half[order]=np.repeat(np.arange(len(keys),dtype=np.int32),edge_counts)
+            q_codes=codes.reshape(-1,4);q_edges=edge_of_half.reshape(-1,4)
+            tk6=triangle_keys.reshape(-1,6)
+            loc6=np.full((len(counts),6),-1,dtype=np.int32)
+            for c in range(4):
+                loc6=np.where(tk6==q_codes[:,c:c+1],q_edges[:,c:c+1],loc6)
+            unmatched=loc6<0
+            if np.all(unmatched.sum(axis=1)==2):
+                d_idx=np.flatnonzero(unmatched.reshape(-1))
+                d0=triangle_keys[d_idx[0::2]];d1=triangle_keys[d_idx[1::2]]
+                if np.array_equal(d0,d1):
+                    idx=np.searchsorted(keys,d0)
+                    in_keys=idx<len(keys)
+                    in_keys[in_keys]=keys[idx[in_keys]]==d0[in_keys]
+                    keep=~in_keys
+                    dkeys=d0[keep];dfaces=face_arange[keep]
+                    diag_edge_ids=np.empty(len(counts),dtype=np.int32)
+                    diag_edge_ids[in_keys]=idx[in_keys]
+                    diag_edge_ids[keep]=len(keys)+np.arange(len(dkeys),dtype=np.int32)
+                    locations=loc6.reshape(-1)
+                    locations[d_idx]=np.repeat(diag_edge_ids,2)
+                    if len(dkeys):
+                        dpairs=np.column_stack((dkeys>>shift,dkeys&mask)).astype(np.int32)
+                    else:
+                        dpairs=np.empty((0,2),np.int32)
+                    quad_fast=True
+    if not quad_fast:
+        locations=np.searchsorted(keys,triangle_keys)
+        original=locations<len(keys)
+        original[original]=keys[locations[original]]==triangle_keys[original]
+        diagonal_indices=np.flatnonzero(~original)
+        diagonal_faces=triangle_faces[diagonal_indices//3]
+        diagonal_keys=triangle_keys[diagonal_indices]
+        # Group a diagonal by both endpoints AND its polygon owner. Coincident
+        # triangulations of distinct polygons must never cancel one another.
+        if len(diagonal_keys):
+            if use_u32:
+                # Pack (diagonal_key: u32, diagonal_face: u32) into one u64 -> single radixsort!
+                combined=(diagonal_keys.astype(np.uint64)<<np.uint64(32))|diagonal_faces.astype(np.uint64)
+                diagonal_order=np.argsort(combined,kind='stable')
+                cs=combined[diagonal_order]
+                diff=np.r_[True,cs[1:]!=cs[:-1]]
+                dfirst=np.flatnonzero(diff)
+                groups=np.cumsum(diff)-1
+                locations[diagonal_indices[diagonal_order]]=len(keys)+groups
+                dkeys=diagonal_keys[diagonal_order][dfirst];dfaces=diagonal_faces[diagonal_order][dfirst]
+                dpairs=np.column_stack((dkeys>>np.uint32(16),dkeys&np.uint32(0xffff))).astype(np.int32)
+            else:
+                diagonal_order=np.lexsort((diagonal_faces,diagonal_keys))
+                dk=diagonal_keys[diagonal_order];df=diagonal_faces[diagonal_order]
+                diff=np.r_[True,(dk[1:]!=dk[:-1])|(df[1:]!=df[:-1])]
+                dfirst=np.flatnonzero(diff)
+                groups=np.cumsum(diff)-1
+                locations[diagonal_indices[diagonal_order]]=len(keys)+groups
+                dkeys=dk[dfirst];dfaces=df[dfirst]
+                dpairs=np.column_stack((dkeys>>np.uint64(32),dkeys&np.uint64(0xffffffff))).astype(np.int32)
+        else:dpairs=np.empty((0,2),np.int32);dfaces=np.empty(0,np.int32)
     return dict(pairs=pairs,starts=first,counts=edge_counts,owners=owners,
                 metadata=(material.astype(np.int32)*16+marked('hard_edges').astype(np.int32)*32
                           +marked('selected_edges').astype(np.int32)*64+marked('crease_edges').astype(np.int32)*128),
