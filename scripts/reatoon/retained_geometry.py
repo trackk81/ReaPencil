@@ -102,9 +102,16 @@ def candidates(mesh,face_styles,styles,selected_edges=None,cache=None,defer_nonm
         data['normal0']=data['parameters'][:,0,:3];data['normal1']=data['parameters'][:,1,:3]
         cache['template']=data;cache['evaluate'](mesh,data)
         return data
-    # Identical shader normals can never have opposite facing, for any camera.
-    # Remove these provably inactive diagonals instead of uploading them every frame.
-    dynamic &= np.any(plane0.astype(np.float32)!=plane1.astype(np.float32),axis=1)
+    # Drop mathematically coplanar polygon edges (<0.01 deg) and nearly flat
+    # internal quad-triangulation diagonals (<0.5 deg) from dynamic silhouette
+    # candidates; static edges (hard/open/crease/material) are never pruned.
+    if np.any(dynamic):
+        dyn_ids = np.flatnonzero(dynamic)
+        dots = np.einsum('ij,ij->i', plane0[dyn_ids], plane1[dyn_ids])
+        is_diag = dyn_ids >= n
+        # 0.9999619 = cos(0.5 deg) for internal quad diagonals; 0.99999998 = cos(0.01 deg) for real edges
+        flat = np.where(is_diag, dots >= 0.9999619, dots >= 0.99999998)
+        dynamic[dyn_ids[flat]] = False
     keep=(owners>=0)&((static!=0)|dynamic)
     return dict(points=np.ascontiguousarray(v[pairs[keep]]),owners=owners[keep],
                 normal0=plane0[keep],normal1=plane1[keep],dynamic=(static[keep]==0),

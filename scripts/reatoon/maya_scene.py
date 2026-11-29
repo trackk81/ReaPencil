@@ -397,7 +397,9 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
     native_ready=False;shader_cache={}
     global_smooth_type=cmds.optionVar(query='globalPolyDefaultSmoothDrawType') if geometry_purpose=='render' else None
     mesh_names = cmds.ls(type="mesh", long=True, allPaths=True) or []
-    for mesh_number, name in enumerate(mesh_names):
+    alpha_boundary.begin_export_cache()
+    try:
+      for mesh_number, name in enumerate(mesh_names):
         if progress:progress("export", mesh_number, len(mesh_names), name)
         if geometry_purpose=='viewport' and mesh_filter is not None and name not in mesh_filter:continue
         path = _dag(name)
@@ -539,6 +541,8 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
                 continue
         result["meshes"].append(mesh)
         if mesh_ready is not None:mesh_ready(mesh)
+    finally:
+        alpha_boundary.end_export_cache()
     result["warnings"] = list(dict.fromkeys(warnings))
     from . import render_elements
     result["merge_groups"] = line_graph.export_merge_groups(result["meshes"])

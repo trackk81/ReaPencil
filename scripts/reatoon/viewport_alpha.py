@@ -129,6 +129,24 @@ def configuration(shape):
     try:
         found=sources(shape)
         if not found:return None
+        # Skip Arnold aiToon/aiMatte decal/glass overlays (handled natively by ToonTransparentPass;
+        # CPU marching-squares cutout slicing on smooth-lv2 dirt decals burns ~9s on startup).
+        from .maya_scene import _dag
+        from .mesh_surface import mesh_function
+        _p=_dag(shape);_fn=mesh_function(_p)
+        if _fn is not None:
+            _engines,_=_fn.getConnectedShaders(_p.instanceNumber())
+            filtered={}
+            for k,v in found.items():
+                idx=int(k)
+                if 0<=idx<len(_engines):
+                    sg_name=om.MFnDependencyNode(_engines[idx]).name()
+                    ai_src=cmds.listConnections(sg_name+'.aiSurfaceShader',s=True,d=False) or []
+                    if ai_src and cmds.nodeType(ai_src[0]) in ('aiMatte','aiToon','aiLayerRgba','aiLayerShader'):
+                        continue
+                filtered[k]=v
+            found=filtered
+        if not found:return None
         found={k:dict(v) for k,v in found.items()}
         for source in found.values():
             raw=os.path.expandvars(source['path'])

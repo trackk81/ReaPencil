@@ -3,6 +3,8 @@ from maya import cmds
 WINDOW='reaPencilPreviewPerformance'
 SMOOTH='reaPencilPreviewSmoothLines'
 INTERSECTIONS='reaPencilPreviewIntersections'
+INTERSECTIONS_DEFAULT_MIGRATED='reaPencilPreviewIntersectionsDefaultV2'
+DEFER_DRAG_INTERSECTIONS='reaPencilDeferDragIntersections'
 PROFILES='reaPencilPreviewStrokeProfiles'
 BRUSH_NAVIGATION='reaPencilPreviewBrushNavigation'
 
@@ -45,18 +47,26 @@ def show_alpha_failures():
     refresh();cmds.showWindow(window)
     return window
 def value(name,default):return bool(cmds.optionVar(q=name)) if cmds.optionVar(exists=name) else bool(default)
+
+def intersections_enabled():
+    """Viewport intersections default OFF (toggleable in Renderer -> ReaPencil Preview Option Box)."""
+    if not cmds.optionVar(exists=INTERSECTIONS_DEFAULT_MIGRATED):
+        cmds.optionVar(intValue=(INTERSECTIONS_DEFAULT_MIGRATED, 1))
+        cmds.optionVar(intValue=(INTERSECTIONS, 0))
+    return value(INTERSECTIONS, False)
+
 def load():
     from . import maya_scene
     settings=maya_scene.load_settings().copy()
     settings['enabled_smooth_mesh']=value(SMOOTH,settings['enabled_smooth_mesh'])
-    if not value(INTERSECTIONS,True):settings['intersections']=False;settings['self_intersections']=False
+    if not intersections_enabled():settings['intersections']=False;settings['self_intersections']=False
     return settings
 
 def filter_passes(passes):
     if not value(PROFILES,True):
         for item in passes:
             for style in item['styles']:style['width_profile']=[];style['alpha_profile']=[]
-    if not value(INTERSECTIONS,True):
+    if not intersections_enabled():
         for item in passes:
             for style in item['styles']:style['intersections']=False;style['self_intersections']=False
     return passes
@@ -69,8 +79,19 @@ def rebuild():
     cmds.refresh(force=True)
 
 def set_option(name,enabled):
-    from . import viewport_alpha,viewport_alpha_gpu
-    if name not in (SMOOTH,INTERSECTIONS,PROFILES,BRUSH_NAVIGATION,viewport_alpha.OPTION,viewport_alpha_gpu.OPTION):raise ValueError('Unknown viewport preference')
+    from . import viewport_alpha,viewport_alpha_gpu,toon_viewport
+    if name not in (SMOOTH,INTERSECTIONS,DEFER_DRAG_INTERSECTIONS,PROFILES,BRUSH_NAVIGATION,viewport_alpha.OPTION,viewport_alpha_gpu.OPTION,toon_viewport.OPTION,toon_viewport.SHADOW_OPTION):raise ValueError('Unknown viewport preference')
+    if name==DEFER_DRAG_INTERSECTIONS:
+        cmds.optionVar(intValue=(name,int(bool(enabled))))
+        return
+    if name==toon_viewport.OPTION:
+        toon_viewport.set_enabled(enabled)
+        cmds.refresh(force=True)
+        return
+    if name==toon_viewport.SHADOW_OPTION:
+        toon_viewport.set_shadows_enabled(enabled)
+        cmds.refresh(force=True)
+        return
     cmds.optionVar(intValue=(name,int(bool(enabled))))
     if name in (viewport_alpha.OPTION,viewport_alpha_gpu.OPTION):
         from . import viewport
@@ -93,7 +114,8 @@ def show():
     cmds.text(label=label('Viewport calculation only. Edit line styles in the Line Window.','뷰포트 계산 전용입니다. 선 스타일은 라인 창에서 편집하세요.'),align='left',wordWrap=True,height=36)
     cmds.checkBox('reaPencilPreviewSmoothControl',label=label('Smooth line geometry with the viewport mesh','뷰포트 메시의 스무스를 선에도 적용'),value=load()['enabled_smooth_mesh'],changeCommand=lambda v:set_option(SMOOTH,v))
     cmds.text(label=label('Off: use base-mesh lines while leaving mesh smooth display unchanged.','끄면 메시의 스무스 표시는 유지하고 선은 기본 메시로 계산합니다.'),align='left',wordWrap=True,height=32)
-    cmds.checkBox('reaPencilPreviewIntersectionControl',label=label('Allow object/self intersections (slower)','교차선·자체 교차선 계산 허용 (속도 비용 있음)'),value=value(INTERSECTIONS,True),changeCommand=lambda v:set_option(INTERSECTIONS,v))
+    cmds.checkBox('reaPencilPreviewIntersectionControl',label=label('Allow object/self intersections (slower)','교차선·자체 교차선 계산 허용 (속도 비용 있음)'),value=intersections_enabled(),changeCommand=lambda v:set_option(INTERSECTIONS,v))
+    cmds.checkBox('reaPencilPreviewDeferDragIntersectionControl',label=label('Defer intersection updates while dragging objects (fast transform)','오브젝트 이동·회전·스케일 드래그 중 교차선 지연 갱신 (고속 조작)'),value=value(DEFER_DRAG_INTERSECTIONS,True),changeCommand=lambda v:set_option(DEFER_DRAG_INTERSECTIONS,v))
     cmds.checkBox('reaPencilPreviewProfileControl',label=label('Show stroke width and alpha profiles','선폭·알파 곡선 표시'),value=value(PROFILES,True),changeCommand=lambda v:set_option(PROFILES,v))
     cmds.text(label=label('Turn off to save stroke-connection work in complex scenes. CPU output is unchanged.','복잡한 장면에서 끄면 획 연결 계산을 줄입니다. CPU 렌더는 그대로 유지됩니다.'),align='left',wordWrap=True,height=32)
     cmds.checkBox('reaPencilPreviewBrushNavigationControl',label=label('Keep camera navigation smooth with brush strokes and dashes','붓 스트로크·대시 사용 중 카메라 이동 최적화'),value=value(BRUSH_NAVIGATION,True),changeCommand=lambda v:set_option(BRUSH_NAVIGATION,v))
@@ -115,13 +137,24 @@ def show():
     cmds.optionMenuGrp(resolution,e=True,changeCommand=alpha_resolution)
     cmds.text(label=label('Lower resolution can remove thin leaves and change alpha outlines. Explicit Alpha Boundary settings on objects take precedence.','해상도가 낮으면 얇은 잎이 사라지고 알파 윤곽이 달라질 수 있습니다. 오브젝트에 적용한 알파 경계 설정이 우선합니다.'),align='left',wordWrap=True,height=42)
     cmds.button(label=label('Rebuild viewport geometry cache','뷰포트 지오메트리 캐시 다시 계산'),command=lambda *_:rebuild())
+    from . import toon_viewport
+    cmds.checkBox('reaPencilPreviewAiToonControl',label=label('Arnold aiToon real-time surface shading','Arnold aiToon 리얼타임 면 쉐이딩'),value=toon_viewport.enabled(),changeCommand=lambda v:set_option(toon_viewport.OPTION,v))
+    cmds.checkBox('reaPencilPreviewAiToonShadowControl',label=label('Real-time directional cast shadows (aiToon)','디렉셔널 라이트 실시간 그림자 (aiToon)'),value=toon_viewport.shadows_enabled(),changeCommand=lambda v:set_option(toon_viewport.SHADOW_OPTION,v))
+    shd_res=cmds.optionMenuGrp('reaPencilPreviewAiToonShadowResControl',label=label('aiToon shadow map resolution','aiToon 그림자 맵 해상도'))
+    for r in (1024,2048,4096):cmds.menuItem(label=str(r))
+    cmds.optionMenuGrp(shd_res,e=True,value=str(toon_viewport.shadow_resolution()))
+    def _on_shd_res(*_):
+        toon_viewport.set_shadow_resolution(int(cmds.optionMenuGrp(shd_res,q=True,value=True)))
+        cmds.refresh(force=True)
+    cmds.optionMenuGrp(shd_res,e=True,changeCommand=_on_shd_res)
+    cmds.text(label=label('ReaPencil draws outlines only; aiToon renders tonemap/specular/rim/shadow shading in real time.','ReaPencil은 외곽선만, aiToon은 톤맵·스페큘러·림·그림자 면 쉐이딩만 리얼타임으로 처리합니다.'),align='left',wordWrap=True,height=34)
     cmds.text(label=label('Changes apply immediately. Final CPU rendering is unaffected.','변경 즉시 적용됩니다. 최종 CPU 렌더 설정은 바뀌지 않습니다.'),align='left',wordWrap=True,height=30)
     cmds.showWindow(WINDOW)
     return WINDOW
 
 
 def filter_scene(scene):
-    if value(INTERSECTIONS,True):return scene
+    if intersections_enabled():return scene
     result=dict(scene)
     result['line_sets']={name:dict(style,intersections=False,self_intersections=False) for name,style in scene.get('line_sets',{}).items()}
     return result

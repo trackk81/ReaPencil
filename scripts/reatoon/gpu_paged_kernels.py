@@ -24,6 +24,22 @@ __kernel void page_candidates(__global const float4 *alo,__global const float4 *
   int k=atomic_inc(counter);if(k<capacity)pairs[k]=(int2)(i,j);
  }
 }
+__kernel void page_candidates_indexed(__global const float4 *alo,__global const float4 *ahi,
+ __global const float4 *blo,__global const float4 *bhi,__global const int *astyles,
+ __global const int *bstyles,__global const int *modes,__global int2 *pairs,
+ volatile __global int *counter,int abase,int bbase,int bn,
+ __global const int *work_ids,int first,int count,int capacity,double eps) {
+ int work=get_global_id(0);if(work>=count)return;int i=work_ids[first+work];
+ int stack[32],pending=1;stack[0]=1;
+ while(pending){int node=stack[--pending];if(bhi[node].w<0)continue;
+  if(!overlaps(alo[abase+i].xyz,ahi[abase+i].xyz,blo[node].xyz,bhi[node].xyz,eps))continue;
+  if(node<bbase){stack[pending++]=2*node;stack[pending++]=2*node+1;continue;}
+  int j=node-bbase;if(j>=bn)continue;
+  int sa=astyles[i],sb=bstyles[j];
+  if(!(sa>=0&&modes[2*sa])&&!(sb>=0&&modes[2*sb]))continue;
+  int k=atomic_inc(counter);if(k<capacity)pairs[k]=(int2)(i,j);
+ }
+}
 '''
 start=GEOMETRY.index('__kernel void intersections(')
 end=GEOMETRY.index('__kernel void preserve_cross(',start)

@@ -82,16 +82,20 @@ GLSLShader RTGeometry {
         if(dot(delta,delta)<1e-12)return;
         vec2 perpendicular=normalize(vec2(-delta.y,delta.x));
         vec2 side=perpendicular*(lineWidth+1.0)/viewportSize;
-        vec4 pa=planeMatrix*vec4(GS_IN[0].faceA,-dot(GS_IN[0].faceA,GS_IN[0].worldPosition));
-        vec4 pb=planeMatrix*vec4(GS_IN[1].faceA,-dot(GS_IN[1].faceA,GS_IN[0].worldPosition));
+        vec4 pa=vec4(0.0),pb=vec4(0.0);
+        if(!checkCenterDepth || sceneDepthSamples>1){
+            pa=planeMatrix*vec4(GS_IN[0].faceA,-dot(GS_IN[0].faceA,GS_IN[0].worldPosition));
+            pb=planeMatrix*vec4(GS_IN[1].faceA,-dot(GS_IN[1].faceA,GS_IN[0].worldPosition));
+        }
+        vec2 screenFirst=(first.xy/first.w*.5+.5)*viewportSize+viewportOrigin;
+        vec3 centerLineVal=vec3(perpendicular,-dot(perpendicular,screenFirst));
         for(int i=0;i<4;i++) {
             vec4 p=i<2?first:last;float sign=(i%2)==0?1.0:-1.0;
             p.xy+=side*p.w*sign;
             gl_Position=p;GS_OUT.planeA=pa;GS_OUT.planeB=pb;
             GS_OUT.strip=vec2(sign*(lineWidth+1.0)*.5,0.0);
             GS_OUT.lineWorldPosition=mix(GS_IN[0].worldPosition,GS_IN[1].worldPosition,i<2?low:high);
-            vec2 screenFirst=(first.xy/first.w*.5+.5)*viewportSize+viewportOrigin;
-            GS_OUT.centerLine=vec3(perpendicular,-dot(perpendicular,screenFirst));
+            GS_OUT.centerLine=centerLineVal;
             EmitVertex();
         }
         EndPrimitive();

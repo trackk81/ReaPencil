@@ -72,14 +72,48 @@ class Preview(render.MRenderOverride):
 def register():
     global _override
     if _override is not None:return
-    from . import fast_viewport
+    from . import fast_viewport,toon_viewport
     fast_viewport.register()
     mel.eval('source "reaPencilPreviewOptionBox.mel"; source "reaPencilFastPreviewOptionBox.mel";')
+    if toon_viewport.register():
+        _override='native'
+        return
     _override=Preview();render.MRenderer.registerOverride(_override)
+
+_release_pending=False
 
 def allowed(panel):
     if _override is None:return True
     return bool(cmds.modelPanel(panel,exists=True) and cmds.modelEditor(panel,q=True,rendererOverrideName=True)==NAME)
+
+def any_active():
+    if _override is None:return True
+    for panel in cmds.getPanel(type='modelPanel') or []:
+        try:
+            if cmds.modelEditor(panel,q=True,rendererOverrideName=True)==NAME:
+                return True
+        except RuntimeError:
+            continue
+    return False
+
+def release_all_gpu():
+    global _release_pending
+    _release_pending=False
+    if any_active():
+        return
+    from . import viewport, toon_viewport, retained_viewport
+    toon_viewport.release_gpu()
+    viewport._release_gpu_scene()
+    retained_viewport._key=None
+    retained_viewport._deferred_entries=[]
+    retained_viewport._fixed_pass_ranges=[]
+
+def schedule_release_gpu():
+    global _release_pending
+    if _release_pending or cmds.about(batch=True):
+        return
+    _release_pending=True
+    utils.executeDeferred(release_all_gpu)
 
 def select_precise():
     if _override is None:return
@@ -87,7 +121,12 @@ def select_precise():
 
 def unregister():
     global _override
+    from . import toon_viewport
     for panel in cmds.getPanel(type='modelPanel') or []:
         if cmds.modelEditor(panel,q=True,rendererOverrideName=True) in (NAME,'reaPencilFastPreview'):
             cmds.modelEditor(panel,e=True,rendererOverrideName='')
-    if _override is not None:render.MRenderer.deregisterOverride(_override);_override=None
+    if _override=='native':
+        toon_viewport.unregister()
+        _override=None
+    elif _override is not None:
+        render.MRenderer.deregisterOverride(_override);_override=None

@@ -13,6 +13,7 @@
 #include <maya/MGlobal.h>
 #include <maya/MDagPath.h>
 #include <maya/MFrameContext.h>
+#include <maya/MSelectionMask.h>
 #include <maya/MFnCamera.h>
 #include <maya/MFnDependencyNode.h>
 #include <maya/MObjectHandle.h>
@@ -245,6 +246,20 @@ static void uploadScopes(){
     }
 }
 static size_t passBegin=0;
+static bool gRetainedDirty=true;
+static std::string gActiveOverridePanel;
+static uint64_t gDrawFrameId=0;
+static uint64_t gCachedPreDrawFrame=~0ull;
+static std::string gCachedPreDrawDest;
+static const MRenderTarget* gCachedDepthTarget=nullptr;
+static int gCachedDepthSamples=1;
+static bool gCachedHasDepth=false;
+static float gCachedViewportOrigin[2]={0.f,0.f};
+static float gCachedEyeVec[4]={0.f,0.f,1.f,1.f};
+static bool gCachedHasEye=false;
+static MMatrix gCachedPlaneMatrix;
+extern "C" __declspec(dllexport) void rt_set_dirty(int dirty){gRetainedDirty=dirty!=0;}
+extern "C" __declspec(dllexport) void rt_set_override_panel(const char* panel){gActiveOverridePanel=panel?panel:"";}
 struct SavedState {const MBlendState* blend;const MRasterizerState* raster;const MDepthStencilState* depth;};
 static thread_local std::vector<SavedState> stateStack;
 static const MBlendState* lineBlend=nullptr;
@@ -255,24 +270,50 @@ static const MDepthStencilState* lineDepth=nullptr;
 static const MDepthStencilState* lineDepthManual=nullptr;
 static void preDraw(MDrawContext& context,const MRenderItemList&,MShaderInstance* shader){
     MString destination;auto destinationKind=context.renderingDestination(destination);
-    ++drawDestinations[std::to_string(int(destinationKind))+":"+destination.asChar()];
-    auto scope=scopes.find(destination.asChar());if(scope==scopes.end())scope=scopes.find("__all__");
+    const char* destChars=destination.asChar();
+    ++drawDestinations[std::to_string(int(destinationKind))+":"+destChars];
+    if(gCachedPreDrawFrame!=gDrawFrameId || gCachedPreDrawDest!=destChars){
+        gCachedPreDrawFrame=gDrawFrameId;
+        gCachedPreDrawDest=destChars;
+        gCachedDepthTarget=context.getCurrentDepthRenderTarget();
+        gCachedDepthSamples=1;
+        gCachedHasDepth=false;
+        if(gCachedDepthTarget){
+            MRenderTargetDescription description;gCachedDepthTarget->targetDescription(description);
+            gCachedDepthSamples=int(description.multiSampleCount());
+            if(gCachedDepthSamples<=1 || allowMSAADepth)gCachedHasDepth=true;
+        }
+        int x,y,w,h;context.getViewportDimensions(x,y,w,h);
+        gCachedViewportOrigin[0]=float(x);gCachedViewportOrigin[1]=float(y);
+        auto projection=context.getMatrix(MFrameContext::kProjectionMtx);
+        bool ortho=projection(3,3)>.5;
+        auto eye=context.getTuple(ortho?MFrameContext::kViewDirection:MFrameContext::kViewPosition);
+        gCachedHasEye=eye.length()>=3;
+        if(gCachedHasEye){
+            gCachedEyeVec[0]=float(ortho?-eye[0]:eye[0]);
+            gCachedEyeVec[1]=float(ortho?-eye[1]:eye[1]);
+            gCachedEyeVec[2]=float(ortho?-eye[2]:eye[2]);
+            gCachedEyeVec[3]=ortho?0.f:1.f;
+        }
+        if(!checkCenterDepth || gCachedDepthSamples>1){
+            gCachedPlaneMatrix=context.getMatrix(MFrameContext::kViewProjMtx).inverse().transpose();
+        }
+    }
+    auto scope=scopes.find(destChars);if(scope==scopes.end())scope=scopes.find("__all__");
     bool scoped=scope!=scopes.end() && scope->second.restrictive && scope->second.texture;
     shader->setParameter("scopeEnabled",scoped);
     if(scoped){MTextureAssignment assignment;assignment.texture=scope->second.texture;shader->setParameter("scopeTexture",assignment);}
-    auto currentDepth=context.getCurrentDepthRenderTarget();bool hasDepth=false;depthStatus=0;int depthSamples=1;
-    if(currentDepth){MRenderTargetDescription description;currentDepth->targetDescription(description);depthSamples=int(description.multiSampleCount());
-        if(description.multiSampleCount()<=1 || allowMSAADepth){
-            MRenderTargetAssignment assignment;assignment.target=const_cast<MRenderTarget*>(currentDepth);
-            hasDepth=bool(shader->setParameter("sceneDepthTexture",assignment));depthStatus=hasDepth?(description.multiSampleCount()>1?4:1):3;
+    bool hasDepth=false;depthStatus=0;
+    if(gCachedDepthTarget){
+        if(gCachedHasDepth){
+            MRenderTargetAssignment assignment;assignment.target=const_cast<MRenderTarget*>(gCachedDepthTarget);
+            hasDepth=bool(shader->setParameter("sceneDepthTexture",assignment));depthStatus=hasDepth?(gCachedDepthSamples>1?4:1):3;
         }else depthStatus=2;
     }
-    shader->setParameter("sceneDepthSamples",depthSamples);shader->setParameter("hasSceneDepth",hasDepth);shader->setParameter("checkCenterDepth",checkCenterDepth);
-    int x,y,w,h;context.getViewportDimensions(x,y,w,h);float origin[2]={float(x),float(y)};shader->setParameter("viewportOrigin",origin);
-    auto projection=context.getMatrix(MFrameContext::kProjectionMtx);
-    bool ortho=projection(3,3)>.5;auto eye=context.getTuple(ortho?MFrameContext::kViewDirection:MFrameContext::kViewPosition);
-    if(eye.length()>=3){float value[4]={float(eye[0]),float(eye[1]),float(eye[2]),ortho?0.f:1.f};if(ortho)for(int i=0;i<3;i++)value[i]=-value[i];shader->setParameter("eyeVector",value);}
-    shader->setParameter("planeMatrix",context.getMatrix(MFrameContext::kViewProjMtx).inverse().transpose());
+    shader->setParameter("sceneDepthSamples",gCachedDepthSamples);shader->setParameter("hasSceneDepth",hasDepth);shader->setParameter("checkCenterDepth",checkCenterDepth);
+    shader->setParameter("viewportOrigin",gCachedViewportOrigin);
+    if(gCachedHasEye)shader->setParameter("eyeVector",gCachedEyeVec);
+    if(!checkCenterDepth || gCachedDepthSamples>1)shader->setParameter("planeMatrix",gCachedPlaneMatrix);
     bool alphaShader=bool(shader->setParameter("alphaDepthOnly",alphaDepthPhase));
     shader->updateParameters(context);
     auto manager=context.getStateManager();if(!manager)return;
@@ -453,9 +494,10 @@ static void updateCoordinates(const MFrameContext& context){
 class Draw:public MPxSubSceneOverride {
     MObjectHandle object;
     std::shared_ptr<GPUFrame> resources;
+    std::vector<std::shared_ptr<GPUGroup>> boundGroups;
     std::unordered_map<std::string,std::shared_ptr<LegacyFrame>> fallbacks;
     void clear(MSubSceneContainer& container){
-        container.clear();resources.reset();
+        container.clear();resources.reset();boundGroups.clear();
     }
     void failed(MSubSceneContainer& container){
         clear(container);frameCache.reset();fallbacks.clear();
@@ -467,7 +509,8 @@ public:
     static MPxSubSceneOverride* create(const MObject& obj){return new Draw(obj);}
     DrawAPI supportedDrawAPIs()const override{return DrawAPI(kOpenGL|kOpenGLCoreProfile|kDirectX11);}
     bool hasUIDrawables()const override{return true;}
-    bool areUIDrawablesDirty()const override{return true;}
+    bool areUIDrawablesDirty()const override{return !fallbacks.empty();}
+    bool enableUpdateForSelection()const override{return false;}
     void addUIDrawables(MUIDrawManager& draw,const MFrameContext& context)override{
         MString destination;context.renderingDestination(destination);auto found=fallbacks.find(destination.asChar());
         if(found==fallbacks.end() || !found->second)return;auto fallback=found->second;
@@ -485,23 +528,46 @@ public:
         try{updateFrame(container,context);}catch(const std::exception& e){coordinateDebug=e.what();failed(container);}catch(...){coordinateDebug="Unknown native exception";failed(container);}
     }
     void updateFrame(MSubSceneContainer& container,const MFrameContext& context){
+        if(context.getSelectionInfo())return;
         if(!object.isValid()||!object.isAlive())return;
+        ++gDrawFrameId;
         MStatus status;auto enabled=MFnDependencyNode(object.object()).findPlug("linePreviewEnabled",true,&status).asBool();
         MString panel;context.renderingDestination(panel);int allowed=1;
-        MGlobal::executePythonCommand(MString("import reatoon.preview_renderers as p; int(p.allowed('")+panel+"'))",allowed,false,false);
+        if(!gActiveOverridePanel.empty() && gActiveOverridePanel==panel.asChar()){
+            allowed=1;
+        }else{
+            MGlobal::executePythonCommand(MString("import reatoon.preview_renderers as p; int(p.allowed('")+panel+"'))",allowed,false,false);
+        }
         enabled=enabled&&allowed;
         auto iterator=container.getIterator();
         while(auto item=iterator->next())item->enable(status&&enabled);
         iterator->destroy();
-        if(!status||!enabled){fallbacks.clear();if(displayOwner==object)displayOwner=MObjectHandle();return;}
+        if(!status||!enabled){
+            fallbacks.clear();
+            if(displayOwner==object)displayOwner=MObjectHandle();
+            int anyActive=0;
+            MGlobal::executePythonCommand("import reatoon.preview_renderers as p; int(p.any_active())",anyActive,false,false);
+            if(!anyActive){
+                clear(container);
+                frameCache.reset();
+                groups.clear();
+                legacyCurrent.reset();
+                legacyPending.reset();
+                gRetainedDirty=true;
+                MGlobal::executePythonCommand("import reatoon.preview_renderers as p; p.schedule_release_gpu()",false,false);
+            }
+            return;
+        }
         if(!displayOwner.isValid()||!displayOwner.isAlive())displayOwner=object;
         if(displayOwner!=object){clear(container);fallbacks.clear();return;}
         int x,y;context.getViewportDimensions(x,y,vw,vh);vp=context.getMatrix(MFrameContext::kViewProjMtx);
-        auto path=context.getCurrentCameraPath();MString destination;context.renderingDestination(destination);std::ostringstream code;
-        code<<"import reatoon.retained_viewport as r; r.prepare('"<<path.fullPathName().asChar()<<"',"<<double(vw)/std::max(vh,1)<<","<<int(MRenderer::theRenderer()->drawAPI())<<",'"<<destination.asChar()<<"')";
-        status=MGlobal::executePythonCommand(code.str().c_str(),false,false);
-        if(!status){clear(container);fallbacks.clear();return;}
-        if(!retainedMode){clear(container);frameCache.reset();fallbacks[destination.asChar()]=legacyCurrent;return;}
+        if(gRetainedDirty || !frameCache || !retainedMode){
+            auto path=context.getCurrentCameraPath();MString destination;context.renderingDestination(destination);std::ostringstream code;
+            code<<"import reatoon.retained_viewport as r; r.prepare('"<<path.fullPathName().asChar()<<"',"<<double(vw)/std::max(vh,1)<<","<<int(MRenderer::theRenderer()->drawAPI())<<",'"<<destination.asChar()<<"')";
+            status=MGlobal::executePythonCommand(code.str().c_str(),false,false);
+            if(!status){clear(container);fallbacks.clear();return;}
+            if(!retainedMode){clear(container);frameCache.reset();fallbacks[destination.asChar()]=legacyCurrent;return;}
+        }
         fallbacks.clear();
         uploadScopes();uploadProfiles();uploadAlpha();uploadBrushMaps();
         auto manager=MRenderer::theRenderer()->getShaderManager();
@@ -545,20 +611,34 @@ public:
         }
         updateCoordinates(context);
         if(resources!=frameCache){
-            // Rebind even reused buffers: VP2 consolidates render-item state.
-            // Skipping unchanged items can retain stale consolidated geometry.
-            clear(container);resources=frameCache;
-            for(size_t j=0;j<resources->groups.size();++j){auto& g=*resources->groups[j];
-                auto item=MRenderItem::Create(MString("reaPencil_")+int(j),MRenderItem::DecorationItem,g.alpha>=0?MGeometry::kTriangles:MGeometry::kLines);
-                item->setDrawMode(MGeometry::kAll);item->enable(true);item->setShader(g.shader);container.add(item);
+            // Incremental render-item update: only replace groups whose GPUGroup pointer actually changed.
+            // (Consolidation is explicitly disabled on all reaPencil items via setWantConsolidation(false).)
+            resources=frameCache;
+            size_t newCount=resources->groups.size();
+            for(size_t j=newCount;j<boundGroups.size();++j){
+                container.remove(MString("reaPencil_")+int(j));
+            }
+            boundGroups.resize(newCount);
+            for(size_t j=0;j<newCount;++j){
+                if(boundGroups[j]==resources->groups[j])continue;
+                MString itemName=MString("reaPencil_")+int(j);
+                if(boundGroups[j])container.remove(itemName);
+                auto& g=*resources->groups[j];
+                auto item=MRenderItem::Create(itemName,MRenderItem::DecorationItem,g.alpha>=0?MGeometry::kTriangles:MGeometry::kLines);
+                item->setDrawMode(MGeometry::kAll);item->enable(true);item->setShader(g.shader);
+                item->setSelectionMask(MSelectionMask());
+                item->castsShadows(false);item->receivesShadows(false);
+                item->setExcludedFromPostEffects(true);item->setWantConsolidation(false);
+                container.add(item);
                 MVertexBufferArray streams;for(auto& stream:g.streams)streams.addBuffer(stream.first,stream.second);
                 if(!setGeometryForRenderItem(*item,streams,*g.indices,&g.box))throw std::runtime_error("Shader geometry binding failed");
+                boundGroups[j]=resources->groups[j];
             }
+            MGlobal::executePythonCommand("import reatoon.viewport as v; v._retained_probe_ready=True",false,false);
         }
         if(resources->styleRevision!=styleVersion){for(auto& block:resources->groups)if(block->style<styles.size()){
             auto& s=styles[block->style];profileUniforms(block->shader,s);brushUniforms(block->shader,s);mapUniforms(block->shader,s);block->shader->setParameter("lineColor",s.color);block->shader->setParameter("lineWidth",s.width);block->shader->setParameter("widthDepthReduction",s.depth);block->shader->setParameter("alphaDepthReduction",s.alphaDepth);
         }resources->styleRevision=styleVersion;}
-        MGlobal::executePythonCommand("import reatoon.viewport as v; v._retained_probe_ready=True",false,false);
     }
     ~Draw()=default;
 };

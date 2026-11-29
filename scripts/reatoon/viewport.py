@@ -60,11 +60,100 @@ _graph_mode=False
 _retained_native=False
 _view_mesh_filter=None
 _geometry_dirty_objects=set()
+_geometry_dirty_all=False
+_selection_callbacks=[]
+_rig_drag_dirty=False
 _smooth_rebuild_only=False
 
 
 _fast_target_revision=0
 _alpha_dependency_hashes=set()
+_sg_member_snapshots={}
+_scene_mesh_paths=set()
+
+
+def _is_internal_preview_geom(obj):
+    """True for Maya Material Viewer / Hypershade shaderball / swatch internal nodes."""
+    if obj is None or obj.isNull():
+        return False
+    try:
+        fn = om.MFnDependencyNode(obj)
+        is_def = getattr(fn, 'isDefaultNode', False)
+        if is_def() if callable(is_def) else is_def:
+            return True
+        can_write = getattr(fn, 'canBeWritten', None)
+        if can_write is not None and not (can_write() if callable(can_write) else can_write):
+            return True
+        lname = fn.name().lower()
+        if any(tok in lname for tok in ('shaderball', 'materialviewer', 'swatch', 'hyperview')):
+            return True
+        if obj.hasFn(om.MFn.kDagNode):
+            dag = om.MFnDagNode(obj)
+            full_path = dag.fullPathName()
+            full_l = full_path.lower()
+            if any(tok in full_l for tok in ('shaderball', 'materialviewer', 'swatch')):
+                return True
+            cur = obj
+            for _ in range(16):
+                if cur is None or cur.isNull() or cur.hasFn(om.MFn.kWorld):
+                    break
+                p_fn = om.MFnDependencyNode(cur)
+                p_cw = getattr(p_fn, 'canBeWritten', None)
+                if p_cw is not None and not (p_cw() if callable(p_cw) else p_cw):
+                    return True
+                try:
+                    if _scene_mesh_paths and p_fn.findPlug('hiddenInOutliner', False).asBool() and full_path not in _scene_mesh_paths:
+                        return True
+                except RuntimeError:
+                    pass
+                if not cur.hasFn(om.MFn.kDagNode):
+                    break
+                p_dag = om.MFnDagNode(cur)
+                cur = p_dag.parent(0) if p_dag.parentCount() else None
+    except RuntimeError:
+        pass
+    return False
+
+
+def _sg_real_members(sg_obj):
+    """Snapshot real (non-shaderball/swatch) DAG members of a shadingEngine/set deterministically."""
+    members = []
+    try:
+        fn_set = om.MFnSet(sg_obj)
+        sel = fn_set.getMembers(flatten=False)
+        for i in range(sel.length()):
+            try:
+                dag, comp = sel.getComponent(i)
+                node = dag.node()
+                if _is_internal_preview_geom(node):
+                    continue
+                if comp.isNull():
+                    comp_key = 0
+                elif comp.hasFn(om.MFn.kSingleIndexedComponent):
+                    elems = om.MFnSingleIndexedComponent(comp).getElements()
+                    n_el = len(elems)
+                    if n_el == 0:
+                        comp_key = (comp.apiType(), 0)
+                    elif n_el <= 8:
+                        comp_key = (comp.apiType(), tuple(int(x) for x in elems))
+                    else:
+                        import numpy as _np
+                        arr = _np.asarray(elems, dtype=_np.int32)
+                        comp_key = (comp.apiType(), n_el, int(arr[0]), int(arr[-1]), hash(arr.tobytes()))
+                else:
+                    comp_key = comp.apiType()
+                members.append((om.MObjectHandle(node).hashCode(), dag.instanceNumber(), comp_key))
+            except (RuntimeError, TypeError):
+                try:
+                    dep = sel.getDependNode(i)
+                    if not _is_internal_preview_geom(dep):
+                        members.append((om.MObjectHandle(dep).hashCode(), -1, 0))
+                except (RuntimeError, TypeError):
+                    pass
+                continue
+    except (RuntimeError, TypeError):
+        return None
+    return frozenset(members)
 def request_refresh(graph_changed=False,style_changed=False):
     global _fast_target_revision
     if graph_changed or style_changed:_fast_target_revision+=1
@@ -86,10 +175,28 @@ def request_refresh(graph_changed=False,style_changed=False):
 
 
 def _invalidate(*_):
-    global _generation
+    global _generation, _geometry_dirty_all
     _generation += 1
     if _ and isinstance(_[0],om.MObject):
         _geometry_dirty_objects.add(om.MObjectHandle(_[0]).hashCode())
+    else:
+        _geometry_dirty_all = True
+    try:
+        from . import retained_viewport
+        retained_viewport.mark_dirty()
+    except Exception:
+        pass
+
+
+def _node_dirty_plug(node, plug, *_):
+    try:
+        if plug is not None and not plug.isNull:
+            base_name = plug.partialName(useLongNames=True).split('.', 1)[0].split('[', 1)[0]
+            if base_name in _IGNORED_ATTR_NAMES:
+                return
+    except RuntimeError:
+        pass
+    _invalidate(node)
 
 
 def _scene_changed(*_):
@@ -103,20 +210,108 @@ def _scene_changed(*_):
     _invalidate()
 
 
+_IGNORED_NODE_TYPES = frozenset((
+    'nodeGraphEditorInfo', 'nodeGraphEditorBookmarkInfo', 'hyperLayout', 'hyperView',
+    'hyperGraphInfo', 'materialInfo', 'defaultViewColorManager', 'renderView',
+    'script', 'selectionListOperator', 'time', 'displayLayer', 'displayLayerManager',
+    'renderLayer', 'renderLayerManager', 'lightLinker', 'partition', 'dagPose',
+    'shadingMap', 'swatch', 'renderTarget',
+))
+_IGNORED_ATTR_NAMES = frozenset((
+    'caching', 'frozen', 'nodeState', 'isHistoricallyInteresting', 'binMembership',
+    'message', 'hyperLayout', 'swatch', 'selectionChildHighlighting', 'template',
+    'drawOverride', 'overrideEnabled', 'overrideDisplayType', 'overrideColor',
+    'overrideRGBColors', 'overrideColorRGB', 'overrideShading', 'overrideTexturing',
+    'overridePlayback', 'overrideVisibility', 'ghosting', 'useObjectColor', 'wireColorRGB',
+    'uvPivot', 'uvPivotX', 'uvPivotY',
+    'displayHandle', 'selectHandle', 'selectHandleX', 'selectHandleY', 'selectHandleZ',
+    'displayRotatePivot', 'displayScalePivot', 'displayLocalAxis',
+    'displayBorders', 'displayEdges', 'displayTriangles', 'displayNormal',
+    'displayCenter', 'displayVertices', 'displayUVs', 'displayMapBorders',
+    'displayCreaseEdges', 'displayCreaseVertices', 'displayInvisibleFaces',
+    'displayNonPlanar', 'displayNonManifold', 'displayItemNumbers',
+    'displayTangent', 'displaySubdComps', 'displayImmediate',
+    'backfaceCulling', 'vertexSize', 'normalSize', 'normalType',
+    'borderWidth', 'edgeWidth', 'activeComponentsXray',
+))
+
+
+_NON_GEOM_MFNS = tuple(
+    getattr(om.MFn, _n)
+    for _n in ('kManipulator', 'kManip2D', 'kManip3D', 'kManipContainer', 'kLight', 'kCamera')
+    if hasattr(om.MFn, _n)
+)
+
+
+def _has_mesh_descendant(node):
+    try:
+        if node.hasFn(om.MFn.kMesh):
+            return True
+        if not node.hasFn(om.MFn.kDagNode):
+            return False
+        fn = om.MFnDagNode(node)
+        for i in range(fn.childCount()):
+            if _has_mesh_descendant(fn.child(i)):
+                return True
+    except RuntimeError:
+        return True
+    return False
+
+
+def _is_non_geometry_node(node, kind):
+    if kind in _IGNORED_NODE_TYPES:
+        return True
+    if kind.endswith(('Manip', 'Manip2D', 'Manip3D', 'ManipContainer', 'Manipulator',
+                      'Context', 'Tool', 'Manager', 'Globals', 'Info', 'Driver', 'Filter')):
+        return True
+    try:
+        for fn_type in _NON_GEOM_MFNS:
+            if node.hasFn(fn_type):
+                return True
+        if kind == 'transform' and not _has_mesh_descendant(node):
+            return True
+    except RuntimeError:
+        pass
+    return False
+
+
+def _parent_changed(child, parent, *_):
+    try:
+        if child.isValid() and (_is_internal_preview_geom(child.node()) or not _has_mesh_descendant(child.node())):
+            return
+    except RuntimeError:
+        pass
+    _scene_changed()
+
+
 def _node_changed(node,*_):
     global _watchers_stale,_graph_mode
     try:kind=om.MFnDependencyNode(node).typeName
     except RuntimeError:return _scene_changed()
+    if _is_non_geometry_node(node, kind) or _is_internal_preview_geom(node):
+        return
     if kind=='objectSet':
         if is_display_set(om.MFnDependencyNode(node).name()):return
         _watchers_stale=True
         request_refresh(graph_changed=True)
         return
-    if kind in ('revToonLine','revToonLineSet','revToonRenderElement'):
+    if kind in ('revToonLine','revToonLineSet','revToonRenderElement','revToonRenderSettings'):
         _watchers_stale=True
         if kind=='revToonLine':_graph_mode=True
         request_refresh(graph_changed=True)
-    else:_scene_changed()
+        return
+    if kind in ('mesh','shadingEngine','instancer') or node.hasFn(om.MFn.kMesh):
+        _scene_changed()
+        return
+    if kind=='transform' and _has_mesh_descendant(node):
+        _scene_changed()
+        return
+    if kind=='network':
+        try:
+            if cmds.attributeQuery('reaPencilSurfaceStroke',node=om.MFnDependencyNode(node).name(),exists=True):
+                _scene_changed()
+        except RuntimeError:
+            pass
 
 
 def _attribute_changed(message, *args):
@@ -126,11 +321,30 @@ def _attribute_changed(message, *args):
              om.MNodeMessage.kAttributeArrayRemoved | om.MNodeMessage.kAttributeAdded |
              om.MNodeMessage.kAttributeRemoved)
     if message & flags:
-        _invalidate(args[0].node() if args else None)
         if args:
             plug=args[0]
             name=plug.partialName(useLongNames=True)
+            base_name=name.split('.',1)[0].split('[',1)[0]
+            if base_name in _IGNORED_ATTR_NAMES:
+                return
             kind=om.MFnDependencyNode(plug.node()).typeName
+            if kind=='shadingEngine' and base_name in ('dagSetMembers','dnSetMembers','groupNodes','memberWireframeColor'):
+                conn_flags = om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken
+                if not (message & conn_flags):
+                    return
+                other_plug = args[1] if len(args) > 1 else None
+                if other_plug is not None and not other_plug.isNull:
+                    if _is_internal_preview_geom(other_plug.node()):
+                        return
+                sg_key = om.MObjectHandle(plug.node()).hashCode()
+                prev_members = _sg_member_snapshots.get(sg_key)
+                if prev_members is not None:
+                    cur_members = _sg_real_members(plug.node())
+                    if cur_members is not None and cur_members == prev_members:
+                        return
+                    if cur_members is not None:
+                        _sg_member_snapshots[sg_key] = cur_members
+            _invalidate(plug.node())
             if om.MObjectHandle(plug.node()).hashCode() in _alpha_dependency_hashes:
                 _gpu_rebuild=True;_smooth_rebuild_only=False
                 if message & (om.MNodeMessage.kConnectionMade|om.MNodeMessage.kConnectionBroken):_scene_changed()
@@ -141,9 +355,9 @@ def _attribute_changed(message, *args):
                 _gpu_graph_dirty=True
                 request_refresh(graph_changed=True)
             if kind=='network' and cmds.attributeQuery('reaPencilSurfaceStroke',node=om.MFnDependencyNode(plug.node()).name(),exists=True):_scene_changed()
-            if kind=='shadingEngine' or (kind=='objectSet' and cmds.attributeQuery('reaToonKind',node=om.MFnDependencyNode(plug.node()).name(),exists=True)):
+            if (kind=='shadingEngine' and (message & (om.MNodeMessage.kConnectionMade|om.MNodeMessage.kConnectionBroken))) or (kind=='objectSet' and cmds.attributeQuery('reaToonKind',node=om.MFnDependencyNode(plug.node()).name(),exists=True)):
                 _gpu_rebuild=True;_smooth_rebuild_only=False
-            if name in ('reaPencilAlphaBoundary','uvSet','uvPivot','visibility','intermediateObject','edgeSmoothing','enabledSmoothMesh',
+            if name in ('reaPencilAlphaBoundary','uvSet','visibility','intermediateObject','edgeSmoothing','enabledSmoothMesh',
                         'displaySmoothMesh','smoothLevel','renderSmoothLevel','useSmoothPreviewForRender',
                         'smoothDrawType','useGlobalSmoothDrawType','boundaryRule','keepHardEdge',
                         'keepBorder','propagateEdgeHardness','keepMapBorders','smoothUVs') or name.startswith(('osd','uvSet')):
@@ -152,18 +366,31 @@ def _attribute_changed(message, *args):
                 elif not smooth_change:_smooth_rebuild_only=False
                 _gpu_rebuild=True
                 if name=='reaPencilAlphaBoundary':request_refresh()
+        else:
+            _invalidate(None)
 
 
 def _targets_changed(*_):
     global _fast_target_revision
-    _fast_target_revision+=1
-    # Maya set membership edits do not reliably emit attributeChanged.
-    # Rebuild material-boundary metadata as well as the per-face target map.
     global _gpu_rebuild,_gpu_graph_dirty,_smooth_rebuild_only
     if _:
         try:
-            if is_display_set(om.MFnDependencyNode(_[0]).name()):return
+            obj = _[0]
+            set_name = om.MFnDependencyNode(obj).name()
+            if is_display_set(set_name) or set_name in ('defaultLightSet', 'defaultObjectSet'):
+                return
+            if obj.hasFn(om.MFn.kSet):
+                sg_key = om.MObjectHandle(obj).hashCode()
+                prev_members = _sg_member_snapshots.get(sg_key)
+                cur_members = _sg_real_members(obj)
+                if prev_members is not None and cur_members is not None and cur_members == prev_members:
+                    return
+                if cur_members is not None:
+                    _sg_member_snapshots[sg_key] = cur_members
         except (RuntimeError,TypeError):pass
+    _fast_target_revision+=1
+    # Maya set membership edits do not reliably emit attributeChanged.
+    # Rebuild material-boundary metadata as well as the per-face target map.
     _gpu_rebuild=True
     _smooth_rebuild_only=False
     _gpu_graph_dirty=True
@@ -190,7 +417,16 @@ def _watch_scene():
     for helper in cmds.ls(type=NODE_NAME,long=True) or []:
         _protect_helper_selection(helper)
     names = set()
+    _scene_mesh_paths.clear()
+    _sg_member_snapshots.clear()
     for mesh in cmds.ls(type="mesh", long=True, allPaths=True) or []:
+        try:
+            m_sel = om.MSelectionList(); m_sel.add(mesh)
+            if _is_internal_preview_geom(m_sel.getDependNode(0)):
+                continue
+        except RuntimeError:
+            pass
+        _scene_mesh_paths.add(mesh)
         names.add(mesh)
         parent = mesh.rsplit("|", 1)[0]
         while parent:
@@ -238,27 +474,113 @@ def _watch_scene():
             seen.add(key)
             if name in alpha_names:_alpha_dependency_hashes.add(key)
             if name in surface_nodes:_node_callbacks.append(om.MNodeMessage.addNodePreRemovalCallback(obj,_scene_changed))
-            _node_callbacks.append(om.MNodeMessage.addNodeDirtyCallback(obj, _invalidate))
+            if not obj.hasFn(om.MFn.kShadingEngine):
+                _node_callbacks.append(om.MNodeMessage.addNodeDirtyPlugCallback(obj, _node_dirty_plug))
             _node_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(obj, _attribute_changed))
             if obj.hasFn(om.MFn.kMesh):
                 _node_callbacks.append(om.MPolyMessage.addPolyTopologyChangedCallback(obj, _scene_changed))
                 if mesh_function(om.MDagPath.getAPathTo(obj)) is None:
                     _node_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(obj,surface_input_changed))
             if obj.hasFn(om.MFn.kSet):
+                snap = _sg_real_members(obj)
+                if snap is not None:
+                    _sg_member_snapshots[key] = snap
                 _node_callbacks.append(om.MObjectSetMessage.addSetMembersModifiedCallback(obj,_targets_changed))
         except RuntimeError:
             continue
     _watchers_stale = False
 
 
+def _on_selected_attr_changed(message, *args):
+    global _rig_drag_dirty
+    if not (message & om.MNodeMessage.kAttributeSet):
+        return
+    if args:
+        try:
+            plug = args[0]
+            base_name = plug.partialName(useLongNames=True).split('.', 1)[0].split('[', 1)[0]
+            if base_name in _IGNORED_ATTR_NAMES:
+                return
+        except RuntimeError:
+            return
+    _rig_drag_dirty = True
+    _invalidate()
+    try:
+        from . import toon_viewport
+        toon_viewport._invalidate_shadows()
+    except Exception:
+        pass
+
+
+def _watch_selection(*_):
+    _remove_callbacks(_selection_callbacks)
+    try:
+        sel = om.MGlobal.getActiveSelectionList()
+    except RuntimeError:
+        return
+    watched = 0
+    for i in range(sel.length()):
+        if watched >= 32:
+            break
+        try:
+            obj = sel.getDependNode(i)
+            if obj.isNull() or not obj.hasFn(om.MFn.kDagNode):
+                continue
+            if obj.hasFn(om.MFn.kCamera) or obj.hasFn(om.MFn.kLight) or obj.hasFn(om.MFn.kMesh):
+                continue
+            fn = om.MFnDagNode(obj)
+            # Skip cameras/lights parent transforms and our own reaToonViewport helper
+            if fn.name() in ('reaToonViewport', 'persp', 'top', 'front', 'side'):
+                continue
+            skip = False
+            for ci in range(fn.childCount()):
+                ch = fn.child(ci)
+                if ch.hasFn(om.MFn.kCamera) or ch.hasFn(om.MFn.kLight):
+                    skip = True
+                    break
+            if skip:
+                continue
+            _selection_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(obj, _on_selected_attr_changed))
+            watched += 1
+        except (RuntimeError, TypeError):
+            continue
+
+
+def _on_drag_release(*_):
+    global _rig_drag_dirty
+    from . import retained_viewport
+    if _rig_drag_dirty:
+        _rig_drag_dirty = False
+        _invalidate()
+        try:
+            from . import toon_viewport
+            toon_viewport._invalidate_shadows()
+        except Exception:
+            pass
+    retained_viewport.on_drag_release()
+
+
+def _on_undo_redo(*_):
+    # Maya already fires nodeAdded/Removed, parentAdded/Removed, topologyChanged,
+    # nodeDirty, and attributeChanged callbacks synchronously during Undo/Redo.
+    # Avoid throwing away the entire GPU scene cache on transform/selection Undo!
+    from . import retained_viewport
+    _invalidate()
+    retained_viewport.on_drag_release()
+    request_refresh()
+
+
 def _start_callbacks():
     if _callbacks:
         return
     _callbacks.append(om.MEventMessage.addEventCallback("timeChanged", _invalidate))
+    _callbacks.append(om.MEventMessage.addEventCallback("SelectionChanged", _watch_selection))
+    _callbacks.append(om.MEventMessage.addEventCallback("DragRelease", _on_drag_release))
+    _watch_selection()
     _callbacks.append(om.MDGMessage.addNodeAddedCallback(_node_changed, "dependNode"))
     _callbacks.append(om.MDGMessage.addNodeRemovedCallback(_node_changed, "dependNode"))
-    _callbacks.append(om.MDagMessage.addParentAddedCallback(_scene_changed))
-    _callbacks.append(om.MDagMessage.addParentRemovedCallback(_scene_changed))
+    _callbacks.append(om.MDagMessage.addParentAddedCallback(_parent_changed))
+    _callbacks.append(om.MDagMessage.addParentRemovedCallback(_parent_changed))
     _callbacks.append(om.MSceneMessage.addCallback(om.MSceneMessage.kAfterOpen, _scene_changed))
     _callbacks.append(om.MSceneMessage.addCallback(om.MSceneMessage.kAfterNew, _scene_changed))
     # Maya embeds Python and does not always run tempfile's atexit handlers.
@@ -266,14 +588,16 @@ def _start_callbacks():
     for event in (om.MSceneMessage.kBeforeOpen,om.MSceneMessage.kBeforeNew):
         _callbacks.append(om.MSceneMessage.addCallback(event,_release_gpu_scene))
     _callbacks.append(om.MSceneMessage.addCallback(om.MSceneMessage.kMayaExiting,_on_exit))
-    _callbacks.append(om.MEventMessage.addEventCallback("Undo", _scene_changed))
-    _callbacks.append(om.MEventMessage.addEventCallback("Redo", _scene_changed))
+    _callbacks.append(om.MEventMessage.addEventCallback("Undo", _on_undo_redo))
+    _callbacks.append(om.MEventMessage.addEventCallback("Redo", _on_undo_redo))
 
 
 def _release_gpu_scene(*_):
     global _gpu_scene,_gpu_rebuild,_native_last_groups,_graph_mode
-    from . import preview_maps
+    from . import preview_maps, retained_viewport
     preview_maps.reset_scene()
+    retained_viewport._intersections_deferred = False
+    retained_viewport._flush_intersections = False
     scene=_gpu_scene;_gpu_scene=None;_gpu_rebuild=True;_native_last_groups=None
     _graph_mode=False
     if scene is not None:scene.close()
@@ -287,6 +611,7 @@ def _on_exit(*_):
 def _stop_callbacks():
     _remove_callbacks(_callbacks)
     _remove_callbacks(_node_callbacks)
+    _remove_callbacks(_selection_callbacks)
 
 
 def _camera_data(path, aspect):

@@ -161,21 +161,46 @@ def _source(plug,inverted=False):
                 wrap=bool(cmds.getAttr(node+'.wrapU') and cmds.getAttr(node+'.wrapV')))
 
 
+_sg_source_cache = None
+
+
+def begin_export_cache():
+    global _sg_source_cache
+    _sg_source_cache = {}
+
+
+def end_export_cache():
+    global _sg_source_cache
+    _sg_source_cache = None
+
+
 def material_sources(shape):
     from .maya_scene import _dag
     from .mesh_surface import mesh_function
     path=_dag(shape);fn=mesh_function(path)
     if fn is None:return {}
     engines,ids=fn.getConnectedShaders(path.instanceNumber());sources={}
+    cache=_sg_source_cache
     for index,sg in enumerate(engines):
-        shaders=cmds.listConnections(om.MFnDependencyNode(sg).name()+'.surfaceShader',s=True,d=False) or []
-        if not shaders:continue
-        shader=shaders[0]
-        for attr,invert in [('opacity',False),('transparency',True)]:
-            if cmds.attributeQuery(attr,node=shader,exists=True):
-                source=_source(shader+'.'+attr,invert)
-                if source:
-                    sources[str(index)]=dict(source,shader=shader,shader_uuid=(cmds.ls(shader,uuid=True) or [''])[0]);break
+        sg_name=om.MFnDependencyNode(sg).name()
+        if cache is not None and sg_name in cache:
+            cached=cache[sg_name]
+            if cached is not None:
+                sources[str(index)]=dict(cached)
+            continue
+        found=None
+        shaders=cmds.listConnections(sg_name+'.surfaceShader',s=True,d=False) or []
+        if shaders:
+            shader=shaders[0]
+            for attr,invert in [('opacity',False),('transparency',True)]:
+                if cmds.attributeQuery(attr,node=shader,exists=True):
+                    source=_source(shader+'.'+attr,invert)
+                    if source:
+                        found=dict(source,shader=shader,shader_uuid=(cmds.ls(shader,uuid=True) or [''])[0]);break
+        if cache is not None:
+            cache[sg_name]=found
+        if found is not None:
+            sources[str(index)]=dict(found)
     return sources
 
 

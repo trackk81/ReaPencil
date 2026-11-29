@@ -137,7 +137,9 @@ class _Page:
                 setattr(self.gpu,name,buffer)
             if full:self.frozen=None
         if self.dirty:
-            self.gpu.update(np.concatenate([m['vertices'] for m in self.meshes]),changed_meshes=sorted(self.changed) or None)
+            changed_list=sorted(self.changed) or None
+            verts=None if (changed_list is not None and len(changed_list)<len(self.meshes)) else np.concatenate([m['vertices'] for m in self.meshes])
+            self.gpu.update(verts,changed_meshes=changed_list)
             self.changed.clear()
             self.geometry_version+=1
             self.dirty=False
@@ -154,8 +156,8 @@ class PagedGPUScene:
         if self.retain_planes:
             from .gpu_retained_kernels import SOURCE as extra
         self.meshes=meshes;self.runtime=r=Runtime();r.build(SOURCE+PAGE_SOURCE+extra)
-        self.memory_budget=min(2*1024**3,r.global_memory_bytes//5)
-        self.resident_limit=int(self.memory_budget*.72)
+        self.memory_budget=min(2*1024**3,int(r.global_memory_bytes*.25))
+        self.resident_limit=int(self.memory_budget*.80)
         self.offsets=np.cumsum([0]+[len(m['vertices']) for m in meshes])
         self.triangle_count=sum(len(m['triangles']) for m in meshes)
         self._temp=tempfile.TemporaryDirectory(prefix='ReaPencilGPUPage_')
@@ -236,7 +238,7 @@ class PagedGPUScene:
         if key not in self._pass_caches:
             targeted=np.asarray([np.any(v>=0) or (selected_edges is not None and any(len(p) for p in selected_edges[i].values()))
                                  for i,v in enumerate(face_style_ids)],bool)
-            self._pass_caches[key]=dict(faces=face_style_ids,selected=selected_edges,within={},between={},dirty={},key=None,
+            self._pass_caches[key]=dict(faces=face_style_ids,selected=selected_edges,within={},between={},dirty={},dirty_between={},key=None,
                 edge_pages=np.asarray([np.any(targeted[p.ids]) for p in self.pages]))
         self._pass_caches.move_to_end(key)
         while len(self._pass_caches)>8:self._pass_caches.popitem(last=False)
@@ -260,48 +262,116 @@ class PagedGPUScene:
                     if self.retain_planes:cache['dirty'].setdefault(k,set()).update(changed.intersection(self.pages[k].ids))
                     else:del cache['within'][k]
             for k in list(cache['between']):
-                if dirty.intersection(k):del cache['between'][k]
+                if dirty.intersection(k):
+                    if self.retain_planes:
+                        touched=changed.intersection(self.pages[k[0]].ids)|changed.intersection(self.pages[k[1]].ids)
+                        cache.setdefault('dirty_between',{}).setdefault(k,set()).update(touched)
+                    else:del cache['between'][k]
         self._update_bounds();self.cross_cache=None
 
-    def _between(self,ai,bi,styles,tolerance):
+    def _between_query(self,ai,bi,styles,tolerance,work_indices=None,exclude_b_gids=None):
         a=self._load(ai);b=self._load(bi,protect=(ai,));r=self.runtime
         modes=np.asarray([[s.get('intersections',False),s.get('self_intersections',False)] for s in styles],np.int32)
         r.write(a.modes,modes)
         results=[];owners=[];planes=[];candidates=0
         if self.retain_planes and not hasattr(a,'cross_sourceplanes'):a.cross_sourceplanes=a.buf(a.capacity*32)
-        pending=[(0,a.triangle_count)]
-        while pending:
-            first,count=pending.pop();r.write(a.counter,np.zeros(1,np.int32))
-            r.run('page_candidates',count,a.lo,a.hi,b.lo,b.hi,a.triangle_styles,b.triangle_styles,a.modes,
-                  a.candidates,a.counter,a.base,b.base,b.triangle_count,first,count,a.candidate_capacity,float(tolerance),local_size=64)
-            n=int(r.read(a.counter,1,np.int32)[0])
-            if n>a.candidate_capacity:
-                if count==1:raise RuntimeError('One triangle exceeds bounded GPU candidate storage')
-                half=count//2;pending.extend(((first,half),(first+half,count-half)));continue
-            candidates+=n
-            # At most one segment per candidate. Output in fixed-size slices,
-            # so dense foliage cannot grow a giant output allocation.
-            for start in range(0,n,a.capacity):
-                size=min(a.capacity,n-start)
-                pairs=a.candidates if self.retain_planes else r.buffer(r.read(a.candidates,(size,2),np.int32,offset=start*8))
-                try:
-                    r.write(a.counter,np.zeros(1,np.int32))
-                    r.run('retained_page_intersections' if self.retain_planes else 'page_intersections',size,a.vertices,a.triangles,a.owners,a.triangle_faces,a.lo,a.hi,
-                          a.triangle_normals,a.metrics,a.modes,a.cross_output,a.cross_output_owners,a.cross_mesh_pairs,
-                          a.counter,size,a.base,float(tolerance),a.capacity,pairs,a.triangle_styles,0,
-                          b.vertices,b.triangles,b.owners,b.triangle_normals,b.metrics,b.triangle_styles,
-                          *([a.cross_sourceplanes,start] if self.retain_planes else []),local_size=64)
-                    found=int(r.read(a.counter,1,np.int32)[0])
-                    if found:
-                        results.append(r.read(a.cross_output,(found*2,4)))
-                        owners.append(r.read(a.cross_output_owners,found,np.int32))
-                        if self.retain_planes:
-                            payload=r.read(a.cross_sourceplanes,(found,2,4),np.float32)
-                            payload[:,0,3]=self.pages[ai].ids[payload[:,0,3].astype(np.int32)]
-                            payload[:,1,3]=self.pages[bi].ids[payload[:,1,3].astype(np.int32)]
-                            planes.append(payload)
-                finally:
-                    if not self.retain_planes:pairs.close()
+        wb=r.buffer(work_indices) if work_indices is not None else None
+        try:
+            pending=[(0,len(work_indices) if work_indices is not None else a.triangle_count)]
+            while pending:
+                first,count=pending.pop()
+                if count<=0:continue
+                r.write(a.counter,np.zeros(1,np.int32))
+                if wb is not None:
+                    r.run('page_candidates_indexed',count,a.lo,a.hi,b.lo,b.hi,a.triangle_styles,b.triangle_styles,a.modes,
+                          a.candidates,a.counter,a.base,b.base,b.triangle_count,wb,first,count,a.candidate_capacity,float(tolerance),local_size=64)
+                else:
+                    r.run('page_candidates',count,a.lo,a.hi,b.lo,b.hi,a.triangle_styles,b.triangle_styles,a.modes,
+                          a.candidates,a.counter,a.base,b.base,b.triangle_count,first,count,a.candidate_capacity,float(tolerance),local_size=64)
+                n=int(r.read(a.counter,1,np.int32)[0])
+                if n>a.candidate_capacity:
+                    if count==1:raise RuntimeError('One triangle exceeds bounded GPU candidate storage')
+                    half=count//2;pending.extend(((first,half),(first+half,count-half)));continue
+                candidates+=n
+                # At most one segment per candidate. Output in fixed-size slices,
+                # so dense foliage cannot grow a giant output allocation.
+                for start in range(0,n,a.capacity):
+                    size=min(a.capacity,n-start)
+                    pairs=a.candidates if self.retain_planes else r.buffer(r.read(a.candidates,(size,2),np.int32,offset=start*8))
+                    try:
+                        r.write(a.counter,np.zeros(1,np.int32))
+                        r.run('retained_page_intersections' if self.retain_planes else 'page_intersections',size,a.vertices,a.triangles,a.owners,a.triangle_faces,a.lo,a.hi,
+                              a.triangle_normals,a.metrics,a.modes,a.cross_output,a.cross_output_owners,a.cross_mesh_pairs,
+                              a.counter,size,a.base,float(tolerance),a.capacity,pairs,a.triangle_styles,0,
+                              b.vertices,b.triangles,b.owners,b.triangle_normals,b.metrics,b.triangle_styles,
+                              *([a.cross_sourceplanes,start] if self.retain_planes else []),local_size=64)
+                        found=int(r.read(a.counter,1,np.int32)[0])
+                        if found:
+                            pts=r.read(a.cross_output,(found*2,4))
+                            own=r.read(a.cross_output_owners,found,np.int32)
+                            if self.retain_planes:
+                                payload=r.read(a.cross_sourceplanes,(found,2,4),np.float32)
+                                payload[:,0,3]=self.pages[ai].ids[payload[:,0,3].astype(np.int32)]
+                                payload[:,1,3]=self.pages[bi].ids[payload[:,1,3].astype(np.int32)]
+                                if exclude_b_gids:
+                                    keep=~np.isin(payload[:,1,3],exclude_b_gids)
+                                    if not np.all(keep):
+                                        if not np.any(keep):continue
+                                        pts=pts.reshape(-1,2,4)[keep].reshape(-1,4)
+                                        own=own[keep];payload=payload[keep]
+                                planes.append(payload)
+                            results.append(pts);owners.append(own)
+                    finally:
+                        if not self.retain_planes:pairs.close()
+        finally:
+            if wb is not None:wb.close()
+        return results,owners,planes,candidates
+
+    def _between(self,ai,bi,styles,tolerance,previous=None,changed=()):
+        if self.retain_planes and previous is not None and changed:
+            local_a=[idx for idx,gid in enumerate(self.pages[ai].ids) if gid in changed]
+            local_b=[idx for idx,gid in enumerate(self.pages[bi].ids) if gid in changed]
+            if not local_a and not local_b:
+                return previous
+            # Filter to only changed meshes whose AABB actually overlaps the other page.
+            blo,bhi=self.page_bounds[bi]
+            hit_a=[idx for idx in local_a
+                   if np.all(self.bounds[self.pages[ai].ids[idx],0]<=bhi+tolerance)
+                   and np.all(self.bounds[self.pages[ai].ids[idx],1]>=blo-tolerance)]
+            alo,ahi=self.page_bounds[ai]
+            hit_b=[idx for idx in local_b
+                   if np.all(self.bounds[self.pages[bi].ids[idx],0]<=ahi+tolerance)
+                   and np.all(self.bounds[self.pages[bi].ids[idx],1]>=alo-tolerance)]
+            keep=~np.isin(previous[3][:,:,3],list(changed)).any(axis=1)
+            results=[previous[0].reshape(-1,2,4)[keep].reshape(-1,4)] if np.any(keep) else []
+            owners=[previous[1][keep]] if np.any(keep) else []
+            planes=[previous[3][keep]] if np.any(keep) else []
+            candidates=0
+            if not hit_a and not hit_b:
+                return (np.concatenate(results) if results else np.empty((0,4)),
+                        np.concatenate(owners) if owners else np.empty(0,np.int32),
+                        0,
+                        np.concatenate(planes) if planes else np.empty((0,2,4),np.float32))
+            a_tris=sum(len(self.pages[ai].meshes[idx]['triangles']) for idx in hit_a)
+            b_tris=sum(len(self.pages[bi].meshes[idx]['triangles']) for idx in hit_b)
+            total_a=sum(len(m['triangles']) for m in self.pages[ai].meshes)
+            if a_tris+b_tris<total_a*0.85:
+                if hit_a:
+                    a=self._load(ai)
+                    work_a=np.concatenate([a._mesh_triangle_indices[idx] for idx in hit_a]).astype(np.int32)
+                    ra,oa,pa,ca=self._between_query(ai,bi,styles,tolerance,work_indices=work_a)
+                    results.extend(ra);owners.extend(oa);planes.extend(pa);candidates+=ca
+                if hit_b:
+                    b=self._load(bi)
+                    work_b=np.concatenate([b._mesh_triangle_indices[idx] for idx in hit_b]).astype(np.int32)
+                    excl=[int(self.pages[ai].ids[idx]) for idx in hit_a] if hit_a else None
+                    rb,ob,pb,cb=self._between_query(bi,ai,styles,tolerance,work_indices=work_b,exclude_b_gids=excl)
+                    results.extend(rb);owners.extend(ob);planes.extend(pb);candidates+=cb
+                return (np.concatenate(results) if results else np.empty((0,4)),
+                        np.concatenate(owners) if owners else np.empty(0,np.int32),
+                        candidates,
+                        np.concatenate(planes) if planes else np.empty((0,2,4),np.float32))
+        results,owners,planes,candidates=self._between_query(ai,bi,styles,tolerance)
         # The shared output scratch was used for cross-page strokes. Local
         # intersections are retained as CPU cache only; no resident direct read.
         result=(np.concatenate(results) if results else np.empty((0,4)),
@@ -318,7 +388,7 @@ class PagedGPUScene:
         if self.retain_planes and previous is not None and changed:
             local=[j for j,k in enumerate(self.pages[index].ids) if k in changed]
             work=np.concatenate([a._mesh_triangle_indices[j] for j in local]).astype(np.int32)
-            if len(work)<a.triangle_count*.5:
+            if len(work)<a.triangle_count*.85:
                 wb=r.buffer(work);flags=np.zeros(len(a.meshes),np.int32);flags[local]=1;cb=r.buffer(flags)
                 try:
                     r.write(a.counter,np.zeros(1,np.int32))
@@ -368,7 +438,10 @@ class PagedGPUScene:
         key=(tuple((bool(s.get('intersections')),bool(s.get('self_intersections'))) for s in styles),float(tolerance))
         if key!=getattr(self,'_cross_key',None):
             self._cross_by_page.clear();self._cross_between.clear();self.cross_cache=None;self._cross_key=key
-            if self._pass_cache is not None:self._pass_cache['key']=key
+            if self._pass_cache is not None:
+                self._pass_cache['key']=key
+                self._pass_cache.get('dirty',{}).clear()
+                self._pass_cache.get('dirty_between',{}).clear()
         if self.cross_cache is not None:return self.cross_cache
         start=time.perf_counter();points=[];owners=[];planes=[];candidate_count=0;between_count=0
         if any(a or b for a,b in key[0]):
@@ -396,7 +469,9 @@ class PagedGPUScene:
                     for j in others[overlap]:
                         if not cross_pages[i] and not cross_pages[j]:continue
                         pair=(int(i),int(j))
-                        if pair not in self._cross_between:self._cross_between[pair]=self._between(i,j,styles,tolerance)
+                        dirty_b=self._pass_cache.get('dirty_between',{}).pop(pair,set()) if self._pass_cache else set()
+                        if pair not in self._cross_between or dirty_b:
+                            self._cross_between[pair]=self._between(i,j,styles,tolerance,self._cross_between.get(pair),dirty_b)
                         item=self._cross_between[pair];p,o,n=item[:3];points.append(p);owners.append(o);candidate_count+=n;between_count+=len(o)
                         if self.retain_planes:planes.append(item[3])
         p=np.concatenate(points) if points else np.empty((0,4))
@@ -511,6 +586,12 @@ class PagedGPUScene:
             resident_full_pages=sum(self.pages[i].frozen is None for i in self._resident),
             memory_budget_bytes=self.memory_budget,page_loads=self.page_loads,
             backing_bytes=sum(p.backing_bytes for p in self.pages))
+
+    def release_device_memory(self):
+        """Freeze all resident OpenCL pages to disk, reclaiming GPU VRAM while idle."""
+        for index in list(self._resident):
+            self.pages[index].freeze(keep_core=False)
+        self._resident.clear()
 
     def close(self):
         for page in getattr(self,'pages',[]):

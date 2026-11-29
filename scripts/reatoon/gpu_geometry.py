@@ -173,10 +173,13 @@ class GPUScene:
 
     def update(self, vertices, changed_meshes=None):
         r = self.runtime
-        vertices=np.asarray(vertices,np.float64)
         changed=None if changed_meshes is None else sorted(set(map(int,changed_meshes)))
         if changed is not None and any(i<0 or i>=len(self.meshes) for i in changed):raise ValueError('Invalid changed mesh index')
         partial=changed is not None and 0<len(changed)<len(self.meshes)
+        if vertices is not None:
+            vertices=np.asarray(vertices,np.float64)
+        elif not partial:
+            vertices=np.concatenate([np.asarray(m['vertices'],np.float64) for m in self.meshes])
         temporary=[]
         flags=np.ones(len(self.meshes),np.int32)
         if partial:
@@ -187,7 +190,8 @@ class GPUScene:
         if partial:
             for i in changed:
                 start,end=self.offsets[i:i+2]
-                r.write(self.vertices,vertices[start:end],offset=int(start)*24)
+                chunk=np.ascontiguousarray(self.meshes[i]['vertices'],np.float64) if vertices is None else vertices[start:end]
+                r.write(self.vertices,chunk,offset=int(start)*24)
             ids=np.concatenate([self._mesh_triangle_indices[i] for i in changed])
             tb=r.buffer(ids);temporary.append(tb)
             r.run('triangles_indexed',len(ids),self.vertices,self.triangles,self.lo,self.hi,self.triangle_normals,self.metrics,self.triangle_count,self.base,tb,len(ids),local_size=64)

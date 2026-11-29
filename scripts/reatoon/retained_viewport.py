@@ -1,10 +1,13 @@
 """Persistent VP2 buffers, current-camera GPU silhouettes, legacy feature fallback."""
-import ctypes as c,json,time
+import ctypes as c,json,os,time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
 from maya import cmds
 from . import viewport as vp,maya_scene,line_graph,renderer,retained_geometry
 from .gpu_viewport import LiveScene
+
+INTERSECTIONS_OPTION='reaPencilPreviewIntersections'
 
 _key=None
 _library=None
@@ -20,6 +23,55 @@ _deferred_camera_key=None
 _fixed_pass_ranges=[]
 _fixed_segments=0
 _fixed_batches=0
+_intersections_deferred=False
+_flush_intersections=False
+
+
+def viewport_intersections_enabled():
+    """Viewport intersection lines default OFF (toggleable); CPU/Arnold final renders are unaffected."""
+    try:
+        from . import preview_settings
+        return preview_settings.intersections_enabled()
+    except Exception:
+        return False
+
+
+def set_viewport_intersections(enabled):
+    """Toggle real-time viewport intersection lines on/off without affecting final render."""
+    from . import preview_settings
+    cmds.optionVar(intValue=(preview_settings.INTERSECTIONS_DEFAULT_MIGRATED, 1))
+    preview_settings.set_option(INTERSECTIONS_OPTION, bool(enabled))
+    return bool(enabled)
+
+
+def mark_dirty():
+    if _library is not None and hasattr(_library, 'rt_set_dirty'):
+        try:
+            _library.rt_set_dirty(1)
+        except Exception:
+            pass
+
+
+def _defer_intersections_active():
+    try:
+        if cmds.optionVar(exists='reaPencilDeferDragIntersections') and not cmds.optionVar(q='reaPencilDeferDragIntersections'):
+            return False
+    except Exception:
+        pass
+    try:
+        from maya.api import OpenMayaRender as omr
+        return bool(omr.MFrameContext.inUserInteraction())
+    except Exception:
+        return False
+
+
+def on_drag_release(*_):
+    global _intersections_deferred,_flush_intersections
+    if not _intersections_deferred:
+        return
+    _intersections_deferred=False
+    _flush_intersections=True
+    vp.request_refresh()
 _group_segment_counts={}
 MAX_RETAINED_GROUP_SEGMENTS=262144
 _profile_payload=None
@@ -156,6 +208,9 @@ def bind(lib):
         lib.rt_scope.argtypes=[c.c_char_p,c.c_void_p,c.c_uint];lib.rt_scope.restype=None
         from . import view_scope
         view_scope.reset()
+    if hasattr(lib,'rt_set_dirty'):
+        lib.rt_set_dirty.argtypes=[c.c_int];lib.rt_set_dirty.restype=None
+        lib.rt_set_dirty(1)
 
 def _evaluate_edges(mesh,data):
     v=np.ascontiguousarray(mesh['vertices'],np.float64)
@@ -200,6 +255,19 @@ def prepare(camera_name,aspect,draw_api=4,destination=''):
             from . import view_scope
             vp._last_report['view_scopes']=view_scope.sync(_library,[m['name'] for m in vp._gpu_scene.scene['meshes']],destination)
             vp._last_report['draw_destination']=destination
+        if hasattr(_library,'rt_set_dirty'):
+            clean_static = (
+                _mode == 'retained'
+                and not _deferred_entries
+                and not _flush_intersections
+                and not vp._gpu_rebuild
+                and not vp._gpu_graph_dirty
+                and not vp._gpu_style_dirty
+                and not (_key and _key[-1] is not None)
+                and not (vp._gpu_scene and any(m.get('_surface_strokes') for m in vp._gpu_scene.scene['meshes']))
+            )
+            if clean_static:
+                _library.rt_set_dirty(0)
     except retained_geometry.UnsupportedRetained as error:
         _fallback(camera_name,aspect,str(error),destination)
 
@@ -239,14 +307,17 @@ def _prepare(camera_name,aspect,destination=""):
     global _fixed_pass_ranges,_fixed_segments,_fixed_batches
     global _fixed_profile_payload
     global _surface_neighbor_payload
+    global _intersections_deferred,_flush_intersections
     from . import surface_lines,preview_brush_navigation as navigation,preview_maps
     started=time.perf_counter()
+    flushing=_flush_intersections
+    _flush_intersections=False
     key=(vp._generation,vp._gpu_rebuild,vp._gpu_graph_dirty,vp._gpu_style_dirty,surface_lines.preview_revision(),_preset_token(camera_name,aspect,destination))
     navigation.observe(key)
-    if _key==key:
+    if _key==key and not flushing:
         navigation.at_exact(key)
         vp._last_report['brush_detail_state']='exact'
-    if _key==key and not _deferred_entries:
+    if _key==key and not flushing and not _deferred_entries:
         vp._last_report.update(prepare_ms=(time.perf_counter()-started)*1000,
                                geometry_updated=False,retained_geometry_reused=True)
         return
@@ -260,7 +331,7 @@ def _prepare(camera_name,aspect,destination=""):
         vp._last_report.update(prepare_ms=(time.perf_counter()-started)*1000,geometry_updated=False,
                                retained_geometry_reused=True,brush_detail_state='navigation_cached',
                                brush_navigation_statistics=dict(navigation.stats))
-    if navigating or _key==key:
+    if navigating or (_key==key and not flushing):
         if not _deferred_entries or camera_key==_deferred_camera_key:
             vp._last_report.update(prepare_ms=(time.perf_counter()-started)*1000,
                                    geometry_updated=False,retained_geometry_reused=True)
@@ -275,6 +346,9 @@ def _prepare(camera_name,aspect,destination=""):
                 item=next(p for p in _passes if p['retained_style_offset']==offset and p['styles'])
                 item['edge_ranges']={i:(start+new_first-first,length,segments)
                                      for i,(start,length,segments) in item['edge_ranges'].items()}
+                if 'cross_ranges' in item:
+                    cf,cc,cs,cb,co,cr=item['cross_ranges']
+                    item['cross_ranges']=(cf+new_first-first,cc,cs,cb,co,cr)
             _library.rt_reuse(first,groups)
             added,draws=_draw_deferred(camera,(e for e in _deferred_entries if e[2]==offset))
             count+=added;batches+=draws
@@ -315,7 +389,14 @@ def _prepare(camera_name,aspect,destination=""):
         for mesh in live.scene['meshes']:
             mesh['_surface_strokes']=[v for v in mesh.get('_surface_strokes',[]) if not v.get('_drawing_feedback')]
             mesh.pop('_drawing_revision',None)
-        changed=live.update();live.generation=vp._generation
+        try:
+            changed=live.update();live.generation=vp._generation
+        except ValueError:
+            # Topology or smooth level changed (e.g. via Undo); rebuild cleanly.
+            if vp._gpu_scene is not None:vp._gpu_scene.close()
+            vp._gpu_scene=LiveScene(path,settings,camera,retained=True)
+            vp._gpu_scene.generation=vp._generation;_passes=None
+            live=vp._gpu_scene;rebuilt=True;changed=False
     graph_dirty=vp._gpu_graph_dirty
     if graph_dirty:
         line_graph.refresh_scene(live.scene);_passes=None;vp._gpu_graph_dirty=False
@@ -364,7 +445,7 @@ def _prepare(camera_name,aspect,destination=""):
             color=(c.c_float*3)(*style.get('line_color',[.04,.04,.07]))
             _set_style(style_offset+i,float(style.get('line_width',1.5)),color)
         style_offset+=len(item['styles'])
-    if not preset_motion and not drawing_dirty and not rebuilt and not changed and not graph_dirty and geometry_style_key==_geometry_style_key:
+    if not flushing and not preset_motion and not drawing_dirty and not rebuilt and not changed and not graph_dirty and geometry_style_key==_geometry_style_key:
         styles_by_offset={p['retained_style_offset']:p['styles'] for p in _passes}
         _deferred_entries=[(d,styles_by_offset[o],o,i) for d,_,o,i in _deferred_entries]
         _key=(vp._generation,vp._gpu_rebuild,vp._gpu_graph_dirty,vp._gpu_style_dirty,surface_lines.preview_revision(),_preset_token(camera_name,aspect,destination))
@@ -375,11 +456,11 @@ def _prepare(camera_name,aspect,destination=""):
     # Large scenes reuse bounded blocks without retaining a second CPU copy
     # of every mesh's topology. Blocks preserve draw-call consolidation.
     cache_topology=len(live.scene['meshes'])<=256
-    block_size=1 if cache_topology else 64
+    block_size=1 if cache_topology else (8 if len(live.scene['meshes'])<=1024 else 64)
     dirty=set(getattr(live,'changed_meshes',[]))|drawing_dirty
     # Style refresh can replace pass dictionaries while retaining the same
     # geometry signature. Those fresh passes have no native range/cache map.
-    reuse=(partial and (changed or bool(drawing_dirty)) and not rebuilt and not graph_dirty and not preset_motion and geometry_style_key==_geometry_style_key
+    reuse=(partial and (changed or bool(drawing_dirty) or flushing) and not rebuilt and not graph_dirty and not preset_motion and geometry_style_key==_geometry_style_key
            and all(all(k in p for k in ('edge_cache','edge_ranges','edge_counts','deferred_cache')) for p in _passes if p['styles']))
     # A camera-only worker result uses the same immutable inputs and pass order.
     # Surface strokes also carry transient neighbor data and use normal replay.
@@ -452,22 +533,89 @@ def _prepare(camera_name,aspect,destination=""):
                 if entries:
                     added,draws=_draw_deferred(camera,entries)
                     deferred_count+=added;deferred_batches+=draws
-                item['edge_ranges'].clear()
+                item['edge_ranges'].clear();item.pop('cross_ranges',None)
                 continue
+            if not reuse:item['edge_cache']={};item['edge_ranges']={};item['edge_counts']={};item['deferred_cache']={};item.pop('cross_ranges',None)
             first_request=navigation.request_count()
             first_edge=edge_total
-            gpu=live.gpu;gpu.configure_face_styles(item['face_style_ids'],len(styles),item.get('selected_edges'))
-            gpu.set_camera(camera) # No viewport_clip: retain ALL pages and future views.
-            cross,owners,report=gpu.intersections(styles,settings.get('intersection_tolerance',1e-7))
-            parameters=gpu.cross_planes.copy();parameters[:,:,3]=(parameters[:,:,3]+1)*2
-            cross_points=cross.reshape(-1,2,4)[:,:,:3]
-            if item.get('_maps_configured'):
-                for ids,target,uv in preview_maps.cross_uv(item,live.scene,cross_points,parameters,owners):
-                    submit(cross_points[ids],parameters[ids],styles,np.full(len(ids),target,np.int32),map_uv=uv)
-            else:submit(cross_points,parameters,styles,owners)
-            cross_total+=len(owners);pass_reports.append(report)
-            if not reuse:item['edge_cache']={};item['edge_ranges']={};item['edge_counts']={};item['deferred_cache']={}
+            intersections_on = viewport_intersections_enabled() and hasattr(live.gpu, 'intersections')
+            defer_cross=(intersections_on and reuse and not flushing and not drawing_dirty
+                         and _defer_intersections_active()
+                         and not item.get('_maps_configured'))
+            cross_first=_library.rt_group_count()
+            cross_total_before=total;cross_batches_before=batch_count
+            if not intersections_on:
+                cross_owners_count=0;report={}
+                item.pop('cross_ranges',None)
+                pass_reports.append(report)
+                _intersections_deferred=False
+            elif defer_cross:
+                cross_owners_count=0;report={}
+                if changed:
+                    # Geometry moved during active drag: omit stale old-pose intersections until DragRelease.
+                    if 'cross_ranges' in item:
+                        report=item['cross_ranges'][5]
+                        item.pop('cross_ranges',None)
+                    pass_reports.append(report)
+                elif 'cross_ranges' in item:
+                    old_cf,old_cc,old_cs,old_cb,cross_owners_count,report=item['cross_ranges']
+                    _library.rt_reuse(old_cf,old_cc)
+                    item['cross_ranges']=(cross_first,old_cc,old_cs,old_cb,cross_owners_count,report)
+                    total+=old_cs;batch_count+=old_cb
+                    cross_total+=cross_owners_count;pass_reports.append(report)
+                else:
+                    pass_reports.append(report)
+                _intersections_deferred=True
+            else:
+                gpu=live.gpu;gpu.configure_face_styles(item['face_style_ids'],len(styles),item.get('selected_edges'))
+                gpu.set_camera(camera) # No viewport_clip: retain ALL pages and future views.
+                cross,owners,report=gpu.intersections(styles,settings.get('intersection_tolerance',1e-7))
+                parameters=gpu.cross_planes.copy();parameters[:,:,3]=(parameters[:,:,3]+1)*2
+                cross_points=cross.reshape(-1,2,4)[:,:,:3]
+                if item.get('_maps_configured'):
+                    for ids,target,uv in preview_maps.cross_uv(item,live.scene,cross_points,parameters,owners):
+                        submit(cross_points[ids],parameters[ids],styles,np.full(len(ids),target,np.int32),map_uv=uv)
+                else:submit(cross_points,parameters,styles,owners)
+                cross_owners_count=len(owners)
+                cross_total+=cross_owners_count;pass_reports.append(report)
+                if partial:
+                    item['cross_ranges']=(cross_first,_library.rt_group_count()-cross_first,
+                                          total-cross_total_before,batch_count-cross_batches_before,
+                                          cross_owners_count,report)
+                _intersections_deferred=False
             meshes=live.scene['meshes']
+            # Pre-compute retained_geometry.candidates in parallel across dirty blocks
+            # when rebuilding >= 8 meshes (NumPy releases GIL -> ~3.7x faster startup!).
+            precomputed_candidates={}
+            dirty_mesh_jobs=[]
+            has_eval=hasattr(_library,'rt_edge_positions')
+            defer_nm=hasattr(_library,'rt_reuse')
+            for block in range(0,len(meshes),block_size):
+                stop=min(block+block_size,len(meshes))
+                if partial and reuse and dirty.isdisjoint(range(block,stop)) and block in item['edge_ranges']:
+                    continue
+                for i in range(block,stop):
+                    mesh=meshes[i]
+                    faces=item['face_style_ids'][i]
+                    selected=item.get('selected_edges')
+                    selected=None if selected is None else selected[i]
+                    if not np.any(faces>=0) and not selected and not mesh.get('_gpu_alpha'):
+                        continue
+                    lazy_cache=partial and (cache_topology or (reuse and (i in item['edge_cache'] or len(item['edge_cache'])<64)))
+                    cache=item['edge_cache'].setdefault(i,{}) if lazy_cache else None
+                    if cache is not None and has_eval:cache['evaluate']=_evaluate_edges
+                    f_arg=faces
+                    if mesh.get('_gpu_alpha'):
+                        f_arg=np.array(faces,copy=True);f_arg[mesh['_gpu_alpha']['faces']]=-1
+                    dirty_mesh_jobs.append((i,mesh,f_arg,selected,cache))
+            if len(dirty_mesh_jobs)>=8:
+                def _run_cand(job):
+                    idx,m,f_arg,sel,c_dict=job
+                    return idx,retained_geometry.candidates(m,f_arg,styles,sel,cache=c_dict,defer_nonmanifold=defer_nm)
+                workers=min(8,os.cpu_count() or 4,len(dirty_mesh_jobs))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for idx,data in pool.map(_run_cand,dirty_mesh_jobs):
+                        precomputed_candidates[idx]=data
             for block in range(0,len(meshes),block_size):
                 stop=min(block+block_size,len(meshes))
                 if partial:
@@ -509,14 +657,18 @@ def _prepare(camera_name,aspect,destination=""):
                             submit(points,parameters,styles,np.full(len(pairs),owner,np.int32),pairs+stroke_offset,np.full(len(pairs),64,np.int64),np.zeros(len(pairs),bool),map_uv=uv)
                         finally:_fixed_profile_payload=None;_surface_neighbor_payload=None
                         stroke_offset+=len(stroke['points']);edge_total+=len(pairs)
-                    cache=item['edge_cache'].setdefault(i,{}) if partial and cache_topology else None
-                    if cache is not None:cache['evaluate']=_evaluate_edges
-                    if mesh.get('_gpu_alpha'):
-                        faces=np.array(faces,copy=True);faces[mesh['_gpu_alpha']['faces']]=-1
-                    try:data=retained_geometry.candidates(mesh,faces,styles,selected,cache=cache,
-                                                         defer_nonmanifold=hasattr(_library,'rt_reuse'))
-                    except retained_geometry.UnsupportedRetained as error:
-                        raise retained_geometry.UnsupportedRetained(mesh['name']+': '+str(error)) from error
+                    if i in precomputed_candidates:
+                        data=precomputed_candidates.pop(i)
+                    else:
+                        lazy_cache=partial and (cache_topology or (reuse and (i in item['edge_cache'] or len(item['edge_cache'])<64)))
+                        cache=item['edge_cache'].setdefault(i,{}) if lazy_cache else None
+                        if cache is not None and has_eval:cache['evaluate']=_evaluate_edges
+                        if mesh.get('_gpu_alpha'):
+                            faces=np.array(faces,copy=True);faces[mesh['_gpu_alpha']['faces']]=-1
+                        try:data=retained_geometry.candidates(mesh,faces,styles,selected,cache=cache,
+                                                             defer_nonmanifold=defer_nm)
+                        except retained_geometry.UnsupportedRetained as error:
+                            raise retained_geometry.UnsupportedRetained(mesh['name']+': '+str(error)) from error
                     parameters=data.get('parameters')
                     if parameters is None:
                         parameters=np.zeros((len(data['owners']),2,4),np.float32)
@@ -541,7 +693,7 @@ def _prepare(camera_name,aspect,destination=""):
                 if partial:
                     item['edge_ranges'][block]=(first,_library.rt_group_count()-first,total-block_total)
                     item['edge_counts'][block]=(edge_total-block_edges,batch_count-block_batches)
-            item['brush_request_range']=(first_request,navigation.request_count(),len(owners),edge_total-first_edge,report)
+            item['brush_request_range']=(first_request,navigation.request_count(),cross_owners_count,edge_total-first_edge,report)
             offset=item['retained_style_offset']
             _fixed_pass_ranges.append((pass_first,_library.rt_group_count()-pass_first,offset))
             if len(_deferred_entries)>deferred_first:
@@ -551,6 +703,9 @@ def _prepare(camera_name,aspect,destination=""):
     total+=deferred_count;batch_count+=deferred_batches;edge_total+=deferred_count
     _deferred_camera_key=camera_key
     native_groups=_library.rt_group_count();_library.rt_end()
+    # Release OpenCL GPU page buffers once retained VBOs are uploaded; pages stay backed on disk.
+    if not _defer_intersections_active() and hasattr(live.gpu, 'release_device_memory'):
+        live.gpu.release_device_memory()
     _geometry_style_key=geometry_style_key
     _key=(vp._generation,vp._gpu_rebuild,vp._gpu_graph_dirty,vp._gpu_style_dirty,surface_lines.preview_revision(),_preset_token(camera_name,aspect,destination))
     navigation.end(_key,complete=not reuse)
