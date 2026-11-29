@@ -251,7 +251,7 @@ def render_packed(packed,camera,depth,planes,visible,ss,visibility=None,union_co
     arrays=[u,np.ascontiguousarray(np.concatenate(tables)),offsets,alpha,points,widths,biases,colors,only,enabled]
     group_ids=None
     if group_image is not None and mesh_groups is not None:
-        group_ids=np.concatenate([np.where(((part['flags']&6)!=0)&((part['flags']&np.uint8(249))==0),int(mesh_groups[part['mesh_index']]) if part['settings'].get('merge_groups',True) else -1,-1).astype(np.int32) for part in packed.parts])
+        group_ids=np.concatenate([np.where(((part['flags']&6)!=0)&((part['flags']&np.uint16(0xffff^6))==0),int(mesh_groups[part['mesh_index']]) if part['settings'].get('merge_groups',True) else -1,-1).astype(np.int32) for part in packed.parts])
     reductions=np.concatenate([np.tile(part['settings'].get('alpha_depth_reduction') or [0.,0.,0.,0.],(part['count'],1)) for part in packed.parts]) if any(s.get('alpha_depth_reduction') for s in styles) else None
     return _execute(arrays,camera,depth,planes,visible,ss,visibility,n,group_image,group_ids,depth_range,reductions,size_reductions=np.concatenate([np.tile(part['settings'].get('width_depth_reduction') or [0.,0.,0.,0.],(part['count'],1)) for part in packed.parts]) if any(s.get('width_depth_reduction') for s in styles) else None,alpha_references=_reference_rows([p['settings'] for p in packed.parts],'alpha_reduction_origin',[p['count'] for p in packed.parts]),width_references=_reference_rows([p['settings'] for p in packed.parts],'width_reduction_origin',[p['count'] for p in packed.parts]))
 

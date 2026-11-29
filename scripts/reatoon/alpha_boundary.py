@@ -355,7 +355,7 @@ def transform_mesh(mesh,path,evaluated,config,_cell_cache=None,_triangle_budget=
     for item in mesh.get('line_passes',[]):
         item['face_line_sets']=[item['face_line_sets'][i] for i in mapping]
         item['selected_edges']={k:remap(v) for k,v in item.get('selected_edges',{}).items()}
-    for name in ('hard_edges','selected_edges'):mesh[name]=remap(mesh.get(name,[]))
+    for name in ('hard_edges','selected_edges','crease_edges'):mesh[name]=remap(mesh.get(name,[]))
     if mesh.get('smooth_level'):
         mesh['base_edge_children']={key:remap(values) for key,values in mesh['base_edge_children'].items()}
     else:mesh['base_edge_children']={'%d,%d'%p:[list(e) for e in edges] for p,edges in edge_map.items()}

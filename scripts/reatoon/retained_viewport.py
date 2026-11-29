@@ -392,7 +392,7 @@ def _prepare(camera_name,aspect,destination=""):
             prepare_ms=(time.perf_counter()-started)*1000)
         return
     lines=line_graph.list_lines()
-    nodes=cmds.ls(type=vp.NODE_NAME) or []
+    nodes=vp.helper_nodes()
     vp._graph_mode|=bool(lines) or any(cmds.getAttr(n+'.lineGraphMode') for n in nodes)
     if vp._graph_mode:
         for n in nodes:
@@ -641,7 +641,7 @@ def _prepare(camera_name,aspect,destination=""):
                     if mesh.get('_gpu_alpha'):
                         f_arg=np.array(faces,copy=True);f_arg[mesh['_gpu_alpha']['faces']]=-1
                     dirty_mesh_jobs.append((i,mesh,f_arg,selected,cache))
-            if len(dirty_mesh_jobs)>=8:
+            if len(dirty_mesh_jobs)>=2 and (len(dirty_mesh_jobs)>=8 or sum(len(job[1]['triangles']) for job in dirty_mesh_jobs)>=8192):
                 def _run_cand(job):
                     idx,m,f_arg,sel,c_dict=job
                     return idx,retained_geometry.candidates(m,f_arg,styles,sel,cache=c_dict,defer_nonmanifold=defer_nm)

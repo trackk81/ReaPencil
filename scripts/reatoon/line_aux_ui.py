@@ -305,7 +305,7 @@ def _build_element(node):
     cmds.columnLayout(adjustableColumn=True)
     edge_types=[('outline','Outline'),('open','Open edges'),('intersection','Intersections'),
                 ('hard','Hard edges'),('material','Material boundaries'),
-                ('selected','Selected edges'),('crease','Crease'),('wireframe','Wireframe')]
+                ('selected','Selected edges'),('mesh_crease','Crease'),('crease','Normal angle'),('wireframe','Wireframe')]
     selected=set(data.get('edge_types',[k for k,_ in edge_types]))
     def toggle_edge(key,value):
         current=elements.get(node)

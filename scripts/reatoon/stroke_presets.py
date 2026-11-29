@@ -189,7 +189,7 @@ def iter_packed_brush_parts(segments, camera, scale):
                     for expanded, _, thin in expand(points[row], style, camera, scale, phases[index][row]):
                         child = children.setdefault(id(style), lane_style(style)) if thin else style
                         yield dict(part, points=expanded, settings=child, count=len(expanded),
-                                    flags=np.full(len(expanded), part['flags'][row], np.uint8))
+                                    flags=np.full(len(expanded), part['flags'][row], np.uint16))
                 continue
             expanded, _, source, thin = batch
             if len(source):
@@ -215,7 +215,7 @@ def _packed_brush_segments(segments, camera, scale):
 def cpu_segments(segments,camera,scale):
     """Leave ordinary geometry packed and untouched; expand opted-in brushes."""
     from .packed_segments import PackedSegments
-    from .renderer import EDGE_FEATURES
+    from .renderer import EDGE_FEATURES, INTERSECTION_FLAG
     if not any(active(s) for s in (segments.styles() if hasattr(segments,'styles') else [v['settings'] for v in segments])):return segments
     if hasattr(segments, 'parts'):
         segments._flush()
@@ -240,18 +240,18 @@ def cpu_segments(segments,camera,scale):
         style=row['settings']
         if not active(style):
             # Preserve packed geometry when only another feature has a preset.
-            flags=128 if 'intersection' in row['features'] else sum(1<<EDGE_FEATURES.index(v) for v in row['features'])
-            out._flush();part=dict(points=np.asarray([[row['a'],row['b']]],float),flags=np.array([flags],np.uint8),settings=style,mesh=row['mesh'],mesh_index=row['mesh_index'],line=row.get('line'),count=1)
+            flags=INTERSECTION_FLAG if 'intersection' in row['features'] else sum(1<<EDGE_FEATURES.index(v) for v in row['features'])
+            out._flush();part=dict(points=np.asarray([[row['a'],row['b']]],float),flags=np.array([flags],np.uint16),settings=style,mesh=row['mesh'],mesh_index=row['mesh_index'],line=row.get('line'),count=1)
             if '_profile_u' in row:part['profile_u']=np.asarray([row['_profile_u']],float)
             if '_map_uvs' in row:part['map_uvs']={k:np.asarray([v],float) for k,v in row['_map_uvs'].items()}
             if '_vertex_ids' in row:part['vertex_ids']=np.asarray([row['_vertex_ids']],np.int64)
-            if flags==128:part['intersection']=True;out.intersection_count+=1
+            if flags==INTERSECTION_FLAG:part['intersection']=True;out.intersection_count+=1
             out.parts.append(part);out.count+=1
             continue
-        flags=128 if 'intersection' in row['features'] else sum(1<<EDGE_FEATURES.index(v) for v in row['features'])
+        flags=INTERSECTION_FLAG if 'intersection' in row['features'] else sum(1<<EDGE_FEATURES.index(v) for v in row['features'])
         for points,t,thin in expand([row['a'],row['b']],style,camera,scale,distances[i]):
             child=cache.setdefault((id(style),thin),variant_style(style,thin))
-            out._flush();part=dict(points=points,flags=np.full(len(points),flags,np.uint8),settings=child,mesh=row['mesh'],mesh_index=row['mesh_index'],line=row.get('line'),count=len(points))
+            out._flush();part=dict(points=points,flags=np.full(len(points),flags,np.uint16),settings=child,mesh=row['mesh'],mesh_index=row['mesh_index'],line=row.get('line'),count=len(points))
             if '_profile_u' in row:
                 a,b=row['_profile_u'];part['profile_u']=a+t*(b-a)
             if '_map_uvs' in row:
@@ -262,5 +262,5 @@ def cpu_segments(segments,camera,scale):
                 r=t if camera['ortho'] else (t/z1)/((1-t)/z0+t/z1)
                 part['map_uvs']={k:uv[0]+r[...,None]*(uv[1]-uv[0]) for k,value in row['_map_uvs'].items() for uv in [np.asarray(value)]}
             out.parts.append(part);out.count+=len(points)
-            if flags==128:part['intersection']=True;out.intersection_count+=len(points)
+            if flags==INTERSECTION_FLAG:part['intersection']=True;out.intersection_count+=len(points)
     return out

@@ -130,7 +130,7 @@ def expand_passes(passes,scene,settings):
         for owner,raw in enumerate(source['styles'][:len(base)]):
             if '_brush_channels' not in raw:continue
             channel=raw['_brush_channels'][0];routes={}
-            for name in ('outline','open','intersection','hard','material','selected','crease','wireframe'):
+            for name in ('outline','open','intersection','hard','material','selected','mesh_crease','crease','wireframe'):
                 brush=channel['brushes'].get(name,channel['brushes'].get('outline') if name=='open' else None) or channel['settings']
                 for facing in ((1,) if name=='outline' else ((-1,) if name not in ('open','intersection') else (0,))):
                     child=dict(brush,_map_facing=facing,_map_child=True)

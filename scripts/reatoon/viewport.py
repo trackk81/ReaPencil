@@ -71,6 +71,7 @@ _fast_target_revision=0
 _alpha_dependency_hashes=set()
 _sg_member_snapshots={}
 _scene_mesh_paths=set()
+_watched_display_set_hashes=set()
 
 
 def _is_internal_preview_geom(obj):
@@ -169,7 +170,7 @@ def request_refresh(graph_changed=False,style_changed=False):
         global _refresh_pending
         _refresh_pending=False
         if _exiting or not _registered:return
-        nodes=cmds.ls(type=NODE_NAME,long=True) or []
+        nodes=helper_nodes()
         from . import fast_viewport
         if any(cmds.getAttr(n+'.linePreviewEnabled') for n in nodes) or (fast_viewport._library is not None and fast_viewport.status()['enabled']):cmds.refresh(force=True)
     utils.executeDeferred(redraw)
@@ -210,6 +211,7 @@ _VISIBILITY_ATTR_NAMES = frozenset((
 
 
 def _node_dirty_plug(node, plug, *_):
+    global _gpu_rebuild, _smooth_rebuild_only
     try:
         if plug is not None and not plug.isNull:
             base_name = plug.partialName(useLongNames=True).split('.', 1)[0].split('[', 1)[0]
@@ -218,6 +220,9 @@ def _node_dirty_plug(node, plug, *_):
                 return
             if base_name in _IGNORED_ATTR_NAMES:
                 return
+            if om.MFnDependencyNode(node).typeName in ('polyCrease', 'polySoftEdge') or 'crease' in base_name.lower():
+                _gpu_rebuild = True
+                _smooth_rebuild_only = False
     except RuntimeError:
         pass
     _invalidate(node)
@@ -308,7 +313,15 @@ def _parent_changed(child, parent, *_):
     _scene_changed()
 
 
-def _node_changed(node,*_):
+def _node_added(node,*_):
+    _node_changed(node, added=True)
+
+
+def _node_removed(node,*_):
+    _node_changed(node, added=False)
+
+
+def _node_changed(node,*_,added=False):
     global _watchers_stale,_graph_mode
     try:kind=om.MFnDependencyNode(node).typeName
     except RuntimeError:return _scene_changed()
@@ -319,7 +332,19 @@ def _node_changed(node,*_):
     if _is_non_geometry_node(node, kind) or _is_internal_preview_geom(node):
         return
     if kind=='objectSet':
-        if is_display_set(om.MFnDependencyNode(node).name()):
+        set_name = om.MFnDependencyNode(node).name()
+        if is_display_set(set_name):
+            # Attach a lightweight set-member callback directly to the new Isolate
+            # Select set without invalidating all scene watchers or rebuilding GPU!
+            key = om.MObjectHandle(node).hashCode()
+            if added and key not in _watched_display_set_hashes:
+                try:
+                    _node_callbacks.append(om.MObjectSetMessage.addSetMembersModifiedCallback(node, _targets_changed))
+                    _watched_display_set_hashes.add(key)
+                except RuntimeError:
+                    pass
+            elif not added:
+                _watched_display_set_hashes.discard(key)
             _mark_visibility_dirty()
             return
         _watchers_stale=True
@@ -330,7 +355,7 @@ def _node_changed(node,*_):
         if kind=='revToonLine':_graph_mode=True
         request_refresh(graph_changed=True)
         return
-    if kind in ('mesh','shadingEngine','instancer') or node.hasFn(om.MFn.kMesh):
+    if kind in ('mesh','shadingEngine','instancer','polyCrease','polySoftEdge') or node.hasFn(om.MFn.kMesh):
         _scene_changed()
         return
     if kind=='transform' and _has_mesh_descendant(node):
@@ -367,6 +392,9 @@ def _attribute_changed(message, *args):
             kind=om.MFnDependencyNode(plug.node()).typeName
             if kind=='displayLayer':
                 return
+            if kind=='objectSet' and is_display_set(om.MFnDependencyNode(plug.node()).name()):
+                _mark_visibility_dirty()
+                return
             if kind=='shadingEngine' and base_name in ('dagSetMembers','dnSetMembers','groupNodes','memberWireframeColor'):
                 conn_flags = om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken
                 if not (message & conn_flags):
@@ -396,6 +424,9 @@ def _attribute_changed(message, *args):
             if kind=='network' and cmds.attributeQuery('reaPencilSurfaceStroke',node=om.MFnDependencyNode(plug.node()).name(),exists=True):_scene_changed()
             if (kind=='shadingEngine' and (message & (om.MNodeMessage.kConnectionMade|om.MNodeMessage.kConnectionBroken))) or (kind=='objectSet' and cmds.attributeQuery('reaToonKind',node=om.MFnDependencyNode(plug.node()).name(),exists=True)):
                 _gpu_rebuild=True;_smooth_rebuild_only=False
+            if kind in ('polyCrease','polySoftEdge') or 'crease' in name.lower():
+                _gpu_rebuild=True;_smooth_rebuild_only=False
+                request_refresh()
             if name in ('reaPencilAlphaBoundary','uvSet','intermediateObject','edgeSmoothing','enabledSmoothMesh',
                         'displaySmoothMesh','smoothLevel','renderSmoothLevel','useSmoothPreviewForRender',
                         'smoothDrawType','useGlobalSmoothDrawType','boundaryRule','keepHardEdge',
@@ -456,11 +487,13 @@ def _watch_scene():
     _remove_callbacks(_node_callbacks)
     # Saved helpers can already be enabled when a scene is opened, so the
     # renderer need not call enable() again before its first frame.
-    for helper in cmds.ls(type=NODE_NAME,long=True) or []:
+    _silence_referenced_helpers()
+    for helper in helper_nodes():
         _protect_helper_selection(helper)
     names = set()
     _scene_mesh_paths.clear()
     _sg_member_snapshots.clear()
+    _watched_display_set_hashes.clear()
     for mesh in cmds.ls(type="mesh", long=True, allPaths=True) or []:
         try:
             m_sel = om.MSelectionList(); m_sel.add(mesh)
@@ -498,6 +531,7 @@ def _watch_scene():
     # A merge group can contain existing/nested sets whose membership changes
     # independently of the registered wrapper set.
     names.update(cmds.ls(type="objectSet") or [])
+    names.update(cmds.ls(type=("polyCrease", "polySoftEdge")) or [])
     for node_type in ('revToonLine','revToonLineSet','revToonRenderElement','revToonRenderSettings'):
         if node_type in cmds.allNodeTypes():names.update(cmds.ls(type=node_type) or [])
     names.update(cmds.ls('*.revToonGraphOwned',objectsOnly=True) or [])
@@ -510,7 +544,10 @@ def _watch_scene():
                 if is_display_set(name):
                     sel_ds = om.MSelectionList(); sel_ds.add(name)
                     ds_obj = sel_ds.getDependNode(0)
-                    _node_callbacks.append(om.MObjectSetMessage.addSetMembersModifiedCallback(ds_obj, _targets_changed))
+                    ds_key = om.MObjectHandle(ds_obj).hashCode()
+                    if ds_key not in _watched_display_set_hashes:
+                        _node_callbacks.append(om.MObjectSetMessage.addSetMembersModifiedCallback(ds_obj, _targets_changed))
+                        _watched_display_set_hashes.add(ds_key)
                     continue
             selection = om.MSelectionList()
             selection.add(name)
@@ -639,8 +676,8 @@ def _start_callbacks():
     _callbacks.append(om.MEventMessage.addEventCallback("SelectionChanged", _watch_selection))
     _callbacks.append(om.MEventMessage.addEventCallback("DragRelease", _on_drag_release))
     _watch_selection()
-    _callbacks.append(om.MDGMessage.addNodeAddedCallback(_node_changed, "dependNode"))
-    _callbacks.append(om.MDGMessage.addNodeRemovedCallback(_node_changed, "dependNode"))
+    _callbacks.append(om.MDGMessage.addNodeAddedCallback(_node_added, "dependNode"))
+    _callbacks.append(om.MDGMessage.addNodeRemovedCallback(_node_removed, "dependNode"))
     _callbacks.append(om.MDagMessage.addParentAddedCallback(_parent_changed))
     _callbacks.append(om.MDagMessage.addParentRemovedCallback(_parent_changed))
     _callbacks.append(om.MSceneMessage.addCallback(om.MSceneMessage.kAfterOpen, _scene_changed))
@@ -649,6 +686,8 @@ def _start_callbacks():
     # Explicitly release private GPU paging files on scene replacement/exit.
     for event in (om.MSceneMessage.kBeforeOpen,om.MSceneMessage.kBeforeNew):
         _callbacks.append(om.MSceneMessage.addCallback(event,_release_gpu_scene))
+    _callbacks.append(om.MSceneMessage.addCallback(om.MSceneMessage.kBeforeSave,_before_save))
+    _callbacks.append(om.MSceneMessage.addCallback(om.MSceneMessage.kAfterSave,_after_save))
     _callbacks.append(om.MSceneMessage.addCallback(om.MSceneMessage.kMayaExiting,_on_exit))
     _callbacks.append(om.MEventMessage.addEventCallback("Undo", _on_undo_redo))
     _callbacks.append(om.MEventMessage.addEventCallback("Redo", _on_undo_redo))
@@ -835,7 +874,7 @@ def _packed_groups(scene, settings):
         _, static_groups, count, diagnostics, warnings = cached
     else:
         for prepared, style, (indices, flags) in zip(_prepared_edges, styles, classified):
-            static_indices = indices[(flags[indices] & 251) != 0]
+            static_indices = indices[(flags[indices] & ~4) != 0]
             append(prepared["vertices"][prepared["pairs"][static_indices]].reshape(-1, 3), style)
         records, diagnostics = _intersection_records(scene, settings)
         intersection_batches = {}
@@ -873,7 +912,7 @@ def build_draw_data(camera_path, old_data=None, aspect=1.0, clip=None):
             from .gpu_viewport import LiveScene
             from . import line_graph
             lines=line_graph.list_lines()
-            nodes=cmds.ls(type=NODE_NAME) or []
+            nodes=helper_nodes()
             _graph_mode |= bool(lines) or any(cmds.getAttr(n+'.lineGraphMode') for n in nodes)
             if _graph_mode:
                 for n in nodes:
@@ -1197,35 +1236,84 @@ def unregister(plugin_fn):
         _gpu_scene=None
 
 
+_restore_helper_after_save = False
+_restore_graph_mode_after_save = False
+
+
+def _is_referenced(node):
+    try:
+        return bool(cmds.referenceQuery(node, isNodeReferenced=True))
+    except RuntimeError:
+        return False
+
+
+def helper_nodes():
+    """Return only local (non-referenced) reaToonViewport helper shapes."""
+    return [n for n in (cmds.ls(type=NODE_NAME, long=True) or []) if not _is_referenced(n)]
+
+
+def helper_ready():
+    """True when at least one local helper exists and all local helpers are enabled."""
+    nodes = helper_nodes()
+    return bool(nodes and all(cmds.getAttr(n + ".linePreviewEnabled") for n in nodes))
+
+
+def _mark_transient(node):
+    if not node or not cmds.objExists(node) or _is_referenced(node):
+        return
+    try:
+        if cmds.attributeQuery("hiddenInOutliner", node=node, exists=True) and not cmds.getAttr(node + ".hiddenInOutliner"):
+            cmds.setAttr(node + ".hiddenInOutliner", True)
+    except RuntimeError:
+        pass
+    try:
+        sel = om.MSelectionList()
+        sel.add(node)
+        om.MFnDependencyNode(sel.getDependNode(0)).setDoNotWrite(True)
+    except RuntimeError:
+        pass
+
+
+def _silence_referenced_helpers():
+    """Disable any referenced reaToonViewport from older assets without deleting it."""
+    for node in cmds.ls(type=NODE_NAME, long=True) or []:
+        if not _is_referenced(node):
+            continue
+        for attr, value in (("linePreviewEnabled", False), ("hiddenInOutliner", True)):
+            try:
+                if cmds.getAttr(node + "." + attr) != value:
+                    cmds.setAttr(node + "." + attr, value)
+            except RuntimeError:
+                pass
+        parent = (cmds.listRelatives(node, parent=True, fullPath=True) or [None])[0]
+        if parent:
+            try:
+                if not cmds.getAttr(parent + ".hiddenInOutliner"):
+                    cmds.setAttr(parent + ".hiddenInOutliner", True)
+            except RuntimeError:
+                pass
+
+
 def _protect_helper_selection(node):
+    if _is_referenced(node):
+        return
     # Reference display keeps the helper visible but excludes it from viewport
     # picking, including retained/native render items. Touch only our shape,
     # never the scene-wide locator selection mask or an arbitrary parent.
     for attribute,value in (('overrideEnabled',True),('overrideDisplayType',2)):
         plug=node+'.'+attribute
         if cmds.getAttr(plug)!=value:cmds.setAttr(plug,value)
+    _mark_transient(node)
+    parent=(cmds.listRelatives(node,parent=True,fullPath=True) or [None])[0]
+    if parent and cmds.attributeQuery("reaToonViewportOwner",node=parent,exists=True):
+        _mark_transient(parent)
 
 
-def enable(_from_renderer=False):
-    """Create one tiny helper locator, preserving the user's selection."""
-    from . import fast_viewport
-    if not _from_renderer:
-        fast_viewport.disable()
-        from . import preview_renderers
-        preview_renderers.select_precise()
-    if not _registered:
-        raise RuntimeError("RevToon viewport node is not registered; load the plug-in first.")
-    nodes = cmds.ls(type=NODE_NAME, long=True) or []
-    if nodes:
-        for node in nodes:
-            _protect_helper_selection(node)
-            cmds.setAttr(node + ".linePreviewEnabled", True)
-            cmds.setAttr(node + ".visibility", True)
-        _invalidate()
-        cmds.refresh(force=True)
-        return nodes[0]
+def _create_local_helper(graph_mode=False):
     selection = cmds.ls(selection=True, long=True) or []
-    cmds.undoInfo(openChunk=True, chunkName="Enable RevToon viewport")
+    undo_enabled = cmds.undoInfo(query=True, state=True)
+    if undo_enabled:
+        cmds.undoInfo(stateWithoutFlush=False)
     try:
         node = cmds.createNode(NODE_NAME, name="reaToonViewportShape", skipSelect=True)
         transform = cmds.listRelatives(node, parent=True, fullPath=True)[0]
@@ -1235,26 +1323,27 @@ def enable(_from_renderer=False):
         for channel in ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz"):
             cmds.setAttr(transform + "." + channel, lock=True, keyable=False, channelBox=False)
         node = cmds.listRelatives(transform, shapes=True, fullPath=True)[0]
+        if graph_mode:
+            cmds.setAttr(node + ".lineGraphMode", True)
         _protect_helper_selection(node)
         if selection:
             cmds.select(selection, replace=True)
         else:
             cmds.select(clear=True)
     finally:
-        cmds.undoInfo(closeChunk=True)
-    _scene_changed()
-    cmds.refresh(force=True)
+        if undo_enabled:
+            cmds.undoInfo(stateWithoutFlush=True)
     return node
 
 
-def disable():
-    """Remove only our viewport helper shapes/transforms, allowing plug-in unload."""
-    global _gpu_scene, _native_last_groups
-    from . import fast_viewport
-    fast_viewport.disable()
-    nodes = cmds.ls(type=NODE_NAME, long=True) or []
+def _delete_local_helpers():
+    nodes = helper_nodes()
+    if not nodes:
+        return 0
     selection = cmds.ls(selection=True, long=True) or []
-    cmds.undoInfo(openChunk=True, chunkName="Disable RevToon viewport")
+    undo_enabled = cmds.undoInfo(query=True, state=True)
+    if undo_enabled:
+        cmds.undoInfo(stateWithoutFlush=False)
     try:
         for node in nodes:
             if not cmds.objExists(node):
@@ -1269,7 +1358,94 @@ def disable():
         retained = [item for item in selection if cmds.objExists(item)]
         cmds.select(retained, replace=True) if retained else cmds.select(clear=True)
     finally:
-        cmds.undoInfo(closeChunk=True)
+        if undo_enabled:
+            cmds.undoInfo(stateWithoutFlush=True)
+    return len(nodes)
+
+
+def _before_save(*_):
+    """Remove transient viewport helpers before save so neither node nor requires line is written."""
+    global _restore_helper_after_save, _restore_graph_mode_after_save
+    if _exiting or not _registered:
+        return
+    nodes = helper_nodes()
+    if not nodes:
+        _restore_helper_after_save = False
+        _restore_graph_mode_after_save = False
+        return
+    _restore_helper_after_save = any(cmds.getAttr(n + ".linePreviewEnabled") for n in nodes)
+    _restore_graph_mode_after_save = any(cmds.getAttr(n + ".lineGraphMode") for n in nodes)
+    _delete_local_helpers()
+
+
+def _after_save(*_):
+    """Recreate the transient viewport helper after save without dirtying the scene or GPU cache."""
+    global _restore_helper_after_save, _restore_graph_mode_after_save
+    if not _restore_helper_after_save or _exiting or not _registered:
+        _restore_helper_after_save = False
+        _restore_graph_mode_after_save = False
+        return
+    graph_mode = _restore_graph_mode_after_save
+    _restore_helper_after_save = False
+    _restore_graph_mode_after_save = False
+    was_modified = cmds.file(query=True, modified=True)
+    try:
+        if not helper_nodes():
+            _create_local_helper(graph_mode=graph_mode)
+    finally:
+        if not was_modified:
+            cmds.file(modified=False)
+
+
+def enable(_from_renderer=False):
+    """Create one tiny transient helper locator, preserving selection and Outliner cleanliness."""
+    from . import fast_viewport
+    if not _from_renderer:
+        fast_viewport.disable()
+        from . import preview_renderers
+        preview_renderers.select_precise()
+    if not _registered:
+        raise RuntimeError("RevToon viewport node is not registered; load the plug-in first.")
+    was_modified = cmds.file(query=True, modified=True)
+    _silence_referenced_helpers()
+    nodes = helper_nodes()
+    if nodes:
+        undo_enabled = cmds.undoInfo(query=True, state=True)
+        if undo_enabled:
+            cmds.undoInfo(stateWithoutFlush=False)
+        try:
+            for node in nodes:
+                _protect_helper_selection(node)
+                cmds.setAttr(node + ".linePreviewEnabled", True)
+                cmds.setAttr(node + ".visibility", True)
+        finally:
+            if undo_enabled:
+                cmds.undoInfo(stateWithoutFlush=True)
+            if not was_modified:
+                cmds.file(modified=False)
+        _invalidate()
+        cmds.refresh(force=True)
+        return nodes[0]
+    try:
+        node = _create_local_helper()
+    finally:
+        if not was_modified:
+            cmds.file(modified=False)
+    _scene_changed()
+    cmds.refresh(force=True)
+    return node
+
+
+def disable():
+    """Remove local viewport helper shapes/transforms and safely disable referenced ones."""
+    global _gpu_scene, _native_last_groups
+    from . import fast_viewport
+    fast_viewport.disable()
+    was_modified = cmds.file(query=True, modified=True)
+    _silence_referenced_helpers()
+    removed = _delete_local_helpers()
+    if not was_modified:
+        cmds.file(modified=False)
     _scene_changed()
     if _gpu_scene is not None:
         _gpu_scene.close()
@@ -1279,13 +1455,13 @@ def disable():
         _native_lib.rt_end()
         _native_last_groups=None
     cmds.refresh(force=True)
-    return len(nodes)
+    return removed
 
 
 def status():
     from . import fast_viewport
     if fast_viewport._library is not None and fast_viewport.status()['enabled']:return fast_viewport.status()
-    nodes = cmds.ls(type=NODE_NAME, long=True) or [] if _registered else []
+    nodes = helper_nodes() if _registered else []
     return dict(_last_report, registered=_registered, nodes=nodes,
                 enabled=any(cmds.getAttr(node + ".linePreviewEnabled") for node in nodes),
                 node_type_id="0x0007F7F7 (site-local development ID)",

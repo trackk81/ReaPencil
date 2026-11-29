@@ -107,7 +107,7 @@ def append(scene,passes,segments):
                 points=stroke['points'];pairs=np.column_stack((np.arange(len(points)-1),np.arange(1,len(points))))
                 for style in feature_styles(item['styles'][owner],'selected'):
                     if hasattr(segments,'parts'):
-                        segments._flush();part=dict(points=points[pairs],flags=np.full(len(pairs),64,np.uint8),settings=style,mesh=mesh['name'],mesh_index=index,line=item['line'],count=len(pairs),vertex_ids=pairs+offset)
+                        segments._flush();part=dict(points=points[pairs],flags=np.full(len(pairs),64,np.uint16),settings=style,mesh=mesh['name'],mesh_index=index,line=item['line'],count=len(pairs),vertex_ids=pairs+offset)
                         if '_input_u' in stroke:part['profile_u']=stroke['_input_u'][pairs]
                         segments.parts.append(part);segments.count+=len(pairs)
                     else:

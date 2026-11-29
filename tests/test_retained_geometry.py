@@ -98,4 +98,27 @@ class RetainedGeometryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'two incident'):candidates(mesh,[0,0,0],styles)
         finally:gpu.close()
 
+    def test_authored_mesh_crease_matches_gpu_and_retained(self):
+        mesh=dict(vertices=[[-1,-1,0],[0,-1,0],[1,-1,0],[-1,1,0],[0,1,0],[1,1,0]],
+                  faces=[[0,1,4,3],[1,2,5,4]],
+                  triangles=[[0,1,4],[0,4,3],[1,2,5],[1,5,4]],
+                  triangle_faces=[0,0,1,1],
+                  crease_edges=[[1,4]])
+        gpu=GPUScene([mesh])
+        try:
+            faces=np.array([0,0],np.int32)
+            styles=[dict(outline=False,open_edges=False,crease=False,crease_edges=True)]
+            gpu.configure_face_styles([faces],1)
+            data=candidates(mesh,faces,styles)
+            self.assertEqual(len(data['points']),1)
+            self.assertEqual(int(data['static_flags'][0]),128)
+            camera=dict(position=[0,0,5],target=[0,0,0],projection='perspective')
+            expected,_=gpu.edges(styles,camera)
+            actual=data['points'][camera_mask(data,camera)]
+            self.assertEqual(len(actual),1)
+            def canonical(points):
+                return sorted(tuple(sorted(tuple(np.round(v,8)) for v in pair)) for pair in np.asarray(points).reshape(-1,2,3))
+            self.assertEqual(canonical(expected[:,:3]),canonical(actual))
+        finally:gpu.close()
+
 if __name__=='__main__':unittest.main()

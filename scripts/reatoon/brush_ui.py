@@ -13,7 +13,8 @@ LABEL_WIDTH=154
 FEATURES=(('outline','outline','Outline'),('open','open_edges','Open edges'),
           ('intersection','intersections','Object intersections'),('hard','hard_edges','Hard edges'),
           ('material','material_boundaries','Material boundaries'),('selected','selected_edges','Stored selected edges'),
-          ('crease','crease','Crease'),('wireframe','wireframe','All polygon edges'))
+          ('mesh_crease','crease_edges','Crease'),
+          ('crease','crease','Normal angle'),('wireframe','wireframe','All polygon edges'))
 STATE='reaPencilBrushEditorState'
 WINDOW='reaPencilSpecificBrushEditor'
 _current=None

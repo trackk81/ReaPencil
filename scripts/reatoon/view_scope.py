@@ -3,6 +3,8 @@ import numpy as np
 _cache={}
 _dag_path_cache_key=None
 _dag_path_cache=()
+_known_display_sets=set()
+
 
 def dag_visibility_mask(names):
     """Fast OpenMaya DAG visibility check (covers .visibility, ancestors, lodVisibility & display layers)."""
@@ -32,9 +34,24 @@ def dag_visibility_mask(names):
             out[i] = False
     return out
 
+
 def member_mask(names,members):
-    prefixes={s.split('.',1)[0].rstrip('|') for s in members}
-    return np.asarray([any(name==p or name.startswith(p+'|') for p in prefixes) for name in names],bool)
+    if not members:
+        return np.zeros(len(names), bool)
+    prefixes = {s.split('.', 1)[0].rstrip('|') for s in members}
+    out = np.zeros(len(names), bool)
+    for i, name in enumerate(names):
+        cur = name
+        while cur:
+            if cur in prefixes:
+                out[i] = True
+                break
+            pos = cur.rfind('|')
+            if pos <= 0:
+                break
+            cur = cur[:pos]
+    return out
+
 
 def panel_for_destination(destination):
     from maya import cmds
@@ -45,6 +62,7 @@ def panel_for_destination(destination):
     focused=cmds.getPanel(withFocus=True)
     return focused if focused in panels else None
 
+
 def snapshots(destination=''):
     from maya import cmds
     result={}
@@ -52,16 +70,17 @@ def snapshots(destination=''):
         try:
             enabled=bool(cmds.isolateSelect(panel,q=True,state=True))
             set_name=cmds.isolateSelect(panel,q=True,viewObjects=True) if enabled else ''
+            if set_name:
+                _known_display_sets.add(set_name)
             members=cmds.sets(set_name,q=True) or [] if set_name else []
-            resolved=[]
-            for member in members:
-                resolved.extend(cmds.ls(member,long=True) or [])
+            resolved=cmds.ls(members,long=True) or [] if members else []
             polygons=bool(cmds.modelEditor(panel,q=True,polymeshes=True))
             result[panel]=(enabled,polygons,tuple(sorted(resolved)))
         except RuntimeError:continue
     selected=panel_for_destination(destination)
     if destination and destination not in result and selected in result:result[destination]=result[selected]
     return result
+
 
 def sync(lib,names,destination=''):
     import ctypes as c
@@ -74,20 +93,19 @@ def sync(lib,names,destination=''):
     for panel,state in states.items():
         isolated,polygons,members=state
         key=(signature,dag_key,state)
-        visible=None
-        if _cache.get(panel)!=key:
+        cached=_cache.get(panel)
+        if cached is None or cached[0]!=key:
             visible=(dag_visible & member_mask(names,members)) if isolated else dag_visible.copy()
             if not polygons:visible[:]=False
             values=np.ascontiguousarray(np.r_[1,visible],np.float32)
             lib.rt_scope(panel.encode('utf-8'),c.c_void_p(values.ctypes.data),len(values))
-            _cache[panel]=key
-        if visible is None:
-            visible=(dag_visible & member_mask(names,members)) if isolated else dag_visible
-            vis_count=int(visible.sum()) if polygons else 0
-        else:
             vis_count=int(visible.sum())
+            _cache[panel]=(key,vis_count)
+        else:
+            vis_count=cached[1]
         counts[panel]=dict(isolated=isolated,visible_meshes=vis_count)
     return counts
+
 
 def reset():
     global _dag_path_cache_key, _dag_path_cache
@@ -95,11 +113,30 @@ def reset():
     _dag_path_cache_key=None
     _dag_path_cache=()
 
+
 def is_display_set(name):
+    if not name:
+        return False
+    if name in _known_display_sets:
+        return True
+    # Maya names Isolate Select sets "<modelPanel>ViewSelectedSet" (and detaches
+    # viewObjects BEFORE clearing/deleting the set on un-isolate, so querying
+    # isolateSelect(q=True, viewObjects=True) misses both nodeAdded and un-isolate).
+    if 'ViewSelectedSet' in name:
+        from maya import cmds
+        if cmds.objExists(name):
+            if cmds.attributeQuery('reaToonKind', node=name, exists=True) or cmds.attributeQuery('revToonGraphOwned', node=name, exists=True):
+                return False
+        _known_display_sets.add(name)
+        return True
     from maya import cmds
     for panel in cmds.getPanel(type='modelPanel') or []:
         try:
-            if cmds.isolateSelect(panel,q=True,viewObjects=True)==name:return True
+            view_set = cmds.isolateSelect(panel,q=True,viewObjects=True)
+            if view_set:
+                _known_display_sets.add(view_set)
+                if view_set==name:
+                    return True
         except RuntimeError:pass
     return False
 

@@ -23,7 +23,7 @@ class AlphaDepth(AlphaOverlay):
         from maya.api import OpenMaya as om
         from . import viewport
         selected=om.MSelectionList()
-        for node in cmds.ls(type=viewport.NODE_NAME,long=True) or []:selected.add(node)
+        for node in viewport.helper_nodes():selected.add(node)
         return selected
     def preRender(self):
         from . import viewport_alpha_gpu
@@ -58,8 +58,7 @@ class Preview(render.MRenderOverride):
         clear.setClearGradient(cmds.displayPref(q=True,displayGradient=True))
         clear.setOverridesColors(True)
         from . import viewport
-        nodes=cmds.ls(type=viewport.NODE_NAME) or []
-        if not _pending and (not nodes or not all(cmds.getAttr(n+'.linePreviewEnabled') for n in nodes)):
+        if not _pending and not viewport.helper_ready():
             _pending=True
             def create():
                 global _pending

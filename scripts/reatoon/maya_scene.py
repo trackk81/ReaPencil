@@ -26,7 +26,8 @@ DEFAULT_SETTINGS = {
     "line_color": [0.05, 0.05, 0.08], "hidden_lines": False,
     "feature_brushes": {}, "hidden_style": {},
     "hidden_color": [0.5, 0.5, 0.6], "outline": True, "open_edges": True,
-    "crease": True, "crease_angle": 40.0, "crease_angle_max": 180.0, "material_boundaries": True,
+    "crease": True, "crease_angle": 40.0, "crease_angle_max": 180.0, "crease_edges": False,
+    "material_boundaries": True,
     "selected_edges": True, "wireframe": False, "hard_edges": True,
     "intersections": True, "self_intersections": False,
     "merge_groups": True, "lineset_id": 1,
@@ -56,6 +57,18 @@ def _tagged(kind, node_type=None, include_namespaces=True):
     return [n for n in (nodes or [])
             if cmds.attributeQuery("reaToonKind", node=n, exists=True)
             and cmds.getAttr(n + ".reaToonKind") == kind]
+
+
+def _authored_crease_pairs(source_fn):
+    try:
+        edge_ids, weights = source_fn.getCreaseEdges()
+    except RuntimeError:
+        return []
+    pairs = []
+    for edge_id, weight in zip(edge_ids, weights):
+        if weight > 0:
+            pairs.append(list(source_fn.getEdgeVertices(int(edge_id))))
+    return pairs
 
 
 def _json_attr(node, name, value=None):
@@ -426,17 +439,19 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
                     shader_cache[sg_name]=sources[0] if sources else ""
                 shader_names.append(shader_cache[sg_name])
             passes, selected = line_graph.resolve_mesh(path, source_fn.numPolygons, shader_names, ids, graph)
-        uniform=(geometry_purpose=='render' and not need_edge_provenance and not alpha_config and not surface_records.get(name)
+        base_crease_pairs = _authored_crease_pairs(source_fn)
+        divisions = smooth_geometry.level(path, settings["enabled_smooth_mesh"], geometry_purpose)
+        mesh_edge_provenance = need_edge_provenance or (bool(base_crease_pairs) and divisions > 0)
+        uniform=(geometry_purpose=='render' and not mesh_edge_provenance and not alpha_config and not surface_records.get(name)
                  and (not len(ids) or (ids.min()==ids.max() if isinstance(ids,np.ndarray) else min(ids)==max(ids)))
                  and all(len(set(item['face_line_sets']))<=1 for item in (passes or [])))
         evaluated=None
-        cached=(geometry_cache or {}).get(name) if geometry_purpose=='viewport' and as_arrays and not need_edge_provenance and not alpha_config and not surface_records.get(name) else None
+        cached=(geometry_cache or {}).get(name) if geometry_purpose=='viewport' and as_arrays and not mesh_edge_provenance and not alpha_config and not surface_records.get(name) else None
         if cached is not None:evaluated=cached['geometry']
-        if evaluated is None and as_arrays and not need_edge_provenance and not include_normals and not alpha_config and not surface_records.get(name):
+        if evaluated is None and as_arrays and not mesh_edge_provenance and not include_normals and not alpha_config and not surface_records.get(name):
             from . import native_mesh
             try:
                 if not native_ready:native_mesh.load();native_ready=True
-                divisions=smooth_geometry.level(path,settings['enabled_smooth_mesh'],geometry_purpose)
                 if geometry_purpose=='render':
                     from . import render_geometry_cache
                     evaluated=render_geometry_cache.evaluate(path,divisions,uniform=uniform,exporter_ready=True,global_smooth_type=global_smooth_type)
@@ -447,7 +462,7 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
                 warnings.append(str(error)+'; using Maya Python geometry evaluation')
         if evaluated is None:
             evaluated = smooth_geometry.evaluate(path, settings["enabled_smooth_mesh"] or bool(surface_records.get(name)), geometry_purpose,
-                                                 need_edge_provenance=need_edge_provenance or bool(alpha_config) or bool(surface_records.get(name)),as_arrays=as_arrays)
+                                                 need_edge_provenance=mesh_edge_provenance or bool(alpha_config) or bool(surface_records.get(name)),as_arrays=as_arrays)
         fn = evaluated.get("fn")
         faces=evaluated.get('faces')
         if faces is None:
@@ -480,6 +495,7 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
                 "triangles": triangles, "triangle_faces": triangle_faces,
                 "material_ids": [] if geometry_purpose=="render" and fn is None else (np.maximum(0,np.asarray(ids,dtype=np.int64)[evaluated['base_face_ids']]).tolist() if len(ids) else [0]*len(faces)), "materials": materials,
                 "hard_edges": hard_edges, "selected_edges": selected_edges,
+                "crease_edges": [] if evaluated["level"] else base_crease_pairs,
                 "smooth_level": evaluated["level"], "geometry_purpose": geometry_purpose,
                 "base_face_count": evaluated["base_face_count"], "base_vertex_count": evaluated["base_vertex_count"],
                 "base_edge_count": evaluated["base_edge_count"]}
@@ -492,6 +508,8 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
         if evaluated["level"]:
             mesh["base_face_ids"] = evaluated["base_face_ids"]
             mesh["base_edge_children"] = evaluated["base_edge_children"]
+            if base_crease_pairs:
+                mesh["crease_edges"] = smooth_geometry.remap_edges(mesh, base_crease_pairs)
             source_edges = om.MItMeshEdge(path)
             for edge in selected:
                 source_edges.setIndex(edge)

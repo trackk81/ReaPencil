@@ -252,7 +252,7 @@ class TemplateSlice:
 def _add(segments,mesh,index,points,flags,style,line,vertex_keys=None,map_uvs=None):
     if not len(points):return
     if hasattr(segments,'parts'):
-        segments._flush();segments.parts.append(dict(points=points if isinstance(points,TemplatePoints) else np.ascontiguousarray(points),flags=np.full(len(points),flags,np.uint8),settings=style,mesh=mesh.get('name','mesh'),mesh_index=index,line=line,count=len(points)))
+        segments._flush();segments.parts.append(dict(points=points if isinstance(points,TemplatePoints) else np.ascontiguousarray(points),flags=np.full(len(points),flags,np.uint16),settings=style,mesh=mesh.get('name','mesh'),mesh_index=index,line=line,count=len(points)))
         if vertex_keys is not None:segments.parts[-1]['_alpha_vertex_keys']=vertex_keys
         if map_uvs is not None:segments.parts[-1]['map_uvs']=map_uvs
         segments.count+=len(points)

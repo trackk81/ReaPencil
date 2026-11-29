@@ -97,7 +97,7 @@ def _piece_batches(part, camera, ss, textures):
             rmid=mid if camera['ortho'] else (mid/z1)/((1-mid)/z0+mid/z1)
             n=last-first
             item=dict(part, points=np.stack([p[:-1],p[1:]],axis=1),count=n,
-                      flags=np.full(n,part['flags'][source],np.uint8))
+                      flags=np.full(n,part['flags'][source],np.uint16))
             steps=np.arange(first,last)
             item['map_caps']=np.asarray(np.where(steps>0,4,0)|np.where(steps<count-1,8,0),np.uint8)
             item.pop('vertex_ids',None);item.pop('map_uvs',None)
@@ -115,7 +115,7 @@ def _piece_batches(part, camera, ss, textures):
                 gap=float(s.get('dash_gap',-1.))*ss
                 if gap<0:gap=dash
                 keep=np.remainder(mid*np.linalg.norm(delta[source]),dash+gap)<dash if gap>0 else np.ones(n,bool)
-                item['flags']=np.where(keep,item['flags'],0).astype(np.uint8)
+                item['flags']=np.where(keep,item['flags'],0).astype(np.uint16)
                 item['settings']=dict(s,dash_length=0.)
             yield item
 

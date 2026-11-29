@@ -18,6 +18,11 @@ class LanguageTests(unittest.TestCase):
                 self.assertEqual(i18n.tr(17),17)
                 self.assertIsInstance(i18n.tr(('Line Types','Brush')),tuple)
     def test_live_roundtrip(self):
-        for key in ('Open Line Window','Brush settings','Anti-aliasing','Scene defaults'):
+        for key in ('Open Line Window','Brush settings','Anti-aliasing','Scene defaults','Crease','Normal angle'):
             with patch.object(i18n,'language',return_value='ko'):ko=i18n.tr(key)
             with patch.object(i18n,'language',return_value='en'):self.assertEqual(i18n.tr(ko),key)
+        with patch.object(i18n,'language',return_value='ko'):
+            self.assertEqual(i18n.tr('Crease'),'크리즈')
+            self.assertEqual(i18n.tr('Normal angle'),'노말 앵글')
+        with patch.object(i18n,'language',return_value='en'):
+            self.assertEqual(i18n.tr('법선 각도'),'Normal angle')

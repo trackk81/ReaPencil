@@ -31,7 +31,7 @@ def add_selected_edges(line=None):
         if line is None:
             line = line_graph.create_line(name='revToonSelectedEdgesLine')
             created.append(line)
-        settings = {key: False for key in ('outline','open_edges','crease','material_boundaries',
+        settings = {key: False for key in ('outline','open_edges','crease','crease_edges','material_boundaries',
                                           'hard_edges','wireframe','intersections','self_intersections','hidden_lines')}
         settings['selected_edges'] = True
         node = line_graph.create_line_set(line, name='revToonSelectedEdges', overrides=settings)

@@ -47,7 +47,7 @@ def enable():
     from . import viewport
     register()
     configure(**preferences())
-    was_precise=bool(cmds.ls(type=viewport.NODE_NAME))
+    was_precise=bool(viewport.helper_nodes())
     before=_library.rp_fast_frames()
     precise_panels={}
     try:

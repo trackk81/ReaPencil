@@ -86,9 +86,10 @@ class _Page:
     styled={'face_styles','triangle_styles','selected_styles'}
     core={'vertices','triangles','owners','lo','hi','dirty_nodes'}
 
-    def __init__(self, ids, meshes, directory):
+    def __init__(self, ids, meshes, directory, intersections_only=False):
         self.ids=np.asarray(ids,np.int32);self.meshes=[meshes[i] for i in ids]
-        self.directory=directory;self.gpu=None;self.frozen=None;self.style_key=None
+        self.directory=directory;self.intersections_only=bool(intersections_only)
+        self.gpu=None;self.frozen=None;self.style_key=None
         self.dirty=False;self.changed=set();self.backing_bytes=0
         self.geometry_version=0;self.backing_versions={}
 
@@ -122,7 +123,7 @@ class _Page:
     def thaw(self,runtime,mode='full'):
         full=mode=='full' or self.dirty
         if self.gpu is None:
-            self.gpu=GPUScene(self.meshes,max_intersections=(262144 if any(m.get("_retain_topology") for m in self.meshes) else 32768),runtime=runtime)
+            self.gpu=GPUScene(self.meshes,max_intersections=(262144 if any(m.get("_retain_topology") for m in self.meshes) else 32768),runtime=runtime,intersections_only=self.intersections_only)
             self.gpu.clip_edges=True
         elif self.frozen is not None:
             entries=self.frozen
@@ -172,10 +173,10 @@ class PagedGPUScene:
         for index in order:
             n=len(meshes[index]['triangles'])
             if group and count+n>target:
-                self.pages.append(_Page(group,meshes,Path(self._temp.name)/str(len(self.pages))))
+                self.pages.append(_Page(group,meshes,Path(self._temp.name)/str(len(self.pages)),intersections_only=self.retain_planes))
                 group=[];count=0
             group.append(int(index));count+=n
-        if group:self.pages.append(_Page(group,meshes,Path(self._temp.name)/str(len(self.pages))))
+        if group:self.pages.append(_Page(group,meshes,Path(self._temp.name)/str(len(self.pages)),intersections_only=self.retain_planes))
         self._update_bounds()
         self._face_styles=None;self._selected=None;self._style_count=0;self._style_version=0
         self._cross_by_page={};self._cross_between={}

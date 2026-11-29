@@ -5,7 +5,7 @@ import math
 import re
 from pathlib import Path
 
-FEATURES = ["outline", "open", "intersection", "hard", "material", "selected", "crease", "wireframe"]
+FEATURES = ["outline", "open", "intersection", "hard", "material", "selected", "mesh_crease", "crease", "wireframe"]
 DEFAULTS = dict(kind="line", active=True, visible_lines=True, hidden_lines=True,
                 edge_types=FEATURES, lineset_ids=list(range(1, 9)), output_path_type="scene",
                 output_path="", output_file_name="<Scene>", separate_folders=True, separator="_",

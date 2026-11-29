@@ -12,7 +12,7 @@ SNAPSHOT_ATTR = 'revtoonPencilSnapshot'
 MANAGED_ATTR = 'revtoonPencilManaged'
 SOURCE_ATTR = 'revtoonPencilSourceUuid'
 BAKED_SOURCE_ATTR = 'revtoonPencilBakedSourceUuid'
-EDGE_KEYS = ('outline', 'open_edges', 'crease', 'material_boundaries',
+EDGE_KEYS = ('outline', 'open_edges', 'crease', 'crease_edges', 'material_boundaries',
              'selected_edges', 'wireframe', 'hard_edges', 'intersections',
              'self_intersections', 'hidden_lines')
 
@@ -356,6 +356,7 @@ def inspect_scene():
                 overrides['open_edges'] &= overrides['outline']
                 overrides['self_intersections'] &= overrides['intersections']
                 overrides['selected_edges'] = False
+                overrides['crease_edges'] = False
                 overrides['merge_groups'] = bool(_get(node, visible+'edgeOutlineMergeGroups', False))
                 overrides['lineset_id'] = int(_get(node, 'id', 1))
                 overrides['hidden_lines'] = any(_get(node, hidden+a, False) for a in mapping.values() if a.endswith('On'))
@@ -400,7 +401,7 @@ def inspect_scene():
                 if overrides['hidden_lines']:
                     h={key:bool(_get(node,hidden+attr,False)) for key,attr in mapping.items()}
                     h['open_edges'] &= h['outline'];h['self_intersections'] &= h['intersections']
-                    h.update(selected_edges=False,crease_angle=float(_get(node,hidden+'edgeNormalAngleMin',40)),
+                    h.update(selected_edges=False,crease_edges=False,crease_angle=float(_get(node,hidden+'edgeNormalAngleMin',40)),
                              crease_angle_max=float(_get(node,hidden+'edgeNormalAngleMax',180)),
                              merge_groups=bool(_get(node,hidden+'edgeOutlineMergeGroups',False)))
                     brushes=_incoming(node,hidden+'brushSettings')

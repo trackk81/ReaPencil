@@ -43,7 +43,8 @@ class PackedSegments:
             return
         self._flush()
         if not len(rows):return
-        self.parts.append(dict(points=rows[:,:6].reshape(-1,2,3),flags=np.full(len(rows),128,np.uint8),
+        from .renderer import INTERSECTION_FLAG
+        self.parts.append(dict(points=rows[:,:6].reshape(-1,2,3),flags=np.full(len(rows),INTERSECTION_FLAG,np.uint16),
             settings=style,mesh=mesh.get('name','mesh'),mesh_index=index,line=line,count=len(rows),intersection=True))
         from .brush_map_geometry import active, intersection_uv
         if active(style):

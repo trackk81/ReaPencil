@@ -1,9 +1,9 @@
 """CPU-only independent visible/hidden channels and feature brush routing."""
 import numpy as np
 
-FEATURES=('wireframe','open','outline','crease','material','hard','selected')
-KEYS=('wireframe','open_edges','outline','crease','material_boundaries','hard_edges','selected_edges')
-PRIORITY=('outline','open','intersection','hard','material','selected','crease','wireframe')
+FEATURES=('wireframe','open','outline','crease','material','hard','selected','mesh_crease')
+KEYS=('wireframe','open_edges','outline','crease','material_boundaries','hard_edges','selected_edges','crease_edges')
+PRIORITY=('outline','open','intersection','hard','material','selected','mesh_crease','crease','wireframe')
 BRUSH_KEYS={'brush_maps','line_image','brush_image','brush_stamp_spacing','brush_roughness','brush_density','brush_width_scale','line_pattern','brush_preset','pattern_period','pattern_amplitude','line_color','line_width','brush_size_scale','dash_length','dash_gap','line_opacity','blend_mode','brush_key','width_profile','alpha_profile','profile_direction','profile_split_angle','profile_loop_direction','pencil_profile_width','alpha_depth_reduction','width_depth_reduction','alpha_reduction_origin','width_reduction_origin'}
 FILTER_KEYS=set(KEYS)|{'intersections','self_intersections','crease_angle','crease_angle_max','merge_groups'}
 
@@ -69,13 +69,13 @@ def edge_groups(prepared,camera,parent,classify):
         _,flags=classify(prepared,camera,dict(style,outline=True,open_edges=True))
         boundary=(flags&6)!=0
         flags[boundary]&=6
-        if not style.get('outline'):flags&=np.uint8(255^4)
-        if not style.get('open_edges'):flags&=np.uint8(255^2)
+        if not style.get('outline'):flags&=np.uint16(0xffff^4)
+        if not style.get('open_edges'):flags&=np.uint16(0xffff^2)
         for ids,brush in _groups(flags,channel):yield ids,flags,brush
 
 def feature_styles(parent,feature,self_intersection=False):
     if '_brush_channels' not in parent:return [parent]
-    key={'open':'open_edges','intersection':'self_intersections' if self_intersection else 'intersections'}.get(feature,feature)
+    key={'open':'open_edges','mesh_crease':'crease_edges','intersection':'self_intersections' if self_intersection else 'intersections'}.get(feature,feature)
     return [c['brushes'].get(feature,c['brushes'].get('outline') if feature=='open' else None) or c['settings']
             for c in parent['_brush_channels'] if c['settings'].get(key,False)]
 

@@ -241,6 +241,45 @@ class RendererTests(unittest.TestCase):
             observed = _surface_depth_at(xy, depth, planes, cam)
             self.assertTrue(np.all(z > observed + .002 * np.maximum(1, z)), projection)
 
+    def test_mesh_crease_edges_are_independent_from_normal_angle_and_intersections(self):
+        from reatoon.renderer import DEFAULTS, INTERSECTION_FLAG, world_line_segments
+        # Three quads: interior edge (1,5) is flat (0 deg) and creased;
+        # interior edge (2,6) is folded (45 deg) and NOT creased.
+        mesh = dict(
+            name="fold",
+            vertices=[[-2, -1, 0], [-1, -1, 0], [0, -1, 0], [1, -1, 1],
+                      [-2, 1, 0], [-1, 1, 0], [0, 1, 0], [1, 1, 1]],
+            faces=[[0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6]],
+            crease_edges=[[1, 5]],
+        )
+        cam = _camera(dict(position=[0, 0, 5], target=[0, 0, 0]), 64, 64)
+        base = dict(DEFAULTS, open_edges=False, outline=False, material_boundaries=False,
+                    hard_edges=False, selected_edges=False, wireframe=False,
+                    intersections=False, self_intersections=False)
+        # Only authored mesh crease ON, normal angle OFF -> only (1, 5)
+        only_crease = dict(classify_edges(mesh, cam, dict(base, crease=False, crease_edges=True)))
+        self.assertEqual(only_crease, {(1, 5): ["mesh_crease"]})
+        # Only normal angle ON (45 deg fold at (2, 6)), mesh crease OFF -> only (2, 6)
+        only_angle = dict(classify_edges(mesh, cam, dict(base, crease=True, crease_angle=30.0, crease_edges=False)))
+        self.assertEqual(only_angle, {(2, 6): ["crease"]})
+        # Both ON with independent feature_brushes -> (1, 5) red, (2, 6) blue, and bit 128 != INTERSECTION_FLAG
+        self.assertEqual(INTERSECTION_FLAG, 256)
+        scene = dict(camera=dict(position=[0, 0, 5], target=[0, 0, 0]), meshes=[mesh])
+        styled = dict(base, crease=True, crease_angle=30.0, crease_edges=True, _cpu_brush_channels=True,
+                      feature_brushes=dict(mesh_crease=dict(line_color=[1.0, 0.0, 0.0]),
+                                           crease=dict(line_color=[0.0, 0.0, 1.0])))
+        segs = world_line_segments(scene, styled, packed=True)["segments"]
+        records = list(segs)
+        self.assertEqual(len(records), 2)
+        by_feature = {tuple(rec["features"]): rec["settings"]["line_color"] for rec in records}
+        self.assertEqual(by_feature[("mesh_crease",)], [1.0, 0.0, 0.0])
+        self.assertEqual(by_feature[("crease",)], [0.0, 0.0, 1.0])
+        # When an edge has BOTH mesh_crease and crease, mesh_crease wins priority
+        mesh_both = dict(mesh, crease_edges=[[1, 5], [2, 6]])
+        segs_both = list(world_line_segments(dict(scene, meshes=[mesh_both]), styled, packed=True)["segments"])
+        self.assertEqual(len(segs_both), 2)
+        self.assertTrue(all(rec["settings"]["line_color"] == [1.0, 0.0, 0.0] for rec in segs_both))
+
 
 if __name__ == "__main__":
     unittest.main()

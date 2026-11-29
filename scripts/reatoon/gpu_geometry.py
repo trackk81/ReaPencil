@@ -23,13 +23,14 @@ def morton_order(points):
             value=(value|(value<<np.uint64(shift)))&np.uint64(mask)
         return value
     code=spread(q[:,0])|(spread(q[:,1])<<np.uint64(1))|(spread(q[:,2])<<np.uint64(2))
-    return np.argsort(code, kind='stable')
+    return np.argsort(code, kind='quicksort')
 
 
 class GPUScene:
-    def __init__(self, meshes, max_intersections=200000, runtime=None):
+    def __init__(self, meshes, max_intersections=200000, runtime=None, intersections_only=False):
         from .gpu_topology import prepare
         start = time.perf_counter()
+        self.intersections_only = bool(intersections_only)
         self._owns_runtime = runtime is None
         self.runtime = r = Runtime() if runtime is None else runtime
         if self._owns_runtime:r.build(SOURCE)
@@ -40,48 +41,71 @@ class GPUScene:
         self.offsets = np.cumsum([0]+[len(m['vertices']) for m in meshes])
         vertices = np.concatenate([np.asarray(m['vertices'], np.float64) for m in meshes])
         triangles, owners, triangle_faces, global_faces = [], [], [], []
-        pairs, ranges, adjacent, metadata, edge_owners = [], [], [], [], []
-        polygon_vertices, polygon_ranges = [], []
-        outline_indices, diagonal_pairs, diagonal_faces, diagonal_owners = [], [], [], []
         topology_start=time.perf_counter()
-        prepared=[mesh.get('_gpu_topology') or prepare(mesh) for mesh in meshes]
-        for mesh,p in zip(meshes,prepared):
-            if mesh.get('_retain_topology'):mesh['_gpu_topology']=p
-        polygon_edge_count=sum(len(p['pairs']) for p in prepared)
-        pair_offset=diagonal_offset=0
-        face_offset = edge_offset = vertex_cursor = 0
-        for mi, (mesh,p) in enumerate(zip(meshes,prepared)):
-            offset = self.offsets[mi]
-            faces = mesh['faces']
-            tris=p['triangles'];tfaces=p['triangle_faces']
-            triangles.append(tris+offset)
-            owners.append(np.full(len(tris),mi,np.int32))
-            triangle_faces.append(tfaces)
-            global_faces.append(tfaces+face_offset)
-            pairs.append(p['pairs']+offset)
-            ranges.append(np.column_stack((p['starts']+edge_offset,p['counts'])))
-            adjacent.append(p['owners']+face_offset)
-            metadata.append(p['metadata'])
-            edge_owners.append(np.full(len(p['pairs']),mi,np.int32))
-            edge_offset += len(p['owners'])
-            polygon_ranges.append(np.column_stack((p['face_starts']+vertex_cursor,p['face_counts'])))
-            polygon_vertices.append(p['flat']+offset)
-            vertex_cursor+=len(p['flat'])
-            ids=p['outline_indices'];original=ids<len(p['pairs'])
-            outline_indices.append((ids+np.where(original,pair_offset,polygon_edge_count+diagonal_offset-len(p['pairs']))).astype(np.int32))
-            diagonal_pairs.append(p['diagonal_pairs']+offset)
-            diagonal_faces.append(p['diagonal_faces']+face_offset)
-            diagonal_owners.append(np.full(len(p['diagonal_pairs']),mi,np.int32))
-            pair_offset+=len(p['pairs']);diagonal_offset+=len(p['diagonal_pairs'])
-            face_offset += len(faces)
-        self.topology_ms=(time.perf_counter()-topology_start)*1000
-        del prepared
+        face_offset = 0
+        if self.intersections_only:
+            polygon_edge_count = diagonal_offset = 0
+            for mi, mesh in enumerate(meshes):
+                offset = self.offsets[mi]
+                faces = mesh['faces']
+                tris = mesh.get('triangles'); tfaces = mesh.get('triangle_faces')
+                if tris is None:
+                    tris, tfaces = [], []
+                    for face_id, face in enumerate(faces):
+                        for corner in range(1, len(face) - 1):
+                            tris.append([face[0], face[corner], face[corner + 1]]); tfaces.append(face_id)
+                tris = np.asarray(tris, np.int32).reshape(-1, 3)
+                tfaces = np.asarray(tfaces, np.int32)
+                triangles.append(tris + offset)
+                owners.append(np.full(len(tris), mi, np.int32))
+                triangle_faces.append(tfaces)
+                global_faces.append(tfaces + face_offset)
+                face_offset += len(faces)
+            self.topology_ms=(time.perf_counter()-topology_start)*1000
+        else:
+            pairs, ranges, adjacent, metadata, edge_owners = [], [], [], [], []
+            polygon_vertices, polygon_ranges = [], []
+            outline_indices, diagonal_pairs, diagonal_faces, diagonal_owners = [], [], [], []
+            prepared=[mesh.get('_gpu_topology') or prepare(mesh) for mesh in meshes]
+            for mesh,p in zip(meshes,prepared):
+                if mesh.get('_retain_topology'):mesh['_gpu_topology']=p
+            polygon_edge_count=sum(len(p['pairs']) for p in prepared)
+            pair_offset=diagonal_offset=0
+            edge_offset = vertex_cursor = 0
+            for mi, (mesh,p) in enumerate(zip(meshes,prepared)):
+                offset = self.offsets[mi]
+                faces = mesh['faces']
+                tris=p['triangles'];tfaces=p['triangle_faces']
+                triangles.append(tris+offset)
+                owners.append(np.full(len(tris),mi,np.int32))
+                triangle_faces.append(tfaces)
+                global_faces.append(tfaces+face_offset)
+                pairs.append(p['pairs']+offset)
+                ranges.append(np.column_stack((p['starts']+edge_offset,p['counts'])))
+                adjacent.append(p['owners']+face_offset)
+                metadata.append(p['metadata'])
+                edge_owners.append(np.full(len(p['pairs']),mi,np.int32))
+                edge_offset += len(p['owners'])
+                polygon_ranges.append(np.column_stack((p['face_starts']+vertex_cursor,p['face_counts'])))
+                polygon_vertices.append(p['flat']+offset)
+                vertex_cursor+=len(p['flat'])
+                ids=p['outline_indices'];original=ids<len(p['pairs'])
+                outline_indices.append((ids+np.where(original,pair_offset,polygon_edge_count+diagonal_offset-len(p['pairs']))).astype(np.int32))
+                diagonal_pairs.append(p['diagonal_pairs']+offset)
+                diagonal_faces.append(p['diagonal_faces']+face_offset)
+                diagonal_owners.append(np.full(len(p['diagonal_pairs']),mi,np.int32))
+                pair_offset+=len(p['pairs']);diagonal_offset+=len(p['diagonal_pairs'])
+                face_offset += len(faces)
+            self.topology_ms=(time.perf_counter()-topology_start)*1000
+            del prepared
         triangles = np.concatenate(triangles).astype(np.int32)
         self.triangle_count = len(triangles)
         if not self.triangle_count:
             raise ValueError('GPU viewport requires triangles')
         morton_start=time.perf_counter()
-        order = morton_order(vertices[triangles].mean(axis=1))
+        # Sum of triangle vertices has identical normalized [0,1] bounds as mean, avoiding a (T,3,3) copy.
+        centroids = vertices[triangles[:, 0]] + vertices[triangles[:, 1]] + vertices[triangles[:, 2]]
+        order = morton_order(centroids)
         self.morton_ms=(time.perf_counter()-morton_start)*1000
         self.base = 1 << (self.triangle_count-1).bit_length()
         if self.base > 2**24:
@@ -104,43 +128,49 @@ class GPUScene:
         self.owners = self.buf(self._triangle_owners_cpu)
         self.triangle_faces = self.buf(np.concatenate(triangle_faces).astype(np.int32)[order])
         self._triangle_global_faces=np.concatenate(global_faces).astype(np.int32)[order]
-        self.outline_indices=self.buf(np.concatenate(outline_indices).astype(np.int32)[order])
-        self.diagonal_count=diagonal_offset
-        self.diagonal_pairs=self.buf(np.concatenate(diagonal_pairs).astype(np.int32))
-        self.diagonal_faces=self.buf(np.concatenate(diagonal_faces).astype(np.int32))
-        self.diagonal_owners=self.buf(np.concatenate(diagonal_owners).astype(np.int32))
-        self.outline_counts=self.buf((polygon_edge_count+diagonal_offset)*4)
         self.lo, self.hi = self.buf(self.base*2*16), self.buf(self.base*2*16)
         self.triangle_normals = self.buf(len(triangles)*32)
         self.metrics = self.buf(len(triangles)*16)
-        self.pairs = self.buf(np.concatenate(pairs).astype(np.int32))
-        self._pairs_cpu=np.concatenate(pairs).astype(np.int32)
-        self._edge_lookup=None
-        self.edge_count = sum(len(p) for p in pairs)
-        self._selected_style_values=np.full(self.edge_count,-3,np.int32)
-        self.selected_styles=self.buf(self._selected_style_values)
-        self.ranges = self.buf(np.concatenate(ranges).astype(np.int32))
-        self.adjacent = self.buf(np.concatenate(adjacent).astype(np.int32))
-        self.metadata = self.buf(np.concatenate(metadata).astype(np.int32))
-        self.edge_owners = self.buf(np.concatenate(edge_owners).astype(np.int32))
-        self.polygon_vertices = self.buf(np.concatenate(polygon_vertices).astype(np.int32))
-        self.polygon_ranges = self.buf(np.concatenate(polygon_ranges).astype(np.int32))
         self.face_count = face_offset
-        self.normals, self.centers = self.buf(self.face_count*32), self.buf(self.face_count*32)
-        output_capacity=self.edge_count+self.diagonal_count
-        self.edge_output, self.edge_output_owners = self.buf(output_capacity*64),self.buf(output_capacity*4)
-        self.edge_output_meta=self.buf(output_capacity*8)
         self.last_edge_meta=None
+        if not self.intersections_only:
+            self.outline_indices=self.buf(np.concatenate(outline_indices).astype(np.int32)[order])
+            self.diagonal_count=diagonal_offset
+            self.diagonal_pairs=self.buf(np.concatenate(diagonal_pairs).astype(np.int32))
+            self.diagonal_faces=self.buf(np.concatenate(diagonal_faces).astype(np.int32))
+            self.diagonal_owners=self.buf(np.concatenate(diagonal_owners).astype(np.int32))
+            self.outline_counts=self.buf((polygon_edge_count+diagonal_offset)*4)
+            self.pairs = self.buf(np.concatenate(pairs).astype(np.int32))
+            self._pairs_cpu=np.concatenate(pairs).astype(np.int32)
+            self._edge_lookup=None
+            self.edge_count = sum(len(p) for p in pairs)
+            self._selected_style_values=np.full(self.edge_count,-3,np.int32)
+            self.selected_styles=self.buf(self._selected_style_values)
+            self.ranges = self.buf(np.concatenate(ranges).astype(np.int32))
+            self.adjacent = self.buf(np.concatenate(adjacent).astype(np.int32))
+            self.metadata = self.buf(np.concatenate(metadata).astype(np.int32))
+            self.edge_owners = self.buf(np.concatenate(edge_owners).astype(np.int32))
+            self.polygon_vertices = self.buf(np.concatenate(polygon_vertices).astype(np.int32))
+            self.polygon_ranges = self.buf(np.concatenate(polygon_ranges).astype(np.int32))
+            self.normals, self.centers = self.buf(self.face_count*32), self.buf(self.face_count*32)
+            output_capacity=self.edge_count+self.diagonal_count
+            self.edge_output, self.edge_output_owners = self.buf(output_capacity*64),self.buf(output_capacity*4)
+            self.edge_output_meta=self.buf(output_capacity*8)
+            self.camera = self.buf(7*8)
+            self.features, self.crease = self.buf(len(meshes)*4),self.buf(len(meshes)*16)
+        else:
+            self.edge_count = 0
+            self.diagonal_count = 0
         self.cross_output, self.cross_output_owners = self.buf(self.capacity*64),self.buf(self.capacity*4)
         self.cross_mesh_pairs = self.buf(self.capacity*8)
         self.counter = self.buf(np.zeros(1,np.int32))
         self.candidate_capacity = 8000000
         self.candidates = self.buf(self.candidate_capacity*8)
-        self.camera = self.buf(7*8)
-        self.features, self.crease, self.modes = self.buf(len(meshes)*4),self.buf(len(meshes)*16),self.buf(len(meshes)*8)
+        self.modes = self.buf(len(meshes)*8)
         self._style_capacity=len(meshes)
         self._face_style_values=np.concatenate([np.full(len(m['faces']),i,np.int32) for i,m in enumerate(meshes)])
-        self.face_styles=self.buf(self._face_style_values)
+        if not self.intersections_only:
+            self.face_styles=self.buf(self._face_style_values)
         self.triangle_styles=self.buf(self._face_style_values[self._triangle_global_faces])
         self.last_modes = None
         self.cross_cache = None
@@ -202,15 +232,22 @@ class GPUScene:
         while start:
             r.run('refit',start,self.lo,self.hi,start,self.dirty_nodes,local_size=64)
             start//=2
-        if partial:
-            ids=np.concatenate([np.arange(self._mesh_face_offsets[i],self._mesh_face_offsets[i+1],dtype=np.int32) for i in changed])
-            fb=r.buffer(ids);temporary.append(fb)
-            r.run('polygon_normals_indexed',len(ids),self.vertices,self.polygon_vertices,self.polygon_ranges,self.normals,self.centers,self.face_count,fb,len(ids),local_size=64)
-            self._pending_mesh_changes.update(changed)
+        if not self.intersections_only:
+            if partial:
+                ids=np.concatenate([np.arange(self._mesh_face_offsets[i],self._mesh_face_offsets[i+1],dtype=np.int32) for i in changed])
+                fb=r.buffer(ids);temporary.append(fb)
+                r.run('polygon_normals_indexed',len(ids),self.vertices,self.polygon_vertices,self.polygon_ranges,self.normals,self.centers,self.face_count,fb,len(ids),local_size=64)
+                self._pending_mesh_changes.update(changed)
+            else:
+                r.run('polygon_normals',self.face_count,self.vertices,self.polygon_vertices,self.polygon_ranges,self.normals,self.centers,self.face_count,local_size=64)
+                self.cross_cache = None
+                self._pending_mesh_changes.clear()
         else:
-            r.run('polygon_normals',self.face_count,self.vertices,self.polygon_vertices,self.polygon_ranges,self.normals,self.centers,self.face_count,local_size=64)
-            self.cross_cache = None
-            self._pending_mesh_changes.clear()
+            if partial:
+                self._pending_mesh_changes.update(changed)
+            else:
+                self.cross_cache = None
+                self._pending_mesh_changes.clear()
         for b in temporary:b.close()
 
     def configure_face_styles(self, face_style_ids, style_count, selected_edges=None):
@@ -219,15 +256,22 @@ class GPUScene:
         if len(values)!=self.face_count or np.any(values>=style_count) or np.any(values < -1):
             raise ValueError('Invalid GPU face style assignment')
         if style_count>self._style_capacity:
-            for old in (self.features,self.crease,self.modes):
-                old.close();self.buffers.remove(old)
-            self.features,self.crease,self.modes=self.buf(style_count*4),self.buf(style_count*16),self.buf(style_count*8)
+            if self.intersections_only:
+                self.modes.close();self.buffers.remove(self.modes)
+                self.modes=self.buf(style_count*8)
+            else:
+                for old in (self.features,self.crease,self.modes):
+                    old.close();self.buffers.remove(old)
+                self.features,self.crease,self.modes=self.buf(style_count*4),self.buf(style_count*16),self.buf(style_count*8)
             self._style_capacity=style_count
         if not np.array_equal(values,self._face_style_values):
-            self.runtime.write(self.face_styles,values)
+            if not self.intersections_only:
+                self.runtime.write(self.face_styles,values)
             self.runtime.write(self.triangle_styles,values[self._triangle_global_faces])
             self._face_style_values=values
             self.cross_cache=None
+        if self.intersections_only:
+            return
         selected=np.full(self.edge_count,-3 if selected_edges is None else -2,np.int32)
         if selected_edges is not None and any(len(pairs) for per_mesh in selected_edges for pairs in per_mesh.values()):
             if self._edge_lookup is None:
@@ -354,7 +398,7 @@ class GPUScene:
 
     def edges(self, styles, camera, merge_groups=None, width=640, height=480):
         from .renderer import EDGE_FEATURES
-        feature_keys = ('wireframe','open_edges','outline','crease','material_boundaries','hard_edges','selected_edges')
+        feature_keys = ('wireframe','open_edges','outline','crease','material_boundaries','hard_edges','selected_edges','crease_edges')
         r = self.runtime
         features = np.asarray([sum((1<<i) for i,key in enumerate(feature_keys) if s.get(key,False)) for s in styles],np.int32)
         crease = np.asarray([[math.cos(math.radians(s.get('crease_angle',45))), math.cos(math.radians(s.get('crease_angle_max',180)))] for s in styles],np.float64)

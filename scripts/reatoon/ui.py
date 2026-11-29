@@ -11,7 +11,7 @@ MENU = "reaToonMainMenu"
 _controls = {}
 _editing_set = None
 _menu_watcher = None
-LINE_KEYS = ("line_width", "line_color", "hidden_lines", "hidden_color", "outline", "open_edges", "crease", "crease_angle", "crease_angle_max", "material_boundaries", "hard_edges", "selected_edges", "wireframe", "intersections", "self_intersections", "distance_reduction", "width_variation", "taper", "dash_length")
+LINE_KEYS = ("line_width", "line_color", "hidden_lines", "hidden_color", "outline", "open_edges", "crease_edges", "crease", "crease_angle", "crease_angle_max", "material_boundaries", "hard_edges", "selected_edges", "wireframe", "intersections", "self_intersections", "distance_reduction", "width_variation", "taper", "dash_length")
 
 
 def _safe(function, *args):
@@ -440,7 +440,7 @@ def show_advanced():
     tabs = cmds.tabLayout(innerMarginWidth=8, innerMarginHeight=8)
     visible = cmds.columnLayout(adjustableColumn=True, rowSpacing=5)
     _frame('선 종류 · Edge detection')
-    for key,label in [('outline','윤곽선'),('open_edges','열린 경계'),('intersections','오브젝트 교차선'),('self_intersections','자기 교차선'),('hard_edges','하드 에지'),('material_boundaries','재질 경계'),('selected_edges','라인셋에 저장한 선택 에지'),('crease','법선 각도'),('wireframe','모든 폴리곤 에지')]:
+    for key,label in [('outline','윤곽선'),('open_edges','열린 경계'),('intersections','오브젝트 교차선'),('self_intersections','자기 교차선'),('hard_edges','하드 에지'),('material_boundaries','재질 경계'),('selected_edges','라인셋에 저장한 선택 에지'),('crease_edges','Crease'),('crease','Normal angle'),('wireframe','모든 폴리곤 에지')]:
         _field(key,label,values)
     _field('crease_angle','법선 각도 최소값 (도)',values)
     _field('crease_angle_max','Normal angle maximum',values)

@@ -141,11 +141,11 @@ def render(segments,camera,depth,planes,visible,hidden,ss,visibility=None,compil
     elements=tuple(unique_elements.values())
     if not hasattr(segments,'parts'):
         packed=PackedSegments()
-        from .renderer import EDGE_FEATURES
+        from .renderer import EDGE_FEATURES, INTERSECTION_FLAG
         for row in segments:
             flags=sum(1<<i for i,k in enumerate(EDGE_FEATURES) if k in row['features'])
-            if 'intersection' in row['features']:flags|=128
-            part=dict(points=np.asarray([[row['a'],row['b']]],float),flags=np.asarray([flags],np.uint8),settings=row['settings'],mesh=row['mesh'],mesh_index=row['mesh_index'],line=row.get('line'),count=1)
+            if 'intersection' in row['features']:flags|=INTERSECTION_FLAG
+            part=dict(points=np.asarray([[row['a'],row['b']]],float),flags=np.asarray([flags],np.uint16),settings=row['settings'],mesh=row['mesh'],mesh_index=row['mesh_index'],line=row.get('line'),count=1)
             if '_vertex_ids' in row:part['vertex_ids']=np.asarray([row['_vertex_ids']],np.int64)
             if '_profile_u' in row:part['profile_u']=np.asarray([row['_profile_u']],float)
             if '_map_uvs' in row:part['map_uvs']={k:np.asarray([v],float) for k,v in row['_map_uvs'].items()}
@@ -195,10 +195,10 @@ def render(segments,camera,depth,planes,visible,hidden,ss,visibility=None,compil
             if 'profile_u' in rendered:original['profile_u']=rendered['profile_u']
         return batch
     def filter_parts(parts,element,hide):
-        from .renderer import EDGE_FEATURES
+        from .renderer import EDGE_FEATURES, INTERSECTION_FLAG
         if not element['hidden_lines' if hide else 'visible_lines']:return []
         mask_bits=sum(1<<i for i,key in enumerate(EDGE_FEATURES) if key in element['edge_types'])
-        if 'intersection' in element['edge_types']:mask_bits|=128
+        if 'intersection' in element['edge_types']:mask_bits|=INTERSECTION_FLAG
         selected=[]
         for part in parts:
             if int(part['settings'].get('lineset_id',1)) not in element['lineset_ids']:continue

@@ -2241,8 +2241,7 @@ def on_setup(destination):
         if _dirty:
             sync()
 
-    nodes = cmds.ls(type=viewport.NODE_NAME) or []
-    helper_ready = bool(nodes and all(cmds.getAttr(n + '.linePreviewEnabled') for n in nodes))
+    helper_ready = viewport.helper_ready()
     if not _pending_helper and not helper_ready:
         _pending_helper = True
 

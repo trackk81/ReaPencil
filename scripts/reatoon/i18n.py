@@ -3,7 +3,7 @@ from maya import cmds
 from .ui_strings import STRINGS
 OPTION='reaPencilLanguage'
 ALIASES={v:k for k,v in STRINGS.items()}
-ALIASES.update({'Alpha Boundary / 알파 경계선':'Alpha Boundary','끄기':'Disable live viewport lines','윤곽선':'Outline','열린 경계':'Open edges','하드 에지':'Hard edges','재질 경계':'Material boundaries','법선 각도':'Crease','모든 폴리곤 에지':'All polygon edges','라인셋에 저장한 선택 에지':'Stored selected edges'})
+ALIASES.update({'Alpha Boundary / 알파 경계선':'Alpha Boundary','끄기':'Disable live viewport lines','윤곽선':'Outline','열린 경계':'Open edges','하드 에지':'Hard edges','재질 경계':'Material boundaries','법선 각도':'Normal angle','모든 폴리곤 에지':'All polygon edges','라인셋에 저장한 선택 에지':'Stored selected edges'})
 def _clean_korean(text):
     for suffix in (' · Edge detection',' · Brush Settings',' · Visible',' · Hidden',' · Detail',' · Material',' · Render',' · Legacy'):text=text.replace(suffix,'')
     for a,b in (('Attribute Editor','속성 편집기'),('Line Window','라인 창'),('Objects / Materials','오브젝트 / 재질'),('LineSet','라인셋'),('새 Line별','새 라인별'),('이전된 Line','이전된 라인')):text=text.replace(a,b)

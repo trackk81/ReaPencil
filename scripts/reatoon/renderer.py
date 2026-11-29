@@ -26,7 +26,8 @@ DEFAULTS = dict(width=640, height=480, supersample=2, background=[1, 1, 1],
                 line_width=1.5, line_color=[0.04, 0.04, 0.07], hidden_lines=False,
                 feature_brushes={}, hidden_style={}, brush_maps={},
                 hidden_color=[0.5, 0.5, 0.6], outline=True, open_edges=True,
-                crease=True, crease_angle=40.0, crease_angle_max=180.0, material_boundaries=True,
+                crease=True, crease_angle=40.0, crease_angle_max=180.0, crease_edges=False,
+                material_boundaries=True,
                 selected_edges=True, wireframe=False, hard_edges=True,
                 intersections=True, self_intersections=False, intersection_tolerance=1e-7,
                 depth_bias=0.002, distance_reduction=0.0, width_variation=0.0,
@@ -297,7 +298,8 @@ def _raster_triangle(points, rgb, depth, image, camera, normals=None, material=N
             image[top:bottom, xmin:xmax + 1][mask] = shaded[mask]
 
 
-EDGE_FEATURES = ('wireframe', 'open', 'outline', 'crease', 'material', 'hard', 'selected')
+EDGE_FEATURES = ('wireframe', 'open', 'outline', 'crease', 'material', 'hard', 'selected', 'mesh_crease')
+INTERSECTION_FLAG = 1 << len(EDGE_FEATURES)
 
 
 def prepare_edges(mesh):
@@ -328,7 +330,7 @@ def prepare_edges(mesh):
         result=edges(vertices,flat,counts,mesh.get('material_ids',[0]*len(faces)))
         if result is not None:
             pairs=result['pairs'];codes=(pairs[:,0].astype(np.uint64)<<np.uint64(32))|pairs[:,1].astype(np.uint64)
-            for name,key in (('hard_edges','hard'),('selected_edges','selected')):
+            for name,key in (('hard_edges','hard'),('selected_edges','selected'),('crease_edges','mesh_crease')):
                 entries=mesh.get(name,[])
                 if len(entries):
                     rows=np.sort(np.asarray(entries,np.int64).reshape(-1,2),axis=1)
@@ -370,7 +372,8 @@ def prepare_edges(mesh):
         return np.asarray([tuple(p) in wanted for p in pairs])
     return dict(vertices=vertices, pairs=pairs, normals=normals, centers=centers,
                 owners=owners, starts=edge_starts, counts=edge_counts, min_dot=min_dot,
-                material=material, hard=marked('hard_edges'),selected=marked('selected_edges'))
+                material=material, hard=marked('hard_edges'),selected=marked('selected_edges'),
+                mesh_crease=marked('crease_edges'))
 
 
 def _render_edges(mesh):
@@ -379,7 +382,8 @@ def _render_edges(mesh):
     # Material assignment and selected-edge targeting remain live, independently
     # of cached evaluated geometry and without relying on shader dirty events.
     key=(np.asarray(mesh.get('material_ids',[]),np.int64).tobytes(),
-         np.asarray(mesh.get('selected_edges',[]),np.int64).tobytes())
+         np.asarray(mesh.get('selected_edges',[]),np.int64).tobytes(),
+         np.asarray(mesh.get('crease_edges',[]),np.int64).tobytes())
     saved=cache.get('_edges')
     if saved is None or saved[0]!=key:
         saved=(key,prepare_edges(mesh));cache['_edges']=saved
@@ -399,7 +403,7 @@ def prepare_mesh_edges(meshes, workers=1):
 def classify_edge_indices(prepared, camera, settings):
     """Vectorized classification; return selected edge indices and feature bits."""
     p = prepared
-    flags = np.zeros(len(p['pairs']), dtype=np.uint8)
+    flags = np.zeros(len(p['pairs']), dtype=np.uint16)
     multi = p['counts'] > 1
     if settings.get('wireframe'):
         flags |= 1
@@ -426,6 +430,8 @@ def classify_edge_indices(prepared, camera, settings):
         flags[multi & p['hard']] |= 32
     if settings.get('selected_edges'):
         flags[p['selected']] |= 64
+    if settings.get('crease_edges'):
+        flags[p['mesh_crease']] |= 128
     return np.flatnonzero(flags), flags
 
 
@@ -660,10 +666,10 @@ def world_line_segments(scene, settings=None, intersections=None, prepared_edges
                         if mesh.get('_cpu_alpha'):
                             from .cpu_alpha import clip_edges
                             diagonal_data=dict(vertices=prepared['vertices'],pairs=diagonal_pairs,owners=diagonal_faces,starts=np.arange(len(diagonal_pairs)),counts=np.ones(len(diagonal_pairs),np.int32))
-                            chosen=clip_edges(mesh,diagonal_data,chosen,np.full(len(diagonal_pairs),4,np.uint8),local,item['line'],index,segments)
+                            chosen=clip_edges(mesh,diagonal_data,chosen,np.full(len(diagonal_pairs),4,np.uint16),local,item['line'],index,segments)
                         if packed:
                             segments.add_edges(mesh,index,dict(vertices=prepared['vertices'],pairs=diagonal_pairs,owners=diagonal_faces,starts=np.arange(len(diagonal_pairs)),counts=np.ones(len(diagonal_pairs),np.int32)),
-                                chosen,np.full(len(diagonal_pairs),4,np.uint8),local,item['line'])
+                                chosen,np.full(len(diagonal_pairs),4,np.uint16),local,item['line'])
                         else:
                             for pair in diagonal_pairs[chosen]:
                                 segments.append(dict(a=list(mesh['vertices'][pair[0]]),b=list(mesh['vertices'][pair[1]]),
@@ -781,9 +787,9 @@ def _png(path, data):
     h, w, channels = data.shape
     def chunk(kind, value):
         return struct.pack(">I", len(value)) + kind + value + struct.pack(">I", zlib.crc32(kind + value) & 0xffffffff)
-    raw = b"".join(b"\x00" + row.tobytes() for row in data)
+    raw = np.concatenate((np.zeros((h, 1), dtype=np.uint8), data.reshape(h, w * channels)), axis=1).tobytes()
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6 if channels == 4 else 2, 0, 0, 0))
-                     + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+                     + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b""))
 
 
 def _down(image, scale, _full_size=None):
