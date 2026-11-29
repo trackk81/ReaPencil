@@ -599,10 +599,12 @@ class PagedGPUScene:
             if page.gpu is not None:page.gpu.close()
         for buffer in getattr(self,'_hint_buffers',()):buffer.close()
         if hasattr(self,'runtime'):self.runtime.close()
-        if hasattr(self,'_temp'):
-            directory=Path(self._temp.name).resolve()
-            if directory.parent!=Path(tempfile.gettempdir()).resolve() or not directory.name.startswith('ReaPencilGPUPage_'):
-                raise RuntimeError('Refusing to remove an unexpected GPU cache directory')
-            self._temp.cleanup()
+        if hasattr(self,'_temp') and self._temp is not None:
+            if Path is not None and tempfile is not None:
+                directory=Path(self._temp.name).resolve()
+                if directory.parent!=Path(tempfile.gettempdir()).resolve() or not directory.name.startswith('ReaPencilGPUPage_'):
+                    raise RuntimeError('Refusing to remove an unexpected GPU cache directory')
+                self._temp.cleanup()
+            self._temp=None
 
     def __del__(self):self.close()

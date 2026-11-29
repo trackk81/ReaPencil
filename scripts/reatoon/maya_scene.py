@@ -59,6 +59,12 @@ def _tagged(kind, node_type=None, include_namespaces=True):
             and cmds.getAttr(n + ".reaToonKind") == kind]
 
 
+def _style_uses_crease_edges(style):
+    if not isinstance(style, dict):
+        return False
+    return bool(style.get("crease_edges")) or bool((style.get("hidden_style") or {}).get("crease_edges"))
+
+
 def _authored_crease_pairs(source_fn):
     try:
         edge_ids, weights = source_fn.getCreaseEdges()
@@ -389,6 +395,10 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
               "line_sets": {n: v for n, _, v in line_sets}}
     if graph_enabled:
         result["line_sets"] = {target["node"]: target["settings"] for line in graph for target in line["sets"]}
+    need_crease_edges = _style_uses_crease_edges(settings) or any(
+        _style_uses_crease_edges(v) for v in result["line_sets"].values()
+    )
+    result["_crease_edges_exported"] = bool(need_crease_edges)
     # Maya evaluation stays on the main thread; workers consume frozen maps.
     if geometry_purpose=='render':
         from .maya_brush_maps import freeze_scene_maps
@@ -439,8 +449,10 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
                     shader_cache[sg_name]=sources[0] if sources else ""
                 shader_names.append(shader_cache[sg_name])
             passes, selected = line_graph.resolve_mesh(path, source_fn.numPolygons, shader_names, ids, graph)
-        base_crease_pairs = _authored_crease_pairs(source_fn)
+        base_crease_pairs = _authored_crease_pairs(source_fn) if need_crease_edges else []
         divisions = smooth_geometry.level(path, settings["enabled_smooth_mesh"], geometry_purpose)
+        crease_only_provenance = (not need_edge_provenance and not alpha_config and not surface_records.get(name)
+                                  and bool(base_crease_pairs) and divisions > 0)
         mesh_edge_provenance = need_edge_provenance or (bool(base_crease_pairs) and divisions > 0)
         uniform=(geometry_purpose=='render' and not mesh_edge_provenance and not alpha_config and not surface_records.get(name)
                  and (not len(ids) or (ids.min()==ids.max() if isinstance(ids,np.ndarray) else min(ids)==max(ids)))
@@ -462,7 +474,8 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
                 warnings.append(str(error)+'; using Maya Python geometry evaluation')
         if evaluated is None:
             evaluated = smooth_geometry.evaluate(path, settings["enabled_smooth_mesh"] or bool(surface_records.get(name)), geometry_purpose,
-                                                 need_edge_provenance=mesh_edge_provenance or bool(alpha_config) or bool(surface_records.get(name)),as_arrays=as_arrays)
+                                                 need_edge_provenance=mesh_edge_provenance or bool(alpha_config) or bool(surface_records.get(name)),as_arrays=as_arrays,
+                                                 edge_filter=base_crease_pairs if crease_only_provenance else None)
         fn = evaluated.get("fn")
         faces=evaluated.get('faces')
         if faces is None:

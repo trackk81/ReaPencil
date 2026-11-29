@@ -929,6 +929,14 @@ def build_draw_data(camera_path, old_data=None, aspect=1.0, clip=None):
             if clip is not None:camera['viewport_clip']=clip
             if _watchers_stale:
                 _watch_scene()
+            if _gpu_scene is not None and not _gpu_rebuild and not _gpu_scene.scene.get('_crease_edges_exported', True):
+                if _gpu_style_dirty or _gpu_graph_dirty or maya_scene._style_uses_crease_edges(settings):
+                    need_crease = maya_scene._style_uses_crease_edges(settings) or any(
+                        maya_scene._style_uses_crease_edges(target['settings'])
+                        for line in line_graph.snapshot() for target in line['sets']
+                    )
+                    if need_crease:
+                        _gpu_rebuild = True
             if _gpu_scene is None or _gpu_rebuild:
                 if _gpu_scene is not None:
                     _gpu_scene.close()

@@ -408,6 +408,15 @@ def _prepare(camera_name,aspect,destination=""):
     if vp._gpu_graph_dirty:
         from .surface_lines import nodes
         if nodes():vp._gpu_rebuild=True
+    if vp._gpu_scene is not None and not vp._gpu_rebuild and not vp._gpu_scene.scene.get('_crease_edges_exported', True):
+        if vp._gpu_style_dirty or vp._gpu_graph_dirty or maya_scene._style_uses_crease_edges(settings):
+            need_crease = maya_scene._style_uses_crease_edges(settings) or any(
+                maya_scene._style_uses_crease_edges(target['settings'])
+                for line in line_graph.snapshot() for target in line['sets']
+            )
+            if need_crease:
+                vp._gpu_rebuild = True
+                vp._smooth_rebuild_only = False
     rebuilt=vp._gpu_scene is None or vp._gpu_rebuild
     if rebuilt:
         geometry_cache=(vp._gpu_scene.smooth_rebuild_cache() if vp._smooth_rebuild_only and vp._gpu_scene is not None and not vp._gpu_scene.empty else None)

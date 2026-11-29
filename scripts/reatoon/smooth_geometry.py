@@ -78,7 +78,7 @@ def world_points(path, enabled=True, purpose="viewport", as_arrays=False):
     return _world(smooth, path,as_arrays)
 
 
-def evaluate(path, enabled=True, purpose="render", need_edge_provenance=True, as_arrays=False):
+def evaluate(path, enabled=True, purpose="render", need_edge_provenance=True, as_arrays=False, edge_filter=None):
     """Return fn/owners/world_points/level and exact source face/edge mappings.
 
     Keep the result alive while using fn: owners retains mesh-data lifetimes.
@@ -173,12 +173,31 @@ def evaluate(path, enabled=True, purpose="render", need_edge_provenance=True, as
         source_corners=np.where(b<a,source_lengths-1,np.floor((a+b)*.5+1e-6)).astype(np.int64)
         if np.any((source_corners<0)|(source_corners>=source_lengths)):
             raise ValueError('Maya subdivision edge provenance is invalid')
+        base_lengths = np.asarray(base_counts, dtype=np.int64)
+        base_starts = np.cumsum(base_lengths) - base_lengths
+        base_flat = np.asarray(base_indices, dtype=np.int64)
+        src_v0 = base_flat[base_starts[source_ids] + source_corners]
+        src_v1 = base_flat[base_starts[source_ids] + ((source_corners + 1) % source_lengths)]
+        src_lo = np.minimum(src_v0, src_v1)
+        src_hi = np.maximum(src_v0, src_v1)
+        if edge_filter is not None:
+            if len(edge_filter):
+                f_arr = np.asarray(edge_filter, dtype=np.int64).reshape(-1, 2)
+                f_lo = np.minimum(f_arr[:, 0], f_arr[:, 1])
+                f_hi = np.maximum(f_arr[:, 0], f_arr[:, 1])
+                stride = np.uint64(max(1, source.numVertices))
+                f_keys = f_lo.astype(np.uint64) * stride + f_hi.astype(np.uint64)
+                s_keys = src_lo.astype(np.uint64) * stride + src_hi.astype(np.uint64)
+                keep = np.isin(s_keys, f_keys)
+                corners = corners[keep]
+                src_lo = src_lo[keep]
+                src_hi = src_hi[keep]
+            else:
+                corners = corners[:0]; src_lo = src_lo[:0]; src_hi = src_hi[:0]
         descendants = {}
-        for corner,source_id,source_corner in zip(corners,source_ids,source_corners):
-            original_face = base_faces[source_id]
-            source_pair = sorted((original_face[source_corner], original_face[(source_corner + 1) % len(original_face)]))
-            key = "%d,%d" % tuple(source_pair)
-            descendants.setdefault(key, []).append([int(lower[corner]),int(upper[corner])])
+        for s0, s1, e0, e1 in zip(src_lo.tolist(), src_hi.tolist(), lower[corners].tolist(), upper[corners].tolist()):
+            key = "%d,%d" % (s0, s1)
+            descendants.setdefault(key, []).append([e0, e1])
     result.update(fn=fn, owners=[copy_owner, smooth_owner], base_face_ids=provenance,
                   base_edge_children=descendants, world_points=_world(fn, path,as_arrays),faces=faces)
     return result

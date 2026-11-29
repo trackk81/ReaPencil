@@ -682,6 +682,7 @@ def _decode_image_worker(path_str, cs, acescg):
 
 def _predecode_scene_textures():
     """Decode all uncached scene file textures in parallel before sync() walks shading graphs."""
+    import stat as _stat
     from concurrent.futures import ThreadPoolExecutor
     acescg = _is_acescg_workspace()
     jobs = {}
@@ -690,14 +691,14 @@ def _predecode_scene_textures():
             path = cmds.getAttr(f'{fnode}.fileTextureName') or ''
             if not path:
                 continue
-            p = Path(path)
-            if not p.is_file():
+            st = os.stat(path)
+            if not _stat.S_ISREG(st.st_mode):
                 continue
             cs = (cmds.getAttr(f'{fnode}.colorSpace') or '').lower()
-            mtime = p.stat().st_mtime
-            key = (str(p), cs, mtime, acescg)
+            p_str = str(Path(path))
+            key = (p_str, cs, st.st_mtime, acescg)
             if key not in _file_raw_cache and key not in jobs:
-                jobs[key] = (str(p), cs, acescg)
+                jobs[key] = (p_str, cs, acescg)
         except Exception:
             continue
     if len(jobs) < 2:
@@ -713,6 +714,7 @@ def _predecode_scene_textures():
 
 def _read_file_texture_rgba(file_node):
     """Read a Maya file node into a cached (H, W, 4) float32 linear RGBA array (bottom-up for GL)."""
+    import stat as _stat
     path = ''
     try:
         path = cmds.getAttr(f'{file_node}.fileTextureName') or ''
@@ -720,18 +722,19 @@ def _read_file_texture_rgba(file_node):
         return None
     if not path:
         return None
-    p = Path(path)
-    if not p.is_file():
+    try:
+        st = os.stat(path)
+        if not _stat.S_ISREG(st.st_mode):
+            return None
+        mtime = st.st_mtime
+    except OSError:
         return None
+    p = Path(path)
     cs = ''
     try:
         cs = (cmds.getAttr(f'{file_node}.colorSpace') or '').lower()
     except Exception:
         pass
-    try:
-        mtime = p.stat().st_mtime
-    except Exception:
-        mtime = 0.0
     acescg = _is_acescg_workspace()
     cache_key = (str(p), cs, mtime, acescg)
     cached = _file_raw_cache.get(cache_key)
@@ -1287,7 +1290,7 @@ def _evaluate_color_source(node, depth=0):
         if cached is not None:
             return cached[0], cached[1], sig
 
-        def blend_rgb(base, top, alpha, mode):
+        def _blend_scalar(base, top, alpha, mode):
             if mode == 0:    # None (replace)
                 return top
             if mode == 1:    # Over
@@ -1310,10 +1313,18 @@ def _evaluate_color_source(node, depth=0):
             accum = np.zeros(3, dtype=np.float32)
             for idx, bm, c_const, _, _, a_const, _, _ in active_layers:
                 top = np.asarray(c_const, dtype=np.float32)
-                accum = blend_rgb(accum, top, float(a_const), bm)
+                accum = _blend_scalar(accum, top, float(a_const), bm)
             return (float(accum[0]), float(accum[1]), float(accum[2])), None, sig
 
-        accum = np.zeros((target_h, target_w, 3), dtype=np.float32)
+        # Allocate final RGBA output once and blend RGB in-place in float32 to avoid
+        # 4x full-resolution temporaries and float64 promotion on 2K/4K textures.
+        out = np.empty((target_h, target_w, 4), dtype=np.float32)
+        out[..., 3] = np.float32(1.0)
+        accum = out[..., :3]
+        accum.fill(np.float32(0.0))
+        zero32 = np.float32(0.0)
+        one32 = np.float32(1.0)
+        first_layer = True
         for idx, bm, c_const, c_arr, _, a_const, a_arr, _ in active_layers:
             if c_arr is not None:
                 top = c_arr[..., :3]
@@ -1322,7 +1333,7 @@ def _evaluate_color_source(node, depth=0):
                     xi = np.linspace(0, top.shape[1] - 1, target_w).astype(np.int32)
                     top = top[np.ix_(yi, xi)]
             else:
-                top = np.broadcast_to(np.asarray(c_const, dtype=np.float32), (target_h, target_w, 3))
+                top = np.asarray(c_const, dtype=np.float32)
 
             if a_arr is not None:
                 alpha = a_arr[..., 3:4]
@@ -1330,13 +1341,95 @@ def _evaluate_color_source(node, depth=0):
                     yi = np.linspace(0, alpha.shape[0] - 1, target_h).astype(np.int32)
                     xi = np.linspace(0, alpha.shape[1] - 1, target_w).astype(np.int32)
                     alpha = alpha[np.ix_(yi, xi)]
+                scalar_alpha = None
             else:
-                alpha = float(a_const)
+                scalar_alpha = float(a_const)
+                alpha = np.float32(scalar_alpha)
 
-            accum = blend_rgb(accum, top, alpha, bm)
+            if bm != 0 and scalar_alpha == 0.0:
+                continue
 
-        out = np.ones((target_h, target_w, 4), dtype=np.float32)
-        out[..., :3] = accum
+            if bm == 0:  # None (replace)
+                accum[...] = top
+            elif first_layer:
+                if bm in (1, 4, 7, 8) or bm not in (5, 6, 9):
+                    if scalar_alpha == 1.0:
+                        accum[...] = top
+                    else:
+                        np.multiply(top, alpha, out=accum)
+                elif bm == 5:  # Subtract from 0 -> clamped at 0
+                    pass
+                elif bm == 6:  # Multiply against 0 -> 0
+                    pass
+                elif bm == 9:  # Darken against 0 -> min(0, top) * alpha
+                    np.minimum(zero32, top, out=accum)
+                    if scalar_alpha != 1.0:
+                        accum *= alpha
+            elif bm == 6:  # Multiply
+                if scalar_alpha == 1.0:
+                    accum *= top
+                elif c_arr is None and a_arr is None:
+                    accum *= (top * alpha + np.float32(1.0 - scalar_alpha))
+                else:
+                    factor = np.empty((target_h, target_w, 3), dtype=np.float32)
+                    np.multiply(top, alpha, out=factor)
+                    factor += (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
+                    accum *= factor
+            elif bm == 4:  # Add
+                if scalar_alpha == 1.0:
+                    accum += top
+                elif c_arr is None and a_arr is None:
+                    accum += (top * alpha)
+                else:
+                    accum += top * alpha
+            elif bm == 5:  # Subtract
+                if scalar_alpha == 1.0:
+                    accum -= top
+                elif c_arr is None and a_arr is None:
+                    accum -= (top * alpha)
+                else:
+                    accum -= top * alpha
+                np.maximum(accum, zero32, out=accum)
+            elif bm == 7:  # Difference
+                tmp = accum - top
+                np.abs(tmp, out=tmp)
+                if scalar_alpha == 1.0:
+                    accum[...] = tmp
+                else:
+                    inv = (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
+                    accum *= inv
+                    tmp *= alpha
+                    accum += tmp
+            elif bm == 8:  # Lighten
+                if scalar_alpha == 1.0:
+                    np.maximum(accum, top, out=accum)
+                else:
+                    tmp = np.maximum(accum, top)
+                    inv = (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
+                    accum *= inv
+                    tmp *= alpha
+                    accum += tmp
+            elif bm == 9:  # Darken
+                if scalar_alpha == 1.0:
+                    np.minimum(accum, top, out=accum)
+                else:
+                    tmp = np.minimum(accum, top)
+                    inv = (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
+                    accum *= inv
+                    tmp *= alpha
+                    accum += tmp
+            else:  # Over (mode 1 and fallback)
+                if scalar_alpha == 1.0:
+                    accum[...] = top
+                else:
+                    inv = (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
+                    accum *= inv
+                    if c_arr is None and a_arr is None:
+                        accum += (top * alpha)
+                    else:
+                        accum += top * alpha
+            first_layer = False
+
         _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out)
         return (1.0, 1.0, 1.0), out, sig
 
@@ -2084,8 +2177,27 @@ def sync(force=False):
 
     _predecode_scene_textures()
 
+    # Scan scene meshes first via MItDag so we only extract shadingEngines actually assigned to geometry.
+    mesh_records = []
+    used_sgs = set()
+    it = om.MItDag(om.MItDag.kDepthFirst, om.MFn.kMesh)
+    while not it.isDone():
+        try:
+            path = it.getPath()
+            if not om.MFnDagNode(path).isIntermediateObject:
+                fn = om.MFnMesh(path)
+                n_poly = fn.numPolygons
+                if n_poly > 0:
+                    engines, face_sg_ids = fn.getConnectedShaders(path.instanceNumber())
+                    sg_names = [om.MFnDependencyNode(e).name() for e in engines]
+                    used_sgs.update(sg_names)
+                    mesh_records.append((path.fullPathName(), n_poly, sg_names, face_sg_ids))
+        except Exception:
+            pass
+        it.next()
+
     sg_specs = {}
-    for sg in cmds.ls(type='shadingEngine') or []:
+    for sg in used_sgs:
         spec = extract_shading_engine(sg)
         if spec is not None:
             sg_specs[sg] = spec
@@ -2095,22 +2207,7 @@ def sync(force=False):
     toon_mesh_count = 0
     mixed_mesh_count = 0
 
-    for mesh_name in cmds.ls(type='mesh', long=True, allPaths=True) or []:
-        try:
-            if cmds.getAttr(mesh_name + '.intermediateObject'):
-                continue
-            sel = om.MSelectionList()
-            sel.add(mesh_name)
-            path = sel.getDagPath(0)
-            fn = om.MFnMesh(path)
-            n_poly = fn.numPolygons
-            if n_poly <= 0:
-                continue
-            engines, face_sg_ids = fn.getConnectedShaders(path.instanceNumber())
-        except Exception:
-            continue
-
-        sg_names = [om.MFnDependencyNode(e).name() for e in engines]
+    for mesh_name, n_poly, sg_names, face_sg_ids in mesh_records:
         toon_slot_indices = [i for i, name in enumerate(sg_names) if name in sg_specs]
 
         if not toon_slot_indices:
@@ -2118,12 +2215,13 @@ def sync(force=False):
             continue
 
         toon_mesh_count += 1
-        face_arr = np.asarray(face_sg_ids, dtype=np.int32)
 
         # Single toon shader covers the entire mesh -> fast full-mesh assignment
         if len(sg_names) == 1 and len(toon_slot_indices) == 1:
             bucket_targets[sg_names[0]].append(mesh_name)
             continue
+
+        face_arr = np.asarray(face_sg_ids, dtype=np.int32)
 
         # Multi-shader mesh: assign per-face ranges to each toon SG, and route non-toon faces to Pass 0
         has_non_toon_face = False
