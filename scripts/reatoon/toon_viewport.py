@@ -138,6 +138,8 @@ def _node_added_or_removed(node, *_):
 
 
 _sg_snapshots = {}
+_pending_sg_handles = []
+_sg_flush_scheduled = False
 
 
 def _is_internal_preview_geom(obj):
@@ -150,19 +152,57 @@ def _sg_real_members(sg_obj):
     return viewport._sg_real_members(sg_obj)
 
 
+def _flush_sg_checks():
+    global _sg_flush_scheduled
+    _sg_flush_scheduled = False
+    handles = _pending_sg_handles[:]
+    _pending_sg_handles.clear()
+    changed = False
+    seen = set()
+    for handle in handles:
+        try:
+            if not handle.isValid() or not handle.isAlive():
+                changed = True
+                continue
+            key = handle.hashCode()
+            if key in seen:
+                continue
+            seen.add(key)
+            sg_obj = handle.object()
+            if sg_obj.hasFn(om.MFn.kShadingEngine):
+                prev = _sg_snapshots.get(key)
+                cur = _sg_real_members(sg_obj)
+                if prev is not None and cur is not None and cur == prev:
+                    continue
+                if cur is not None:
+                    _sg_snapshots[key] = cur
+            changed = True
+        except RuntimeError:
+            changed = True
+    if changed:
+        mark_dirty()
+        try:
+            cmds.refresh()
+        except Exception:
+            pass
+
+
 def _on_sg_members_modified(sg_obj, *_):
+    global _sg_flush_scheduled
+    # Never call MFnSet.getMembers() synchronously inside addSetMembersModifiedCallback:
+    # Maya fires this mid-`sets -e -fe`, and querying getMembers() here causes Maya to drop
+    # per-face assignments on multi-shader meshes. Defer snapshot diffing until after `sets`.
+    if cmds.about(batch=True):
+        mark_dirty()
+        return
     try:
-        if sg_obj.hasFn(om.MFn.kShadingEngine):
-            key = om.MObjectHandle(sg_obj).hashCode()
-            prev = _sg_snapshots.get(key)
-            cur = _sg_real_members(sg_obj)
-            if prev is not None and cur is not None and cur == prev:
-                return
-            if cur is not None:
-                _sg_snapshots[key] = cur
+        _pending_sg_handles.append(om.MObjectHandle(sg_obj))
     except RuntimeError:
-        pass
-    mark_dirty()
+        mark_dirty()
+        return
+    if not _sg_flush_scheduled:
+        _sg_flush_scheduled = True
+        utils.executeDeferred(_flush_sg_checks)
 
 
 def _attr_changed(msg, plug, other_plug=None, *_):
@@ -181,20 +221,12 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             return
         node_obj = plug.node()
         if node_obj.hasFn(om.MFn.kShadingEngine) and attr_name in ('dagSetMembers', 'dnSetMembers', 'groupNodes', 'memberWireframeColor'):
-            conn_flags = om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken
-            if not (msg & conn_flags):
-                return
-            if other_plug is not None and not other_plug.isNull:
-                if _is_internal_preview_geom(other_plug.node()):
-                    return
-            key = om.MObjectHandle(node_obj).hashCode()
-            prev = _sg_snapshots.get(key)
-            if prev is not None:
-                cur = _sg_real_members(node_obj)
-                if cur is not None and cur == prev:
-                    return
-                if cur is not None:
-                    _sg_snapshots[key] = cur
+            # Never call MFnSet.getMembers() synchronously inside addAttributeChangedCallback:
+            # Maya's `sets -e -fe` splits whole-mesh assignments into per-face groupParts mid-command,
+            # and querying getMembers() here corrupts the active `sets` command with
+            # "Error while parsing arguments". Membership edits are safely tracked by
+            # MObjectSetMessage.addSetMembersModifiedCallback (_on_sg_members_modified).
+            return
     except Exception:
         pass
     global _watchers_stale

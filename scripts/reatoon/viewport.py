@@ -400,21 +400,10 @@ def _attribute_changed(message, *args):
                 _mark_visibility_dirty()
                 return
             if kind=='shadingEngine' and base_name in ('dagSetMembers','dnSetMembers','groupNodes','memberWireframeColor'):
-                conn_flags = om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken
-                if not (message & conn_flags):
-                    return
-                other_plug = args[1] if len(args) > 1 else None
-                if other_plug is not None and not other_plug.isNull:
-                    if _is_internal_preview_geom(other_plug.node()):
-                        return
-                sg_key = om.MObjectHandle(plug.node()).hashCode()
-                prev_members = _sg_member_snapshots.get(sg_key)
-                if prev_members is not None:
-                    cur_members = _sg_real_members(plug.node())
-                    if cur_members is not None and cur_members == prev_members:
-                        return
-                    if cur_members is not None:
-                        _sg_member_snapshots[sg_key] = cur_members
+                # Never call MFnSet.getMembers() synchronously inside addAttributeChangedCallback:
+                # querying set members mid-connection breaks Maya's per-face `sets -e -fe` assignment.
+                # Real membership edits are safely handled by _targets_changed (addSetMembersModifiedCallback).
+                return
             _invalidate(plug.node())
             if om.MObjectHandle(plug.node()).hashCode() in _alpha_dependency_hashes:
                 _gpu_rebuild=True;_smooth_rebuild_only=False
@@ -444,27 +433,75 @@ def _attribute_changed(message, *args):
             _invalidate(None)
 
 
-def _targets_changed(*_):
+_pending_target_handles = []
+_target_flush_scheduled = False
+
+
+def _flush_targets_changed():
+    global _target_flush_scheduled
     global _fast_target_revision
     global _gpu_rebuild,_gpu_graph_dirty,_smooth_rebuild_only
-    if _:
+    _target_flush_scheduled = False
+    handles = _pending_target_handles[:]
+    _pending_target_handles.clear()
+    changed = False
+    seen = set()
+    for handle in handles:
         try:
-            obj = _[0]
+            if not handle.isValid() or not handle.isAlive():
+                changed = True
+                continue
+            sg_key = handle.hashCode()
+            if sg_key in seen:
+                continue
+            seen.add(sg_key)
+            obj = handle.object()
+            if obj.hasFn(om.MFn.kSet):
+                prev_members = _sg_member_snapshots.get(sg_key)
+                cur_members = _sg_real_members(obj)
+                if prev_members is not None and cur_members is not None and cur_members == prev_members:
+                    continue
+                if cur_members is not None:
+                    _sg_member_snapshots[sg_key] = cur_members
+            changed = True
+        except (RuntimeError, TypeError):
+            changed = True
+    if not changed:
+        return
+    _fast_target_revision += 1
+    _gpu_rebuild = True
+    _smooth_rebuild_only = False
+    _gpu_graph_dirty = True
+    request_refresh(graph_changed=True)
+
+
+def _targets_changed(*_):
+    global _target_flush_scheduled
+    global _fast_target_revision
+    global _gpu_rebuild,_gpu_graph_dirty,_smooth_rebuild_only
+    obj = _[0] if _ else None
+    if obj is not None:
+        try:
             set_name = om.MFnDependencyNode(obj).name()
             if is_display_set(set_name):
                 _mark_visibility_dirty()
                 return
             if set_name in ('defaultLightSet', 'defaultObjectSet'):
                 return
-            if obj.hasFn(om.MFn.kSet):
-                sg_key = om.MObjectHandle(obj).hashCode()
-                prev_members = _sg_member_snapshots.get(sg_key)
-                cur_members = _sg_real_members(obj)
-                if prev_members is not None and cur_members is not None and cur_members == prev_members:
-                    return
-                if cur_members is not None:
-                    _sg_member_snapshots[sg_key] = cur_members
-        except (RuntimeError,TypeError):pass
+        except (RuntimeError, TypeError):
+            pass
+    # Never call MFnSet.getMembers() synchronously inside addSetMembersModifiedCallback:
+    # querying set members mid-`sets -e -fe` causes Maya to drop per-face shader assignments.
+    if obj is not None and not cmds.about(batch=True):
+        try:
+            _pending_target_handles.append(om.MObjectHandle(obj))
+            if not _target_flush_scheduled:
+                _target_flush_scheduled = True
+                from maya import utils
+                utils.executeDeferred(_flush_targets_changed)
+            return
+        except (RuntimeError, TypeError):
+            pass
     _fast_target_revision+=1
     # Maya set membership edits do not reliably emit attributeChanged.
     # Rebuild material-boundary metadata as well as the per-face target map.

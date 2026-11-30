@@ -717,13 +717,22 @@ static void bindAnisoSamplersOnce(MShaderInstance* shader) {
 static int lookupItemBucket(const MRenderItem* item) {
     if (!item) return -1;
     MDagPath path = item->sourceDagPath();
+    MObject comp = item->shadingComponent();
+    if (comp.isNull()) comp = item->component();
+    if (!path.isValid() && (item->isConsolidated() || item->isMultiDraw())) {
+        MGeometryIndexMapping mapping;
+        item->sourceIndexMapping(mapping);
+        if (mapping.geometryCount() > 0) {
+            path = mapping.dagPath(0);
+            if (comp.isNull()) comp = mapping.component(0);
+        }
+    }
     if (!path.isValid()) return -1;
     auto it = gActiveMeshMap.find(dagPathKey(path));
     if (it == gActiveMeshMap.end()) return -1;
     auto& entry = it->second;
     if (entry.fullBucket >= 0) return entry.fullBucket;
 
-    MObject comp = item->shadingComponent();
     if (comp.isNull()) return -1;
     unsigned hash = MObjectHandle(comp).hashCode();
     auto cached = entry.compCache.find(hash);
@@ -1549,7 +1558,7 @@ extern "C" __declspec(dllexport) void rp_toon_set_non_toon(const char* newlinePa
     std::string row;
     while (std::getline(stream, row)) {
         if (!row.empty()) {
-            if (gNonToonObjects.add(row.c_str())) {
+            if (gNonToonObjects.add(utf8ToMString(row))) {
                 gHasNonToonObjects = true;
             }
         }
@@ -1604,7 +1613,7 @@ extern "C" __declspec(dllexport) int rp_toon_add_bucket(
     std::istringstream stream(newlineTargets);
     std::string row;
     while (std::getline(stream, row)) {
-        if (!row.empty()) rawSel.add(row.c_str());
+        if (!row.empty()) rawSel.add(utf8ToMString(row));
     }
     if (rawSel.length() == 0) return 0;
 
