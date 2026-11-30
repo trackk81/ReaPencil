@@ -109,8 +109,18 @@ def show():
     from . import i18n
     def label(en,ko):return en if i18n.language()=='en' else ko
     if cmds.window(WINDOW,exists=True):cmds.deleteUI(WINDOW)
-    cmds.window(WINDOW,title=label('ReaPencil — Preview Performance','ReaPencil — 프리뷰 성능 설정'),widthHeight=(460,700),sizeable=True)
+    cmds.window(WINDOW,title=label('ReaPencil — Preview Performance','ReaPencil — 프리뷰 성능 설정'),widthHeight=(460,730),sizeable=True)
     cmds.columnLayout(adjustableColumn=True,rowSpacing=12)
+    try:
+        from maya.api import OpenMayaRender as omr
+        is_gl_core = (omr.MRenderer.drawAPI() == omr.MRenderer.kOpenGLCoreProfile)
+    except Exception:
+        is_gl_core = True
+    if not is_gl_core:
+        cmds.text(label=label(
+            'DirectX 11 compatibility mode: outlines render normally. Switch Viewport 2.0 Rendering engine to OpenGL - Core Profile (Compatibility) for retained GPU shaders, aiToon real-time shading, and Fast Preview.',
+            'DirectX 11 호환 모드: 외곽선 프리뷰는 정상 동작합니다. 고속 쉐이더·aiToon 리얼타임 면 쉐이딩·고속 프리뷰를 사용하려면 Maya 설정의 Viewport 2.0 엔진을 OpenGL - Core Profile (Compatibility)로 변경하세요.'
+        ),align='left',wordWrap=True,height=48,backgroundColor=(0.28,0.24,0.16))
     cmds.text(label=label('Viewport calculation only. Edit line styles in the Line Window.','뷰포트 계산 전용입니다. 선 스타일은 라인 창에서 편집하세요.'),align='left',wordWrap=True,height=36)
     cmds.checkBox('reaPencilPreviewSmoothControl',label=label('Smooth line geometry with the viewport mesh','뷰포트 메시의 스무스를 선에도 적용'),value=load()['enabled_smooth_mesh'],changeCommand=lambda v:set_option(SMOOTH,v))
     cmds.text(label=label('Off: use base-mesh lines while leaving mesh smooth display unchanged.','끄면 메시의 스무스 표시는 유지하고 선은 기본 메시로 계산합니다.'),align='left',wordWrap=True,height=32)

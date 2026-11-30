@@ -340,7 +340,8 @@ def register():
     if _library is not None:
         return True
     try:
-        if not cmds.about(batch=True) and omr.MRenderer.drawAPI() != omr.MRenderer.kOpenGLCoreProfile:
+        api = omr.MRenderer.drawAPI()
+        if api not in (omr.MRenderer.kNone, omr.MRenderer.kOpenGLCoreProfile):
             return False
     except Exception:
         pass

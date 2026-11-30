@@ -40,7 +40,7 @@ class Preview(render.MRenderOverride):
         self.alpha=[AlphaSurface('ReaPencil_alpha_surface'),AlphaDepth('ReaPencil_alpha_depth'),AlphaOverlay('ReaPencil_alpha_overlay')]+self.standard[1:]
         self.index=0
     def uiName(self):return 'ReaPencil Preview'
-    def supportedDrawAPIs(self):return render.MRenderer.kOpenGLCoreProfile
+    def supportedDrawAPIs(self):return render.MRenderer.kOpenGL|render.MRenderer.kOpenGLCoreProfile|render.MRenderer.kDirectX11
     def startOperationIterator(self):self.index=0;return True
     def renderOperation(self):return self.operations[self.index] if self.index<len(self.operations) else None
     def nextRenderOperation(self):self.index+=1;return self.index<len(self.operations)
@@ -50,13 +50,19 @@ class Preview(render.MRenderOverride):
         if fast_targets._watching:fast_targets._watching=False;viewport._scene_changed()
         live=viewport._gpu_scene
         # Transparent surfaces otherwise cover the inner half of their contour.
-        # Keep the established single scene pass for non-alpha previews.
-        self.operations=self.alpha if live and any(m.get('_gpu_alpha',{}).get('groups') for m in live.scene['meshes']) else self.standard
+        # Keep the established single scene pass for non-alpha previews and non-OpenGLCore APIs.
+        use_alpha=(render.MRenderer.drawAPI()==render.MRenderer.kOpenGLCoreProfile and live is not None
+                   and any(m.get('_gpu_alpha',{}).get('groups') for m in live.scene['meshes']))
+        self.operations=self.alpha if use_alpha else self.standard
         clear=self.operations[0].clearOperation()
-        clear.setClearColor(cmds.displayRGBColor('backgroundTop' if cmds.displayPref(q=True,displayGradient=True) else 'background',q=True)+[1.])
-        clear.setClearColor2(cmds.displayRGBColor('backgroundBottom',q=True)+[1.])
-        clear.setClearGradient(cmds.displayPref(q=True,displayGradient=True))
-        clear.setOverridesColors(True)
+        use_grad=bool(cmds.displayPref(q=True,displayGradient=True))
+        bg1=cmds.displayRGBColor('backgroundTop' if use_grad else 'background',q=True)
+        bg2=cmds.displayRGBColor('backgroundBottom',q=True)
+        if bg1:
+            clear.setClearColor(list(bg1)+[1.])
+            if bg2:clear.setClearColor2(list(bg2)+[1.])
+            clear.setClearGradient(use_grad)
+            clear.setOverridesColors(True)
         from . import viewport
         if not _pending and not viewport.helper_ready():
             _pending=True
