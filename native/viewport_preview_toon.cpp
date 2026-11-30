@@ -8,7 +8,9 @@
 
 #define NOMINMAX
 #include <windows.h>
+#include <GL/gl.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -20,6 +22,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <maya/M3dView.h>
 #include <maya/MBoundingBox.h>
 #include <maya/MDagPath.h>
 #include <maya/MDrawContext.h>
@@ -27,9 +30,11 @@
 #include <maya/MFnDagNode.h>
 #include <maya/MFnDependencyNode.h>
 #include <maya/MFnLight.h>
+#include <maya/MFnMesh.h>
 #include <maya/MFnPlugin.h>
 #include <maya/MFnSingleIndexedComponent.h>
 #include <maya/MFrameContext.h>
+#include <maya/MGeometryExtractor.h>
 #include <maya/MGlobal.h>
 #include <maya/MHWGeometry.h>
 #include <maya/MIntArray.h>
@@ -124,15 +129,127 @@ struct ToonBucket {
     bool hasPartialFaces = false;
 };
 
-// Fast per-mesh / per-face-component lookup for single-pass ToonScenePass
+// Fast per-mesh / per-face-component lookup for single-pass & multi-shader Toon passes
 struct MeshMaterialLookup {
+    MDagPath dagPath;
     int fullBucket = -1; // >= 0 if entire mesh uses one toon bucket
     struct FaceRangeBucket {
         int bucketIdx = -1;
+        MObject comp;
         std::unordered_set<int> faces;
     };
     std::vector<FaceRangeBucket> partialBuckets;
     std::unordered_map<unsigned, int> compCache; // MObjectHandle(shadingComponent).hashCode() -> bucketIdx
+};
+
+// Minimal OpenGL 4.1 Core Profile function loader for MultiShaderToonPass
+#ifndef GL_ARRAY_BUFFER
+#define GL_ARRAY_BUFFER 0x8892
+#define GL_ELEMENT_ARRAY_BUFFER 0x8893
+#define GL_STATIC_DRAW 0x88E4
+#define GL_DYNAMIC_DRAW 0x88E8
+#define GL_CURRENT_PROGRAM 0x8B8D
+#define GL_ACTIVE_ATTRIBUTES 0x8B89
+#define GL_VERTEX_ARRAY_BINDING 0x85B5
+#define GL_ARRAY_BUFFER_BINDING 0x8894
+#define GL_ELEMENT_ARRAY_BUFFER_BINDING 0x8895
+#endif
+typedef ptrdiff_t GLsizeiptrRP;
+typedef char GLcharRP;
+
+struct GlApi {
+    void (APIENTRY* genVertexArrays)(GLsizei, GLuint*) = nullptr;
+    void (APIENTRY* deleteVertexArrays)(GLsizei, const GLuint*) = nullptr;
+    void (APIENTRY* bindVertexArray)(GLuint) = nullptr;
+    void (APIENTRY* genBuffers)(GLsizei, GLuint*) = nullptr;
+    void (APIENTRY* deleteBuffers)(GLsizei, const GLuint*) = nullptr;
+    void (APIENTRY* bindBuffer)(GLenum, GLuint) = nullptr;
+    void (APIENTRY* bufferData)(GLenum, GLsizeiptrRP, const void*, GLenum) = nullptr;
+    void (APIENTRY* enableVertexAttribArray)(GLuint) = nullptr;
+    void (APIENTRY* disableVertexAttribArray)(GLuint) = nullptr;
+    void (APIENTRY* vertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*) = nullptr;
+    void (APIENTRY* vertexAttrib2f)(GLuint, GLfloat, GLfloat) = nullptr;
+    void (APIENTRY* vertexAttrib3f)(GLuint, GLfloat, GLfloat, GLfloat) = nullptr;
+    void (APIENTRY* getProgramiv)(GLuint, GLenum, GLint*) = nullptr;
+    void (APIENTRY* getActiveAttrib)(GLuint, GLuint, GLsizei, GLsizei*, GLint*, GLenum*, GLcharRP*) = nullptr;
+    GLint (APIENTRY* getAttribLocation)(GLuint, const GLcharRP*) = nullptr;
+    bool loaded = false;
+
+    bool ensure() {
+        if (loaded) return genVertexArrays != nullptr;
+        auto load = [](const char* name) -> void* {
+            return reinterpret_cast<void*>(wglGetProcAddress(name));
+        };
+        genVertexArrays = reinterpret_cast<decltype(genVertexArrays)>(load("glGenVertexArrays"));
+        deleteVertexArrays = reinterpret_cast<decltype(deleteVertexArrays)>(load("glDeleteVertexArrays"));
+        bindVertexArray = reinterpret_cast<decltype(bindVertexArray)>(load("glBindVertexArray"));
+        genBuffers = reinterpret_cast<decltype(genBuffers)>(load("glGenBuffers"));
+        deleteBuffers = reinterpret_cast<decltype(deleteBuffers)>(load("glDeleteBuffers"));
+        bindBuffer = reinterpret_cast<decltype(bindBuffer)>(load("glBindBuffer"));
+        bufferData = reinterpret_cast<decltype(bufferData)>(load("glBufferData"));
+        enableVertexAttribArray = reinterpret_cast<decltype(enableVertexAttribArray)>(load("glEnableVertexAttribArray"));
+        disableVertexAttribArray = reinterpret_cast<decltype(disableVertexAttribArray)>(load("glDisableVertexAttribArray"));
+        vertexAttribPointer = reinterpret_cast<decltype(vertexAttribPointer)>(load("glVertexAttribPointer"));
+        vertexAttrib2f = reinterpret_cast<decltype(vertexAttrib2f)>(load("glVertexAttrib2f"));
+        vertexAttrib3f = reinterpret_cast<decltype(vertexAttrib3f)>(load("glVertexAttrib3f"));
+        getProgramiv = reinterpret_cast<decltype(getProgramiv)>(load("glGetProgramiv"));
+        getActiveAttrib = reinterpret_cast<decltype(getActiveAttrib)>(load("glGetActiveAttrib"));
+        getAttribLocation = reinterpret_cast<decltype(getAttribLocation)>(load("glGetAttribLocation"));
+        loaded = (genVertexArrays && deleteVertexArrays && bindVertexArray &&
+                  genBuffers && deleteBuffers && bindBuffer && bufferData &&
+                  enableVertexAttribArray && disableVertexAttribArray && vertexAttribPointer &&
+                  vertexAttrib2f && vertexAttrib3f && getProgramiv && getActiveAttrib && getAttribLocation);
+        return loaded;
+    }
+};
+static GlApi gGl;
+
+struct MultiShaderSubDraw {
+    int bucketIdx = -1;
+    GLuint ebo = 0;
+    unsigned indexCount = 0;
+    bool isTransparent = false;
+};
+
+struct MultiShaderGpuMesh {
+    MDagPath dagPath;
+    unsigned bucketRev = ~0u;
+    unsigned geomGen = ~0u;
+    int smoothMode = -1;
+    int smoothLevel = -1;
+    unsigned vertexCount = 0;
+    bool hasNormal = false;
+    bool hasUv = false;
+    MPoint bboxMin, bboxMax;
+    GLuint vao = 0;
+    GLuint vboPos = 0;
+    GLuint vboNorm = 0;
+    GLuint vboUv = 0;
+    GLint boundProg = -1;
+    GLint boundLocPos = -1;
+    GLint boundLocNorm = -1;
+    GLint boundLocUv = -1;
+    std::vector<MultiShaderSubDraw> draws;
+
+    void releaseGl() {
+        if (!gGl.loaded) {
+            vao = vboPos = vboNorm = vboUv = 0;
+            draws.clear();
+            boundProg = -1;
+            return;
+        }
+        for (auto& d : draws) {
+            if (d.ebo) gGl.deleteBuffers(1, &d.ebo);
+        }
+        draws.clear();
+        if (vboPos) { gGl.deleteBuffers(1, &vboPos); vboPos = 0; }
+        if (vboNorm) { gGl.deleteBuffers(1, &vboNorm); vboNorm = 0; }
+        if (vboUv) { gGl.deleteBuffers(1, &vboUv); vboUv = 0; }
+        if (vao) { gGl.deleteVertexArrays(1, &vao); vao = 0; }
+        boundProg = -1;
+        boundLocPos = boundLocNorm = boundLocUv = -1;
+    }
+    ~MultiShaderGpuMesh() { releaseGl(); }
 };
 
 struct ShadowTargets {
@@ -218,12 +335,18 @@ static MSelectionList gActiveTransparentToonObjects;
 static MSelectionList gShadowCasterObjects;
 static bool gHasOpaqueToon = false;
 static bool gHasTransparentToon = false;
+static bool gHasMultiShaderOpaque = false;
+static bool gHasMultiShaderTransparent = false;
+static bool gInInteractionThisFrame = false;
 static bool gTransparentPassActive = false;
 static MSelectionList gNonToonObjects;
 static bool gHasNonToonObjects = false;
 
 // Single shared shader for consolidated single-pass ToonScenePass
 static MShaderInstance* gToonShader = nullptr;
+// Dedicated shader (no preDraw callback) for per-face multi-shader meshes
+static MShaderInstance* gMultiFaceShader = nullptr;
+static std::unordered_map<unsigned long long, std::unique_ptr<MultiShaderGpuMesh>> gMultiShaderMeshes;
 static int gLastBoundBucket = -2;
 static unsigned gLastFrameLightBound = ~0u;
 
@@ -310,6 +433,13 @@ static void releaseTextures() {
     gTextures.clear();
 }
 
+static void releaseMultiShaderMeshes() {
+    for (auto& kv : gMultiShaderMeshes) {
+        if (kv.second) kv.second->releaseGl();
+    }
+    gMultiShaderMeshes.clear();
+}
+
 static void releaseToonShaders() {
     auto renderer = MRenderer::theRenderer();
     auto shaderMgr = renderer ? renderer->getShaderManager() : nullptr;
@@ -317,6 +447,11 @@ static void releaseToonShaders() {
         shaderMgr->releaseShader(gToonShader);
     }
     gToonShader = nullptr;
+    if (gMultiFaceShader && shaderMgr) {
+        shaderMgr->releaseShader(gMultiFaceShader);
+    }
+    gMultiFaceShader = nullptr;
+    releaseMultiShaderMeshes();
     for (auto* s : gMultiShaders) {
         if (s && shaderMgr) shaderMgr->releaseShader(s);
     }
@@ -809,7 +944,7 @@ static void shadowPostDraw(MDrawContext& context, const MRenderItemList&, MShade
     MStateManager::releaseDepthStencilState(prev.depth);
 }
 
-static void bindFrameUniforms(MDrawContext& context, MShaderInstance* shader) {
+static void bindFrameUniforms(const MDrawContext& context, MShaderInstance* shader) {
     if (gHasMainEye) {
         shader->setParameter("eyeVector", gMainEyeVector);
     } else {
@@ -1006,6 +1141,8 @@ static bool syncBucketsToGpu() {
     gShadowCasterObjects.clear();
     gHasOpaqueToon = false;
     gHasTransparentToon = false;
+    gHasMultiShaderOpaque = false;
+    gHasMultiShaderTransparent = false;
     for (auto& pending : gPendingBuckets) {
         if (!pending) continue;
         auto active = std::make_unique<ToonBucket>();
@@ -1013,21 +1150,62 @@ static bool syncBucketsToGpu() {
         active->params = pending->params;
         active->selection = pending->selection;
         active->hasPartialFaces = pending->hasPartialFaces;
-        if (active->params.isTransparent) {
-            gActiveTransparentToonObjects.merge(active->selection);
-            gHasTransparentToon = true;
-        } else {
-            gActiveOpaqueToonObjects.merge(active->selection);
-            gShadowCasterObjects.merge(active->selection);
-            gHasOpaqueToon = true;
-        }
         gActiveBuckets.push_back(std::move(active));
+    }
+    gActiveMeshMap = gPendingMeshMap;
+    gActiveToonObjects.clear();
+    for (const auto& kv : gActiveMeshMap) {
+        const auto& entry = kv.second;
+        if (!entry.dagPath.isValid()) continue;
+        if (entry.fullBucket >= 0 && static_cast<size_t>(entry.fullBucket) < gActiveBuckets.size()) {
+            bool isTrans = gActiveBuckets[entry.fullBucket]->params.isTransparent;
+            gActiveToonObjects.add(entry.dagPath, MObject::kNullObj, true);
+            if (isTrans) {
+                gActiveTransparentToonObjects.add(entry.dagPath, MObject::kNullObj, true);
+                gHasTransparentToon = true;
+            } else {
+                gActiveOpaqueToonObjects.add(entry.dagPath, MObject::kNullObj, true);
+                gShadowCasterObjects.add(entry.dagPath, MObject::kNullObj, true);
+                gHasOpaqueToon = true;
+            }
+        } else if (!entry.partialBuckets.empty()) {
+            bool anyOpaque = false;
+            bool anyTrans = false;
+            for (const auto& pb : entry.partialBuckets) {
+                if (pb.bucketIdx >= 0 && static_cast<size_t>(pb.bucketIdx) < gActiveBuckets.size()) {
+                    if (gActiveBuckets[pb.bucketIdx]->params.isTransparent) anyTrans = true;
+                    else anyOpaque = true;
+                }
+            }
+            if (anyOpaque) {
+                gHasMultiShaderOpaque = true;
+                gShadowCasterObjects.add(entry.dagPath, MObject::kNullObj, true);
+            }
+            if (anyTrans) {
+                gHasMultiShaderTransparent = true;
+            }
+        }
+    }
+    if ((gHasMultiShaderOpaque || gHasMultiShaderTransparent) && !gMultiFaceShader) {
+        gMultiFaceShader = shaderMgr->getEffectsFileShader(
+            shaderMPath, "Main", nullptr, 0, true, nullptr, nullptr);
+        if (gMultiFaceShader) {
+            gMultiFaceShader->setIsTransparent(false);
+            bindAnisoSamplersOnce(gMultiFaceShader);
+        }
+    }
+    // Prune stale GL meshes no longer in gActiveMeshMap
+    for (auto it = gMultiShaderMeshes.begin(); it != gMultiShaderMeshes.end(); ) {
+        auto activeIt = gActiveMeshMap.find(it->first);
+        if (activeIt == gActiveMeshMap.end() || activeIt->second.fullBucket >= 0 || activeIt->second.partialBuckets.empty()) {
+            it = gMultiShaderMeshes.erase(it);
+        } else {
+            ++it;
+        }
     }
     if (gHasNonToonObjects) {
         gShadowCasterObjects.merge(gNonToonObjects);
     }
-    gActiveMeshMap = gPendingMeshMap;
-    gActiveToonObjects = gPendingToonObjects;
     gLastBoundBucket = -2;
 
     if (gForceMultiPass) {
@@ -1191,6 +1369,385 @@ public:
     }
 };
 
+static bool isPathInIsolateList(const MDagPath& path, const MSelectionList& isoList) {
+    MDagPath cur = path;
+    while (cur.length() > 0) {
+        if (isoList.hasItem(cur)) return true;
+        if (!cur.pop()) break;
+    }
+    return false;
+}
+
+static bool resolveToonAttribLocations(GLuint prog, GLint& locPos, GLint& locNorm, GLint& locUv) {
+    locPos = gGl.getAttribLocation(prog, "inPosition");
+    locNorm = gGl.getAttribLocation(prog, "inNormal");
+    locUv = gGl.getAttribLocation(prog, "inUV");
+    if (locPos >= 0 && locNorm >= 0 && locUv >= 0) return true;
+
+    GLint count = 0;
+    gGl.getProgramiv(prog, GL_ACTIVE_ATTRIBUTES, &count);
+    for (GLint i = 0; i < count; ++i) {
+        GLcharRP nameBuf[256] = {};
+        GLsizei len = 0;
+        GLint size = 0;
+        GLenum type = 0;
+        gGl.getActiveAttrib(prog, static_cast<GLuint>(i), 255, &len, &size, &type, nameBuf);
+        std::string lower(nameBuf, len);
+        for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        GLint loc = gGl.getAttribLocation(prog, nameBuf);
+        if (loc < 0) continue;
+        if (locPos < 0 && (lower.find("position") != std::string::npos || lower.find("pos") != std::string::npos)) {
+            locPos = loc;
+        } else if (locNorm < 0 && (lower.find("normal") != std::string::npos || lower.find("norm") != std::string::npos)) {
+            locNorm = loc;
+        } else if (locUv < 0 && (lower.find("uv") != std::string::npos || lower.find("texcoord") != std::string::npos)) {
+            locUv = loc;
+        }
+    }
+    return locPos >= 0;
+}
+
+static bool extractMultiShaderCpu(
+    const MeshMaterialLookup& entry,
+    std::vector<float>& outPos,
+    std::vector<float>& outNorm,
+    std::vector<float>& outUv,
+    unsigned& outVertCount,
+    bool& outHasNorm,
+    bool& outHasUv,
+    std::vector<std::pair<int, std::vector<uint32_t>>>& outBucketIndices
+) {
+    outPos.clear();
+    outNorm.clear();
+    outUv.clear();
+    outBucketIndices.clear();
+    outVertCount = 0;
+    outHasNorm = false;
+    outHasUv = false;
+    if (!entry.dagPath.isValid() || entry.partialBuckets.empty()) return false;
+
+    MGeometryRequirements req;
+    MVertexBufferDescriptor posDesc("", MGeometry::kPosition, MGeometry::kFloat, 3);
+    MVertexBufferDescriptor normDesc("", MGeometry::kNormal, MGeometry::kFloat, 3);
+    MVertexBufferDescriptor uvDesc("", MGeometry::kTexture, MGeometry::kFloat, 2);
+    req.addVertexRequirement(posDesc);
+    req.addVertexRequirement(normDesc);
+    req.addVertexRequirement(uvDesc);
+
+    std::vector<MIndexBufferDescriptor> idxDescs;
+    std::vector<int> descBuckets;
+    idxDescs.reserve(entry.partialBuckets.size());
+    descBuckets.reserve(entry.partialBuckets.size());
+    for (size_t k = 0; k < entry.partialBuckets.size(); ++k) {
+        const auto& pb = entry.partialBuckets[k];
+        if (pb.comp.isNull() || pb.bucketIdx < 0) continue;
+        MString idxName = MString("rp_multi_idx_") + static_cast<int>(k);
+        MIndexBufferDescriptor desc(
+            MIndexBufferDescriptor::kTriangle,
+            idxName,
+            MGeometry::kTriangles,
+            0,
+            pb.comp,
+            MGeometry::kUnsignedInt32
+        );
+        req.addIndexingRequirement(desc);
+        idxDescs.push_back(desc);
+        descBuckets.push_back(pb.bucketIdx);
+    }
+    if (idxDescs.empty()) return false;
+
+    MStatus st;
+    MGeometryExtractor extractor(req, entry.dagPath, MHWRender::kPolyGeom_Normal, &st);
+    if (!st) return false;
+
+    unsigned vCount = extractor.vertexCount();
+    if (vCount == 0) return false;
+
+    outPos.resize(static_cast<size_t>(vCount) * 3, 0.0f);
+    if (!extractor.populateVertexBuffer(outPos.data(), vCount, posDesc)) return false;
+
+    outNorm.resize(static_cast<size_t>(vCount) * 3, 0.0f);
+    outHasNorm = static_cast<bool>(extractor.populateVertexBuffer(outNorm.data(), vCount, normDesc));
+
+    outUv.resize(static_cast<size_t>(vCount) * 2, 0.0f);
+    outHasUv = static_cast<bool>(extractor.populateVertexBuffer(outUv.data(), vCount, uvDesc));
+
+    for (size_t k = 0; k < idxDescs.size(); ++k) {
+        unsigned primCount = extractor.primitiveCount(idxDescs[k]);
+        if (primCount == 0) continue;
+        unsigned minCount = MGeometryExtractor::minimumBufferSize(primCount, MGeometry::kTriangles);
+        if (minCount == 0) continue;
+        std::vector<uint32_t> indices(minCount, 0u);
+        if (extractor.populateIndexBuffer(indices.data(), primCount, idxDescs[k])) {
+            outBucketIndices.emplace_back(descBuckets[k], std::move(indices));
+        }
+    }
+    outVertCount = vCount;
+    return !outBucketIndices.empty();
+}
+
+static bool ensureMultiShaderGpuMesh(unsigned long long key, const MeshMaterialLookup& entry, MultiShaderGpuMesh*& outMesh) {
+    outMesh = nullptr;
+    if (!entry.dagPath.isValid()) return false;
+
+    MStatus st;
+    MFnDagNode fnDag(entry.dagPath, &st);
+    if (!st) return false;
+    MBoundingBox box = fnDag.boundingBox(&st);
+    MPoint bMin = st ? box.min() : MPoint();
+    MPoint bMax = st ? box.max() : MPoint();
+
+    int smoothMode = 0;
+    int smoothLevel = 0;
+    MFnDependencyNode fnDep(entry.dagPath.node());
+    MPlug smPlug = fnDep.findPlug("displaySmoothMesh", false, &st);
+    if (st) smoothMode = smPlug.asInt();
+    MPlug slPlug = fnDep.findPlug("smoothLevel", false, &st);
+    if (st) smoothLevel = slPlug.asInt();
+
+    auto& ptr = gMultiShaderMeshes[key];
+    if (!ptr) ptr = std::make_unique<MultiShaderGpuMesh>();
+    MultiShaderGpuMesh& gpu = *ptr;
+
+    bool bboxChanged = (gpu.bboxMin.distanceTo(bMin) > 1e-5 || gpu.bboxMax.distanceTo(bMax) > 1e-5);
+    bool needsRebuild = (
+        gpu.vao == 0 ||
+        gpu.bucketRev != gBucketRevision ||
+        gpu.geomGen != gSceneGeomGeneration ||
+        gpu.smoothMode != smoothMode ||
+        gpu.smoothLevel != smoothLevel ||
+        bboxChanged ||
+        gInInteractionThisFrame
+    );
+
+    if (needsRebuild) {
+        std::vector<float> posData, normData, uvData;
+        unsigned vCount = 0;
+        bool hasNorm = false, hasUv = false;
+        std::vector<std::pair<int, std::vector<uint32_t>>> bucketIndices;
+        if (!extractMultiShaderCpu(entry, posData, normData, uvData, vCount, hasNorm, hasUv, bucketIndices)) {
+            return false;
+        }
+        gpu.releaseGl();
+        gGl.genVertexArrays(1, &gpu.vao);
+        gGl.genBuffers(1, &gpu.vboPos);
+        gGl.bindBuffer(GL_ARRAY_BUFFER, gpu.vboPos);
+        gGl.bufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptrRP>(posData.size() * sizeof(float)), posData.data(), GL_DYNAMIC_DRAW);
+
+        if (hasNorm) {
+            gGl.genBuffers(1, &gpu.vboNorm);
+            gGl.bindBuffer(GL_ARRAY_BUFFER, gpu.vboNorm);
+            gGl.bufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptrRP>(normData.size() * sizeof(float)), normData.data(), GL_DYNAMIC_DRAW);
+        }
+        if (hasUv) {
+            gGl.genBuffers(1, &gpu.vboUv);
+            gGl.bindBuffer(GL_ARRAY_BUFFER, gpu.vboUv);
+            gGl.bufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptrRP>(uvData.size() * sizeof(float)), uvData.data(), GL_DYNAMIC_DRAW);
+        }
+        for (const auto& bi : bucketIndices) {
+            int bIdx = bi.first;
+            if (bIdx < 0 || static_cast<size_t>(bIdx) >= gActiveBuckets.size()) continue;
+            MultiShaderSubDraw sub;
+            sub.bucketIdx = bIdx;
+            sub.indexCount = static_cast<unsigned>(bi.second.size());
+            sub.isTransparent = gActiveBuckets[bIdx]->params.isTransparent;
+            gGl.genBuffers(1, &sub.ebo);
+            gGl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, sub.ebo);
+            gGl.bufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptrRP>(bi.second.size() * sizeof(uint32_t)), bi.second.data(), GL_STATIC_DRAW);
+            gpu.draws.push_back(sub);
+        }
+        gpu.dagPath = entry.dagPath;
+        gpu.bucketRev = gBucketRevision;
+        gpu.geomGen = gSceneGeomGeneration;
+        gpu.smoothMode = smoothMode;
+        gpu.smoothLevel = smoothLevel;
+        gpu.vertexCount = vCount;
+        gpu.hasNormal = hasNorm;
+        gpu.hasUv = hasUv;
+        gpu.bboxMin = bMin;
+        gpu.bboxMax = bMax;
+        gpu.boundProg = -1;
+    }
+
+    outMesh = &gpu;
+    return !gpu.draws.empty();
+}
+
+class MultiShaderToonPass : public MUserRenderOperation {
+    bool transparentPass = false;
+public:
+    MultiShaderToonPass(const MString& name, bool transparent)
+        : MUserRenderOperation(name), transparentPass(transparent) {}
+
+    const MCameraOverride* cameraOverride() override {
+        return gHasMainCam ? &gMainCam : nullptr;
+    }
+    bool requiresResetDeviceStates() const override { return true; }
+
+    MStatus execute(const MDrawContext& context) override {
+        if (!gMultiFaceShader || !gGl.ensure()) return MS::kSuccess;
+        if (context.getSelectionInfo()) return MS::kSuccess;
+
+        unsigned int style = context.getDisplayStyle();
+        bool isShaded = (style & (MFrameContext::kGouraudShaded | MFrameContext::kFlatShaded | MFrameContext::kTextured)) != 0;
+        if (!isShaded) return MS::kSuccess;
+        if (context.objectTypeExclusions() & MFrameContext::kExcludeMeshes) return MS::kSuccess;
+
+        bool hasIsoFilter = false;
+        MSelectionList isoList;
+        MString dest;
+        if (context.renderingDestination(dest) == MFrameContext::k3dViewport && dest.length() > 0) {
+            M3dView view;
+            if (M3dView::getM3dViewFromModelPanel(dest, view) && view.viewIsFiltered()) {
+                if (view.filteredObjectList(isoList)) {
+                    hasIsoFilter = true;
+                }
+            }
+        }
+
+        MStatus st;
+        MMatrix viewProj = context.getMatrix(MFrameContext::kViewProjMtx, &st);
+        if (!st) return MS::kSuccess;
+
+        GLint prevVao = 0, prevArr = 0, prevElem = 0;
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArr);
+        glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &prevElem);
+
+        auto stateMgr = context.getStateManager();
+        const MBlendState* prevBlend = stateMgr ? stateMgr->getBlendState() : nullptr;
+        const MRasterizerState* prevRaster = stateMgr ? stateMgr->getRasterizerState() : nullptr;
+        const MDepthStencilState* prevDepth = stateMgr ? stateMgr->getDepthStencilState() : nullptr;
+
+        if (!gOpaqueBlend) {
+            MBlendStateDesc bDesc;
+            bDesc.targetBlends[0].blendEnable = false;
+            gOpaqueBlend = MStateManager::acquireBlendState(bDesc);
+        }
+        if (!gAlphaBlend) {
+            MBlendStateDesc aDesc;
+            aDesc.targetBlends[0].blendEnable = true;
+            aDesc.targetBlends[0].sourceBlend = MBlendState::kSourceAlpha;
+            aDesc.targetBlends[0].destinationBlend = MBlendState::kInvSourceAlpha;
+            aDesc.targetBlends[0].alphaSourceBlend = MBlendState::kOne;
+            aDesc.targetBlends[0].alphaDestinationBlend = MBlendState::kInvSourceAlpha;
+            gAlphaBlend = MStateManager::acquireBlendState(aDesc);
+        }
+        if (!gToonDepth) {
+            MDepthStencilStateDesc dDesc;
+            dDesc.depthEnable = true;
+            dDesc.depthWriteEnable = true;
+            dDesc.depthFunc = MStateManager::kCompareLessEqual;
+            gToonDepth = MStateManager::acquireDepthStencilState(dDesc);
+        }
+        if (!gTransparentDepth) {
+            MDepthStencilStateDesc tdDesc;
+            tdDesc.depthEnable = true;
+            tdDesc.depthWriteEnable = false;
+            tdDesc.depthFunc = MStateManager::kCompareLessEqual;
+            gTransparentDepth = MStateManager::acquireDepthStencilState(tdDesc);
+        }
+        if (!gShadowRaster) {
+            MRasterizerStateDesc rDesc;
+            rDesc.cullMode = MRasterizerState::kCullNone;
+            gShadowRaster = MStateManager::acquireRasterizerState(rDesc);
+        }
+        if (stateMgr) {
+            stateMgr->setBlendState(transparentPass ? gAlphaBlend : gOpaqueBlend);
+            stateMgr->setRasterizerState(gShadowRaster);
+            stateMgr->setDepthStencilState(transparentPass ? gTransparentDepth : gToonDepth);
+        }
+
+        bindFrameUniforms(context, gMultiFaceShader);
+        gMultiFaceShader->setParameter("useManualXf", true);
+        gMultiFaceShader->setParameter("passAllowed", true);
+
+        for (const auto& kv : gActiveMeshMap) {
+            const auto& entry = kv.second;
+            if (entry.fullBucket >= 0 || entry.partialBuckets.empty()) continue;
+            if (!entry.dagPath.isValid() || !entry.dagPath.isVisible()) continue;
+            if (hasIsoFilter && !isPathInIsolateList(entry.dagPath, isoList)) continue;
+
+            MultiShaderGpuMesh* gpu = nullptr;
+            if (!ensureMultiShaderGpuMesh(kv.first, entry, gpu) || !gpu) continue;
+
+            MMatrix worldMtx = entry.dagPath.inclusiveMatrix(&st);
+            if (!st) continue;
+            MMatrix worldIT = worldMtx.inverse().transpose();
+            MMatrix wvp = worldMtx * viewProj;
+
+            gMultiFaceShader->setParameter("manualWorldXf", worldMtx);
+            gMultiFaceShader->setParameter("manualWorldITXf", worldIT);
+            gMultiFaceShader->setParameter("manualWvpXf", wvp);
+
+            for (const auto& sub : gpu->draws) {
+                if (sub.isTransparent != transparentPass || sub.indexCount == 0 || !sub.ebo) continue;
+                if (sub.bucketIdx < 0 || static_cast<size_t>(sub.bucketIdx) >= gActiveBuckets.size()) continue;
+
+                bindMaterialUniforms(gMultiFaceShader, gActiveBuckets[sub.bucketIdx]->params);
+                if (!gMultiFaceShader->bind(context)) continue;
+                gMultiFaceShader->updateParameters(context);
+                if (gMultiFaceShader->activatePass(context, 0)) {
+                    GLint curProg = 0;
+                    glGetIntegerv(GL_CURRENT_PROGRAM, &curProg);
+                    if (curProg > 0) {
+                        if (gpu->boundProg != curProg) {
+                            GLint lp = -1, ln = -1, lu = -1;
+                            if (resolveToonAttribLocations(static_cast<GLuint>(curProg), lp, ln, lu)) {
+                                gGl.bindVertexArray(gpu->vao);
+                                gGl.bindBuffer(GL_ARRAY_BUFFER, gpu->vboPos);
+                                gGl.enableVertexAttribArray(static_cast<GLuint>(lp));
+                                gGl.vertexAttribPointer(static_cast<GLuint>(lp), 3, GL_FLOAT, GL_FALSE, 0, nullptr);
+                                if (ln >= 0) {
+                                    if (gpu->hasNormal && gpu->vboNorm) {
+                                        gGl.bindBuffer(GL_ARRAY_BUFFER, gpu->vboNorm);
+                                        gGl.enableVertexAttribArray(static_cast<GLuint>(ln));
+                                        gGl.vertexAttribPointer(static_cast<GLuint>(ln), 3, GL_FLOAT, GL_FALSE, 0, nullptr);
+                                    } else {
+                                        gGl.disableVertexAttribArray(static_cast<GLuint>(ln));
+                                        gGl.vertexAttrib3f(static_cast<GLuint>(ln), 0.0f, 1.0f, 0.0f);
+                                    }
+                                }
+                                if (lu >= 0) {
+                                    if (gpu->hasUv && gpu->vboUv) {
+                                        gGl.bindBuffer(GL_ARRAY_BUFFER, gpu->vboUv);
+                                        gGl.enableVertexAttribArray(static_cast<GLuint>(lu));
+                                        gGl.vertexAttribPointer(static_cast<GLuint>(lu), 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+                                    } else {
+                                        gGl.disableVertexAttribArray(static_cast<GLuint>(lu));
+                                        gGl.vertexAttrib2f(static_cast<GLuint>(lu), 0.0f, 0.0f);
+                                    }
+                                }
+                                gpu->boundProg = curProg;
+                                gpu->boundLocPos = lp;
+                                gpu->boundLocNorm = ln;
+                                gpu->boundLocUv = lu;
+                            }
+                        }
+                        if (gpu->boundProg == curProg && gpu->boundLocPos >= 0) {
+                            gGl.bindVertexArray(gpu->vao);
+                            gGl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, sub.ebo);
+                            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(sub.indexCount), GL_UNSIGNED_INT, nullptr);
+                        }
+                    }
+                }
+                gMultiFaceShader->unbind(context);
+            }
+        }
+
+        gGl.bindVertexArray(static_cast<GLuint>(prevVao));
+        gGl.bindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevArr));
+        gGl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLuint>(prevElem));
+
+        if (stateMgr) {
+            if (prevBlend) { stateMgr->setBlendState(prevBlend); MStateManager::releaseBlendState(prevBlend); }
+            if (prevRaster) { stateMgr->setRasterizerState(prevRaster); MStateManager::releaseRasterizerState(prevRaster); }
+            if (prevDepth) { stateMgr->setDepthStencilState(prevDepth); MStateManager::releaseDepthStencilState(prevDepth); }
+        }
+        return MS::kSuccess;
+    }
+};
+
 class AlphaDepthPass : public MSceneRender {
     MSelectionList helperSel;
 public:
@@ -1243,7 +1800,9 @@ class PreviewToonOverride : public MRenderOverride {
     StandardScenePass alphaSurface{"ReaPencil_alpha_surface", true};
     BaseNonToonPass toonBase;
     ToonSinglePass toonSingle;
+    MultiShaderToonPass multiShaderOpaque{"ReaPencil_toon_multi_opaque", false};
     ToonTransparentPass toonTransparent;
+    MultiShaderToonPass multiShaderTransparent{"ReaPencil_toon_multi_transparent", true};
     std::vector<std::unique_ptr<ToonMultiPass>> toonMultiPasses;
     AlphaDepthPass alphaDepth;
     OverlayPass overlay;
@@ -1307,8 +1866,10 @@ public:
         gHasMainCam = false;
         gHasMainEye = false;
         bool inInteraction = false;
+        bool inSelection = false;
         if (auto ctx = getFrameContext()) {
             inInteraction = ctx->inUserInteraction();
+            inSelection = (ctx->getSelectionInfo() != nullptr);
             MDagPath camPath = ctx->getCurrentCameraPath();
             if (camPath.isValid()) {
                 gMainCam = MCameraOverride();
@@ -1341,6 +1902,15 @@ public:
             }
         }
 
+        gInInteractionThisFrame = inInteraction;
+        if (inSelection) {
+            applyBackgroundClear(stdScene);
+            ops.push_back(&stdScene);
+            ops.push_back(&hud);
+            ops.push_back(&present);
+            return MS::kSuccess;
+        }
+
         bool useToon = gToonEnabled && !gShaderPath.empty() && !gPendingBuckets.empty();
         if (useToon) {
             updateDirectionalLights();
@@ -1364,9 +1934,17 @@ public:
             ops.push_back(&toonBase);
 
             if (!gForceMultiPass) {
-                ops.push_back(&toonSingle);
+                if (gHasOpaqueToon) {
+                    ops.push_back(&toonSingle);
+                }
+                if (gHasMultiShaderOpaque) {
+                    ops.push_back(&multiShaderOpaque);
+                }
                 if (gHasTransparentToon) {
                     ops.push_back(&toonTransparent);
+                }
+                if (gHasMultiShaderTransparent) {
+                    ops.push_back(&multiShaderTransparent);
                 }
             } else {
                 while (toonMultiPasses.size() < gActiveBuckets.size()) {
@@ -1536,6 +2114,8 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gNonToonObjects.clear();
     gHasOpaqueToon = false;
     gHasTransparentToon = false;
+    gHasMultiShaderOpaque = false;
+    gHasMultiShaderTransparent = false;
     gHasNonToonObjects = false;
     gUploadedRevision = ~0u;
     gPythonNeedsSetup = true;
@@ -1625,6 +2205,7 @@ extern "C" __declspec(dllexport) int rp_toon_add_bucket(
         gPendingToonObjects.add(path, MObject::kNullObj, true);
 
         auto& entry = gPendingMeshMap[dagPathKey(path)];
+        entry.dagPath = path;
         if (comp.isNull()) {
             entry.fullBucket = bucketIdx;
         } else {
@@ -1635,7 +2216,7 @@ extern "C" __declspec(dllexport) int rp_toon_add_bucket(
                 if (pb.bucketIdx == bucketIdx) { target = &pb; break; }
             }
             if (!target) {
-                entry.partialBuckets.push_back({bucketIdx, {}});
+                entry.partialBuckets.push_back({bucketIdx, MObject::kNullObj, {}});
                 target = &entry.partialBuckets.back();
             }
             MIntArray ids;
@@ -1644,6 +2225,12 @@ extern "C" __declspec(dllexport) int rp_toon_add_bucket(
                 for (unsigned j = 0; j < ids.length(); ++j) {
                     target->faces.insert(ids[j]);
                 }
+            }
+            if (target->comp.isNull()) {
+                target->comp = comp;
+            } else if (ids.length() > 0) {
+                MFnSingleIndexedComponent dstComp(target->comp);
+                dstComp.addElements(ids);
             }
         }
     }
@@ -1709,6 +2296,36 @@ extern "C" __declspec(dllexport) void rp_toon_end() {
     ++gSceneGeomGeneration;
     gShadowMapValid = false;
     gMixedBatchCount = 0;
+}
+
+extern "C" __declspec(dllexport) unsigned rp_toon_multi_mesh_count() {
+    unsigned n = 0;
+    for (const auto& kv : gPendingMeshMap) {
+        if (kv.second.fullBucket < 0 && !kv.second.partialBuckets.empty()) ++n;
+    }
+    return n;
+}
+
+extern "C" __declspec(dllexport) int rp_toon_test_multi_extract(int* outVerts, int* outSubDraws, int* outTotalIndices) {
+    int totalV = 0, totalSubs = 0, totalIdx = 0;
+    for (const auto& kv : gPendingMeshMap) {
+        const auto& entry = kv.second;
+        if (entry.fullBucket >= 0 || entry.partialBuckets.empty()) continue;
+        std::vector<float> pos, norm, uv;
+        unsigned vCount = 0;
+        bool hn = false, hu = false;
+        std::vector<std::pair<int, std::vector<uint32_t>>> bi;
+        if (!extractMultiShaderCpu(entry, pos, norm, uv, vCount, hn, hu, bi)) {
+            return 0;
+        }
+        totalV += static_cast<int>(vCount);
+        totalSubs += static_cast<int>(bi.size());
+        for (const auto& item : bi) totalIdx += static_cast<int>(item.second.size());
+    }
+    if (outVerts) *outVerts = totalV;
+    if (outSubDraws) *outSubDraws = totalSubs;
+    if (outTotalIndices) *outTotalIndices = totalIdx;
+    return 1;
 }
 
 extern "C" __declspec(dllexport) int rp_toon_verify_shader(const char* path) {

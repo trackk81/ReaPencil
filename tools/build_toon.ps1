@@ -12,7 +12,7 @@ $vcvars='C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxil
 $lines=@(
     '@echo off',
     ('call "'+$vcvars+'" >nul'),
-    ('cl /nologo /LD /O2 /MD /EHsc /std:c++17 /DNT_PLUGIN /DREQUIRE_IOSTREAM /I"'+$MayaRoot+'\include" viewport_preview_toon.cpp /link /OUT:'+$OutputName+' /LIBPATH:"'+$MayaRoot+'\lib" Foundation.lib OpenMaya.lib OpenMayaUI.lib OpenMayaRender.lib /EXPORT:initializePlugin /EXPORT:uninitializePlugin'),
+    ('cl /nologo /LD /O2 /MD /EHsc /std:c++17 /DNT_PLUGIN /DREQUIRE_IOSTREAM /I"'+$MayaRoot+'\include" viewport_preview_toon.cpp /link /OUT:'+$OutputName+' /LIBPATH:"'+$MayaRoot+'\lib" Foundation.lib OpenMaya.lib OpenMayaUI.lib OpenMayaRender.lib OpenGL32.lib /EXPORT:initializePlugin /EXPORT:uninitializePlugin'),
     'exit /b %errorlevel%'
 )
 [IO.File]::WriteAllLines((Join-Path $build 'build.cmd'),$lines,[Text.Encoding]::ASCII)

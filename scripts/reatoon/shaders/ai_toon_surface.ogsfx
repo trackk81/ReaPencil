@@ -6,6 +6,12 @@ uniform mat4 gWorldXf : World;
 uniform mat4 gWorldITXf : WorldInverseTranspose;
 uniform mat4 gWvpXf : WorldViewProjection;
 
+// Explicit matrices used by MultiShaderToonPass (MUserRenderOperation) for per-face multi-shader meshes
+uniform bool useManualXf = false;
+uniform mat4 manualWorldXf;
+uniform mat4 manualWorldITXf;
+uniform mat4 manualWvpXf;
+
 // Camera: perspective -> (pos.xyz, 1.0), orthographic -> (-viewDir.xyz, 0.0)
 uniform vec4 eyeVector = {0.0, 0.0, 10.0, 1.0};
 
@@ -217,11 +223,14 @@ GLSLShader ShadowDepthPixel {
 
 GLSLShader AiToonVertex {
     void main() {
-        vec4 wp = gWorldXf * vec4(inPosition, 1.0);
+        mat4 wXf   = useManualXf ? manualWorldXf   : gWorldXf;
+        mat4 wITXf = useManualXf ? manualWorldITXf : gWorldITXf;
+        mat4 wvpXf = useManualXf ? manualWvpXf     : gWvpXf;
+        vec4 wp = wXf * vec4(inPosition, 1.0);
         VS_OUT.worldPos = wp.xyz;
-        VS_OUT.worldNormal = (gWorldITXf * vec4(inNormal, 0.0)).xyz;
+        VS_OUT.worldNormal = (wITXf * vec4(inNormal, 0.0)).xyz;
         VS_OUT.uv = inUV;
-        gl_Position = gWvpXf * vec4(inPosition, 1.0);
+        gl_Position = wvpXf * vec4(inPosition, 1.0);
     }
 }
 
