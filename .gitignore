@@ -5,3 +5,5 @@ dist/
 validation/
 outputs/
 distribution/wheels/
+plug-ins/2025/nvngx_dlss.dll
+plug-ins/2025/nvngx_dlssd.dll

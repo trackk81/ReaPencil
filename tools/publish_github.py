@@ -14,26 +14,29 @@ REPO='trackk81/ReaPencil'
 
 def prepare():
     stage=ROOT/'validation/github_public_source';stage.mkdir(parents=True,exist_ok=True)
-    for name in ('plug-ins/reaToon.py','scripts/revtoon_start.py','scripts/reatoon/plugin_migration.py'):
+    for name in ('plug-ins/reaToon.py','scripts/revtoon_start.py','scripts/reatoon/plugin_migration.py','plug-ins/2025/nvngx_dlss.dll','plug-ins/2025/nvngx_dlssd.dll'):
         (stage/name).unlink(missing_ok=True)
     entries=[]
     for folder in ('scripts','plug-ins','rendererDesc'):
-        entries.extend(p for p in (ROOT/folder).rglob('*') if p.is_file() and p.suffix in ('.py','.mel','.mll','.dll','.ogsfx','.xml') and '__pycache__' not in p.parts)
-    entries.extend(ROOT/p for p in ['native/viewport_retained.cpp','native/viewport_fast.cpp','native/viewport_draw.cpp','native/render_view.cpp','native/mesh_export.cpp','native/cpu_profile_segments.h','native/cpu_brush.cpp','native/cpu_geometry.cpp','native/cpu_intersections.h','native/cpu_visibility.h',
-        'tools/install.py','tools/package_portable.py','tools/publish_github.py','tools/build_native.ps1','tools/build_mesh_native.ps1','tools/build_brush_native.ps1','tools/build_cpu_native.ps1','tools/build_image_native.ps1',
+        entries.extend(p for p in (ROOT/folder).rglob('*') if p.is_file() and p.suffix in ('.py','.mel','.mll','.dll','.ogsfx','.dxil','.hlsl','.xml') and p.name not in ('nvngx_dlss.dll','nvngx_dlssd.dll') and '__pycache__' not in p.parts)
+    entries.extend(ROOT/p for p in ['native/viewport_retained.cpp','native/viewport_fast.cpp','native/viewport_draw.cpp','native/viewport_preview_toon.cpp','native/rtx_engine.h','native/rtx_engine.cpp','native/render_view.cpp','native/mesh_export.cpp','native/cpu_profile_segments.h','native/cpu_brush.cpp','native/cpu_geometry.cpp','native/cpu_intersections.h','native/cpu_visibility.h',
+        'tools/install.py','tools/package_portable.py','tools/publish_github.py','tools/build_native.ps1','tools/build_mesh_native.ps1','tools/build_brush_native.ps1','tools/build_cpu_native.ps1','tools/build_image_native.ps1','tools/build_toon.ps1',
         'distribution/README_PUBLIC.md','distribution/INSTALL_KO.md','distribution/INSTALL.cmd','distribution/CHECK.cmd','distribution/SETUP.py','distribution/CHECK.py',
-        'docs/updates.md','docs/release_085.md','docs/release_086.md','docs/release_087.md','docs/release_088.md','docs/release_089.md','docs/release_013.md','docs/release_015.md','docs/release_016.md','docs/release_017.md','docs/release_018.md','docs/release_019.md','docs/release_020.md','docs/release_021.md','docs/release_022.md','tests/test_cpu_brush.py','tests/test_render_optimization.py','tests/test_i18n.py','tests/test_updates.py','tests/test_view_scope.py','tests/test_retained_geometry.py','tests/test_brush_profiles.py','tests/test_line_styles.py','tests/test_renderer.py'])
+        'docs/updates.md','docs/release_085.md','docs/release_086.md','docs/release_087.md','docs/release_088.md','docs/release_089.md','docs/release_0893.md','docs/release_013.md','docs/release_015.md','docs/release_016.md','docs/release_017.md','docs/release_018.md','docs/release_019.md','docs/release_020.md','docs/release_021.md','docs/release_022.md','tests/test_cpu_brush.py','tests/test_render_optimization.py','tests/test_i18n.py','tests/test_updates.py','tests/test_view_scope.py','tests/test_retained_geometry.py','tests/test_brush_profiles.py','tests/test_line_styles.py','tests/test_renderer.py'])
     expected=set()
-    # Large unchanged upstream wheels are release assets, not Git history.
+    # Large unchanged upstream wheels & NVIDIA NGX DLLs are release assets, not Git history.
     for wheel in (ROOT/'distribution/wheels').glob('*.whl'):entries.append(wheel)
     for p in entries:
         relative=p.relative_to(ROOT);expected.add(relative.as_posix());target=stage/relative
         target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(p,target)
     shutil.copy2(ROOT/'distribution/README_PUBLIC.md',stage/'README.md');expected.add('README.md')
-    ignore='__pycache__/\n*.pyc\n*.log\ndist/\nvalidation/\noutputs/\ndistribution/wheels/\n'
+    ignore='__pycache__/\n*.pyc\n*.log\ndist/\nvalidation/\noutputs/\ndistribution/wheels/\nplug-ins/2025/nvngx_dlss.dll\nplug-ins/2025/nvngx_dlssd.dll\n'
     (stage/'.gitignore').write_text(ignore,encoding='utf-8');expected.add('.gitignore')
-    # Never publish stale staging files after the allowlist changes.
-    extra={p.relative_to(stage).as_posix() for p in stage.rglob('*') if p.is_file() and '.git' not in p.relative_to(stage).parts}-expected
+    # Preserve files already tracked in the public Git repo while still blocking accidental untracked staging files.
+    tracked=set()
+    if (stage/'.git').exists():
+        tracked=set(subprocess.check_output(['git','ls-files'],cwd=stage,encoding='utf-8',errors='replace').splitlines())
+    extra={p.relative_to(stage).as_posix() for p in stage.rglob('*') if p.is_file() and '.git' not in p.relative_to(stage).parts}-expected-tracked
     if extra:raise RuntimeError('Unexpected files in public staging: '+repr(sorted(extra)))
     for p in stage.rglob('*'):
         if not p.is_file() or '.git' in p.relative_to(stage).parts or p.suffix=='.whl':continue
@@ -81,7 +84,7 @@ def publish(stage,notes):
     import ast
     tree=ast.parse((ROOT/'scripts/reatoon/__init__.py').read_text(encoding='utf-8'))
     version=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='__version__' for t in n.targets))
-    if git('diff','--cached','--name-only'):git('commit','-m','ReaPencil '+version+': CPU rendering, custom resolution and brush compatibility improvements')
+    if git('diff','--cached','--name-only'):git('commit','-m','ReaPencil '+version+': DXR 1.1 RTX, NVIDIA DLSS 4.5+ SR & Ray Reconstruction, Proxies and MASH Instancer')
     git('push','-u','origin','main');head=git('rev-parse','HEAD')
     prefix='/repos/'+REPO;tag='v'+version
     try:release=api(prefix+'/releases/tags/'+tag)

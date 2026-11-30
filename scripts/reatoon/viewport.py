@@ -163,6 +163,13 @@ def _sg_real_members(sg_obj):
 def request_refresh(graph_changed=False,style_changed=False):
     global _fast_target_revision
     if graph_changed or style_changed:_fast_target_revision+=1
+    if graph_changed:
+        try:
+            from . import toon_viewport
+            if toon_viewport._library is not None:
+                toon_viewport._library.rp_toon_set_python_dirty(1)
+        except Exception:
+            pass
     """Coalesce editor/DG changes; never redraw inside a DG deletion callback."""
     global _refresh_pending,_gpu_graph_dirty,_gpu_style_dirty
     _gpu_graph_dirty |= graph_changed;_gpu_style_dirty |= style_changed
@@ -957,19 +964,21 @@ def build_draw_data(camera_path, old_data=None, aspect=1.0, clip=None):
     if os.environ.get('REVTOON_VIEWPORT_BACKEND','gpu').lower() != 'cpu':
         try:
             from .gpu_viewport import LiveScene
-            from . import line_graph
+            from . import line_graph, preview_settings, surface_lines
             lines=line_graph.list_lines()
+            legacy_sets=maya_scene._tagged('lineSet', 'objectSet')
+            has_surface=bool(surface_lines.records())
             nodes=helper_nodes()
             _graph_mode |= bool(lines) or any(cmds.getAttr(n+'.lineGraphMode') for n in nodes)
             if _graph_mode:
                 for n in nodes:
                     if not cmds.getAttr(n+'.lineGraphMode'):cmds.setAttr(n+'.lineGraphMode',True)
-            if _graph_mode and not lines:
+            # Never draw phantom lines when Line Preview master switch is OFF or ReaPencil Line Window is empty!
+            if (not preview_settings.lines_enabled()) or (not lines and not legacy_sets and not has_surface):
                 data.groups=[];data.report=dict(state='ready',backend='opencl_gpu',segments=0,submitted_segments=0,
-                    reason='empty_line_graph',evaluated_frame=float(cmds.currentTime(query=True)))
+                    reason='lines_disabled_or_empty',evaluated_frame=float(cmds.currentTime(query=True)))
                 _last_report=dict(data.report)
                 return data
-            from . import preview_settings
             settings=preview_settings.load()
             camera=_camera_data(camera_path,aspect)
             if _view_mesh_filter is not None:camera['_viewport_mesh_filter']=_view_mesh_filter

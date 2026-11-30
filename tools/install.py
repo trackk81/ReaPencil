@@ -35,6 +35,7 @@ def install(modules_dir=None, install_dir=None):
     files += list((ROOT / 'plug-ins').rglob('*.dll'))
     files += list((ROOT / 'scripts').glob('*.mel'))
     files += list((ROOT / 'scripts').rglob('*.ogsfx'))
+    files += list((ROOT / 'scripts').rglob('*.dxil'))
     if not files or not (ROOT / 'plug-ins' / 'reaPencil.py').is_file():
         raise RuntimeError('Run this installer from a complete ReaToon distribution.')
     modules.mkdir(parents=True, exist_ok=True)

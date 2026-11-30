@@ -1,6 +1,7 @@
 """Viewport-only performance preferences. Never save CPU renderer settings."""
 from maya import cmds
 WINDOW='reaPencilPreviewPerformance'
+LINES_ENABLED='reaPencilPreviewLinesEnabled'
 SMOOTH='reaPencilPreviewSmoothLines'
 INTERSECTIONS='reaPencilPreviewIntersections'
 INTERSECTIONS_DEFAULT_MIGRATED='reaPencilPreviewIntersectionsDefaultV2'
@@ -46,7 +47,12 @@ def show_alpha_failures():
     cmds.button(label=label('Refresh list (no geometry rebuild)','목록 새로 고침 (지오메트리 재계산 없음)'),command=refresh)
     refresh();cmds.showWindow(window)
     return window
+
 def value(name,default):return bool(cmds.optionVar(q=name)) if cmds.optionVar(exists=name) else bool(default)
+
+def lines_enabled():
+    """Master switch for all viewport line preview drawing and geometry caching."""
+    return value(LINES_ENABLED, True)
 
 def intersections_enabled():
     """Viewport intersections default OFF (toggleable in Renderer -> ReaPencil Preview Option Box)."""
@@ -73,14 +79,48 @@ def filter_passes(passes):
 
 def rebuild():
     from . import viewport
+    if not lines_enabled():
+        cmds.refresh(force=True)
+        return
     viewport._gpu_rebuild=True;viewport._smooth_rebuild_only=False
     viewport._gpu_graph_dirty=True
     viewport.request_refresh()
     cmds.refresh(force=True)
 
+def _sync_line_controls_enabled(is_on):
+    if cmds.layout('reaPencilPreviewLineSubCol', exists=True):
+        cmds.columnLayout('reaPencilPreviewLineSubCol', e=True, enable=bool(is_on))
+    if cmds.layout('reaPencilPreviewAlphaSubCol', exists=True):
+        cmds.columnLayout('reaPencilPreviewAlphaSubCol', e=True, enable=bool(is_on))
+
 def set_option(name,enabled):
-    from . import viewport_alpha,viewport_alpha_gpu,toon_viewport
-    if name not in (SMOOTH,INTERSECTIONS,DEFER_DRAG_INTERSECTIONS,PROFILES,BRUSH_NAVIGATION,viewport_alpha.OPTION,viewport_alpha_gpu.OPTION,toon_viewport.OPTION,toon_viewport.SHADOW_OPTION):raise ValueError('Unknown viewport preference')
+    from . import viewport_alpha,viewport_alpha_gpu,toon_viewport,viewport
+    valid=(
+        LINES_ENABLED,SMOOTH,INTERSECTIONS,DEFER_DRAG_INTERSECTIONS,PROFILES,BRUSH_NAVIGATION,
+        viewport_alpha.OPTION,viewport_alpha_gpu.OPTION,
+        toon_viewport.OPTION,toon_viewport.SHADOW_OPTION,
+        toon_viewport.RTX_OPTION,toon_viewport.RTX_DENOISE_OPTION,toon_viewport.RTX_DENOISE_MODE_OPTION,
+        toon_viewport.RTX_DLSS_MODE_OPTION,toon_viewport.RTX_DYNAMIC_RES_OPTION,
+    )
+    if name not in valid:raise ValueError('Unknown viewport preference')
+    if name==LINES_ENABLED:
+        flag=bool(enabled)
+        cmds.optionVar(intValue=(LINES_ENABLED,int(flag)))
+        _sync_line_controls_enabled(flag)
+        if not flag:
+            try:
+                viewport.disable()
+            except Exception:
+                pass
+        else:
+            if toon_viewport._scene_has_reapencil_lines():
+                try:
+                    viewport.enable(_from_renderer=True)
+                except Exception:
+                    pass
+        toon_viewport.mark_dirty()
+        cmds.refresh(force=True)
+        return
     if name==DEFER_DRAG_INTERSECTIONS:
         cmds.optionVar(intValue=(name,int(bool(enabled))))
         return
@@ -92,25 +132,44 @@ def set_option(name,enabled):
         toon_viewport.set_shadows_enabled(enabled)
         cmds.refresh(force=True)
         return
+    if name==toon_viewport.RTX_OPTION:
+        toon_viewport.set_rtx_enabled(enabled)
+        cmds.refresh(force=True)
+        return
+    if name==toon_viewport.RTX_DENOISE_OPTION:
+        toon_viewport.set_rtx_denoise_enabled(enabled)
+        cmds.refresh(force=True)
+        return
+    if name==toon_viewport.RTX_DENOISE_MODE_OPTION:
+        toon_viewport.set_rtx_denoise_mode(enabled)
+        cmds.refresh(force=True)
+        return
+    if name==toon_viewport.RTX_DLSS_MODE_OPTION:
+        toon_viewport.set_rtx_dlss_mode(enabled)
+        cmds.refresh(force=True)
+        return
+    if name==toon_viewport.RTX_DYNAMIC_RES_OPTION:
+        toon_viewport.set_rtx_dynamic_res_enabled(enabled)
+        cmds.refresh(force=True)
+        return
     cmds.optionVar(intValue=(name,int(bool(enabled))))
     if name in (viewport_alpha.OPTION,viewport_alpha_gpu.OPTION):
-        from . import viewport
         viewport._watchers_stale=True
     if name in (PROFILES,BRUSH_NAVIGATION):
         if name==BRUSH_NAVIGATION:
             from . import preview_brush_navigation
             preview_brush_navigation.reset()
-        from . import viewport
         viewport._gpu_style_dirty=True;viewport._generation+=1
         viewport.request_refresh();cmds.refresh(force=True)
     else:rebuild()
 
 def show():
-    from . import i18n
+    from . import i18n, viewport_alpha, viewport_alpha_gpu, toon_viewport
     def label(en,ko):return en if i18n.language()=='en' else ko
     if cmds.window(WINDOW,exists=True):cmds.deleteUI(WINDOW)
-    cmds.window(WINDOW,title=label('ReaPencil — Preview Performance','ReaPencil — 프리뷰 성능 설정'),widthHeight=(460,730),sizeable=True)
-    cmds.columnLayout(adjustableColumn=True,rowSpacing=12)
+    cmds.window(WINDOW,title=label('ReaPencil — Preview Performance','ReaPencil — 프리뷰 성능 설정'),widthHeight=(480,760),sizeable=True)
+    cmds.scrollLayout(childResizable=True)
+    cmds.columnLayout(adjustableColumn=True,rowSpacing=10,columnOffset=('both',8))
     try:
         from maya.api import OpenMayaRender as omr
         is_gl_core = (omr.MRenderer.drawAPI() == omr.MRenderer.kOpenGLCoreProfile)
@@ -119,24 +178,46 @@ def show():
     if not is_gl_core:
         cmds.text(label=label(
             'DirectX 11 compatibility mode: outlines render normally. Switch Viewport 2.0 Rendering engine to OpenGL - Core Profile (Compatibility) for retained GPU shaders, aiToon real-time shading, and Fast Preview.',
-            'DirectX 11 호환 모드: 외곽선 프리뷰는 정상 동작합니다. 고속 쉐이더·aiToon 리얼타임 면 쉐이딩·고속 프리뷰를 사용하려면 Maya 설정의 Viewport 2.0 엔진을 OpenGL - Core Profile (Compatibility)로 변경하세요.'
+            'DirectX 11 호환 모드: 외곽선 프리뷰는 정상 동작합니다. 고속 쉐이더·Arnold 리얼타임 쉐이딩·고속 프리뷰를 사용하려면 Maya 설정의 Viewport 2.0 엔진을 OpenGL - Core Profile (Compatibility)로 변경하세요.'
         ),align='left',wordWrap=True,height=48,backgroundColor=(0.28,0.24,0.16))
-    cmds.text(label=label('Viewport calculation only. Edit line styles in the Line Window.','뷰포트 계산 전용입니다. 선 스타일은 라인 창에서 편집하세요.'),align='left',wordWrap=True,height=36)
+
+    cmds.text(label=label('Viewport preview only. Final CPU/Arnold render settings are unchanged.',
+                          '뷰포트 프리뷰 전용 설정입니다. 최종 렌더 설정에는 영향을 주지 않습니다.'),align='left',wordWrap=True,height=22)
+
+    # --- Category 1: Line Preview (with 1-Click Master Toggle) ---
+    lines_on = lines_enabled()
+    cmds.frameLayout(
+        label=label('Line Preview (ReaPencil Outlines)','라인 프리뷰 (ReaPencil 외곽선)'),
+        collapsable=True, collapse=False, marginWidth=8, marginHeight=8
+    )
+    cmds.columnLayout(adjustableColumn=True,rowSpacing=6)
+    cmds.checkBox(
+        'reaPencilPreviewLinesMasterControl',
+        label=label('Enable Line Preview (uncheck to disable all line calculations & display at once)',
+                    '라인 프리뷰 전체 켜기 (끄면 모든 라인 계산·표시 일괄 해제)'),
+        value=lines_on,
+        changeCommand=lambda v:set_option(LINES_ENABLED,v)
+    )
+    cmds.separator(height=4,style='in')
+    cmds.columnLayout('reaPencilPreviewLineSubCol',adjustableColumn=True,rowSpacing=6,enable=lines_on)
     cmds.checkBox('reaPencilPreviewSmoothControl',label=label('Smooth line geometry with the viewport mesh','뷰포트 메시의 스무스를 선에도 적용'),value=load()['enabled_smooth_mesh'],changeCommand=lambda v:set_option(SMOOTH,v))
-    cmds.text(label=label('Off: use base-mesh lines while leaving mesh smooth display unchanged.','끄면 메시의 스무스 표시는 유지하고 선은 기본 메시로 계산합니다.'),align='left',wordWrap=True,height=32)
     cmds.checkBox('reaPencilPreviewIntersectionControl',label=label('Allow object/self intersections (slower)','교차선·자체 교차선 계산 허용 (속도 비용 있음)'),value=intersections_enabled(),changeCommand=lambda v:set_option(INTERSECTIONS,v))
-    cmds.checkBox('reaPencilPreviewDeferDragIntersectionControl',label=label('Defer intersection updates while dragging objects (fast transform)','오브젝트 이동·회전·스케일 드래그 중 교차선 지연 갱신 (고속 조작)'),value=value(DEFER_DRAG_INTERSECTIONS,True),changeCommand=lambda v:set_option(DEFER_DRAG_INTERSECTIONS,v))
+    cmds.checkBox('reaPencilPreviewDeferDragIntersectionControl',label=label('Defer intersection updates while dragging objects (fast transform)','오브젝트 이동·회전·스케일 드래그 중 교차선 지연 갱신'),value=value(DEFER_DRAG_INTERSECTIONS,True),changeCommand=lambda v:set_option(DEFER_DRAG_INTERSECTIONS,v))
     cmds.checkBox('reaPencilPreviewProfileControl',label=label('Show stroke width and alpha profiles','선폭·알파 곡선 표시'),value=value(PROFILES,True),changeCommand=lambda v:set_option(PROFILES,v))
-    cmds.text(label=label('Turn off to save stroke-connection work in complex scenes. CPU output is unchanged.','복잡한 장면에서 끄면 획 연결 계산을 줄입니다. CPU 렌더는 그대로 유지됩니다.'),align='left',wordWrap=True,height=32)
     cmds.checkBox('reaPencilPreviewBrushNavigationControl',label=label('Keep camera navigation smooth with brush strokes and dashes','붓 스트로크·대시 사용 중 카메라 이동 최적화'),value=value(BRUSH_NAVIGATION,True),changeCommand=lambda v:set_option(BRUSH_NAVIGATION,v))
-    cmds.text(label=label('Reuse brush/dash detail while navigating; refresh the exact view after stopping. CPU output is unchanged.','이동 중 붓·대시 표시를 재사용하고 멈추면 현재 시점의 상세 표시로 갱신합니다. CPU 렌더는 유지됩니다.'),align='left',wordWrap=True,height=42)
-    from . import viewport_alpha
+    cmds.button(label=label('Rebuild viewport line geometry cache','뷰포트 라인 지오메트리 캐시 다시 계산'),command=lambda *_:rebuild())
+    cmds.setParent('..')
+    cmds.setParent('..')
+    cmds.setParent('..')
+
+    # --- Category 2: Alpha Boundary (Collapsed by default) ---
+    cmds.frameLayout(
+        label=label('Alpha Boundary (Material Cutout Lines)','알파 경계 (재질 알파 윤곽선)'),
+        collapsable=True, collapse=True, marginWidth=8, marginHeight=8
+    )
+    cmds.columnLayout('reaPencilPreviewAlphaSubCol',adjustableColumn=True,rowSpacing=6,enable=lines_on)
     cmds.checkBox('reaPencilPreviewAutoAlphaControl',label=label('Detect alpha boundaries from materials','재질 알파 경계 자동 인식'),value=viewport_alpha.enabled(),changeCommand=lambda v:set_option(viewport_alpha.OPTION,v))
-    from . import viewport_alpha_gpu
     cmds.checkBox('reaPencilPreviewGPUAlphaControl',label=label('Fast leaf alpha contours (experimental)','잎 알파 윤곽 고속 표시 (실험)'),value=value(viewport_alpha_gpu.OPTION,False),changeCommand=lambda v:set_option(viewport_alpha_gpu.OPTION,v))
-    cmds.text(label=label('Requires intersections off. Basic alpha contours only; stroke profiles, textured brushes and physical card edges use the precise mode. CPU rendering is unchanged.',
-        '교차선 계산을 끈 상태에서 사용합니다. 잎의 기본 알파 윤곽 전용입니다. 붓·곡선이나 카드 가장자리까지 정확히 보려면 이 옵션을 끄세요. CPU 렌더는 유지됩니다.'),align='left',wordWrap=True,height=56)
-    cmds.button(label=label('List meshes with alpha errors','알파 오류 메시 목록'),command=lambda *_:show_alpha_failures())
     resolution=cmds.optionMenuGrp('reaPencilPreviewAlphaResolutionControl',label=label('Alpha boundary resolution','알파 경계 해상도'))
     current=viewport_alpha.resolution()
     choices=sorted(set((128,256,512,1024,2048,4096,current)))
@@ -145,20 +226,119 @@ def show():
     def alpha_resolution(*_):
         cmds.optionVar(intValue=(viewport_alpha.RESOLUTION,int(cmds.optionMenuGrp(resolution,q=True,value=True))));rebuild()
     cmds.optionMenuGrp(resolution,e=True,changeCommand=alpha_resolution)
-    cmds.text(label=label('Lower resolution can remove thin leaves and change alpha outlines. Explicit Alpha Boundary settings on objects take precedence.','해상도가 낮으면 얇은 잎이 사라지고 알파 윤곽이 달라질 수 있습니다. 오브젝트에 적용한 알파 경계 설정이 우선합니다.'),align='left',wordWrap=True,height=42)
-    cmds.button(label=label('Rebuild viewport geometry cache','뷰포트 지오메트리 캐시 다시 계산'),command=lambda *_:rebuild())
-    from . import toon_viewport
-    cmds.checkBox('reaPencilPreviewAiToonControl',label=label('Arnold aiToon real-time surface shading','Arnold aiToon 리얼타임 면 쉐이딩'),value=toon_viewport.enabled(),changeCommand=lambda v:set_option(toon_viewport.OPTION,v))
-    cmds.checkBox('reaPencilPreviewAiToonShadowControl',label=label('Real-time directional cast shadows (aiToon)','디렉셔널 라이트 실시간 그림자 (aiToon)'),value=toon_viewport.shadows_enabled(),changeCommand=lambda v:set_option(toon_viewport.SHADOW_OPTION,v))
-    shd_res=cmds.optionMenuGrp('reaPencilPreviewAiToonShadowResControl',label=label('aiToon shadow map resolution','aiToon 그림자 맵 해상도'))
+    cmds.button(label=label('List meshes with alpha errors','알파 오류 메시 목록'),command=lambda *_:show_alpha_failures())
+    cmds.setParent('..')
+    cmds.setParent('..')
+
+    # --- Category 3: Arnold Real-Time Surface & Hardware RTX ---
+    cmds.frameLayout(
+        label=label('Arnold Real-Time Surface & RTX','Arnold 실시간 쉐이딩 / RTX 레이트레이싱'),
+        collapsable=True, collapse=False, marginWidth=8, marginHeight=8
+    )
+    cmds.columnLayout(adjustableColumn=True,rowSpacing=6)
+    cmds.checkBox('reaPencilPreviewAiToonControl',label=label('Arnold real-time surface shading (aiToon / aiStandardSurface)','Arnold 리얼타임 면 쉐이딩 (aiToon · aiStandardSurface)'),value=toon_viewport.enabled(),changeCommand=lambda v:set_option(toon_viewport.OPTION,v))
+    cmds.checkBox('reaPencilPreviewRtxControl',label=label('Hardware RTX raytracing for aiStandardSurface (DXR 1.1)','하드웨어 RTX 레이트레이싱 사용 (aiStandardSurface, DXR 1.1)'),value=toon_viewport.rtx_enabled(),changeCommand=lambda v:set_option(toon_viewport.RTX_OPTION,v))
+    denoise_items = (
+        (3, label('NVIDIA DLSS Ray Reconstruction (AI Unified · Recommended)', 'NVIDIA DLSS Ray Reconstruction (AI 디노이즈+업스케일 통합 · 권장)')),
+        (2, label('Hybrid: GPU Fast + AI OIDN', '하이브리드: GPU 고속 + AI OIDN')),
+        (1, label('GPU Fast Only (v08 Dual-Channel A-Trous)', 'GPU 고속만 사용 (v08 À-Trous)')),
+        (0, label('Off (No Denoise - Raw Noise)', '완전 끄기 (디노이즈 없음 · 원본 노이즈)')),
+    )
+    rtx_dn = cmds.optionMenuGrp('reaPencilPreviewRtxDenoiseModeControl', label=label('RTX denoiser mode', 'RTX 디노이저 모드'))
+    for _, item_label in denoise_items:
+        cmds.menuItem(label=item_label)
+    cur_dn = toon_viewport.rtx_denoise_mode()
+    cur_dn_idx = next((idx + 1 for idx, (m, _) in enumerate(denoise_items) if m == cur_dn), 1)
+    cmds.optionMenuGrp(rtx_dn, e=True, select=cur_dn_idx)
+    def _on_rtx_dn(*_):
+        sel_idx = int(cmds.optionMenuGrp(rtx_dn, q=True, select=True)) - 1
+        mode = denoise_items[sel_idx][0] if 0 <= sel_idx < len(denoise_items) else 3
+        toon_viewport.set_rtx_denoise_mode(mode)
+        cmds.refresh(force=True)
+    cmds.optionMenuGrp(rtx_dn, e=True, changeCommand=_on_rtx_dn)
+    rr_st = toon_viewport.rtx_dlss_rr_status()
+    oidn_st = toon_viewport.rtx_oidn_status()
+    if rr_st == 1:
+        oidn_msg = label('Ray Reconstruction (RR2) active — unified GPU AI denoise + upscale (no OIDN CPU round-trip).',
+                         'Ray Reconstruction (RR2) 활성 — GPU 단일 AI 패스로 디노이즈+업스케일 통합 처리 (최고속)')
+    elif rr_st == -1:
+        oidn_msg = label('Ray Reconstruction (nvngx_dlssd.dll) detected — auto-activates on RTX start.',
+                         'Ray Reconstruction (nvngx_dlssd.dll) 설치 감지됨 — RTX 시작 시 자동 활성')
+    elif oidn_st == 3:
+        oidn_msg = label('AI denoiser: Intel OIDN CUDA GPU active (GPU while moving, AI when stopped).',
+                         'AI 디노이저: Intel OIDN CUDA GPU 활성 (이동 시 GPU / 정지 시 AI 자동 전환)')
+    elif oidn_st in (2, 4):
+        oidn_msg = label('AI denoiser: Intel OIDN GPU active (GPU while moving, AI when stopped).',
+                         'AI 디노이저: Intel OIDN GPU 활성 (이동 시 GPU / 정지 시 AI 자동 전환)')
+    elif oidn_st == 1:
+        oidn_msg = label('AI denoiser: Intel OIDN CPU active (GPU while moving, AI at milestones).',
+                         'AI 디노이저: Intel OIDN CPU 활성 (이동 시 GPU / 정지 시 단계별 AI 적용)')
+    elif oidn_st == -1:
+        oidn_msg = label('AI denoiser: Intel OIDN detected (auto-activates on RTX start).',
+                         'AI 디노이저: Intel OIDN 설치 감지됨 (RTX 시작 시 CUDA/CPU 자동 활성)')
+    else:
+        oidn_msg = label('AI denoiser: RR/OIDN not found (falls back to GPU A-Trous).',
+                         'AI 디노이저: RR·OIDN 미감지 (자동으로 GPU À-Trous 동작)')
+    cmds.text('reaPencilPreviewRtxOidnStatusText', label=oidn_msg, align='left', wordWrap=True, height=22)
+    dlss_items = (
+        (0, label('Off (Native 100%)', '끄기 (네이티브 100%)')),
+        (1, label('DLAA (100% AI Anti-Aliasing · Preset K)', 'DLAA (100% AI 안티에일리어싱 · Preset K)')),
+        (2, label('Quality (67% -> 100% · Preset K)', '품질 / Quality (67% → 100% · Preset K)')),
+        (3, label('Balanced (58% -> 100% · Preset K)', '균형·표준 / Balanced (58% → 100% · Preset K)')),
+        (4, label('Performance (50% -> 100% · Preset M, Recommended)', '성능 / Performance (50% → 100% · Preset M, 권장)')),
+        (5, label('Ultra Performance (33% -> 100% · Preset L)', '울트라 성능 / Ultra Perf (33% → 100% · Preset L)')),
+    )
+    rtx_dlss = cmds.optionMenuGrp('reaPencilPreviewRtxDlssModeControl', label=label('NVIDIA DLSS 4.5+ mode', 'NVIDIA DLSS 4.5+ 모드'))
+    for _, item_label in dlss_items:
+        cmds.menuItem(label=item_label)
+    cur_dlss = toon_viewport.rtx_dlss_mode()
+    cur_dlss_idx = next((idx + 1 for idx, (m, _) in enumerate(dlss_items) if m == cur_dlss), 5)
+    cmds.optionMenuGrp(rtx_dlss, e=True, select=cur_dlss_idx)
+    def _on_rtx_dlss(*_):
+        sel_idx = int(cmds.optionMenuGrp(rtx_dlss, q=True, select=True)) - 1
+        mode = dlss_items[sel_idx][0] if 0 <= sel_idx < len(dlss_items) else 4
+        toon_viewport.set_rtx_dlss_mode(mode)
+        cmds.refresh(force=True)
+    cmds.optionMenuGrp(rtx_dlss, e=True, changeCommand=_on_rtx_dlss)
+    dlss_st = toon_viewport.rtx_dlss_status()
+    if dlss_st == 1:
+        dlss_msg = label('DLSS 4.5+ Super Resolution active (RTX 2nd-Gen Transformer K/L/M).',
+                         'DLSS 4.5+ 업스케일 활성 (RTX 2세대 Transformer K/L/M · 4배 적은 광선으로 선명한 출력)')
+    elif dlss_st == -1:
+        dlss_msg = label('DLSS 4.5+ detected (auto-activates when RTX viewport starts).',
+                         'DLSS 4.5+ 설치 감지됨 (RTX 뷰포트 시작 시 자동 활성)')
+    else:
+        dlss_msg = label('DLSS unavailable on this GPU/driver (falls back to native / dynamic resolution).',
+                         'DLSS 미지원 환경 (자동으로 네이티브 / 동적 해상도 모드 동작)')
+    cmds.text('reaPencilPreviewRtxDlssStatusText', label=dlss_msg, align='left', wordWrap=True, height=22)
+    cmds.checkBox(
+        'reaPencilPreviewRtxDynamicResControl',
+        label=label('Dynamic resolution 50% while dragging/deforming when DLSS is Off',
+                    'DLSS 끄기 상태에서 조작·디폼 중 동적 해상도 50% (정지 시 100% 복원)'),
+        value=toon_viewport.rtx_dynamic_res_enabled(),
+        changeCommand=lambda v: set_option(toon_viewport.RTX_DYNAMIC_RES_OPTION, v)
+    )
+    rtx_spp=cmds.optionMenuGrp('reaPencilPreviewRtxSamplesControl',label=label('RTX target samples (progressive)','RTX 목표 수렴 샘플 수'))
+    for s in (64,128,256,512):cmds.menuItem(label=str(s))
+    cmds.optionMenuGrp(rtx_spp,e=True,value=str(toon_viewport.rtx_target_samples()))
+    def _on_rtx_spp(*_):
+        toon_viewport.set_rtx_target_samples(int(cmds.optionMenuGrp(rtx_spp,q=True,value=True)))
+        cmds.refresh(force=True)
+    cmds.optionMenuGrp(rtx_spp,e=True,changeCommand=_on_rtx_spp)
+    cmds.separator(height=4,style='in')
+    cmds.checkBox('reaPencilPreviewAiToonShadowControl',label=label('Real-time cast shadows (aiToon / fallback rasterizer)','실시간 그림자 (aiToon / 래스터 모드)'),value=toon_viewport.shadows_enabled(),changeCommand=lambda v:set_option(toon_viewport.SHADOW_OPTION,v))
+    shd_res=cmds.optionMenuGrp('reaPencilPreviewAiToonShadowResControl',label=label('Shadow map resolution (aiToon)','그림자 맵 해상도 (aiToon)'))
     for r in (1024,2048,4096):cmds.menuItem(label=str(r))
     cmds.optionMenuGrp(shd_res,e=True,value=str(toon_viewport.shadow_resolution()))
     def _on_shd_res(*_):
         toon_viewport.set_shadow_resolution(int(cmds.optionMenuGrp(shd_res,q=True,value=True)))
         cmds.refresh(force=True)
     cmds.optionMenuGrp(shd_res,e=True,changeCommand=_on_shd_res)
-    cmds.text(label=label('ReaPencil draws outlines only; aiToon renders tonemap/specular/rim/shadow shading in real time.','ReaPencil은 외곽선만, aiToon은 톤맵·스페큘러·림·그림자 면 쉐이딩만 리얼타임으로 처리합니다.'),align='left',wordWrap=True,height=34)
-    cmds.text(label=label('Changes apply immediately. Final CPU rendering is unaffected.','변경 즉시 적용됩니다. 최종 CPU 렌더 설정은 바뀌지 않습니다.'),align='left',wordWrap=True,height=30)
+    cmds.text(label=label('Camera movement runs at 1 spp for responsiveness; stopping automatically refines to target samples.',
+                          '카메라 이동 중에는 1 spp로 빠르게 반응하며, 멈추면 목표 샘플 수까지 자동으로 노이즈가 수렴됩니다.'),align='left',wordWrap=True,height=32)
+    cmds.setParent('..')
+    cmds.setParent('..')
+
     cmds.showWindow(WINDOW)
     return WINDOW
 

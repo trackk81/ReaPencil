@@ -34,6 +34,7 @@ _watchers_stale = True
 _tex_cache = {}       # signature -> (tex_id, revision)
 _file_raw_cache = {}   # (path, cs, mtime) -> (H, W, 4) float32
 _subgraph_cache = {}   # signature -> (const_rgb, rgba_2d_or_None)
+_sky_ibl_cache = {}    # signature -> (sh_27_float32, env_atlas_rgba_float32)
 _next_tex_id = 0
 _tex_revision = 1
 _last_summary = {}
@@ -45,10 +46,22 @@ _IGNORED_ATTRS = frozenset((
 ))
 
 _TOON_NODE_TYPES = (
-    'aiToon', 'aiLayerRgba', 'aiLayerShader', 'aiMatte', 'aiRampRgb',
+    'aiToon', 'aiStandardSurface', 'aiLayerRgba', 'aiLayerShader', 'aiMatte', 'aiRampRgb',
+    'aiSkyDomeLight',
+    'aiStandIn', 'gpuCache', 'mayaUsdProxyShape', 'instancer',
+    'aiColorCorrect', 'aiRange', 'aiNormalMap', 'bump2d', 'luminance', 'fractal',
     'layeredTexture', 'remapHsv', 'remapColor', 'reverse', 'ramp', 'file',
     'place2dTexture', 'projection', 'place3dTexture', 'samplerInfo', 'shadingEngine',
 )
+
+
+RTX_OPTION = 'reaPencilPreviewRtxEnabled'
+RTX_DENOISE_OPTION = 'reaPencilPreviewRtxDenoise'
+RTX_DENOISE_MODE_OPTION = 'reaPencilPreviewRtxDenoiseMode'  # 0=Off, 1=GPU A-Trous, 2=Hybrid (GPU + AI OIDN)
+RTX_DLSS_MODE_OPTION = 'reaPencilPreviewRtxDlssMode'        # 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)
+RTX_DYNAMIC_RES_OPTION = 'reaPencilPreviewRtxDynamicRes'    # True = 50% res during camera drag / live deformation
+RTX_SAMPLES_OPTION = 'reaPencilPreviewRtxSamples'
+_rtx_refine_pending = False
 
 
 def enabled():
@@ -65,6 +78,207 @@ def shadow_resolution():
         if v in (1024, 2048, 4096):
             return v
     return 2048
+
+
+def rtx_enabled():
+    return bool(cmds.optionVar(q=RTX_OPTION)) if cmds.optionVar(exists=RTX_OPTION) else True
+
+
+def rtx_denoise_mode():
+    """Return RTX denoise mode: 0=Off, 1=GPU A-Trous, 2=Hybrid (GPU + Intel OIDN AI), 3=NVIDIA DLSS Ray Reconstruction."""
+    if cmds.optionVar(exists=RTX_DENOISE_MODE_OPTION):
+        v = int(cmds.optionVar(q=RTX_DENOISE_MODE_OPTION))
+        if v in (0, 1, 2, 3):
+            return v
+    if cmds.optionVar(exists=RTX_DENOISE_OPTION) and not bool(cmds.optionVar(q=RTX_DENOISE_OPTION)):
+        return 0
+    return 3
+
+
+def rtx_denoise_enabled():
+    return rtx_denoise_mode() != 0
+
+
+def rtx_oidn_status():
+    """Return OIDN status code: 3=CUDA GPU, 2/4=GPU, 1=CPU, -1=DLL found (pending init), 0=unavailable."""
+    if _library is not None and hasattr(_library, 'rp_toon_rtx_oidn_status'):
+        return int(_library.rp_toon_rtx_oidn_status())
+    return 0
+
+
+def rtx_oidn_info():
+    if _library is not None and hasattr(_library, 'rp_toon_rtx_oidn_info'):
+        raw = _library.rp_toon_rtx_oidn_info()
+        if raw:
+            return raw.decode('utf-8', errors='replace')
+    return ''
+
+
+def rtx_dlss_mode():
+    """Return DLSS 4.5+ mode: 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)."""
+    if cmds.optionVar(exists=RTX_DLSS_MODE_OPTION):
+        v = int(cmds.optionVar(q=RTX_DLSS_MODE_OPTION))
+        if 0 <= v <= 5:
+            return v
+    return 4
+
+
+def set_rtx_dlss_mode(mode):
+    m = int(mode)
+    if m < 0 or m > 5:
+        m = 4
+    cmds.optionVar(intValue=(RTX_DLSS_MODE_OPTION, m))
+    if _library is not None and hasattr(_library, 'rp_toon_set_rtx_dlss_mode'):
+        _library.rp_toon_set_rtx_dlss_mode(m)
+    else:
+        _apply_rtx_options()
+
+
+def rtx_dlss_status():
+    """Return DLSS status code: 1=active & supported, -1=DLL found (pending init), 0=unavailable."""
+    if _library is not None and hasattr(_library, 'rp_toon_rtx_dlss_status'):
+        return int(_library.rp_toon_rtx_dlss_status())
+    return 0
+
+
+def rtx_dlss_info():
+    if _library is not None and hasattr(_library, 'rp_toon_rtx_dlss_info'):
+        raw = _library.rp_toon_rtx_dlss_info()
+        if raw:
+            return raw.decode('utf-8', errors='replace')
+    return ''
+
+
+def rtx_dlss_rr_status():
+    """Return DLSS Ray Reconstruction status: 1=active & supported, -1=DLL found (pending init), 0=unavailable."""
+    if _library is not None and hasattr(_library, 'rp_toon_rtx_dlss_rr_status'):
+        return int(_library.rp_toon_rtx_dlss_rr_status())
+    return 0
+
+
+def rtx_target_samples():
+    if cmds.optionVar(exists=RTX_SAMPLES_OPTION):
+        v = int(cmds.optionVar(q=RTX_SAMPLES_OPTION))
+        if v in (64, 128, 256, 512):
+            return v
+    return 256
+
+
+def rtx_dynamic_res_enabled():
+    return bool(cmds.optionVar(q=RTX_DYNAMIC_RES_OPTION)) if cmds.optionVar(exists=RTX_DYNAMIC_RES_OPTION) else True
+
+
+def set_rtx_dynamic_res_enabled(value):
+    cmds.optionVar(intValue=(RTX_DYNAMIC_RES_OPTION, int(bool(value))))
+    if _library is not None and hasattr(_library, 'rp_toon_set_rtx_dynamic_res'):
+        _library.rp_toon_set_rtx_dynamic_res(int(bool(value)))
+
+
+def _apply_rtx_options():
+    if _library is None:
+        return
+    if hasattr(_library, 'rp_toon_set_rtx_enabled'):
+        _library.rp_toon_set_rtx_enabled(int(rtx_enabled()))
+    mode = int(rtx_denoise_mode())
+    if hasattr(_library, 'rp_toon_set_rtx_settings'):
+        _library.rp_toon_set_rtx_settings(
+            1, 8, int(rtx_target_samples()), 64, 5, int(mode != 0), 1
+        )
+    if hasattr(_library, 'rp_toon_set_rtx_denoise_mode'):
+        _library.rp_toon_set_rtx_denoise_mode(mode)
+    if hasattr(_library, 'rp_toon_set_rtx_dlss_mode'):
+        _library.rp_toon_set_rtx_dlss_mode(int(rtx_dlss_mode()))
+    if hasattr(_library, 'rp_toon_set_rtx_dynamic_res'):
+        _library.rp_toon_set_rtx_dynamic_res(int(rtx_dynamic_res_enabled()))
+
+
+def set_rtx_enabled(value):
+    cmds.optionVar(intValue=(RTX_OPTION, int(bool(value))))
+    _apply_rtx_options()
+    mark_dirty()
+
+
+def set_rtx_denoise_mode(mode):
+    m = int(mode)
+    if m not in (0, 1, 2, 3):
+        m = 3
+    cmds.optionVar(intValue=(RTX_DENOISE_MODE_OPTION, m))
+    cmds.optionVar(intValue=(RTX_DENOISE_OPTION, int(m != 0)))
+    if _library is not None and hasattr(_library, 'rp_toon_set_rtx_denoise_mode'):
+        _library.rp_toon_set_rtx_denoise_mode(m)
+    else:
+        _apply_rtx_options()
+
+
+def set_rtx_denoise_enabled(value):
+    set_rtx_denoise_mode(3 if bool(value) else 0)
+
+
+def set_rtx_target_samples(samples):
+    s = int(samples)
+    if s not in (64, 128, 256, 512):
+        s = 256
+    cmds.optionVar(intValue=(RTX_SAMPLES_OPTION, s))
+    _apply_rtx_options()
+
+
+_rtx_refine_pending = False
+_rtx_refine_timer = None
+
+
+def _schedule_rtx_refine(delay_ms=16):
+    """Drive smooth interactive RTX progressive accumulation via debounced Qt QTimer + forced refresh."""
+    global _rtx_refine_pending, _rtx_refine_timer
+    if _library is None or not hasattr(_library, 'rp_toon_rtx_needs_refine'):
+        return
+    if not _library.rp_toon_rtx_needs_refine():
+        return
+    delay = max(int(delay_ms), 16)
+
+    def _tick():
+        global _rtx_refine_pending
+        _rtx_refine_pending = False
+        if _library is None or not hasattr(_library, 'rp_toon_rtx_needs_refine'):
+            return
+        try:
+            # If user is still holding a mouse button (e.g. paused mid-orbit/mid-drag), wait cleanly until release!
+            try:
+                try:
+                    from PySide6 import QtCore, QtWidgets
+                except ImportError:
+                    from PySide2 import QtCore, QtWidgets
+                if QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton:
+                    _schedule_rtx_refine(90)
+                    return
+            except Exception:
+                pass
+            from . import preview_renderers
+            if not preview_renderers.any_active():
+                return
+            if not _library.rp_toon_rtx_needs_refine():
+                return
+            cmds.refresh(currentView=True, force=True)
+        except Exception:
+            pass
+
+    try:
+        try:
+            from PySide6 import QtCore
+        except ImportError:
+            from PySide2 import QtCore
+        if _rtx_refine_timer is None:
+            _rtx_refine_timer = QtCore.QTimer()
+            _rtx_refine_timer.setSingleShot(True)
+            _rtx_refine_timer.timeout.connect(_tick)
+        # During interaction (delay >= 50ms), restart timer to debounce until drag settles;
+        # during idle convergence, don't reset an already-running shorter timer.
+        if delay >= 50 or not _rtx_refine_timer.isActive():
+            _rtx_refine_pending = True
+            _rtx_refine_timer.start(delay)
+    except Exception:
+        if not _rtx_refine_pending:
+            _rtx_refine_pending = True
+            utils.executeDeferred(_tick)
 
 
 def set_enabled(value):
@@ -96,9 +310,43 @@ def mark_dirty(*_):
         _library.rp_toon_set_python_dirty(1)
 
 
+_last_proxy_sync_time = None
+
+
+def _on_time_changed(*_):
+    # Only re-sync proxy assets when the timeline frame actually changed AND animated proxies exist
+    global _last_proxy_sync_time
+    try:
+        cur_t = cmds.currentTime(q=True)
+        if _last_proxy_sync_time is not None and abs(float(cur_t) - float(_last_proxy_sync_time)) < 1e-4:
+            _invalidate_shadows()
+            return
+        has_anim_proxy = False
+        existing = set(cmds.allNodeTypes() or [])
+        if 'aiStandIn' in existing:
+            for n in cmds.ls(type='aiStandIn') or []:
+                try:
+                    if cmds.getAttr(f'{n}.useFrameExtension'):
+                        has_anim_proxy = True
+                        break
+                except Exception:
+                    pass
+        if not has_anim_proxy and ('gpuCache' in existing and cmds.ls(type='gpuCache')):
+            has_anim_proxy = True
+        if has_anim_proxy:
+            _last_proxy_sync_time = cur_t
+            mark_dirty()
+    except Exception:
+        pass
+    _invalidate_shadows()
+
+
 def _invalidate_shadows(*_):
     if _library is not None:
         _library.rp_toon_invalidate_shadows()
+        if hasattr(_library, 'rp_toon_rtx_reset'):
+            _library.rp_toon_rtx_reset()
+        _schedule_rtx_refine(40)
 
 
 def release_gpu(*_):
@@ -109,6 +357,7 @@ def release_gpu(*_):
     _tex_cache.clear()
     _file_raw_cache.clear()
     _subgraph_cache.clear()
+    _sky_ibl_cache.clear()
     _next_tex_id = 0
     _tex_revision += 1
     if _library is not None and hasattr(_library, 'rp_toon_release_gpu'):
@@ -220,6 +469,11 @@ def _attr_changed(msg, plug, other_plug=None, *_):
         if attr_name in _IGNORED_ATTRS:
             return
         node_obj = plug.node()
+        if om.MFnDependencyNode(node_obj).typeName == 'aiSkyDomeLight':
+            # Intensity/exposure/rotation/castShadows are read live every frame in C++;
+            # only color/texture connection changes require Python IBL rebuild.
+            if not (msg & (om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken)):
+                return
         if node_obj.hasFn(om.MFn.kShadingEngine) and attr_name in ('dagSetMembers', 'dnSetMembers', 'groupNodes', 'memberWireframeColor'):
             # Never call MFnSet.getMembers() synchronously inside addAttributeChangedCallback:
             # Maya's `sets -e -fe` splits whole-mesh assignments into per-face groupParts mid-command,
@@ -255,8 +509,18 @@ def _start_scene_callbacks():
     _callbacks.append(om.MSceneMessage.addCallback(om.MSceneMessage.kAfterNew, _scene_reset))
     _callbacks.append(om.MEventMessage.addEventCallback('Undo', _invalidate_shadows))
     _callbacks.append(om.MEventMessage.addEventCallback('Redo', _invalidate_shadows))
-    _callbacks.append(om.MEventMessage.addEventCallback('timeChanged', _invalidate_shadows))
+    _callbacks.append(om.MEventMessage.addEventCallback('timeChanged', _on_time_changed))
     _callbacks.append(om.MEventMessage.addEventCallback('DragRelease', _invalidate_shadows))
+    for ev in ('displayLayerVisibilityChanged', 'displayLayerChange', 'displayLayerManagerChange'):
+        try:
+            _callbacks.append(om.MEventMessage.addEventCallback(ev, _invalidate_shadows))
+        except Exception:
+            pass
+    for ev in ('renderLayerChange', 'renderLayerManagerChange'):
+        try:
+            _callbacks.append(om.MEventMessage.addEventCallback(ev, mark_dirty))
+        except Exception:
+            pass
 
 
 def _watch_toon_nodes():
@@ -357,6 +621,104 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_set_last_bucket_spec_aniso'):
         lib.rp_toon_set_last_bucket_spec_aniso.argtypes = [c.c_float, c.c_float]
         lib.rp_toon_set_last_bucket_spec_aniso.restype = None
+    if hasattr(lib, 'rp_toon_set_last_bucket_pbr'):
+        lib.rp_toon_set_last_bucket_pbr.argtypes = [
+            c.c_float, c.c_float, c.c_float, c.c_float,
+            c.c_float, c.c_float, c.c_float, c.POINTER(c.c_float),
+            c.c_float, c.c_float, c.POINTER(c.c_float),
+            c.c_float, c.c_int, c.c_int, c.c_float, c.c_int,
+        ]
+        lib.rp_toon_set_last_bucket_pbr.restype = None
+    if hasattr(lib, 'rp_toon_set_last_bucket_rtx_detail'):
+        lib.rp_toon_set_last_bucket_rtx_detail.argtypes = [c.c_int, c.c_int, c.c_int, c.c_int, c.c_float]
+        lib.rp_toon_set_last_bucket_rtx_detail.restype = None
+    if hasattr(lib, 'rp_toon_set_sky_ibl'):
+        lib.rp_toon_set_sky_ibl.argtypes = [c.c_int, c.c_int, c.c_float, c.POINTER(c.c_float)]
+        lib.rp_toon_set_sky_ibl.restype = None
+    if hasattr(lib, 'rp_toon_pbr_light_count'):
+        lib.rp_toon_pbr_light_count.argtypes = []
+        lib.rp_toon_pbr_light_count.restype = c.c_int
+    if hasattr(lib, 'rp_toon_set_rtx_enabled'):
+        lib.rp_toon_set_rtx_enabled.argtypes = [c.c_int]
+        lib.rp_toon_set_rtx_enabled.restype = None
+    if hasattr(lib, 'rp_toon_get_rtx_enabled'):
+        lib.rp_toon_get_rtx_enabled.argtypes = []
+        lib.rp_toon_get_rtx_enabled.restype = c.c_int
+    if hasattr(lib, 'rp_toon_set_rtx_sky_env'):
+        lib.rp_toon_set_rtx_sky_env.argtypes = [c.c_int, c.c_int, c.c_void_p]
+        lib.rp_toon_set_rtx_sky_env.restype = None
+    if hasattr(lib, 'rp_toon_set_rtx_settings'):
+        lib.rp_toon_set_rtx_settings.argtypes = [c.c_int, c.c_int, c.c_int, c.c_int, c.c_int, c.c_int, c.c_int]
+        lib.rp_toon_set_rtx_settings.restype = None
+    if hasattr(lib, 'rp_toon_rtx_available'):
+        lib.rp_toon_rtx_available.argtypes = []
+        lib.rp_toon_rtx_available.restype = c.c_int
+    if hasattr(lib, 'rp_toon_set_rtx_denoise_mode'):
+        lib.rp_toon_set_rtx_denoise_mode.argtypes = [c.c_int]
+        lib.rp_toon_set_rtx_denoise_mode.restype = None
+    if hasattr(lib, 'rp_toon_get_rtx_denoise_mode'):
+        lib.rp_toon_get_rtx_denoise_mode.argtypes = []
+        lib.rp_toon_get_rtx_denoise_mode.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_oidn_status'):
+        lib.rp_toon_rtx_oidn_status.argtypes = []
+        lib.rp_toon_rtx_oidn_status.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_oidn_info'):
+        lib.rp_toon_rtx_oidn_info.argtypes = []
+        lib.rp_toon_rtx_oidn_info.restype = c.c_char_p
+    if hasattr(lib, 'rp_toon_set_rtx_dlss_mode'):
+        lib.rp_toon_set_rtx_dlss_mode.argtypes = [c.c_int]
+        lib.rp_toon_set_rtx_dlss_mode.restype = None
+    if hasattr(lib, 'rp_toon_get_rtx_dlss_mode'):
+        lib.rp_toon_get_rtx_dlss_mode.argtypes = []
+        lib.rp_toon_get_rtx_dlss_mode.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_dlss_status'):
+        lib.rp_toon_rtx_dlss_status.argtypes = []
+        lib.rp_toon_rtx_dlss_status.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_dlss_info'):
+        lib.rp_toon_rtx_dlss_info.argtypes = []
+        lib.rp_toon_rtx_dlss_info.restype = c.c_char_p
+    if hasattr(lib, 'rp_toon_rtx_dlss_rr_status'):
+        lib.rp_toon_rtx_dlss_rr_status.argtypes = []
+        lib.rp_toon_rtx_dlss_rr_status.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_proxy_begin'):
+        lib.rp_toon_rtx_proxy_begin.argtypes = []
+        lib.rp_toon_rtx_proxy_begin.restype = None
+    if hasattr(lib, 'rp_toon_rtx_proxy_add_asset'):
+        lib.rp_toon_rtx_proxy_add_asset.argtypes = [
+            c.c_char_p,
+            c.c_int, c.c_void_p,
+            c.c_int, c.c_void_p, c.c_void_p,
+            c.c_int, c.c_void_p, c.c_void_p,
+            c.c_int, c.c_void_p,
+        ]
+        lib.rp_toon_rtx_proxy_add_asset.restype = None
+    if hasattr(lib, 'rp_toon_rtx_proxy_add_node'):
+        lib.rp_toon_rtx_proxy_add_node.argtypes = [c.c_char_p, c.c_char_p, c.c_char_p, c.c_int]
+        lib.rp_toon_rtx_proxy_add_node.restype = None
+    if hasattr(lib, 'rp_toon_rtx_proxy_end'):
+        lib.rp_toon_rtx_proxy_end.argtypes = []
+        lib.rp_toon_rtx_proxy_end.restype = None
+    if hasattr(lib, 'rp_toon_set_rtx_dynamic_res'):
+        lib.rp_toon_set_rtx_dynamic_res.argtypes = [c.c_int]
+        lib.rp_toon_set_rtx_dynamic_res.restype = None
+    if hasattr(lib, 'rp_toon_get_rtx_dynamic_res'):
+        lib.rp_toon_get_rtx_dynamic_res.argtypes = []
+        lib.rp_toon_get_rtx_dynamic_res.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_samples'):
+        lib.rp_toon_rtx_samples.argtypes = []
+        lib.rp_toon_rtx_samples.restype = c.c_uint
+    if hasattr(lib, 'rp_toon_rtx_last_error'):
+        lib.rp_toon_rtx_last_error.argtypes = []
+        lib.rp_toon_rtx_last_error.restype = c.c_char_p
+    if hasattr(lib, 'rp_toon_rtx_reset'):
+        lib.rp_toon_rtx_reset.argtypes = []
+        lib.rp_toon_rtx_reset.restype = None
+    if hasattr(lib, 'rp_toon_rtx_needs_refine'):
+        lib.rp_toon_rtx_needs_refine.argtypes = []
+        lib.rp_toon_rtx_needs_refine.restype = c.c_int
+    if hasattr(lib, 'rp_toon_load_rtx_sky_hdr'):
+        lib.rp_toon_load_rtx_sky_hdr.argtypes = [c.c_char_p, c.POINTER(c.c_float)]
+        lib.rp_toon_load_rtx_sky_hdr.restype = c.c_int
     lib.rp_toon_end.argtypes = []
     lib.rp_toon_end.restype = None
     lib.rp_toon_verify_shader.argtypes = [c.c_char_p]
@@ -393,6 +755,7 @@ def register():
         lib.rp_toon_set_shadows_enabled(int(shadows_enabled()))
         lib.rp_toon_set_shadow_res(int(shadow_resolution()))
         _library = lib
+        _apply_rtx_options()
         _dirty = True
         _watchers_stale = True
         _start_scene_callbacks()
@@ -698,8 +1061,8 @@ def _decode_image_worker(path_str, cs, acescg):
         w, h = qimg.width(), qimg.height()
         if w <= 0 or h <= 0:
             return None
-        max_dim = 4096
-        max_pixels = 2048 * 2048
+        max_dim = 1024
+        max_pixels = 1024 * 1024
         scale = 1.0
         if w > max_dim or h > max_dim:
             scale = min(scale, max_dim / float(max(w, h)))
@@ -798,8 +1161,8 @@ def _read_file_texture_rgba(file_node):
         w, h = img.getSize()
         if w <= 0 or h <= 0:
             return None
-        max_dim = 4096
-        max_pixels = 2048 * 2048
+        max_dim = 1024
+        max_pixels = 1024 * 1024
         scale = 1.0
         if w > max_dim or h > max_dim:
             scale = min(scale, max_dim / float(max(w, h)))
@@ -1316,6 +1679,22 @@ def _blend_layered_2d(active_layers, target_h, target_w):
                 accum *= inv
                 tmp *= alpha
                 accum += tmp
+        elif bm == 10:  # Saturate: base * (1 + top * alpha)
+            if scalar_alpha == 1.0:
+                accum *= (one32 + top)
+            else:
+                accum *= (one32 + top * alpha)
+        elif bm == 11:  # Desaturate: base * max(1 - top * alpha, 0)
+            if scalar_alpha == 1.0:
+                accum *= np.maximum(one32 - top, zero32)
+            else:
+                accum *= np.maximum(one32 - top * alpha, zero32)
+        elif bm == 12:  # Illuminate: base * (2 * top * alpha + (1 - alpha))
+            if scalar_alpha == 1.0:
+                accum *= (np.float32(2.0) * top)
+            else:
+                inv = (one32 - alpha) if a_arr is not None else np.float32(1.0 - scalar_alpha)
+                accum *= (np.float32(2.0) * top * alpha + inv)
         else:  # Over (mode 1 and fallback)
             if scalar_alpha == 1.0:
                 accum[...] = top
@@ -1356,14 +1735,26 @@ def _collect_layered_texture(node, depth=0):
         if a_src:
             a_const_rgb, a_arr, a_sig = _evaluate_color_source(a_src, depth + 1)
             a_const = a_const_rgb[0]
+            if a_arr is not None and a_plug and ('outValue' in a_plug or 'outColorR' in a_plug):
+                a_arr = a_arr.copy()
+                a_arr[..., 3] = a_arr[..., 0]
         else:
             a_const = _get_float(node, f'inputs[{idx}].alpha', 1.0)
             a_arr, a_sig = None, ('a', round(a_const, 5))
 
         if c_arr is not None:
+            if not any_2d:
+                target_h, target_w = c_arr.shape[0], c_arr.shape[1]
+            else:
+                target_h = max(target_h, c_arr.shape[0])
+                target_w = max(target_w, c_arr.shape[1])
             any_2d = True
-            target_h, target_w = c_arr.shape[0], c_arr.shape[1]
         if a_arr is not None:
+            if not any_2d:
+                target_h, target_w = a_arr.shape[0], a_arr.shape[1]
+            else:
+                target_h = max(target_h, a_arr.shape[0])
+                target_w = max(target_w, a_arr.shape[1])
             any_2d = True
         active_layers.append((idx, bm, c_const, c_arr, c_sig, a_const, a_arr, a_sig))
     return active_layers, any_2d, target_h, target_w
@@ -1432,6 +1823,34 @@ def _evaluate_color_source(node, depth=0):
         return c_def, None, ('file_missing', c_def)
 
     if ntype == 'ramp':
+        if _is_facing_ratio_ramp(node):
+            # View-dependent facingRatio ramp inside a baked 2D layeredTexture:
+            # evaluate at front-facing projected-area mean (t=0.82) so grazing-edge rim layers
+            # (e.g. facingRatio <= 0.56 -> 1.0, >= 0.77 -> 0.0) do not obliterate the surface texture!
+            indices = cmds.getAttr(f'{node}.colorEntryList', multiIndices=True) or []
+            entries = sorted(
+                (_get_float(node, f'colorEntryList[{i}].position', 0.0),
+                 _get_rgb(node, f'colorEntryList[{i}].color', (0.5, 0.5, 0.5)))
+                for i in indices
+            )
+            mid_col = (0.5, 0.5, 0.5)
+            if len(entries) == 1:
+                mid_col = entries[0][1]
+            elif len(entries) > 1:
+                t_val = 0.82
+                if t_val <= entries[0][0]:
+                    mid_col = entries[0][1]
+                elif t_val >= entries[-1][0]:
+                    mid_col = entries[-1][1]
+                else:
+                    for j in range(len(entries) - 1):
+                        pa, ca = entries[j]
+                        pb, cb = entries[j + 1]
+                        if pa <= t_val <= pb:
+                            u = (t_val - pa) / max(pb - pa, 1e-6)
+                            mid_col = tuple(ca[k] * (1.0 - u) + cb[k] * u for k in range(3))
+                            break
+            return mid_col, None, ('ramp_facing_front', node, tuple(round(x, 4) for x in mid_col))
         arr = _eval_2d_maya_ramp(node, DEFAULT_TEX_RES, DEFAULT_TEX_RES)
         indices = cmds.getAttr(f'{node}.colorEntryList', multiIndices=True) or []
         sig = ('ramp2d', node, int(_get_float(node, 'type', 0)), tuple(
@@ -1440,6 +1859,135 @@ def _evaluate_color_source(node, depth=0):
         ))
         return (1.0, 1.0, 1.0), arr, sig
 
+    if ntype == 'luminance':
+        src_n, _ = _source_node(node, 'value')
+        if src_n:
+            c_in, arr_in, sig_in = _evaluate_color_source(src_n, depth + 1)
+        else:
+            c_in, arr_in, sig_in = _get_rgb(node, 'value', (0.0, 0.0, 0.0)), None, ('const',)
+        sig = ('luminance', sig_in)
+        cached = _subgraph_cache.get(sig)
+        if cached is not None:
+            return cached[0], cached[1], sig
+        if arr_in is None:
+            lum = float(0.2126 * c_in[0] + 0.7152 * c_in[1] + 0.0722 * c_in[2])
+            res = (lum, lum, lum)
+            _subgraph_cache[sig] = (res, None)
+            return res, None, sig
+        lum = (0.2126 * arr_in[..., 0] + 0.7152 * arr_in[..., 1] + 0.0722 * arr_in[..., 2]).astype(np.float32)
+        out_arr = np.empty_like(arr_in)
+        out_arr[..., 0] = lum
+        out_arr[..., 1] = lum
+        out_arr[..., 2] = lum
+        out_arr[..., 3] = lum
+        _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
+        return (1.0, 1.0, 1.0), out_arr, sig
+
+    if ntype == 'aiCurvature':
+        return (0.0, 0.0, 0.0), None, ('aiCurvature', 0)
+
+    if ntype == 'samplerInfo':
+        return (0.5, 0.5, 0.5), None, ('samplerInfo', 0)
+
+    if ntype == 'fractal':
+        amp = _get_float(node, 'amplitude', 1.0)
+        ratio = _get_float(node, 'ratio', 0.707)
+        sig = ('fractal', node, round(amp, 4), round(ratio, 4))
+        cached = _subgraph_cache.get(sig)
+        if cached is not None:
+            return cached[0], cached[1], sig
+        res = 256
+        rng = np.random.default_rng(1337)
+        acc = np.zeros((res, res), dtype=np.float32)
+        weight = 1.0
+        w_sum = 0.0
+        for gsize in (8, 16, 32, 64):
+            grid = rng.random((gsize, gsize), dtype=np.float32)
+            coords = np.linspace(0.0, gsize, res, endpoint=False, dtype=np.float32)
+            i0 = np.floor(coords).astype(np.int32) % gsize
+            i1 = (i0 + 1) % gsize
+            f = coords - np.floor(coords)
+            f = f * f * (3.0 - 2.0 * f)
+            row_interp = grid[i0][:, i0] * (1.0 - f)[None, :] + grid[i0][:, i1] * f[None, :]
+            row_interp1 = grid[i1][:, i0] * (1.0 - f)[None, :] + grid[i1][:, i1] * f[None, :]
+            acc += (row_interp * (1.0 - f)[:, None] + row_interp1 * f[:, None]) * weight
+            w_sum += weight
+            weight *= max(min(ratio, 0.95), 0.1)
+        val = np.clip((acc / max(w_sum, 1e-6)) * amp, 0.0, 1.0).astype(np.float32)
+        out_arr = np.empty((res, res, 4), dtype=np.float32)
+        out_arr[..., 0] = val
+        out_arr[..., 1] = val
+        out_arr[..., 2] = val
+        out_arr[..., 3] = val
+        _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
+        return (1.0, 1.0, 1.0), out_arr, sig
+
+    if ntype == 'aiColorCorrect':
+        src_n, _ = _source_node(node, 'input')
+        if src_n:
+            c_in, arr_in, sig_in = _evaluate_color_source(src_n, depth + 1)
+        else:
+            c_in, arr_in, sig_in = _get_rgb(node, 'input', (0.5, 0.5, 0.5)), None, ('const',)
+        gamma = _get_float(node, 'gamma', 1.0)
+        sat = _get_float(node, 'saturation', 1.0)
+        exp_v = _get_float(node, 'exposure', 0.0)
+        mult = _get_rgb(node, 'multiply', (1.0, 1.0, 1.0))
+        add = _get_rgb(node, 'add', (0.0, 0.0, 0.0))
+        inv = _get_bool(node, 'invert', False)
+        sig = ('aiColorCorrect', sig_in, round(gamma, 4), round(sat, 4), round(exp_v, 4), mult, add, inv)
+        cached = _subgraph_cache.get(sig)
+        if cached is not None:
+            return cached[0], cached[1], sig
+        def _cc(rgb):
+            x = np.maximum(rgb, 0.0)
+            if abs(gamma - 1.0) > 1e-4 and gamma > 1e-4:
+                x = np.power(x, 1.0 / gamma)
+            if abs(sat - 1.0) > 1e-4:
+                l = (0.2126 * x[..., 0] + 0.7152 * x[..., 1] + 0.0722 * x[..., 2])[..., None]
+                x = l + (x - l) * sat
+            if abs(exp_v) > 1e-4:
+                x = x * (2.0 ** exp_v)
+            x = x * np.asarray(mult, dtype=np.float32) + np.asarray(add, dtype=np.float32)
+            if inv:
+                x = 1.0 - x
+            return np.maximum(x, 0.0).astype(np.float32)
+        if arr_in is None:
+            out_c = _cc(np.asarray(c_in, dtype=np.float32))
+            res = (float(out_c[0]), float(out_c[1]), float(out_c[2]))
+            _subgraph_cache[sig] = (res, None)
+            return res, None, sig
+        out_arr = arr_in.copy()
+        out_arr[..., :3] = _cc(out_arr[..., :3])
+        _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
+        return (1.0, 1.0, 1.0), out_arr, sig
+
+    if ntype == 'aiRange':
+        src_n, _ = _source_node(node, 'input')
+        if src_n:
+            c_in, arr_in, sig_in = _evaluate_color_source(src_n, depth + 1)
+        else:
+            c_in, arr_in, sig_in = _get_rgb(node, 'input', (0.5, 0.5, 0.5)), None, ('const',)
+        imin = _get_float(node, 'inputMin', 0.0)
+        imax = _get_float(node, 'inputMax', 1.0)
+        omin = _get_float(node, 'outputMin', 0.0)
+        omax = _get_float(node, 'outputMax', 1.0)
+        sig = ('aiRange', sig_in, round(imin, 4), round(imax, 4), round(omin, 4), round(omax, 4))
+        cached = _subgraph_cache.get(sig)
+        if cached is not None:
+            return cached[0], cached[1], sig
+        def _rng(x):
+            t = np.clip((x - imin) / max(imax - imin, 1e-6), 0.0, 1.0)
+            return (omin + t * (omax - omin)).astype(np.float32)
+        if arr_in is None:
+            out_c = _rng(np.asarray(c_in, dtype=np.float32))
+            res = (float(out_c[0]), float(out_c[1]), float(out_c[2]))
+            _subgraph_cache[sig] = (res, None)
+            return res, None, sig
+        out_arr = arr_in.copy()
+        out_arr[..., :3] = _rng(out_arr[..., :3])
+        _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
+        return (1.0, 1.0, 1.0), out_arr, sig
+
     if ntype == 'remapHsv':
         src_n, _ = _source_node(node, 'color')
         if src_n:
@@ -1447,36 +1995,20 @@ def _evaluate_color_source(node, depth=0):
         else:
             c_in, arr_in, sig_in = _get_rgb(node, 'color', (0.5, 0.5, 0.5)), None, ('const',)
 
-        h_idx = cmds.getAttr(f'{node}.hue', multiIndices=True) or []
-        s_idx = cmds.getAttr(f'{node}.saturation', multiIndices=True) or []
-        v_idx = cmds.getAttr(f'{node}.value', multiIndices=True) or []
-        curve_sig = (
-            tuple((_get_float(node, f'hue[{i}].hue_Position'), _get_float(node, f'hue[{i}].hue_FloatValue')) for i in h_idx),
-            tuple((_get_float(node, f'saturation[{i}].saturation_Position'), _get_float(node, f'saturation[{i}].saturation_FloatValue')) for i in s_idx),
-            tuple((_get_float(node, f'value[{i}].value_Position'), _get_float(node, f'value[{i}].value_FloatValue')) for i in v_idx),
-        )
-        sig = ('remapHsv', sig_in, curve_sig)
+        sig = ('remapHsv', sig_in, _remap_hsv_sig(node))
         cached = _subgraph_cache.get(sig)
         if cached is not None:
             return cached[0], cached[1], sig
 
         if arr_in is None:
             rgb = np.array([[list(c_in)]], dtype=np.float32)
-            h, s, v = _rgb_to_hsv_np(rgb)
-            h = _eval_scalar_curve(node, 'hue', h)
-            s = _eval_scalar_curve(node, 'saturation', s)
-            v = _eval_scalar_curve(node, 'value', v)
-            out_rgb = _hsv_to_rgb_np(h, s, v)[0, 0]
+            out_rgb = _apply_remap_hsv_rgb(node, rgb)[0, 0]
             res = (float(out_rgb[0]), float(out_rgb[1]), float(out_rgb[2]))
             _subgraph_cache[sig] = (res, None)
             return res, None, sig
 
         out_arr = arr_in.copy()
-        h, s, v = _rgb_to_hsv_np(out_arr[..., :3])
-        h = _eval_scalar_curve(node, 'hue', h)
-        s = _eval_scalar_curve(node, 'saturation', s)
-        v = _eval_scalar_curve(node, 'value', v)
-        out_arr[..., :3] = _hsv_to_rgb_np(h, s, v)
+        out_arr[..., :3] = _apply_remap_hsv_rgb(node, out_arr[..., :3])
         _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
         return (1.0, 1.0, 1.0), out_arr, sig
 
@@ -1507,6 +2039,12 @@ def _evaluate_color_source(node, depth=0):
                 return np.maximum(base, top) * alpha + base * (1.0 - alpha)
             if mode == 9:    # Darken
                 return np.minimum(base, top) * alpha + base * (1.0 - alpha)
+            if mode == 10:   # Saturate
+                return base * (1.0 + top * alpha)
+            if mode == 11:   # Desaturate
+                return base * np.maximum(1.0 - top * alpha, 0.0)
+            if mode == 12:   # Illuminate
+                return base * (2.0 * top * alpha + (1.0 - alpha))
             return top * alpha + base * (1.0 - alpha)
 
         if not any_2d:
@@ -2219,12 +2757,588 @@ def _extract_layer_shader(layer_shader_node):
     return base_spec
 
 
-def extract_shading_engine(sg):
-    """Inspect a shadingEngine and return a toon material spec dict, or None if non-toon."""
+# --- Real-Time Arnold aiStandardSurface PBR + aiSkyDomeLight HDRI IBL ---
+
+def _read_hdr_rgbe(path_str):
+    """Pure-Python/NumPy Radiance .hdr (32-bit RLE RGBE) decoder -> top-down (H, W, 3) float32."""
+    with open(path_str, 'rb') as f:
+        data = f.read()
+    pos = 0
+    n_bytes = len(data)
+    # Skip header lines until blank line
+    while pos < n_bytes:
+        nl = data.find(b'\n', pos)
+        if nl < 0:
+            return None
+        line = data[pos:nl].strip()
+        pos = nl + 1
+        if not line:
+            break
+    # Parse resolution string (e.g. "-Y 2048 +X 4096")
+    nl = data.find(b'\n', pos)
+    if nl < 0:
+        return None
+    parts = data[pos:nl].decode('ascii', errors='ignore').split()
+    pos = nl + 1
+    if len(parts) < 4:
+        return None
+    h = int(parts[1])
+    w = int(parts[3])
+    if h <= 0 or w <= 0:
+        return None
+
+    rgbe = np.empty((h, w, 4), dtype=np.uint8)
+    mv = memoryview(data)
+    for y in range(h):
+        if pos + 4 > n_bytes:
+            return None
+        b0, b1, b2, b3 = data[pos], data[pos + 1], data[pos + 2], data[pos + 3]
+        if b0 == 2 and b1 == 2 and ((b2 << 8) | b3) == w:
+            pos += 4
+            for ch in range(4):
+                row = bytearray(w)
+                x = 0
+                while x < w:
+                    code = data[pos]
+                    pos += 1
+                    if code > 128:
+                        cnt = code - 128
+                        val = data[pos]
+                        pos += 1
+                        row[x:x + cnt] = bytes((val,)) * cnt
+                        x += cnt
+                    else:
+                        cnt = code
+                        row[x:x + cnt] = mv[pos:pos + cnt]
+                        pos += cnt
+                        x += cnt
+                rgbe[y, :, ch] = np.frombuffer(row, dtype=np.uint8)
+        else:
+            # Uncompressed RGBE scanline
+            stride = w * 4
+            rgbe[y] = np.frombuffer(mv[pos:pos + stride], dtype=np.uint8).reshape((w, 4))
+            pos += stride
+
+    e = rgbe[..., 3].astype(np.int32)
+    nz = e > 0
+    scale = np.zeros((h, w), dtype=np.float32)
+    scale[nz] = np.ldexp(np.float32(1.0), e[nz] - 136)
+    rgb = (rgbe[..., :3].astype(np.float32) + np.float32(0.5)) * scale[..., None]
+    rgb[~nz] = 0.0
+    rgb = np.nan_to_num(rgb, nan=0.0, posinf=50000.0, neginf=0.0)
+    return rgb
+
+
+def _box_downsample_rgb(img, out_h, out_w):
+    """Energy-conserving area-average resize of (H, W, 3) float32."""
+    h, w, _ = img.shape
+    if h == out_h and w == out_w:
+        return img.astype(np.float32, copy=False)
+    if h >= out_h and w >= out_w and (h % out_h == 0) and (w % out_w == 0):
+        fh = h // out_h
+        fw = w // out_w
+        return img.reshape(out_h, fh, out_w, fw, 3).mean(axis=(1, 3)).astype(np.float32)
+    # Bilinear fallback
+    yy = np.linspace(0.0, h - 1.0, out_h, dtype=np.float32)
+    xx = np.linspace(0.0, w - 1.0, out_w, dtype=np.float32)
+    y0 = np.floor(yy).astype(np.int32)
+    x0 = np.floor(xx).astype(np.int32)
+    y1 = np.minimum(y0 + 1, h - 1)
+    x1 = np.minimum(x0 + 1, w - 1)
+    wy = (yy - y0)[:, None, None]
+    wx = (xx - x0)[None, :, None]
+    c00 = img[np.ix_(y0, x0)]
+    c10 = img[np.ix_(y0, x1)]
+    c01 = img[np.ix_(y1, x0)]
+    c11 = img[np.ix_(y1, x1)]
+    return ((c00 * (1.0 - wx) + c10 * wx) * (1.0 - wy) + (c01 * (1.0 - wx) + c11 * wx) * wy).astype(np.float32)
+
+
+def _compute_sky_ibl_from_env(env_topdown_rgb):
+    """Precompute L2 Spherical Harmonics (9x3) and 5-band GGX prefiltered equirectangular atlas (512 x 1280 RGBA)."""
+    # Band 0 (mirror): crisp 512 x 256 energy-conserved
+    band_w, band_h = 512, 256
+    band0 = _box_downsample_rgb(env_topdown_rgb, band_h, band_w)
+
+    # Spherical grid (64 x 32) for exact L2 SH and spherical GGX convolution
+    sw, sh = 64, 32
+    small = _box_downsample_rgb(band0, sh, sw)
+
+    # Match Arnold skydome_light latlong direction mapping used in GLSL sampleSkyEnv:
+    # u = fract(0.5 - atan2(dx, dz)/(2*PI)) => phi = (0.5 - u) * 2*PI
+    u = (np.arange(sw, dtype=np.float32) + 0.5) / float(sw)
+    v = (np.arange(sh, dtype=np.float32) + 0.5) / float(sh)  # top-down: 0 = +Y, 1 = -Y
+    uu, vv = np.meshgrid(u, v)
+    theta = vv * np.float32(math.pi)
+    phi = (np.float32(0.5) - uu) * np.float32(2.0 * math.pi)
+
+    sin_t = np.sin(theta)
+    dx = sin_t * np.sin(phi)
+    dy = np.cos(theta)
+    dz = sin_t * np.cos(phi)
+
+    d_omega = sin_t * np.float32((math.pi / sh) * (2.0 * math.pi / sw))
+    dirs = np.stack([dx, dy, dz], axis=-1).reshape(-1, 3)            # (N, 3)
+    rad = small.reshape(-1, 3)                                      # (N, 3)
+    w_rad = rad * d_omega.reshape(-1, 1)
+
+    # Real L2 Spherical Harmonics pre-multiplied by Lambertian cosine transfer / PI:
+    # L0: 1.0, L1: 2/3, L2: 1/4
+    x, y, z = dirs[:, 0], dirs[:, 1], dirs[:, 2]
+    basis = np.stack([
+        np.full_like(x, 0.282095 * 1.0),
+        (0.488603 * (2.0 / 3.0)) * y,
+        (0.488603 * (2.0 / 3.0)) * z,
+        (0.488603 * (2.0 / 3.0)) * x,
+        (1.092548 * 0.25) * (x * y),
+        (1.092548 * 0.25) * (y * z),
+        (0.315392 * 0.25) * (3.0 * z * z - 1.0),
+        (1.092548 * 0.25) * (x * z),
+        (0.546274 * 0.25) * (x * x - y * y),
+    ], axis=0)  # (9, N)
+    sh_coeffs = (basis @ w_rad).astype(np.float32)  # (9, 3)
+
+    # Exact spherical GGX prefilter for roughness bands [0.25, 0.50, 0.75, 1.0]
+    cos_mat = np.clip(dirs @ dirs.T, 0.0, 1.0)  # (N, N)
+    d_om_row = d_omega.reshape(1, -1)
+
+    bands_gl = [band0[::-1]]  # Flip top-down -> bottom-up for OpenGL texture upload
+    for rough in (0.25, 0.50, 0.75, 1.0):
+        # Match GGX lobe concentration over reflection direction R: half-angle cosine = sqrt((1 + cos(R.L))/2)
+        a = max(rough * rough, 0.02)
+        a2 = a * a
+        ndoth2 = 0.5 * (1.0 + cos_mat)
+        denom = ndoth2 * (a2 - 1.0) + 1.0
+        D = a2 / np.maximum(denom * denom, 1e-6)
+        weights = D * cos_mat * d_om_row
+        w_sum = np.maximum(weights.sum(axis=1, keepdims=True), 1e-6)
+        filtered = (weights @ rad) / w_sum
+        filtered_2d = filtered.reshape(sh, sw, 3)
+        up_2d = _box_downsample_rgb(filtered_2d, band_h, band_w)
+        bands_gl.append(up_2d[::-1])
+
+    # Stack bands vertically: band 0 at bottom (v=0..0.2), band 4 at top (v=0.8..1.0)
+    atlas_rgb = np.concatenate(bands_gl, axis=0)  # (5 * 256 = 1280, 512, 3)
+    atlas_rgba = np.ones((atlas_rgb.shape[0], atlas_rgb.shape[1], 4), dtype=np.float32)
+    atlas_rgba[..., :3] = atlas_rgb
+    return sh_coeffs.reshape(-1), atlas_rgba
+
+
+def _sync_sky_dome_ibl():
+    """Detect visible aiSkyDomeLight, build/cache L2 SH + 5-band GGX env atlas, upload to C++."""
+    if _library is None or not hasattr(_library, 'rp_toon_set_sky_ibl'):
+        return False
+    try:
+        skies = cmds.ls(type='aiSkyDomeLight', long=True) or []
+    except Exception:
+        skies = []
+
+    active_sky = None
+    for s in skies:
+        try:
+            p = (cmds.listRelatives(s, parent=True, fullPath=True) or [s])[0]
+            cur = p
+            vis = bool(cmds.getAttr(s + '.visibility'))
+            while vis and cur:
+                if not cmds.getAttr(cur + '.visibility'):
+                    vis = False
+                    break
+                par = cmds.listRelatives(cur, parent=True, fullPath=True)
+                cur = par[0] if par else None
+            if vis:
+                active_sky = s
+                break
+        except Exception:
+            continue
+
+    if not active_sky:
+        _library.rp_toon_set_sky_ibl(0, -1, 5.0, None)
+        return False
+
+    f27 = c.c_float * 27
+    col_src, _ = _source_node(active_sky, 'color')
+    if col_src and cmds.objExists(col_src) and cmds.nodeType(col_src) == 'file':
+        path = cmds.getAttr(col_src + '.fileTextureName') or ''
+        cs = (cmds.getAttr(col_src + '.colorSpace') or '').lower()
+        acescg = _is_acescg_workspace()
+        if path and os.path.isfile(path):
+            ext = os.path.splitext(path)[1].lower()
+            # Fast native C++ .hdr loader (~15ms vs ~3.5s Python + CPU SH/GGX prefilter) when Hardware RTX is enabled!
+            if ext == '.hdr' and rtx_enabled() and hasattr(_library, 'rp_toon_load_rtx_sky_hdr'):
+                m_ptr = None
+                if acescg and ('srgb' in cs or 'rec.709' in cs or 'rec709' in cs):
+                    m9 = (c.c_float * 9)(*[float(v) for v in _REC709_TO_ACESCG.reshape(-1)])
+                    m_ptr = m9
+                if _library.rp_toon_load_rtx_sky_hdr(path.encode('utf-8'), m_ptr):
+                    return True
+
+            mtime = os.path.getmtime(path)
+            key = ('sky_hdr', str(Path(path)), cs, mtime, acescg)
+            cached = _sky_ibl_cache.get(key)
+            if cached is None:
+                env_rgb = None
+                if ext == '.hdr':
+                    env_rgb = _read_hdr_rgbe(path)
+                    if env_rgb is not None and acescg and ('srgb' in cs or 'rec.709' in cs or 'rec709' in cs):
+                        m = _REC709_TO_ACESCG
+                        r, g, b = env_rgb[..., 0], env_rgb[..., 1], env_rgb[..., 2]
+                        out = np.empty_like(env_rgb)
+                        out[..., 0] = m[0, 0] * r + m[0, 1] * g + m[0, 2] * b
+                        out[..., 1] = m[1, 0] * r + m[1, 1] * g + m[1, 2] * b
+                        out[..., 2] = m[2, 0] * r + m[2, 1] * g + m[2, 2] * b
+                        env_rgb = out
+                else:
+                    arr = _read_file_texture_rgba(col_src)
+                    if arr is not None:
+                        env_rgb = arr[::-1, :, :3]  # Convert GL bottom-up -> top-down
+                if env_rgb is not None:
+                    # Box-downsample linear HDRI to 1024x512 RGBA32F for DXR 1.1 2D Importance Sampling
+                    sh, sw = env_rgb.shape[:2]
+                    tw, th = min(sw, 1024), min(sh, 512)
+                    if sw >= tw * 2 and sh >= th * 2 and (sw % tw == 0) and (sh % th == 0):
+                        fy, fx = sh // th, sw // tw
+                        rtx_rgb = env_rgb.reshape(th, fy, tw, fx, 3).mean(axis=(1, 3)).astype(np.float32)
+                    else:
+                        yi = np.linspace(0, sh - 1, th).astype(np.int32)
+                        xi = np.linspace(0, sw - 1, tw).astype(np.int32)
+                        rtx_rgb = env_rgb[np.ix_(yi, xi)].astype(np.float32)
+                    rtx_rgba = np.ones((th, tw, 4), dtype=np.float32)
+                    rtx_rgba[..., :3] = np.maximum(rtx_rgb, 0.0)
+                    rtx_rgba = np.ascontiguousarray(rtx_rgba, dtype=np.float32)
+                    sh27, atlas_rgba = _compute_sky_ibl_from_env(env_rgb)
+                    cached = (sh27, atlas_rgba, rtx_rgba)
+                    _sky_ibl_cache[key] = cached
+            if cached is not None:
+                sh27, atlas_rgba, rtx_rgba = cached
+                tex_id = _upload_texture_array(atlas_rgba, ('sky_env_atlas', key))
+                _library.rp_toon_set_sky_ibl(1, int(tex_id), 5.0, f27(*sh27.tolist()))
+                if hasattr(_library, 'rp_toon_set_rtx_sky_env') and rtx_rgba is not None:
+                    _library.rp_toon_set_rtx_sky_env(
+                        int(rtx_rgba.shape[1]),
+                        int(rtx_rgba.shape[0]),
+                        rtx_rgba.ctypes.data_as(c.c_void_p),
+                    )
+                return True
+
+    # Solid-color aiSkyDomeLight (no texture attached)
+    sh_const = np.zeros(27, dtype=np.float32)
+    # Uniform 1.0 radiance: c0 = 4*PI * 0.282095 = 3.5449077 (tinted live by skyColorTint in C++)
+    sh_const[0] = sh_const[1] = sh_const[2] = 3.5449077
+    atlas_const = np.ones((20, 16, 4), dtype=np.float32)
+    tex_id = _upload_texture_array(atlas_const, ('sky_env_const', 1))
+    _library.rp_toon_set_sky_ibl(1, int(tex_id), 5.0, f27(*sh_const.tolist()))
+    if hasattr(_library, 'rp_toon_set_rtx_sky_env'):
+        const_rtx = np.ascontiguousarray(np.ones((4, 8, 4), dtype=np.float32))
+        _library.rp_toon_set_rtx_sky_env(8, 4, const_rtx.ctypes.data_as(c.c_void_p))
+    return True
+
+
+def _extract_normal_map(shader):
+    """Extract normalCamera (aiNormalMap or bump2d) into a tangent-space normal RGBA texture."""
+    nc_src, _ = _source_node(shader, 'normalCamera')
+    if not nc_src or not cmds.objExists(nc_src):
+        return -1, 1.0
+    nt = cmds.nodeType(nc_src)
+    if nt == 'aiNormalMap':
+        strength = _get_float(nc_src, 'strength', 1.0)
+        in_src, _ = _source_node(nc_src, 'input')
+        if in_src:
+            _, arr, sig = _evaluate_color_source(in_src)
+            if arr is not None:
+                tid = _upload_texture_array(arr, ('normal_map', sig))
+                return tid, strength
+    elif nt == 'bump2d':
+        depth = _get_float(nc_src, 'bumpDepth', 1.0)
+        interp = int(_get_float(nc_src, 'bumpInterp', 0.0))
+        bv_src, _ = _source_node(nc_src, 'bumpValue')
+        if bv_src:
+            _, arr, sig = _evaluate_color_source(bv_src)
+            if arr is not None:
+                if interp == 1:  # Tangent Space Normals
+                    tid = _upload_texture_array(arr, ('normal_bump_ts', sig))
+                    return tid, depth
+                # Height map -> Sobel tangent-space normal map
+                hmap = arr[..., 0].astype(np.float32)
+                gx = np.roll(hmap, -1, axis=1) - np.roll(hmap, 1, axis=1)
+                gy = np.roll(hmap, -1, axis=0) - np.roll(hmap, 1, axis=0)
+                scale = float(depth) * 2.5
+                nx = -gx * scale
+                ny = -gy * scale
+                nz = np.ones_like(hmap)
+                inv_len = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-8)
+                nmap = np.ones((hmap.shape[0], hmap.shape[1], 4), dtype=np.float32)
+                nmap[..., 0] = (nx * inv_len) * 0.5 + 0.5
+                nmap[..., 1] = (ny * inv_len) * 0.5 + 0.5
+                nmap[..., 2] = (nz * inv_len) * 0.5 + 0.5
+                tid = _upload_texture_array(nmap, ('bump2normal', sig, round(depth, 4)))
+                return tid, 1.0
+    return -1, 1.0
+
+
+def _subgraph_uses_uv1(node, uv1_nodes, depth=0):
+    """True if node or any upstream texture/ramp node is uv-linked to the mesh's secondary UV set (uv1)."""
+    if not node or not uv1_nodes or depth > 6 or not cmds.objExists(node):
+        return False
+    if node in uv1_nodes:
+        return True
+    nt = cmds.nodeType(node)
+    if nt in ('file', 'ramp'):
+        return False
+    conns = cmds.listConnections(node, s=True, d=False) or []
+    for src in dict.fromkeys(conns):
+        snt = cmds.nodeType(src)
+        if snt in ('place2dTexture', 'colorManagementGlobals', 'defaultColorMgtGlobals', 'place3dTexture', 'samplerInfo', 'aiCurvature'):
+            continue
+        if _subgraph_uses_uv1(src, uv1_nodes, depth + 1):
+            return True
+    return False
+
+
+def _resolve_base_color_dual_uv(shader, uv1_nodes=None):
+    """Resolve shader.baseColor with full dual-UV (uv0/uv1) support for multi-UV layeredTextures.
+
+    Returns (base_col, base_tex_id, base_uv_set, detail_tex_id, detail_uv_set, detail_bm, detail_alpha).
+    """
+    src, _ = _source_node(shader, 'baseColor')
+    if not src:
+        return _get_rgb(shader, 'baseColor', (0.8, 0.8, 0.8)), -1, 0, -1, 0, 1, 1.0
+
+    if uv1_nodes and cmds.objExists(src):
+        if cmds.nodeType(src) == 'layeredTexture':
+            indices = sorted((cmds.getAttr(f'{src}.inputs', multiIndices=True) or []), reverse=True)
+            vis = [i for i in indices if _get_bool(src, f'inputs[{i}].isVisible', True)]
+            # Drop bottom layers completely replaced by an opaque Over (bm=1, a>=0.999) or None (bm=0) layer above
+            start_pos = 0
+            for pos_k, idx in enumerate(vis):
+                bm = int(_get_float(src, f'inputs[{idx}].blendMode', 1.0))
+                a_src, _ = _source_node(src, f'inputs[{idx}].alpha')
+                a_val = _get_float(src, f'inputs[{idx}].alpha', 1.0)
+                if not a_src and (bm == 0 or (bm == 1 and a_val >= 0.999)):
+                    start_pos = pos_k
+            eff_vis = vis[start_pos:]
+            # Classify each effective layer's UV set (0=uv0, 1=uv1, -1=constant/none)
+            layer_uvs = []
+            for idx in eff_vis:
+                c_src, _ = _source_node(src, f'inputs[{idx}].color')
+                a_src, _ = _source_node(src, f'inputs[{idx}].alpha')
+                # Skip zero-alpha curvature layers (aiCurvature evaluates to 0)
+                if a_src and cmds.objExists(a_src) and cmds.nodeType(a_src) == 'luminance':
+                    v_src, _ = _source_node(a_src, 'value')
+                    if v_src and cmds.objExists(v_src) and cmds.nodeType(v_src) == 'aiCurvature':
+                        layer_uvs.append((idx, -2))
+                        continue
+                if c_src:
+                    layer_uvs.append((idx, 1 if _subgraph_uses_uv1(c_src, uv1_nodes) else 0))
+                else:
+                    layer_uvs.append((idx, -1))
+            active_uvs = [(idx, uv) for idx, uv in layer_uvs if uv != -2]
+            uv_set_vals = {uv for _, uv in active_uvs if uv >= 0}
+            if uv_set_vals == {1}:
+                # All active layers use uv1 (e.g. tree_leaf_shd3/4/5/9 canopy ramp on uv1 while opacity is on uv0!)
+                c_rgb, arr_2d, sig = _evaluate_color_source(src)
+                if arr_2d is not None:
+                    return (1.0, 1.0, 1.0), _upload_texture_array(arr_2d, ('tex2d', sig)), 1, -1, 0, 1, 1.0
+                return c_rgb, -1, 0, -1, 0, 1, 1.0
+            if uv_set_vals == {0, 1} and len(active_uvs) >= 2:
+                # Split into bottom UV group -> baseTex, and top opposite-UV layer -> detailTex!
+                top_idx, top_uv = active_uvs[-1]
+                base_indices = [idx for idx, uv in active_uvs[:-1]]
+                base_uvs = {uv for _, uv in active_uvs[:-1] if uv >= 0}
+                if top_uv >= 0 and len(base_uvs) == 1:
+                    base_uv = next(iter(base_uvs))
+                    # Collect & bake bottom group layers
+                    all_layers, any_2d, th, tw = _collect_layered_texture(src, depth=0)
+                    base_set = set(base_indices)
+                    base_layers = [l for l in all_layers if l[0] in base_set]
+                    top_layers = [l for l in all_layers if l[0] == top_idx]
+                    if base_layers and top_layers:
+                        b_any_2d = any(l[3] is not None or l[6] is not None for l in base_layers)
+                        b_h = max([DEFAULT_TEX_RES] + [l[3].shape[0] for l in base_layers if l[3] is not None] + [l[6].shape[0] for l in base_layers if l[6] is not None])
+                        b_w = max([DEFAULT_TEX_RES] + [l[3].shape[1] for l in base_layers if l[3] is not None] + [l[6].shape[1] for l in base_layers if l[6] is not None])
+                        if b_any_2d:
+                            b_arr = _blend_layered_2d(base_layers, b_h, b_w)
+                            b_sig = ('lt_split_base', src, tuple((l[0], l[1], l[4], l[7]) for l in base_layers))
+                            base_tex = _upload_texture_array(b_arr, b_sig)
+                            base_col = (1.0, 1.0, 1.0)
+                        else:
+                            base_tex = -1
+                            base_col = base_layers[-1][2]
+                        tl = top_layers[0]
+                        _, t_bm, t_c_const, t_c_arr, t_c_sig, t_a_const, t_a_arr, _ = tl
+                        if t_c_arr is not None:
+                            d_arr = t_c_arr.copy()
+                            if t_a_arr is not None:
+                                a2 = t_a_arr[..., 3]
+                                if a2.shape != d_arr.shape[:2]:
+                                    yi = np.linspace(0, a2.shape[0] - 1, d_arr.shape[0]).astype(np.int32)
+                                    xi = np.linspace(0, a2.shape[1] - 1, d_arr.shape[1]).astype(np.int32)
+                                    a2 = a2[np.ix_(yi, xi)]
+                                d_arr[..., 3] = a2
+                            else:
+                                d_arr[..., 3] = 1.0
+                            d_sig = ('lt_split_detail', src, top_idx, t_c_sig)
+                            detail_tex = _upload_texture_array(d_arr, d_sig)
+                            return base_col, base_tex, int(base_uv), detail_tex, int(top_uv), int(t_bm), float(t_a_const)
+        elif _subgraph_uses_uv1(src, uv1_nodes):
+            c_rgb, arr_2d, sig = _evaluate_color_source(src)
+            if arr_2d is not None:
+                return (1.0, 1.0, 1.0), _upload_texture_array(arr_2d, ('tex2d', sig)), 1, -1, 0, 1, 1.0
+            return c_rgb, -1, 0, -1, 0, 1, 1.0
+
+    base_col, base_tex = _resolve_color_and_tex(shader, 'baseColor', (0.8, 0.8, 0.8))
+    return base_col, base_tex, 0, -1, 0, 1, 1.0
+
+
+def _extract_standard_surface(shader, uv1_nodes=None):
+    """Extract Arnold aiStandardSurface into a real-time PBR bucket (toon_mode=2)."""
+    base_weight = _get_float(shader, 'base', 1.0)
+    base_col, base_tex, base_uv_set, detail_tex, detail_uv_set, detail_bm, detail_alpha = _resolve_base_color_dual_uv(shader, uv1_nodes)
+    diff_rough = _get_float(shader, 'diffuseRoughness', 0.0)
+
+    met_val = _get_float(shader, 'metalness', 0.0)
+    spec_weight = _get_float(shader, 'specular', 1.0)
+    spec_col = _get_rgb(shader, 'specularColor', (1.0, 1.0, 1.0))
+    spec_rough = _get_float(shader, 'specularRoughness', 0.2)
+    spec_ior = _get_float(shader, 'specularIOR', 1.5)
+    spec_aniso = _get_float(shader, 'specularAnisotropy', 0.0)
+    spec_rot = _get_float(shader, 'specularRotation', 0.0)
+
+    # Optional scalar maps for metalness / specularRoughness / specular -> pack into 1 RGBA pbrMapsTex
+    met_src, _ = _source_node(shader, 'metalness')
+    rough_src, _ = _source_node(shader, 'specularRoughness')
+    spec_src, _ = _source_node(shader, 'specular')
+    pbr_maps_tex = -1
+    if met_src or rough_src or spec_src:
+        m_c, m_a, m_s = _evaluate_color_source(met_src) if met_src else ((1.0, 1.0, 1.0), None, ('c',))
+        r_c, r_a, r_s = _evaluate_color_source(rough_src) if rough_src else ((1.0, 1.0, 1.0), None, ('c',))
+        s_c, s_a, s_s = _evaluate_color_source(spec_src) if spec_src else ((1.0, 1.0, 1.0), None, ('c',))
+        if met_src:
+            met_val = 1.0 if m_a is not None else float(m_c[0])
+        if rough_src:
+            spec_rough = 1.0 if r_a is not None else float(r_c[0])
+        if spec_src:
+            spec_weight = 1.0 if s_a is not None else float(s_c[0])
+        arrays = [a for a in (m_a, r_a, s_a) if a is not None]
+        if arrays:
+            th = max(a.shape[0] for a in arrays)
+            tw = max(a.shape[1] for a in arrays)
+            packed = np.ones((th, tw, 4), dtype=np.float32)
+            def _fit_ch(arr):
+                ch = arr[..., 0]
+                if ch.shape[0] != th or ch.shape[1] != tw:
+                    yi = np.linspace(0, ch.shape[0] - 1, th).astype(np.int32)
+                    xi = np.linspace(0, ch.shape[1] - 1, tw).astype(np.int32)
+                    ch = ch[np.ix_(yi, xi)]
+                return ch
+            if m_a is not None:
+                packed[..., 0] = _fit_ch(m_a)
+            if r_a is not None:
+                packed[..., 1] = _fit_ch(r_a)
+            if s_a is not None:
+                packed[..., 2] = _fit_ch(s_a)
+            pbr_maps_tex = _upload_texture_array(packed, ('pbr_maps', m_s, r_s, s_s))
+
+    # Subsurface -> reuse shadowColor / shadowTexture slots
+    sss_weight = _get_float(shader, 'subsurface', 0.0)
+    sss_col, sss_tex = _resolve_color_and_tex(shader, 'subsurfaceColor', (1.0, 1.0, 1.0)) if sss_weight > 0.0 else ((1.0, 1.0, 1.0), -1)
+
+    # Clearcoat & Sheen
+    coat_weight = _get_float(shader, 'coat', 0.0)
+    coat_col = _get_rgb(shader, 'coatColor', (1.0, 1.0, 1.0))
+    coat_rough = _get_float(shader, 'coatRoughness', 0.1)
+    coat_ior = _get_float(shader, 'coatIOR', 1.5)
+    sheen_weight = _get_float(shader, 'sheen', 0.0)
+    sheen_col = _get_rgb(shader, 'sheenColor', (1.0, 1.0, 1.0))
+    sheen_rough = _get_float(shader, 'sheenRoughness', 0.3)
+
+    # Emission -> reuse emissionColor + highlightTexture slot when textured
+    emis_weight = _get_float(shader, 'emission', 0.0)
+    emis_col, emis_tex = _resolve_color_and_tex(shader, 'emissionColor', (1.0, 1.0, 1.0)) if emis_weight > 0.0 else ((0.0, 0.0, 0.0), -1)
+
+    # Opacity (RGB constant or connected texture; detect binary cutout foliage masks!)
+    op_tex_id = -1
+    op_source = 0
+    alpha_cutout = 0
+    scalar_opacity = 1.0
+    op_src, op_plug = _source_node(shader, 'opacity')
+    if op_src and cmds.objExists(op_src):
+        op_const, op_arr, op_sig = _evaluate_color_source(op_src)
+        if op_arr is not None:
+            use_alpha = bool(op_plug and 'Alpha' in op_plug)
+            mask = np.clip(op_arr[..., 3] if use_alpha else op_arr[..., 0], 0.0, 1.0).astype(np.float32)
+            # Check if mask is mostly binary cutout (foliage/decals) vs smooth semi-transparent
+            mid_frac = float(np.mean((mask > 0.12) & (mask < 0.88)))
+            alpha_cutout = 1 if mid_frac < 0.25 else 0
+            op_tex_id = _upload_mask_r8_array(mask, ('pbr_opacity_r8', op_sig, use_alpha))
+            op_source = 1
+        else:
+            scalar_opacity = float(max(0.0, min(1.0, sum(op_const) / 3.0)))
+    else:
+        op_rgb = _get_rgb(shader, 'opacity', (1.0, 1.0, 1.0))
+        scalar_opacity = float(max(0.0, min(1.0, (op_rgb[0] + op_rgb[1] + op_rgb[2]) / 3.0)))
+
+    normal_tex, normal_strength = _extract_normal_map(shader)
+
+    return dict(
+        toon_mode=2,
+        base_weight=base_weight,
+        base_color=base_col,
+        indirect_diffuse=0.0,
+        shadow_color=sss_col,
+        shadow_mix=0.0,
+        shadow_invert=0,
+        spec_weight=spec_weight,
+        spec_color=spec_col,
+        spec_roughness=spec_rough,
+        spec_anisotropy=spec_aniso,
+        spec_rotation=spec_rot,
+        highlight_mix=0.0,
+        rim_weight=0.0,
+        rim_color=(1.0, 1.0, 1.0),
+        rim_width=0.2,
+        rim_tint=0.0,
+        emission_weight=emis_weight,
+        emission_color=emis_col,
+        clamp_output=0,
+        base_tex_id=base_tex,
+        shadow_tex_id=sss_tex,
+        base_ramp_id=-1,
+        spec_ramp_id=-1,
+        highlight_tex_id=emis_tex,
+        opacity_tex_id=op_tex_id,
+        opacity_source=op_source,
+        pbr_diffuse_roughness=diff_rough,
+        pbr_metalness=met_val,
+        pbr_spec_ior=spec_ior,
+        pbr_subsurface=sss_weight,
+        pbr_coat_weight=coat_weight,
+        pbr_coat_roughness=coat_rough,
+        pbr_coat_ior=coat_ior,
+        pbr_coat_color=coat_col,
+        pbr_sheen_weight=sheen_weight,
+        pbr_sheen_roughness=sheen_rough,
+        pbr_sheen_color=sheen_col,
+        pbr_scalar_opacity=scalar_opacity,
+        pbr_alpha_cutout=alpha_cutout,
+        normal_tex_id=normal_tex,
+        normal_strength=normal_strength,
+        pbr_maps_tex_id=pbr_maps_tex,
+        rtx_base_uv_set=base_uv_set,
+        rtx_detail_tex_id=detail_tex,
+        rtx_detail_uv_set=detail_uv_set,
+        rtx_detail_bm=detail_bm,
+        rtx_detail_alpha=detail_alpha,
+        source_kind='aiStandardSurface',
+        source_node=shader,
+    )
+
+
+def extract_shading_engine(sg, uv1_nodes=None):
+    """Inspect a shadingEngine and return a toon/PBR Arnold material spec dict, or None if non-Arnold."""
     shader, _ = _source_node(sg, 'aiSurfaceShader', 'ai_surface_shader')
     if not shader:
         cand, _ = _source_node(sg, 'surfaceShader')
-        if cand and cmds.nodeType(cand) in ('aiToon', 'aiMatte', 'aiLayerRgba', 'aiLayerShader'):
+        if cand and cmds.nodeType(cand) in ('aiToon', 'aiStandardSurface', 'aiMatte', 'aiLayerRgba', 'aiLayerShader'):
             shader = cand
     if not shader or not cmds.objExists(shader):
         return None
@@ -2232,6 +3346,8 @@ def extract_shading_engine(sg):
     ntype = cmds.nodeType(shader)
     if ntype == 'aiToon':
         return _extract_direct_aitoon(shader)
+    if ntype == 'aiStandardSurface':
+        return _extract_standard_surface(shader, uv1_nodes=uv1_nodes)
     if ntype == 'aiMatte':
         col_src, _ = _source_node(shader, 'color')
         if col_src and cmds.nodeType(col_src) == 'aiLayerRgba':
@@ -2265,6 +3381,7 @@ def sync(force=False):
     # Scan scene meshes first via MItDag so we only decode/extract shadingEngines actually assigned to geometry.
     mesh_records = []
     used_sgs = set()
+    sg_uv1_nodes = {}
     it = om.MItDag(om.MItDag.kDepthFirst, om.MFn.kMesh)
     while not it.isDone():
         try:
@@ -2276,7 +3393,27 @@ def sync(force=False):
                     engines, face_sg_ids = fn.getConnectedShaders(path.instanceNumber())
                     sg_names = [om.MFnDependencyNode(e).name() for e in engines]
                     used_sgs.update(sg_names)
-                    mesh_records.append((path.fullPathName(), n_poly, sg_names, face_sg_ids))
+                    fp_name = path.fullPathName()
+                    mesh_records.append((fp_name, n_poly, sg_names, face_sg_ids))
+                    # Record uvLink texture nodes bound to the 2nd non-empty UV set (uv1) for dual-UV shaders!
+                    uv_names = fn.getUVSetNames()
+                    if len(uv_names) > 1:
+                        non_empty = []
+                        for ui, un in enumerate(uv_names):
+                            try:
+                                if fn.numUVs(un) > 0:
+                                    non_empty.append((ui, un))
+                            except Exception:
+                                pass
+                        if len(non_empty) >= 2:
+                            uv1_idx = non_empty[1][0]
+                            try:
+                                links = cmds.uvLink(uvSet=f'{fp_name}.uvSet[{uv1_idx}].uvSetName', q=True) or []
+                                if links:
+                                    for sgn in sg_names:
+                                        sg_uv1_nodes.setdefault(sgn, set()).update(links)
+                            except Exception:
+                                pass
         except Exception:
             pass
         it.next()
@@ -2286,7 +3423,7 @@ def sync(force=False):
 
     sg_specs = {}
     for sg in used_sgs:
-        spec = extract_shading_engine(sg)
+        spec = extract_shading_engine(sg, uv1_nodes=sg_uv1_nodes.get(sg))
         if spec is not None:
             sg_specs[sg] = spec
 
@@ -2377,6 +3514,33 @@ def sync(force=False):
                     float(spec.get('spec_anisotropy', 0.0)),
                     float(spec.get('spec_rotation', 0.0)),
                 )
+            if int(spec['toon_mode']) == 2 and hasattr(_library, 'rp_toon_set_last_bucket_pbr'):
+                _library.rp_toon_set_last_bucket_pbr(
+                    float(spec.get('pbr_diffuse_roughness', 0.0)),
+                    float(spec.get('pbr_metalness', 0.0)),
+                    float(spec.get('pbr_spec_ior', 1.5)),
+                    float(spec.get('pbr_subsurface', 0.0)),
+                    float(spec.get('pbr_coat_weight', 0.0)),
+                    float(spec.get('pbr_coat_roughness', 0.1)),
+                    float(spec.get('pbr_coat_ior', 1.5)),
+                    f3(*spec.get('pbr_coat_color', (1.0, 1.0, 1.0))),
+                    float(spec.get('pbr_sheen_weight', 0.0)),
+                    float(spec.get('pbr_sheen_roughness', 0.3)),
+                    f3(*spec.get('pbr_sheen_color', (1.0, 1.0, 1.0))),
+                    float(spec.get('pbr_scalar_opacity', 1.0)),
+                    int(spec.get('pbr_alpha_cutout', 0)),
+                    int(spec.get('normal_tex_id', -1)),
+                    float(spec.get('normal_strength', 1.0)),
+                    int(spec.get('pbr_maps_tex_id', -1)),
+                )
+            if int(spec['toon_mode']) == 2 and hasattr(_library, 'rp_toon_set_last_bucket_rtx_detail'):
+                _library.rp_toon_set_last_bucket_rtx_detail(
+                    int(spec.get('rtx_base_uv_set', 0)),
+                    int(spec.get('rtx_detail_tex_id', -1)),
+                    int(spec.get('rtx_detail_uv_set', 0)),
+                    int(spec.get('rtx_detail_bm', 1)),
+                    float(spec.get('rtx_detail_alpha', 1.0)),
+                )
         active_buckets.append(dict(
             shading_engine=sg,
             kind=spec['source_kind'],
@@ -2394,7 +3558,19 @@ def sync(force=False):
             has_highlight=spec['highlight_mix'] > 0.0 and (spec['spec_weight'] > 0.0 or spec.get('highlight_source', 0) > 0),
         ))
 
+    has_pbr = any(int(sp['toon_mode']) == 2 for sp in sg_specs.values())
+    proxy_count = 0
     if _library is not None:
+        global _last_proxy_sync_time
+        try:
+            from . import rtx_proxy_loader
+            proxy_count = int(rtx_proxy_loader.sync_proxies_to_cpp(_library))
+            _last_proxy_sync_time = cmds.currentTime(q=True)
+        except Exception:
+            proxy_count = 0
+        has_instancers = bool(cmds.ls(type='instancer'))
+        if has_pbr or proxy_count > 0 or has_instancers:
+            _sync_sky_dome_ibl()
         _library.rp_toon_end()
 
     _dirty = False
@@ -2411,16 +3587,31 @@ def sync(force=False):
     return _last_summary
 
 
+def _scene_has_reapencil_lines():
+    try:
+        from . import line_graph, maya_scene, surface_lines
+        if line_graph.list_lines():
+            return True
+        if maya_scene._tagged('lineSet', 'objectSet'):
+            return True
+        if surface_lines.records():
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def on_setup(destination):
     """Per-frame hook called from C++ PreviewToonOverride::setup()."""
     global _pending_helper
-    from . import fast_targets, viewport, preview_renderers
+    from . import fast_targets, viewport, preview_renderers, preview_settings
 
     if fast_targets._watching:
         fast_targets._watching = False
         viewport._scene_changed()
 
-    live = viewport._gpu_scene
+    lines_want = preview_settings.lines_enabled() and _scene_has_reapencil_lines()
+    live = viewport._gpu_scene if lines_want else None
     alpha_active = bool(live and any(m.get('_gpu_alpha', {}).get('groups') for m in live.scene['meshes']))
     if _library is not None:
         _library.rp_toon_set_alpha_mode(int(alpha_active))
@@ -2428,13 +3619,13 @@ def on_setup(destination):
             sync()
 
     helper_ready = viewport.helper_ready()
-    if not _pending_helper and not helper_ready:
+    if lines_want and not _pending_helper and not helper_ready:
         _pending_helper = True
 
         def create():
             global _pending_helper
             try:
-                if preview_renderers.allowed(destination):
+                if preview_renderers.allowed(destination) and preview_settings.lines_enabled() and _scene_has_reapencil_lines():
                     viewport.enable(_from_renderer=True)
             finally:
                 _pending_helper = False
@@ -2466,6 +3657,7 @@ def status():
             frames=int(_library.rp_toon_frames()),
             cpp_buckets=int(_library.rp_toon_bucket_count()),
             directional_lights=lights,
+            pbr_lights=int(_library.rp_toon_pbr_light_count()) if hasattr(_library, 'rp_toon_pbr_light_count') else 0,
             last_error=_library.rp_toon_last_error().decode('utf-8', errors='replace'),
         )
     return info

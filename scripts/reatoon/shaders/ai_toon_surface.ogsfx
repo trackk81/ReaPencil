@@ -31,11 +31,26 @@ uniform vec4 lightColor2 = {0.0, 0.0, 0.0, 0.0};
 uniform vec4 lightDir3 = {0.0, 1.0, 0.0, 0.0};
 uniform vec4 lightColor3 = {0.0, 0.0, 0.0, 0.0};
 
-// Directional Cast Shadow Map (light 0)
+// Directional / Multi-Light Cast Shadow Maps (slots 0..3)
+// shadowParamsN.y > 0 -> ortho depthRange; shadowParamsN.y < 0 -> perspective (-farPlane)
 uniform mat4 shadowViewProj;
 uniform bool shadowMapEnabled = false;
-// shadowParams: x = texelWorldSize, y = depthRange, z = 1/shadowRes, w = shadowDensity
+// shadowParams: x = texelWorldSize (or biasWorld), y = depthRange (or -farPlane), z = 1/shadowRes, w = shadowDensity
 uniform vec4 shadowParams = {0.05, 100.0, 0.00048828125, 1.0};
+uniform bool shadowPassIsPersp = false;
+uniform float shadowPassInvFar = 0.001;
+
+uniform mat4 shadowViewProj1;
+uniform bool shadowMapEnabled1 = false;
+uniform vec4 shadowParams1 = {0.05, -500.0, 0.0009765625, 1.0};
+
+uniform mat4 shadowViewProj2;
+uniform bool shadowMapEnabled2 = false;
+uniform vec4 shadowParams2 = {0.05, -500.0, 0.0009765625, 1.0};
+
+uniform mat4 shadowViewProj3;
+uniform bool shadowMapEnabled3 = false;
+uniform vec4 shadowParams3 = {0.05, -500.0, 0.0009765625, 1.0};
 
 uniform texture2D shadowMapTex;
 uniform sampler2D shadowMapSampler = sampler_state {
@@ -46,8 +61,105 @@ uniform sampler2D shadowMapSampler = sampler_state {
     TEXTURE_WRAP_T = CLAMP_TO_EDGE;
 };
 
-// Mode: 0 = Direct aiToon, 1 = Layered aiMatte/aiLayerRgba (key + shadow + highlight)
+uniform texture2D shadowMapTex1;
+uniform sampler2D shadowMapSampler1 = sampler_state {
+    Texture = <shadowMapTex1>;
+    TEXTURE_MIN_FILTER = NEAREST;
+    TEXTURE_MAG_FILTER = NEAREST;
+    TEXTURE_WRAP_S = CLAMP_TO_EDGE;
+    TEXTURE_WRAP_T = CLAMP_TO_EDGE;
+};
+
+uniform texture2D shadowMapTex2;
+uniform sampler2D shadowMapSampler2 = sampler_state {
+    Texture = <shadowMapTex2>;
+    TEXTURE_MIN_FILTER = NEAREST;
+    TEXTURE_MAG_FILTER = NEAREST;
+    TEXTURE_WRAP_S = CLAMP_TO_EDGE;
+    TEXTURE_WRAP_T = CLAMP_TO_EDGE;
+};
+
+uniform texture2D shadowMapTex3;
+uniform sampler2D shadowMapSampler3 = sampler_state {
+    Texture = <shadowMapTex3>;
+    TEXTURE_MIN_FILTER = NEAREST;
+    TEXTURE_MAG_FILTER = NEAREST;
+    TEXTURE_WRAP_S = CLAMP_TO_EDGE;
+    TEXTURE_WRAP_T = CLAMP_TO_EDGE;
+};
+
+// PBR Multi-Light array (up to 16 analytical lights: 0=dir, 1=point, 2=spot, 3=area quad)
+uniform int pbrLightCount = 0;
+uniform vec4 pbrLightPosType[16];
+uniform vec4 pbrLightDirFlags[16];
+uniform vec4 pbrLightColorInt[16];
+uniform vec4 pbrLightExtra[16];
+uniform vec4 pbrLightAxisU[16];
+uniform vec4 pbrLightAxisV[16];
+
+// aiSkyDomeLight HDRI IBL (L2 Spherical Harmonics + 5-band prefiltered GGX equirectangular atlas)
+uniform bool hasSkyDome = false;
+uniform mat4 skyInvRot;
+// skyParams: x = diffuseScale, y = specularScale, z = intensity, w = bandCount (5.0)
+uniform vec4 skyParams = {1.0, 1.0, 1.0, 5.0};
+uniform vec4 skyColorTint = {1.0, 1.0, 1.0, 1.0};
+uniform vec4 skySH[9];
+
+uniform texture2D skyEnvTex;
+uniform sampler2D skyEnvSampler = sampler_state {
+    Texture = <skyEnvTex>;
+    TEXTURE_MIN_FILTER = LINEAR;
+    TEXTURE_MAG_FILTER = LINEAR;
+    TEXTURE_WRAP_S = REPEAT;
+    TEXTURE_WRAP_T = CLAMP_TO_EDGE;
+};
+
+// Cached 16-direction SkyDome Visibility Atlas (4x4 tiles of 512x512 in 2048x2048 R32F)
+uniform bool skyVisEnabled = false;
+uniform mat4 skyVisVP[16];
+// skyVisDirBias[k]: .xyz = world direction toward sky, .w = texelWorldSize
+// skyVisRange[k]:   .x = depthRange, .y = 1/tileRes, .z = 1/atlasRes, .w = 0
+uniform vec4 skyVisDirBias[16];
+uniform vec4 skyVisRange[16];
+
+uniform texture2D skyVisTex;
+uniform sampler2D skyVisSampler = sampler_state {
+    Texture = <skyVisTex>;
+    TEXTURE_MIN_FILTER = NEAREST;
+    TEXTURE_MAG_FILTER = NEAREST;
+    TEXTURE_WRAP_S = CLAMP_TO_EDGE;
+    TEXTURE_WRAP_T = CLAMP_TO_EDGE;
+};
+
+// Mode: 0 = Direct aiToon, 1 = Layered aiMatte/aiLayerRgba, 2 = Arnold aiStandardSurface PBR
 uniform int toonMode = 0;
+
+// aiStandardSurface PBR material parameters (used when toonMode == 2)
+uniform float pbrDiffuseRoughness = 0.0;
+uniform float pbrMetalness = 0.0;
+uniform float pbrSpecIOR = 1.5;
+uniform float pbrSubsurface = 0.0;
+uniform float pbrCoatWeight = 0.0;
+uniform float pbrCoatRoughness = 0.1;
+uniform float pbrCoatIOR = 1.5;
+uniform vec4 pbrCoatColor = {1.0, 1.0, 1.0, 1.0};
+uniform float pbrSheenWeight = 0.0;
+uniform float pbrSheenRoughness = 0.3;
+uniform vec4 pbrSheenColor = {1.0, 1.0, 1.0, 1.0};
+uniform float pbrScalarOpacity = 1.0;
+uniform bool pbrAlphaCutout = false;
+uniform bool hasNormalTex = false;
+uniform float normalStrength = 1.0;
+uniform bool hasPbrMapsTex = false;
+
+uniform texture2D normalTexture;
+uniform sampler2D normalSampler = sampler_state {
+    Texture = <normalTexture>;
+    TEXTURE_MIN_FILTER = LINEAR_MIPMAP_LINEAR;
+    TEXTURE_MAG_FILTER = LINEAR;
+    TEXTURE_WRAP_S = REPEAT;
+    TEXTURE_WRAP_T = REPEAT;
+};
 
 // Base / Key layer
 uniform float baseWeight = 1.0;
@@ -208,7 +320,7 @@ GLSLShader ShadowDepthVertex {
     void main() {
         vec4 wp = gWorldXf * vec4(inPosition, 1.0);
         vec4 lp = shadowViewProj * wp;
-        VS_OUT.lightDepth = lp.z * 0.5 + 0.5;
+        VS_OUT.lightDepth = shadowPassIsPersp ? (lp.w * shadowPassInvFar) : (lp.z * 0.5 + 0.5);
         gl_Position = lp;
     }
 }
@@ -371,6 +483,565 @@ GLSLShader AiToonPixel {
         return vec3(u);
     }
 
+    // --- Real-Time Arnold aiStandardSurface PBR + Multi-Light + Multi-Shadow + HDRI IBL ---
+
+    float sampleShadowDepthSlot(int slot, vec2 uv) {
+        if (slot == 0)      return texture(shadowMapSampler, uv).r;
+        else if (slot == 1) return texture(shadowMapSampler1, uv).r;
+        else if (slot == 2) return texture(shadowMapSampler2, uv).r;
+        else                return texture(shadowMapSampler3, uv).r;
+    }
+
+    float evalPbrShadowSlot(int slot, vec3 wp, vec3 N, vec3 L, float ndotl, float softRadius) {
+        if (slot < 0 || slot > 3) return 1.0;
+        bool en = false;
+        mat4 svp;
+        vec4 sp;
+        if (slot == 0)      { en = shadowMapEnabled;  svp = shadowViewProj;  sp = shadowParams;  }
+        else if (slot == 1) { en = shadowMapEnabled1; svp = shadowViewProj1; sp = shadowParams1; }
+        else if (slot == 2) { en = shadowMapEnabled2; svp = shadowViewProj2; sp = shadowParams2; }
+        else                { en = shadowMapEnabled3; svp = shadowViewProj3; sp = shadowParams3; }
+        if (!en || sp.w <= 0.0) return 1.0;
+
+        bool isPersp = (sp.y < 0.0);
+        float invRes = sp.z;
+        float sinTheta = sqrt(max(1.0 - ndotl * ndotl, 0.0));
+
+        vec2 suv;
+        float curDepth;
+        float depthBias;
+
+        if (isPersp) {
+            float farP = max(-sp.y, 1.0);
+            float biasWorld = sp.x;
+            vec3 offsetPos = wp + N * (biasWorld * (1.2 + 2.2 * sinTheta)) + L * (biasWorld * 0.6);
+            vec4 lp = svp * vec4(offsetPos, 1.0);
+            if (lp.w <= 0.001) return 1.0;
+            suv = (lp.xy / lp.w) * 0.5 + 0.5;
+            curDepth = lp.w / farP;
+            if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0 || curDepth < 0.0 || curDepth > 1.0) {
+                return 1.0;
+            }
+            depthBias = (biasWorld * 0.9) / farP;
+        } else {
+            float texelWorld = sp.x;
+            float depthRange = max(sp.y, 1e-4);
+            vec3 offsetPos = wp + N * (texelWorld * (1.1 + 1.5 * sinTheta)) + L * (texelWorld * 0.8);
+            vec4 lp = svp * vec4(offsetPos, 1.0);
+            vec3 ndc = lp.xyz / lp.w;
+            suv = ndc.xy * 0.5 + 0.5;
+            curDepth = ndc.z * 0.5 + 0.5;
+            if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0 || curDepth < 0.0 || curDepth > 1.0) {
+                return 1.0;
+            }
+            depthBias = (texelWorld * 0.8) / depthRange;
+        }
+
+        // 9-tap Poisson/Vogel PCF for smooth shadows (softRadius > 1.0 for area lights)
+        float rad = invRes * softRadius;
+        float vis = 0.0;
+        vis += (curDepth - depthBias <= sampleShadowDepthSlot(slot, suv + vec2( 0.000,  0.000) * rad)) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= sampleShadowDepthSlot(slot, suv + vec2( 0.480,  0.220) * rad)) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= sampleShadowDepthSlot(slot, suv + vec2(-0.540,  0.460) * rad)) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= sampleShadowDepthSlot(slot, suv + vec2( 0.080, -0.820) * rad)) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= sampleShadowDepthSlot(slot, suv + vec2( 0.650,  0.710) * rad)) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= sampleShadowDepthSlot(slot, suv + vec2(-0.980, -0.180) * rad)) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= sampleShadowDepthSlot(slot, suv + vec2( 0.880, -0.520) * rad)) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= sampleShadowDepthSlot(slot, suv + vec2(-0.340,  0.960) * rad)) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= sampleShadowDepthSlot(slot, suv + vec2(-0.420, -0.880) * rad)) ? 1.0 : 0.0;
+        vis *= (1.0 / 9.0);
+        return mix(1.0, vis, clamp(sp.w, 0.0, 1.0));
+    }
+
+    vec3 fresnelSchlick(float cosTheta, vec3 F0) {
+        float x = clamp(1.0 - cosTheta, 0.0, 1.0);
+        float x2 = x * x;
+        return F0 + (1.0 - F0) * (x2 * x2 * x);
+    }
+
+    vec3 envBRDFApprox(vec3 F0, float roughness, float NdotV) {
+        // Karis (UE4) analytical split-sum GGX environment BRDF approximation
+        const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+        const vec4 c1 = vec4( 1.0,  0.0425,  1.040, -0.040);
+        vec4 r = roughness * c0 + c1;
+        float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
+        vec2 AB = vec2(-1.04, 1.04) * a004 + r.zw;
+        return F0 * AB.x + vec3(AB.y);
+    }
+
+    float evalOrenNayar(vec3 N, vec3 L, vec3 V, float ndotl, float ndotv, float sigma) {
+        if (sigma <= 1e-4) return 1.0 / PI;
+        float s2 = sigma * sigma;
+        float A = 1.0 - 0.5 * (s2 / (s2 + 0.33));
+        float B = 0.45 * (s2 / (s2 + 0.09));
+        vec3 Lp = L - N * ndotl;
+        vec3 Vp = V - N * ndotv;
+        float lenL = length(Lp);
+        float lenV = length(Vp);
+        float cosPhi = (lenL > 1e-5 && lenV > 1e-5) ? max(dot(Lp, Vp) / (lenL * lenV), 0.0) : 0.0;
+        float sinAlpha = sqrt(max(1.0 - min(ndotl, ndotv) * min(ndotl, ndotv), 0.0));
+        float tanBeta = sqrt(max(1.0 - max(ndotl, ndotv) * max(ndotl, ndotv), 0.0)) / max(max(ndotl, ndotv), 1e-4);
+        return (A + B * cosPhi * sinAlpha * tanBeta) / PI;
+    }
+
+    float evalGGXDirect(vec3 N, vec3 L, vec3 V, float ndotl, float ndotv, float alpha) {
+        vec3 H = normalize(L + V);
+        float ndoth = max(dot(N, H), 0.0);
+        float a2 = alpha * alpha;
+        float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+        float D = a2 / max(PI * denom * denom, 1e-7);
+        // Height-correlated Smith GGX G / (4 * NdotL * NdotV)
+        float gV = ndotl * sqrt(ndotv * ndotv * (1.0 - a2) + a2);
+        float gL = ndotv * sqrt(ndotl * ndotl * (1.0 - a2) + a2);
+        float Vis = 0.5 / max(gV + gL, 1e-6);
+        return D * Vis;
+    }
+
+    vec3 evalSkyIrradianceSH(vec3 d) {
+        // Real L2 Spherical Harmonics pre-convolved with Lambertian cosine lobe / PI
+        vec3 res = skySH[0].rgb * 0.282095;
+        res += skySH[1].rgb * (0.488603 * d.y);
+        res += skySH[2].rgb * (0.488603 * d.z);
+        res += skySH[3].rgb * (0.488603 * d.x);
+        res += skySH[4].rgb * (1.092548 * d.x * d.y);
+        res += skySH[5].rgb * (1.092548 * d.y * d.z);
+        res += skySH[6].rgb * (0.315392 * (3.0 * d.z * d.z - 1.0));
+        res += skySH[7].rgb * (1.092548 * d.x * d.z);
+        res += skySH[8].rgb * (0.546274 * (d.x * d.x - d.y * d.y));
+        return max(res, vec3(0.0));
+    }
+
+    vec3 sampleSkyEnv(vec3 dir, float rough) {
+        // Arnold skydome_light latlong mapping: u=0.5 at +Z, u=0.75 at -X, u=0.25 at +X, u=0/1 at -Z
+        vec3 d = normalize(dir);
+        float u = fract(0.5 - atan(d.x, d.z) / (2.0 * PI));
+        // vLocal: 1.0 at +Y (top), 0.0 at -Y (bottom) in bottom-up OpenGL texture coordinates
+        float vLocal = 1.0 - acos(clamp(d.y, -1.0, 1.0)) / PI;
+        vLocal = clamp(vLocal, 0.004, 0.996);
+
+        float bands = max(skyParams.w, 1.0);
+        float fBand = clamp(rough, 0.0, 1.0) * (bands - 1.0);
+        float b0 = floor(fBand);
+        float b1 = min(b0 + 1.0, bands - 1.0);
+        float fracB = fBand - b0;
+
+        float v0 = (b0 + vLocal) / bands;
+        float v1 = (b1 + vLocal) / bands;
+        vec3 c0 = texture(skyEnvSampler, vec2(u, v0)).rgb;
+        vec3 c1 = texture(skyEnvSampler, vec2(u, v1)).rgb;
+        return mix(c0, c1, fracB);
+    }
+
+    float evalSkyVisTile(int k, vec3 wp, vec3 N) {
+        vec3 D = skyVisDirBias[k].xyz;
+        float texelWorld = skyVisDirBias[k].w;
+        float depthRange = max(skyVisRange[k].x, 1e-3);
+        vec3 offsetPos = wp + N * (texelWorld * 1.6) + D * (texelWorld * 1.2);
+        vec4 lp = skyVisVP[k] * vec4(offsetPos, 1.0);
+        vec3 ndc = lp.xyz / lp.w;
+        vec2 suv = ndc.xy * 0.5 + 0.5;
+        float curDepth = ndc.z * 0.5 + 0.5;
+        if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0 || curDepth < 0.0 || curDepth > 1.0) {
+            return 1.0;
+        }
+        float col = float(k & 3);
+        float row = float(k >> 2);
+        float pad = 4.0 * skyVisRange[k].y;
+        vec2 baseUv = vec2((col + clamp(suv.x, pad, 1.0 - pad)) * 0.25,
+                           (row + clamp(suv.y, pad, 1.0 - pad)) * 0.25);
+        float depthBias = (texelWorld * 1.4) / depthRange;
+        // Soft 9-tap rotated Vogel disk PCF (4.5-texel radius) eliminates stair-stepping on curved pillars
+        float angle = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+        float ca = cos(angle);
+        float sa = sin(angle);
+        mat2 rot2 = mat2(ca, -sa, sa, ca);
+        float rad = 4.5 * skyVisRange[k].z;
+        float vis = 0.0;
+        vis += (curDepth - depthBias <= texture(skyVisSampler, baseUv + (rot2 * vec2( 0.000,  0.000)) * rad).r) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= texture(skyVisSampler, baseUv + (rot2 * vec2( 0.480,  0.220)) * rad).r) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= texture(skyVisSampler, baseUv + (rot2 * vec2(-0.540,  0.460)) * rad).r) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= texture(skyVisSampler, baseUv + (rot2 * vec2( 0.080, -0.820)) * rad).r) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= texture(skyVisSampler, baseUv + (rot2 * vec2( 0.650,  0.710)) * rad).r) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= texture(skyVisSampler, baseUv + (rot2 * vec2(-0.980, -0.180)) * rad).r) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= texture(skyVisSampler, baseUv + (rot2 * vec2( 0.880, -0.520)) * rad).r) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= texture(skyVisSampler, baseUv + (rot2 * vec2(-0.340,  0.960)) * rad).r) ? 1.0 : 0.0;
+        vis += (curDepth - depthBias <= texture(skyVisSampler, baseUv + (rot2 * vec2(-0.420, -0.880)) * rad).r) ? 1.0 : 0.0;
+        return vis * (1.0 / 9.0);
+    }
+
+    vec3 perturbNormalMap(vec3 N, vec3 wp, vec2 uv) {
+        if (!hasNormalTex) return N;
+        vec3 mapN = sampleAniso(normalSampler, uv).xyz * 2.0 - 1.0;
+        mapN.xy *= normalStrength;
+        vec3 dp1 = dFdx(wp);
+        vec3 dp2 = dFdy(wp);
+        vec2 duv1 = dFdx(uv);
+        vec2 duv2 = dFdy(uv);
+        float det = duv1.x * duv2.y - duv1.y * duv2.x;
+        vec3 T = (abs(det) > 1e-8) ? ((dp1 * duv2.y - dp2 * duv1.y) / det) : vec3(0.0);
+        T = T - N * dot(T, N);
+        float tLen2 = dot(T, T);
+        if (tLen2 < 1e-10) return N;
+        T *= inversesqrt(tLen2);
+        vec3 B = cross(N, T);
+        return normalize(T * mapN.x + B * mapN.y + N * max(mapN.z, 1e-3));
+    }
+
+    vec3 evalStandardSurface(vec3 wp, vec3 N, vec3 V, vec2 uv) {
+        N = perturbNormalMap(N, wp, uv);
+        float ndotv = max(dot(N, V), 1e-4);
+
+        vec3 baseCol = baseColor.rgb;
+        if (hasBaseTexture) {
+            baseCol *= sampleAniso(baseSampler, uv).rgb;
+        }
+        float met = clamp(pbrMetalness, 0.0, 1.0);
+        float rough = clamp(specRoughness, 0.0, 1.0);
+        float sWeight = clamp(specWeight, 0.0, 1.0);
+        if (hasPbrMapsTex) {
+            vec4 pm = sampleAniso(projSampler, uv);
+            met = clamp(met * pm.r, 0.0, 1.0);
+            rough = clamp(rough * pm.g, 0.0, 1.0);
+            sWeight = clamp(sWeight * pm.b, 0.0, 1.0);
+        }
+
+        // Dielectric F0 from specular_IOR, metallic F0 from baseColor (Arnold Standard Surface)
+        float f0s = (pbrSpecIOR - 1.0) / max(pbrSpecIOR + 1.0, 1e-4);
+        f0s = f0s * f0s;
+        vec3 F0_diel = vec3(f0s) * specColor.rgb * sWeight;
+        vec3 F0 = mix(F0_diel, baseCol, met);
+
+        vec3 subCol = shadowColor.rgb;
+        if (hasShadowTexture) {
+            subCol *= sampleAniso(shadowSampler, uv).rgb;
+        }
+        float sssW = clamp(pbrSubsurface, 0.0, 1.0);
+        vec3 diffAlbedo = mix(baseCol * baseWeight, subCol, sssW) * (1.0 - met);
+
+        // Specular alpha (clamp minimum slightly for point/spot analytical lights, keep exact for IBL)
+        float alphaDirect = max(rough * rough, 0.0025);
+        float coatW = clamp(pbrCoatWeight, 0.0, 1.0);
+        float coatRough = clamp(pbrCoatRoughness, 0.02, 1.0);
+        float coatAlpha = max(coatRough * coatRough, 0.0025);
+        float f0c = (pbrCoatIOR - 1.0) / max(pbrCoatIOR + 1.0, 1e-4);
+        vec3 F0_coat = vec3(f0c * f0c);
+
+        vec3 directAccum = vec3(0.0);
+        int lcount = clamp(pbrLightCount, 0, 16);
+
+        for (int i = 0; i < 16; i++) {
+            if (i >= lcount) break;
+
+            vec4 posType = pbrLightPosType[i];
+            vec4 dirFlags = pbrLightDirFlags[i];
+            vec4 colInt = pbrLightColorInt[i];
+            vec4 extra = pbrLightExtra[i];
+            vec4 axU = pbrLightAxisU[i];
+            vec4 axV = pbrLightAxisV[i];
+
+            int ltype = int(posType.w + 0.5);
+            int packedFlags = int(dirFlags.w + 0.5);
+            int flags = packedFlags & 15;
+            int shdSlot = (packedFlags >> 4) - 1;
+            bool emitD = ((flags & 1) != 0) && (axU.w > 0.0);
+            bool emitS = ((flags & 2) != 0) && (axV.w > 0.0);
+            bool isNorm = ((flags & 4) != 0);
+
+            if (ltype == 3) {
+                // Quad Area Light (Maya areaLight / Arnold aiAreaLight)
+                vec3 lPos = posType.xyz;
+                vec3 emitDir = normalize(dirFlags.xyz);
+                float halfW = max(extra.x, 1e-3);
+                float halfH = max(extra.y, 1e-3);
+                float spread = clamp(extra.z, 0.01, 1.0);
+                float area = max(extra.w, 1e-4);
+                vec3 uVec = axU.xyz;
+                vec3 vVec = axV.xyz;
+
+                // Radiance scale: Arnold normalize=true divides emitted radiance by area
+                vec3 radiance = isNorm ? (colInt.rgb / area) : colInt.rgb;
+                float patchArea = area * 0.2;
+
+                // Evaluate shadow once toward light center
+                vec3 toCenter = lPos - wp;
+                float cDist = max(length(toCenter), 1e-4);
+                vec3 Lc = toCenter / cDist;
+                float backSide = dot(-Lc, emitDir);
+                if (backSide <= -0.25) continue;
+
+                float shdVis = 1.0;
+                if (shdSlot >= 0) {
+                    shdVis = evalPbrShadowSlot(shdSlot, wp, N, Lc, max(dot(N, Lc), 0.0), 2.5);
+                }
+
+                // 5-tap stratified quad diffuse integration (center + 4 corners)
+                if (emitD) {
+                    vec3 irrad = vec3(0.0);
+                    vec3 backIrrad = vec3(0.0);
+                    for (int k = 0; k < 5; k++) {
+                        vec2 off = vec2(0.0);
+                        if (k == 1)      off = vec2(-0.55, -0.55);
+                        else if (k == 2) off = vec2( 0.55, -0.55);
+                        else if (k == 3) off = vec2(-0.55,  0.55);
+                        else if (k == 4) off = vec2( 0.55,  0.55);
+                        vec3 sp = lPos + uVec * (off.x * halfW) + vVec * (off.y * halfH);
+                        vec3 dVec = sp - wp;
+                        float d2 = max(dot(dVec, dVec), 0.25);
+                        float dist = sqrt(d2);
+                        vec3 Lk = dVec / dist;
+                        float cosL = dot(-Lk, emitDir);
+                        if (cosL <= 0.0) continue;
+                        if (spread < 0.999) {
+                            float minCos = cos(spread * 0.5 * PI);
+                            cosL *= smoothstep(minCos, min(minCos + 0.15, 1.0), cosL);
+                        }
+                        float ndotlK = max(dot(N, Lk), 0.0);
+                        float geom = (cosL * patchArea) / d2;
+                        if (ndotlK > 0.0) {
+                            float onTerm = evalOrenNayar(N, Lk, V, ndotlK, ndotv, pbrDiffuseRoughness);
+                            irrad += radiance * (ndotlK * geom * onTerm);
+                        }
+                        if (sssW > 0.0) {
+                            float backNdotL = max(dot(-N, Lk), 0.0);
+                            backIrrad += radiance * (backNdotL * geom * (1.0 / PI));
+                        }
+                    }
+                    vec3 kD = (1.0 - fresnelSchlick(max(dot(N, Lc), 0.0), F0)) * (1.0 - met);
+                    directAccum += (kD * diffAlbedo * irrad + subCol * sssW * 0.35 * backIrrad) * (shdVis * axU.w);
+                }
+
+                // Karis Representative Point specular on the quad
+                if (emitS && (sWeight > 0.0 || met > 0.0 || coatW > 0.0)) {
+                    vec3 R = reflect(-V, N);
+                    float denomR = dot(R, emitDir);
+                    vec3 repPt;
+                    if (abs(denomR) > 1e-4) {
+                        float tPlane = dot(lPos - wp, emitDir) / denomR;
+                        vec3 hit = (tPlane > 0.0) ? (wp + R * tPlane) : (lPos + R * cDist);
+                        vec3 rel = hit - lPos;
+                        float su = clamp(dot(rel, uVec), -halfW, halfW);
+                        float sv = clamp(dot(rel, vVec), -halfH, halfH);
+                        repPt = lPos + uVec * su + vVec * sv;
+                    } else {
+                        repPt = lPos;
+                    }
+                    vec3 toRep = repPt - wp;
+                    float rDist = max(length(toRep), 0.25);
+                    vec3 Lr = toRep / rDist;
+                    float cosLr = max(dot(-Lr, emitDir), 0.0);
+                    float ndotlR = max(dot(N, Lr), 0.0);
+                    if (cosLr > 0.0 && ndotlR > 0.0) {
+                        float eqRad = sqrt(area / PI);
+                        float alphaPrime = clamp(alphaDirect + eqRad / (2.0 * rDist), alphaDirect, 1.0);
+                        float normFactor = (alphaDirect / alphaPrime) * (alphaDirect / alphaPrime);
+                        vec3 H = normalize(Lr + V);
+                        float vdoth = max(dot(V, H), 0.0);
+                        vec3 F = fresnelSchlick(vdoth, F0);
+                        float specD = evalGGXDirect(N, Lr, V, ndotlR, ndotv, alphaPrime) * normFactor;
+                        vec3 lightE = radiance * (area * cosLr / max(rDist * rDist, 0.25));
+                        vec3 specColOut = F * specD * ndotlR * lightE;
+
+                        if (coatW > 0.0) {
+                            float cAlphaP = clamp(coatAlpha + eqRad / (2.0 * rDist), coatAlpha, 1.0);
+                            float cNorm = (coatAlpha / cAlphaP) * (coatAlpha / cAlphaP);
+                            vec3 Fc = fresnelSchlick(vdoth, F0_coat) * coatW;
+                            float cSpec = evalGGXDirect(N, Lr, V, ndotlR, ndotv, cAlphaP) * cNorm;
+                            specColOut = specColOut * (1.0 - Fc) + Fc * pbrCoatColor.rgb * cSpec * ndotlR * lightE;
+                        }
+                        directAccum += specColOut * (shdVis * axV.w);
+                    }
+                }
+                continue;
+            }
+
+            // Directional (0), Point (1), Spot (2)
+            vec3 L;
+            vec3 lightIrrad = colInt.rgb;
+            float softRad = 1.1;
+
+            if (ltype == 0) {
+                L = normalize(dirFlags.xyz);
+            } else {
+                vec3 toLight = posType.xyz - wp;
+                float d2 = max(dot(toLight, toLight), 1e-4);
+                float dist = sqrt(d2);
+                L = toLight / dist;
+                // Arnold physically-based quadratic falloff 1/d^2
+                float rad = max(extra.w, 0.0);
+                lightIrrad *= 1.0 / max(d2, rad * rad + 1e-4);
+                if (ltype == 2) {
+                    // Spot light cone & penumbra attenuation
+                    vec3 spotDir = normalize(dirFlags.xyz);
+                    float cosTheta = dot(-L, spotDir);
+                    float cosOuter = extra.x;
+                    float cosInner = extra.y;
+                    if (cosTheta <= cosOuter) continue;
+                    float spotAtten = (cosInner > cosOuter + 1e-5)
+                        ? smoothstep(cosOuter, cosInner, cosTheta)
+                        : 1.0;
+                    if (extra.z > 1e-4) {
+                        spotAtten *= pow(max(cosTheta, 0.0), extra.z);
+                    }
+                    lightIrrad *= spotAtten;
+                    softRad = 1.25;
+                }
+            }
+
+            float ndotl = max(dot(N, L), 0.0);
+            float backNdotL = (sssW > 0.0) ? max(dot(-N, L), 0.0) : 0.0;
+            if (ndotl <= 0.0 && backNdotL <= 0.0) continue;
+
+            float shdVis = 1.0;
+            if (shdSlot >= 0) {
+                shdVis = evalPbrShadowSlot(shdSlot, wp, N, L, ndotl, softRad);
+            }
+
+            vec3 H = normalize(L + V);
+            float vdoth = max(dot(V, H), 0.0);
+            vec3 F = fresnelSchlick(vdoth, F0);
+            vec3 coatAtten = vec3(1.0);
+            vec3 coatSpecTerm = vec3(0.0);
+
+            if (coatW > 0.0 && ndotl > 0.0 && emitS) {
+                vec3 Fc = fresnelSchlick(vdoth, F0_coat) * coatW;
+                coatAtten = 1.0 - Fc;
+                float cSpec = evalGGXDirect(N, L, V, ndotl, ndotv, coatAlpha);
+                coatSpecTerm = Fc * pbrCoatColor.rgb * cSpec * ndotl * lightIrrad * axV.w;
+            }
+
+            if (emitD && ndotl > 0.0) {
+                float onTerm = evalOrenNayar(N, L, V, ndotl, ndotv, pbrDiffuseRoughness);
+                vec3 kD = (1.0 - F) * (1.0 - met);
+                directAccum += coatAtten * kD * diffAlbedo * onTerm * ndotl * lightIrrad * (shdVis * axU.w);
+            }
+            if (emitD && backNdotL > 0.0) {
+                directAccum += subCol * (sssW * 0.35 / PI) * backNdotL * lightIrrad * (shdVis * axU.w);
+            }
+            if (emitS && ndotl > 0.0 && (sWeight > 0.0 || met > 0.0)) {
+                float specVal = evalGGXDirect(N, L, V, ndotl, ndotv, alphaDirect);
+                directAccum += coatAtten * F * specVal * ndotl * lightIrrad * (shdVis * axV.w);
+            }
+            if (coatW > 0.0) {
+                directAccum += coatSpecTerm * shdVis;
+            }
+            if (pbrSheenWeight > 0.0 && ndotl > 0.0 && emitD) {
+                float shGraz = pow(clamp(1.0 - ndotv, 0.0, 1.0), mix(5.0, 2.0, clamp(pbrSheenRoughness, 0.0, 1.0)));
+                directAccum += pbrSheenColor.rgb * pbrSheenWeight * shGraz * (ndotl / PI) * lightIrrad * (shdVis * axU.w);
+            }
+        }
+
+        // aiSkyDomeLight HDRI IBL (with optional 8-direction real-time Sky Visibility occlusion)
+        vec3 iblAccum = vec3(0.0);
+        if (hasSkyDome && skyParams.z > 0.0) {
+            mat3 rotSky = mat3(skyInvRot);
+            vec3 R = reflect(-V, N);
+            vec3 Nsky = normalize(rotSky * N);
+            vec3 Rsky = normalize(rotSky * R);
+            vec3 tint = skyColorTint.rgb * skyParams.z;
+
+            vec3 F_ibl = envBRDFApprox(F0, rough, ndotv);
+            vec3 coatAttenIbl = vec3(1.0);
+
+            if (skyVisEnabled) {
+                vec3 diffVisAcc = vec3(0.0);
+                vec3 backVisAcc = vec3(0.0);
+                float diffWeightSum = 0.0;
+                float backWeightSum = 0.0;
+                float specVisNum = 0.0;
+                float specVisDen = 0.0;
+                float totalVis = 0.0;
+                float totalOmega = 0.0;
+
+                for (int k = 0; k < 16; k++) {
+                    vec3 D = skyVisDirBias[k].xyz;
+                    float omegaK = max(skyVisRange[k].w, 0.01);
+                    float visK = evalSkyVisTile(k, wp, N);
+                    totalVis += visK * omegaK;
+                    totalOmega += omegaK;
+                    vec3 Dsky = normalize(rotSky * D);
+                    // Prefiltered lobe (rough=0.40) preserves crisp directional studio softboxes across 16 patches
+                    vec3 radK = sampleSkyEnv(Dsky, 0.40);
+                    float wn = max(dot(N, D), 0.0) * omegaK;
+                    diffVisAcc += radK * (wn * visK);
+                    diffWeightSum += wn;
+                    if (sssW > 0.0) {
+                        float wb = max(dot(-N, D), 0.0) * omegaK;
+                        backVisAcc += radK * (wb * visK);
+                        backWeightSum += wb;
+                    }
+                    float wr = pow(max(dot(R, D), 0.0), 3.0) * omegaK;
+                    specVisNum += visK * wr;
+                    specVisDen += wr;
+                }
+
+                float avgVis = totalVis / max(totalOmega, 1e-4);
+                float specVis = (specVisDen > 1e-4) ? (specVisNum / specVisDen) : avgVis;
+                // Modulate direct sky specular by directional sky visibility + interior bounce floor
+                float specOccl = mix(0.08 + 0.10 * avgVis, 1.0, specVis);
+
+                if (coatW > 0.0 && skyParams.y > 0.0) {
+                    vec3 Fc_ibl = envBRDFApprox(F0_coat, coatRough, ndotv) * coatW;
+                    coatAttenIbl = 1.0 - Fc_ibl;
+                    iblAccum += Fc_ibl * pbrCoatColor.rgb * sampleSkyEnv(Rsky, coatRough) * (tint * skyParams.y * specOccl);
+                }
+                if (skyParams.x > 0.0) {
+                    // Solid-angle-weighted occluded sky irradiance + smooth 1-bounce interior GI fill
+                    vec3 irrOcc = (diffWeightSum > 1e-4) ? (diffVisAcc / diffWeightSum) : vec3(0.0);
+                    vec3 shBounce = evalSkyIrradianceSH(Nsky);
+                    // Softly compress extreme HDR spikes in 1-bounce GI to mimic diffuse wall albedo bounce
+                    float shPeak = max(shBounce.r, max(shBounce.g, shBounce.b));
+                    vec3 shSoft = shBounce / (1.0 + 0.35 * shPeak);
+                    vec3 bounce = shSoft * (0.032 + 0.038 * avgVis);
+                    vec3 kD_ibl = max(vec3(1.0) - F_ibl, vec3(0.0)) * (1.0 - met);
+                    iblAccum += coatAttenIbl * kD_ibl * diffAlbedo * (irrOcc + bounce) * (tint * skyParams.x);
+                    if (sssW > 0.0 && backWeightSum > 1e-4) {
+                        vec3 backIrrOcc = backVisAcc / backWeightSum;
+                        iblAccum += subCol * (sssW * 0.30) * (backIrrOcc + bounce * 0.5) * (tint * skyParams.x);
+                    }
+                }
+                if (skyParams.y > 0.0 && (sWeight > 0.0 || met > 0.0)) {
+                    vec3 pref = sampleSkyEnv(Rsky, rough);
+                    iblAccum += coatAttenIbl * F_ibl * pref * (tint * skyParams.y * specOccl);
+                }
+            } else {
+                if (coatW > 0.0 && skyParams.y > 0.0) {
+                    vec3 Fc_ibl = envBRDFApprox(F0_coat, coatRough, ndotv) * coatW;
+                    coatAttenIbl = 1.0 - Fc_ibl;
+                    iblAccum += Fc_ibl * pbrCoatColor.rgb * sampleSkyEnv(Rsky, coatRough) * (tint * skyParams.y);
+                }
+
+                if (skyParams.x > 0.0) {
+                    vec3 irr = evalSkyIrradianceSH(Nsky);
+                    vec3 kD_ibl = max(vec3(1.0) - F_ibl, vec3(0.0)) * (1.0 - met);
+                    iblAccum += coatAttenIbl * kD_ibl * diffAlbedo * irr * (tint * skyParams.x);
+                    if (sssW > 0.0) {
+                        vec3 backIrr = evalSkyIrradianceSH(-Nsky);
+                        iblAccum += subCol * (sssW * 0.35) * backIrr * (tint * skyParams.x);
+                    }
+                }
+                if (skyParams.y > 0.0 && (sWeight > 0.0 || met > 0.0)) {
+                    vec3 pref = sampleSkyEnv(Rsky, rough);
+                    iblAccum += coatAttenIbl * F_ibl * pref * (tint * skyParams.y);
+                }
+            }
+        } else if (lcount == 0) {
+            // Headlight fallback when scene has neither analytical lights nor sky dome
+            float ndotl = max(dot(N, V), 0.0);
+            directAccum = diffAlbedo * (ndotl * 0.85 + 0.15);
+        }
+
+        vec3 emis = vec3(0.0);
+        if (emissionWeight > 0.0) {
+            vec3 eCol = emissionColor.rgb;
+            if (hasHighlightTexture) {
+                eCol *= sampleAniso(highlightSampler, uv).rgb;
+            }
+            emis = eCol * emissionWeight;
+        }
+
+        return max(directAccum + iblAccum + emis, vec3(0.0));
+    }
+
     void main() {
         if (!passAllowed) discard;
 
@@ -378,6 +1049,22 @@ GLSLShader AiToonPixel {
         if (!gl_FrontFacing) N = -N;
 
         vec3 V = normalize(eyeVector.xyz - PS_IN.worldPos * eyeVector.w);
+
+        if (toonMode == 2) {
+            float pbrAlpha = pbrScalarOpacity;
+            if (opacitySource == 1 && hasOpacityTexture) {
+                pbrAlpha *= clamp(sampleAniso(opacitySampler, PS_IN.uv).r, 0.0, 1.0);
+            }
+            if (pbrAlphaCutout) {
+                if (pbrAlpha < 0.35) discard;
+                pbrAlpha = 1.0;
+            } else if (pbrAlpha < 0.004) {
+                discard;
+            }
+            vec3 pbrRes = evalStandardSurface(PS_IN.worldPos, N, V, PS_IN.uv);
+            outColor = vec4(pbrRes, pbrAlpha);
+            return;
+        }
 
         vec4 projSample = vec4(0.0);
         if (hasProjTexture) {

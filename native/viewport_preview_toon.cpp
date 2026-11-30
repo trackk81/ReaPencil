@@ -11,9 +11,11 @@
 #include <GL/gl.h>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -25,24 +27,38 @@
 #include <maya/M3dView.h>
 #include <maya/MBoundingBox.h>
 #include <maya/MDagPath.h>
+#include <maya/MDagPathArray.h>
 #include <maya/MDrawContext.h>
+#include <maya/MFnAreaLight.h>
 #include <maya/MFnCamera.h>
 #include <maya/MFnDagNode.h>
 #include <maya/MFnDependencyNode.h>
+#include <maya/MFnInstancer.h>
 #include <maya/MFnLight.h>
 #include <maya/MFnMesh.h>
+#include <maya/MFnNonExtendedLight.h>
 #include <maya/MFnPlugin.h>
 #include <maya/MFnSingleIndexedComponent.h>
+#include <maya/MFnSpotLight.h>
+#include <maya/MFloatArray.h>
+#include <maya/MFloatPoint.h>
+#include <maya/MFloatPointArray.h>
+#include <maya/MFloatVectorArray.h>
 #include <maya/MFrameContext.h>
 #include <maya/MGeometryExtractor.h>
 #include <maya/MGlobal.h>
 #include <maya/MHWGeometry.h>
 #include <maya/MIntArray.h>
 #include <maya/MItDag.h>
+#include <maya/MItDependencyGraph.h>
+#include <maya/MItMeshPolygon.h>
 #include <maya/MMatrix.h>
+#include <maya/MMatrixArray.h>
 #include <maya/MObjectHandle.h>
 #include <maya/MPlug.h>
+#include <maya/MPlugArray.h>
 #include <maya/MPoint.h>
+#include <maya/MPointArray.h>
 #include <maya/MRenderTargetManager.h>
 #include <maya/MSelectionList.h>
 #include <maya/MShaderManager.h>
@@ -50,6 +66,8 @@
 #include <maya/MTextureManager.h>
 #include <maya/MVector.h>
 #include <maya/MViewport2Renderer.h>
+
+#include "rtx_engine.h"
 
 using namespace MHWRender;
 
@@ -66,7 +84,7 @@ struct LightSlot {
 };
 
 struct MaterialParams {
-    int toonMode = 0;           // 0 = direct aiToon, 1 = layered aiMatte/aiLayerRgba
+    int toonMode = 0;           // 0 = direct aiToon, 1 = layered aiMatte/aiLayerRgba, 2 = aiStandardSurface PBR
     float baseWeight = 1.0f;
     float baseColor[4] = {0.8f, 0.8f, 0.8f, 1.0f};
     float indirectDiffuse = 0.0f;
@@ -105,11 +123,36 @@ struct MaterialParams {
     int projTarget = 0;
     MMatrix projMatrix;
     bool isTransparent = false;
+
+    // aiStandardSurface PBR fields (toonMode == 2)
+    float pbrDiffuseRoughness = 0.0f;
+    float pbrMetalness = 0.0f;
+    float pbrSpecIOR = 1.5f;
+    float pbrSubsurface = 0.0f;
+    float pbrCoatWeight = 0.0f;
+    float pbrCoatRoughness = 0.1f;
+    float pbrCoatIOR = 1.5f;
+    float pbrCoatColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float pbrSheenWeight = 0.0f;
+    float pbrSheenRoughness = 0.3f;
+    float pbrSheenColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float pbrScalarOpacity = 1.0f;
+    bool pbrAlphaCutout = false;
+    int normalTexId = -1;
+    float normalStrength = 1.0f;
+    int pbrMapsTexId = -1;
+    int rtxBaseUvSet = 0;
+    int rtxDetailTexId = -1;
+    int rtxDetailUvSet = 0;
+    int rtxDetailBlendMode = 1;
+    float rtxDetailAlpha = 1.0f;
 };
 
 struct TextureSlot {
     std::vector<float> rgba;
     std::vector<uint8_t> r8;
+    std::vector<float> rtxRgba;      // retained linear float32 RGBA copy for DXR upload
+    std::vector<uint8_t> rtxRgba8;   // retained 8-bit RGBA copy for R8 masks
     bool isMaskR8 = false;
     unsigned width = 0;
     unsigned height = 0;
@@ -154,6 +197,20 @@ struct MeshMaterialLookup {
 #define GL_ARRAY_BUFFER_BINDING 0x8894
 #define GL_ELEMENT_ARRAY_BUFFER_BINDING 0x8895
 #endif
+#ifndef GL_RGBA16F
+#define GL_RGBA16F 0x881A
+#define GL_R32F 0x822E
+#define GL_HALF_FLOAT 0x140B
+#define GL_RED 0x1903
+#define GL_TEXTURE0 0x84C0
+#define GL_TEXTURE1 0x84C1
+#define GL_ACTIVE_TEXTURE 0x84E0
+#define GL_VERTEX_SHADER 0x8B31
+#define GL_FRAGMENT_SHADER 0x8B30
+#define GL_COMPILE_STATUS 0x8B81
+#define GL_LINK_STATUS 0x8B82
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
 typedef ptrdiff_t GLsizeiptrRP;
 typedef char GLcharRP;
 
@@ -173,6 +230,19 @@ struct GlApi {
     void (APIENTRY* getProgramiv)(GLuint, GLenum, GLint*) = nullptr;
     void (APIENTRY* getActiveAttrib)(GLuint, GLuint, GLsizei, GLsizei*, GLint*, GLenum*, GLcharRP*) = nullptr;
     GLint (APIENTRY* getAttribLocation)(GLuint, const GLcharRP*) = nullptr;
+    GLuint (APIENTRY* createShader)(GLenum) = nullptr;
+    void (APIENTRY* shaderSource)(GLuint, GLsizei, const GLcharRP* const*, const GLint*) = nullptr;
+    void (APIENTRY* compileShader)(GLuint) = nullptr;
+    void (APIENTRY* getShaderiv)(GLuint, GLenum, GLint*) = nullptr;
+    GLuint (APIENTRY* createProgram)() = nullptr;
+    void (APIENTRY* attachShader)(GLuint, GLuint) = nullptr;
+    void (APIENTRY* linkProgram)(GLuint) = nullptr;
+    void (APIENTRY* deleteShader)(GLuint) = nullptr;
+    void (APIENTRY* deleteProgram)(GLuint) = nullptr;
+    void (APIENTRY* useProgram)(GLuint) = nullptr;
+    GLint (APIENTRY* getUniformLocation)(GLuint, const GLcharRP*) = nullptr;
+    void (APIENTRY* uniform1i)(GLint, GLint) = nullptr;
+    void (APIENTRY* activeTexture)(GLenum) = nullptr;
     bool loaded = false;
 
     bool ensure() {
@@ -195,10 +265,26 @@ struct GlApi {
         getProgramiv = reinterpret_cast<decltype(getProgramiv)>(load("glGetProgramiv"));
         getActiveAttrib = reinterpret_cast<decltype(getActiveAttrib)>(load("glGetActiveAttrib"));
         getAttribLocation = reinterpret_cast<decltype(getAttribLocation)>(load("glGetAttribLocation"));
+        createShader = reinterpret_cast<decltype(createShader)>(load("glCreateShader"));
+        shaderSource = reinterpret_cast<decltype(shaderSource)>(load("glShaderSource"));
+        compileShader = reinterpret_cast<decltype(compileShader)>(load("glCompileShader"));
+        getShaderiv = reinterpret_cast<decltype(getShaderiv)>(load("glGetShaderiv"));
+        createProgram = reinterpret_cast<decltype(createProgram)>(load("glCreateProgram"));
+        attachShader = reinterpret_cast<decltype(attachShader)>(load("glAttachShader"));
+        linkProgram = reinterpret_cast<decltype(linkProgram)>(load("glLinkProgram"));
+        deleteShader = reinterpret_cast<decltype(deleteShader)>(load("glDeleteShader"));
+        deleteProgram = reinterpret_cast<decltype(deleteProgram)>(load("glDeleteProgram"));
+        useProgram = reinterpret_cast<decltype(useProgram)>(load("glUseProgram"));
+        getUniformLocation = reinterpret_cast<decltype(getUniformLocation)>(load("glGetUniformLocation"));
+        uniform1i = reinterpret_cast<decltype(uniform1i)>(load("glUniform1i"));
+        activeTexture = reinterpret_cast<decltype(activeTexture)>(load("glActiveTexture"));
         loaded = (genVertexArrays && deleteVertexArrays && bindVertexArray &&
                   genBuffers && deleteBuffers && bindBuffer && bufferData &&
                   enableVertexAttribArray && disableVertexAttribArray && vertexAttribPointer &&
-                  vertexAttrib2f && vertexAttrib3f && getProgramiv && getActiveAttrib && getAttribLocation);
+                  vertexAttrib2f && vertexAttrib3f && getProgramiv && getActiveAttrib && getAttribLocation &&
+                  createShader && shaderSource && compileShader && getShaderiv && createProgram &&
+                  attachShader && linkProgram && deleteShader && deleteProgram && useProgram &&
+                  getUniformLocation && uniform1i && activeTexture);
         return loaded;
     }
 };
@@ -270,14 +356,16 @@ struct ShadowTargets {
         size = 0;
     }
 
-    bool ensure(unsigned targetSize) {
+    bool ensure(unsigned targetSize, int slotIdx = 0) {
         if (size == targetSize && color && depth) return true;
         auto renderer = MRenderer::theRenderer();
         auto mgr = renderer ? renderer->getRenderTargetManager() : nullptr;
         if (!mgr || targetSize < 256 || targetSize > 4096) return false;
 
-        MRenderTargetDescription cDesc("ReaPencilToonShadowColor", targetSize, targetSize, 1, kR32_FLOAT, 0, false);
-        MRenderTargetDescription dDesc("ReaPencilToonShadowDepth", targetSize, targetSize, 1, kD24S8, 0, false);
+        MString cName = MString("ReaPencilToonShadowColor_") + slotIdx;
+        MString dName = MString("ReaPencilToonShadowDepth_") + slotIdx;
+        MRenderTargetDescription cDesc(cName, targetSize, targetSize, 1, kR32_FLOAT, 0, false);
+        MRenderTargetDescription dDesc(dName, targetSize, targetSize, 1, kD24S8, 0, false);
 
         if (color) {
             if (!color->updateDescription(cDesc)) { release(); }
@@ -296,6 +384,42 @@ struct ShadowTargets {
         size = targetSize;
         return true;
     }
+};
+
+static constexpr int kMaxPbrLights = 16;
+static constexpr int kMaxShadowSlots = 4;
+
+struct PbrLightSlot {
+    int type = 0; // 0=dir, 1=point, 2=spot, 3=area
+    float posType[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float dirFlags[4] = {0.0f, -1.0f, 0.0f, 0.0f};
+    float colorInt[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float extra[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float axisU[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+    float axisV[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    bool castShadows = false;
+    float shadowDensity = 1.0f;
+    float coneOuterRad = 1.0f;
+    int shadowSlot = -1;
+};
+
+struct ShadowSlotState {
+    ShadowTargets targets;
+    MMatrix view;
+    MMatrix proj;
+    MMatrix viewProj;
+    float params[4] = {0.05f, 100.0f, 1.0f / 2048.0f, 1.0f};
+    bool isPersp = false;
+    float invFar = 0.001f;
+    bool readyThisFrame = false;
+    bool valid = false;
+    bool everRendered = false;
+    int cachedType = -1;
+    float cachedPos[3] = {0.0f, 0.0f, 0.0f};
+    float cachedDir[3] = {0.0f, 0.0f, 0.0f};
+    float cachedFov = 0.0f;
+    unsigned cachedRes = 0;
+    unsigned cachedGeomGen = ~0u;
 };
 
 // Global state owned by this plugin (accessed from Python via ctypes C ABI)
@@ -358,19 +482,165 @@ static std::vector<MShaderInstance*> gMultiShaders;
 static int gLightCount = 0;
 static LightSlot gLights[4];
 
-// Directional shadow map runtime state + caching
-static ShadowTargets gShadowTargets;
+// PBR Multi-Light & SkyDome IBL runtime state
+static bool gHasPbrBuckets = false;
+static int gPbrLightCount = 0;
+static PbrLightSlot gPbrLights[kMaxPbrLights];
+
+static bool gSkyIblUploaded = false;
+static bool gSkyDomeActive = false;
+static bool gSkyCastShadows = true;
+static int gSkyEnvTexId = -1;
+static float gSkyBandCount = 5.0f;
+static float gSkySH[9 * 4] = {};
+static MMatrix gSkyInvRot;
+static float gSkyParams[4] = {1.0f, 1.0f, 1.0f, 5.0f};
+static float gSkyColorTint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+static uint32_t gSkyCameraVis = 0;
+
+// Hardware DXR 1.1 RTX Path Tracer state (used automatically for aiStandardSurface when DXR 1.1 GPU is present)
+static bool gRtxEnabled = true;
+static bool gRtxInitTried = false;
+static bool gRtxActiveThisFrame = false;
+static reatoon_rtx::RtxEngine gRtxEngine;
+static unsigned gRtxUploadedRev = ~0u;
+static unsigned gRtxUploadedGeomGen = ~0u;
+static uint64_t gRtxUploadedVisHash = 0ull;
+static bool gRtxUploadedHasAnyMesh = false;
+static bool gRtxDynamicResEnabled = true;
+static bool gRtxDeformedThisFrame = false;
+static bool gRtxLastFrameHalfRes = false;
+
+struct RtxDynMeshBinding {
+    unsigned long long key = 0;
+    MDagPath dagPath;
+    uint32_t numPts = 0;
+    uint32_t numPolys = 0;
+    uint32_t groupSlot = 0;          // 0=both, 1=shadowOnly, 2=primaryOnly
+    uint32_t localVertOffset = 0;    // offset within its dynGroup
+    uint32_t globalDynVertOffset = 0; // offset within gRtxDynVerts
+    uint32_t vertCount = 0;
+    uint64_t lastPoseHash = 0;
+    std::vector<uint32_t> cornerVertIds;
+    std::vector<int32_t> cornerNormIds;
+};
+static std::unordered_set<unsigned long long> gRtxDynamicMeshKeys;
+static std::unordered_map<unsigned long long, uint64_t> gRtxStaticPoseHashes;
+static std::vector<RtxDynMeshBinding> gRtxDynBindings;
+static std::vector<reatoon_rtx::RtxVertex> gRtxDynVerts;
+
+// Real-Time Proxy (aiStandIn / gpuCache / USD) & MASH Instancer (MFnInstancer) Hardware DXR 1.1 Instancing State
+struct RtxProxyAssetData {
+    std::string key;
+    reatoon_rtx::RtxGeometryGroup geom;
+    std::vector<reatoon_rtx::RtxMaterial> materials;
+};
+struct RtxProxyNodeRecord {
+    std::string dagPathStr;
+    MDagPath dagPath;
+    unsigned long long dagKey = 0;
+    std::string assetKey;
+    std::string overrideSgName;
+    bool forceOverrideShader = false;
+};
+struct RtxLiveProxyBinding {
+    MDagPath dagPath;
+    uint32_t instMeshIdx = 0;
+    uint8_t instanceMask = 0x03;
+    int32_t overrideMatIdx = -1;
+};
+struct RtxProtoSubInstance {
+    uint32_t instMeshIdx = 0;
+    MMatrix relMat;
+    bool hasRelMat = false;
+    int32_t overrideMatIdx = -1;
+};
+struct RtxLiveInstancerBinding {
+    MDagPath instancerPath;
+    uint8_t instanceMask = 0x03;
+    std::unordered_map<unsigned long long, std::vector<RtxProtoSubInstance>> protoMap;
+};
+static std::unordered_map<std::string, RtxProxyAssetData> gRtxPendingProxyAssets;
+static std::unordered_map<std::string, RtxProxyAssetData> gRtxActiveProxyAssets;
+static std::vector<RtxProxyNodeRecord> gRtxPendingProxyNodes;
+static std::vector<RtxProxyNodeRecord> gRtxActiveProxyNodes;
+static std::unordered_map<unsigned long long, size_t> gRtxProxyNodeByDagKey;
+static unsigned gRtxProxyRevision = 0;
+static unsigned gRtxUploadedProxyRev = ~0u;
+static uint64_t gRtxUploadedInstHash = 0ull;
+static std::vector<RtxLiveProxyBinding> gRtxLiveProxies;
+static std::vector<RtxLiveInstancerBinding> gRtxLiveInstancers;
+static int gRtxSkyW = 0;
+static int gRtxSkyH = 0;
+static std::vector<float> gRtxSkyRgba;
+static bool gRtxSkyDirty = false;
+static uint32_t gRtxSppInteractive = 1;
+static uint32_t gRtxSppIdle = 4;
+static uint32_t gRtxTargetSamples = 256;
+static uint32_t gRtxBatchSpp = 64;
+static uint32_t gRtxMaxBounces = 5;
+static bool gRtxDenoise = true;
+static uint32_t gRtxDenoiseMode = 3; // 0=Off, 1=GPU A-Trous, 2=Hybrid (GPU A-Trous + Intel OIDN AI), 3=NVIDIA DLSS Ray Reconstruction (RR2)
+static uint32_t gRtxDlssMode = 4;    // 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)
+static bool gRtxOnlyArnoldPrimary = true;
+static bool gHasAiToonBuckets = false;
+static GLuint gRtxGlProg = 0;
+static GLuint gRtxGlVao = 0;
+static GLuint gRtxGlColorTex = 0;
+static GLuint gRtxGlDepthTex = 0;
+static uint32_t gRtxGlColorW = 0;
+static uint32_t gRtxGlColorH = 0;
+static uint32_t gRtxGlDepthW = 0;
+static uint32_t gRtxGlDepthH = 0;
+static std::string gRtxPerfLog;
+
+// 16-direction cached SkyDome Visibility Atlas (4x4 tiles of 512x512 in 2048x2048 R32F)
+static constexpr int kSkyVisTiles = 16;
+static constexpr unsigned kSkyVisAtlasRes = 2048;
+static constexpr unsigned kSkyVisTileRes = 512;
+struct SkyVisAtlasTargets {
+    MRenderTarget* color = nullptr;
+    MRenderTarget* depth = nullptr;
+    MRenderTarget* list[2] = {nullptr, nullptr};
+    void release() {
+        auto renderer = MRenderer::theRenderer();
+        auto mgr = renderer ? renderer->getRenderTargetManager() : nullptr;
+        if (color && mgr) mgr->releaseRenderTarget(color);
+        if (depth && mgr) mgr->releaseRenderTarget(depth);
+        color = depth = nullptr;
+        list[0] = list[1] = nullptr;
+    }
+    bool ensure() {
+        if (color && depth) return true;
+        auto renderer = MRenderer::theRenderer();
+        auto mgr = renderer ? renderer->getRenderTargetManager() : nullptr;
+        if (!mgr) return false;
+        MRenderTargetDescription cDesc("ReaPencilSkyVisColor", kSkyVisAtlasRes, kSkyVisAtlasRes, 1, kR32_FLOAT, 0, false);
+        MRenderTargetDescription dDesc("ReaPencilSkyVisDepth", kSkyVisAtlasRes, kSkyVisAtlasRes, 1, kD24S8, 0, false);
+        color = mgr->acquireRenderTarget(cDesc);
+        depth = mgr->acquireRenderTarget(dDesc);
+        if (!color || !depth) { release(); return false; }
+        list[0] = color;
+        list[1] = depth;
+        return true;
+    }
+};
+static SkyVisAtlasTargets gSkyVisTargets;
+static MMatrix gSkyVisView[kSkyVisTiles];
+static MMatrix gSkyVisProj[kSkyVisTiles];
+static MMatrix gSkyVisVP[kSkyVisTiles];
+static float gSkyVisDirBias[kSkyVisTiles * 4] = {};
+static float gSkyVisRange[kSkyVisTiles * 4] = {};
+static bool gSkyVisReadyThisFrame = false;
+static bool gSkyVisValid = false;
+static bool gSkyVisEverRendered = false;
+static unsigned gSkyVisCachedGeomGen = ~0u;
+static int gCurrentSkyVisTile = -1;
+
+// Multi-light shadow map runtime state + caching (slots 0..3; slot 0 also used by aiToon)
+static ShadowSlotState gShadowSlots[kMaxShadowSlots];
+static int gCurrentShadowSlot = 0;
 static MShaderInstance* gShadowShader = nullptr;
-static MMatrix gShadowView;
-static MMatrix gShadowProj;
-static MMatrix gShadowViewProj;
-static float gShadowParams[4] = {0.05f, 100.0f, 1.0f / 4096.0f, 1.0f};
-static bool gShadowReadyThisFrame = false;
-static bool gShadowMapValid = false;
-static bool gShadowEverRendered = false;
-static float gCachedLightDir[3] = {0.0f, 0.0f, 0.0f};
-static unsigned gCachedShadowRes = 0;
-static unsigned gCachedShadowGeomGen = ~0u;
 static MBoundingBox gCachedSceneBox;
 static unsigned gCachedBoxGeomGen = ~0u;
 
@@ -467,12 +737,21 @@ static void releaseShadowResources() {
         shaderMgr->releaseShader(gShadowShader);
     }
     gShadowShader = nullptr;
-    gShadowTargets.release();
-    gShadowMapValid = false;
-    gShadowEverRendered = false;
+    for (int s = 0; s < kMaxShadowSlots; ++s) {
+        gShadowSlots[s].targets.release();
+        gShadowSlots[s].valid = false;
+        gShadowSlots[s].everRendered = false;
+        gShadowSlots[s].readyThisFrame = false;
+    }
+    gSkyVisTargets.release();
+    gSkyVisValid = false;
+    gSkyVisEverRendered = false;
+    gSkyVisReadyThisFrame = false;
 }
 
 static uint16_t floatToHalf(float f) {
+    if (f > 65000.0f) f = 65000.0f;
+    else if (f < -65000.0f) f = -65000.0f;
     uint32_t x;
     std::memcpy(&x, &f, sizeof(x));
     uint32_t sign = (x >> 16) & 0x8000u;
@@ -644,20 +923,41 @@ static bool computeSceneShadowBounds(MBoundingBox& outBox) {
     outBox.clear();
     bool any = false;
     MStatus status;
-    MItDag it(MItDag::kDepthFirst, MFn::kMesh, &status);
-    if (!status) return false;
-    for (; !it.isDone(); it.next()) {
-        MDagPath path;
-        if (!it.getPath(path) || !path.isValid() || !path.isVisible()) continue;
-        MFnDagNode fn(path, &status);
-        if (!status || fn.isIntermediateObject()) continue;
-        MBoundingBox local = fn.boundingBox(&status);
-        if (!status) continue;
-        MMatrix wm = path.inclusiveMatrix(&status);
-        if (!status) continue;
-        local.transformUsing(wm);
-        outBox.expand(local);
-        any = true;
+    // Prefer tight bounds around active Arnold-shaded meshes (avoids giant sky backdrops inflating shadow frustums)
+    if (gHasPbrBuckets && !gActiveMeshMap.empty()) {
+        for (const auto& kv : gActiveMeshMap) {
+            const auto& path = kv.second.dagPath;
+            if (!path.isValid() || !path.isVisible()) continue;
+            MFnDagNode fn(path, &status);
+            if (!status || fn.isIntermediateObject()) continue;
+            MBoundingBox local = fn.boundingBox(&status);
+            if (!status) continue;
+            MMatrix wm = path.inclusiveMatrix(&status);
+            if (!status) continue;
+            local.transformUsing(wm);
+            outBox.expand(local);
+            any = true;
+        }
+    }
+    if (!any) {
+        MItDag it(MItDag::kDepthFirst, MFn::kMesh, &status);
+        if (!status) return false;
+        for (; !it.isDone(); it.next()) {
+            MDagPath path;
+            if (!it.getPath(path) || !path.isValid() || !path.isVisible()) continue;
+            MFnDagNode fn(path, &status);
+            if (!status || fn.isIntermediateObject()) continue;
+            MStatus csSt;
+            MPlug csPlug = fn.findPlug("castsShadows", true, &csSt);
+            if (csSt && !csPlug.asBool()) continue;
+            MBoundingBox local = fn.boundingBox(&status);
+            if (!status) continue;
+            MMatrix wm = path.inclusiveMatrix(&status);
+            if (!status) continue;
+            local.transformUsing(wm);
+            outBox.expand(local);
+            any = true;
+        }
     }
     if (any) {
         gCachedSceneBox = outBox;
@@ -666,27 +966,293 @@ static bool computeSceneShadowBounds(MBoundingBox& outBox) {
     return any;
 }
 
-static bool prepareDirectionalShadow(bool& needsShadowPass, bool inInteraction = false) {
+static void kelvinToLinearRgb(float kelvin, float& outR, float& outG, float& outB) {
+    float t = std::clamp(kelvin, 1000.0f, 40000.0f) / 100.0f;
+    float r, g, b;
+    if (t <= 66.0f) {
+        r = 1.0f;
+        g = std::clamp(0.39008158f * std::log(std::max(t, 1.0f)) - 0.63184144f, 0.0f, 1.0f);
+        if (t <= 19.0f) b = 0.0f;
+        else b = std::clamp(0.54320679f * std::log(std::max(t - 10.0f, 1.0f)) - 1.19625409f, 0.0f, 1.0f);
+    } else {
+        r = std::clamp(1.29293619f * std::pow(t - 60.0f, -0.13320476f), 0.0f, 1.0f);
+        g = std::clamp(1.12989086f * std::pow(t - 60.0f, -0.07551485f), 0.0f, 1.0f);
+        b = 1.0f;
+    }
+    // Convert sRGB approximation to linear
+    outR = std::pow(r, 2.2f);
+    outG = std::pow(g, 2.2f);
+    outB = std::pow(b, 2.2f);
+}
+
+static float readFloatPlug(const MFnDependencyNode& fn, const char* name, float defVal) {
+    MStatus st;
+    MPlug plug = fn.findPlug(name, true, &st);
+    return st ? plug.asFloat() : defVal;
+}
+
+static bool readBoolPlug(const MFnDependencyNode& fn, const char* name, bool defVal) {
+    MStatus st;
+    MPlug plug = fn.findPlug(name, true, &st);
+    return st ? plug.asBool() : defVal;
+}
+
+static void readColorPlug(const MFnDependencyNode& fn, const char* name, float& r, float& g, float& b) {
+    r = g = b = 1.0f;
+    MStatus st;
+    MPlug plug = fn.findPlug(name, true, &st);
+    if (!st || !plug.isCompound() || plug.numChildren() < 3) return;
+    r = plug.child(0).asFloat();
+    g = plug.child(1).asFloat();
+    b = plug.child(2).asFloat();
+}
+
+static void updatePbrLightsAndSky() {
+    gPbrLightCount = 0;
+    gSkyDomeActive = false;
+
+    MStatus status;
+    MItDag it(MItDag::kDepthFirst, MFn::kDagNode, &status);
+    if (!status) return;
+
+    int nextShadowSlot = 0;
+    // Reserve slot 0 if directional light 0 exists and aiToon needs it; otherwise slot 0..3 go to PBR shadow lights
+    bool hasDir0 = (gLightCount > 0 && gLights[0].castShadows && gLights[0].shadowDensity > 0.0f);
+
+    for (; !it.isDone(); it.next()) {
+        MDagPath path;
+        if (!it.getPath(path) || !path.isValid()) continue;
+        MObject node = path.node();
+        MFnDependencyNode fnDep(node, &status);
+        if (!status) continue;
+        MString tname = fnDep.typeName();
+
+        bool isSky = (tname == "aiSkyDomeLight");
+        bool isAiArea = (tname == "aiAreaLight");
+        bool isMayaDir = node.hasFn(MFn::kDirectionalLight);
+        bool isMayaPt = node.hasFn(MFn::kPointLight);
+        bool isMayaSpot = node.hasFn(MFn::kSpotLight);
+        bool isMayaArea = node.hasFn(MFn::kAreaLight);
+        if (!isSky && !isAiArea && !isMayaDir && !isMayaPt && !isMayaSpot && !isMayaArea) continue;
+        if (!path.isVisible()) continue;
+
+        if (isSky) {
+            float intensity = readFloatPlug(fnDep, "intensity", 1.0f);
+            float expVal = readFloatPlug(fnDep, "exposure", readFloatPlug(fnDep, "aiExposure", 0.0f));
+            float effInt = intensity * std::pow(2.0f, expVal);
+            float aiDiff = readFloatPlug(fnDep, "aiDiffuse", 1.0f);
+            float aiSpec = readFloatPlug(fnDep, "aiSpecular", 1.0f);
+            float cr = 1.0f, cg = 1.0f, cb = 1.0f;
+            MStatus cSt;
+            MPlug cPlug = fnDep.findPlug("color", true, &cSt);
+            bool colorConnected = (cSt && cPlug.isDestination());
+            if (!colorConnected) {
+                readColorPlug(fnDep, "color", cr, cg, cb);
+            }
+            if (readBoolPlug(fnDep, "aiUseColorTemperature", false)) {
+                float kr, kg, kb;
+                kelvinToLinearRgb(readFloatPlug(fnDep, "aiColorTemperature", 6500.0f), kr, kg, kb);
+                cr *= kr; cg *= kg; cb *= kb;
+            }
+            MMatrix world = path.inclusiveMatrix(&status);
+            MMatrix invRot;
+            invRot.setToIdentity();
+            if (status) {
+                MVector rx(world(0, 0), world(0, 1), world(0, 2));
+                MVector ry(world(1, 0), world(1, 1), world(1, 2));
+                MVector rz(world(2, 0), world(2, 1), world(2, 2));
+                if (rx.length() > 1e-8) rx.normalize(); else rx = MVector(1, 0, 0);
+                if (ry.length() > 1e-8) ry.normalize(); else ry = MVector(0, 1, 0);
+                if (rz.length() > 1e-8) rz.normalize(); else rz = MVector(0, 0, 1);
+                // World-to-local rotation (row-vector convention: localDir = worldDir * invRot)
+                double m[4][4] = {
+                    { rx.x, ry.x, rz.x, 0.0 },
+                    { rx.y, ry.y, rz.y, 0.0 },
+                    { rx.z, ry.z, rz.z, 0.0 },
+                    { 0.0,  0.0,  0.0,  1.0 }
+                };
+                invRot = MMatrix(m);
+            }
+            gSkyInvRot = invRot;
+            gSkyParams[0] = aiDiff;
+            gSkyParams[1] = aiSpec;
+            gSkyParams[2] = std::max(0.0f, effInt);
+            gSkyParams[3] = gSkyBandCount;
+            gSkyColorTint[0] = cr;
+            gSkyColorTint[1] = cg;
+            gSkyColorTint[2] = cb;
+            gSkyColorTint[3] = 1.0f;
+            gSkyCastShadows = readBoolPlug(fnDep, "aiCastShadows", true);
+            gSkyCameraVis = (readFloatPlug(fnDep, "camera", 1.0f) > 0.01f) ? 1u : 0u;
+            gSkyDomeActive = (effInt > 0.0f) && (gSkyIblUploaded || !colorConnected);
+            continue;
+        }
+
+        if (gPbrLightCount >= kMaxPbrLights) continue;
+
+        float intensity = readFloatPlug(fnDep, "intensity", 1.0f);
+        float expVal = isAiArea
+            ? readFloatPlug(fnDep, "exposure", readFloatPlug(fnDep, "aiExposure", 0.0f))
+            : readFloatPlug(fnDep, "aiExposure", 0.0f);
+        float effInt = intensity * std::pow(2.0f, expVal);
+        if (effInt <= 0.0f) continue;
+
+        float cr = 1.0f, cg = 1.0f, cb = 1.0f;
+        readColorPlug(fnDep, "color", cr, cg, cb);
+        if (readBoolPlug(fnDep, "aiUseColorTemperature", false)) {
+            float kr, kg, kb;
+            kelvinToLinearRgb(readFloatPlug(fnDep, "aiColorTemperature", 6500.0f), kr, kg, kb);
+            cr *= kr; cg *= kg; cb *= kb;
+        }
+
+        bool emitDiff = readBoolPlug(fnDep, "emitDiffuse", true);
+        bool emitSpec = readBoolPlug(fnDep, "emitSpecular", true);
+        float aiDiff = readFloatPlug(fnDep, "aiDiffuse", 1.0f);
+        float aiSpec = readFloatPlug(fnDep, "aiSpecular", 1.0f);
+        if ((!emitDiff || aiDiff <= 0.0f) && (!emitSpec || aiSpec <= 0.0f)) continue;
+
+        bool castShd = readBoolPlug(fnDep, "aiCastShadows", true);
+        float shdDens = readFloatPlug(fnDep, "aiShadowDensity", 1.0f);
+        bool isNorm = readBoolPlug(fnDep, "aiNormalize", true);
+
+        MMatrix world = path.inclusiveMatrix(&status);
+        if (!status) continue;
+        MPoint wPos = MPoint(0.0, 0.0, 0.0) * world;
+
+        auto& slot = gPbrLights[gPbrLightCount];
+        slot = PbrLightSlot{};
+        slot.castShadows = castShd && (shdDens > 0.0f);
+        slot.shadowDensity = shdDens;
+        slot.colorInt[0] = cr * effInt;
+        slot.colorInt[1] = cg * effInt;
+        slot.colorInt[2] = cb * effInt;
+        slot.colorInt[3] = shdDens;
+
+        int flags = (emitDiff ? 1 : 0) | (emitSpec ? 2 : 0) | (isNorm ? 4 : 0);
+
+        if (isMayaDir) {
+            MVector toLight = MVector(0.0, 0.0, 1.0) * world;
+            if (toLight.length() > 1e-8) toLight.normalize();
+            else toLight = MVector(0.0, 1.0, 0.0);
+            slot.type = 0;
+            slot.posType[3] = 0.0f;
+            slot.dirFlags[0] = static_cast<float>(toLight.x);
+            slot.dirFlags[1] = static_cast<float>(toLight.y);
+            slot.dirFlags[2] = static_cast<float>(toLight.z);
+            slot.axisU[3] = aiDiff;
+            slot.axisV[3] = aiSpec;
+        } else if (isMayaPt) {
+            slot.type = 1;
+            slot.posType[0] = static_cast<float>(wPos.x);
+            slot.posType[1] = static_cast<float>(wPos.y);
+            slot.posType[2] = static_cast<float>(wPos.z);
+            slot.posType[3] = 1.0f;
+            slot.extra[3] = readFloatPlug(fnDep, "aiRadius", 0.0f);
+            slot.axisU[3] = aiDiff;
+            slot.axisV[3] = aiSpec;
+            slot.castShadows = false; // Omnidirectional cubemap shadow not in 2D slot
+        } else if (isMayaSpot) {
+            MVector emitDir = MVector(0.0, 0.0, -1.0) * world;
+            if (emitDir.length() > 1e-8) emitDir.normalize();
+            else emitDir = MVector(0.0, -1.0, 0.0);
+            MFnSpotLight fnSpot(path, &status);
+            double coneRad = status ? fnSpot.coneAngle() : 0.785398;
+            double penRad = status ? fnSpot.penumbraAngle() : 0.0;
+            double dropoff = status ? fnSpot.dropOff() : 0.0;
+            double halfCone = 0.5 * coneRad;
+            double innerHalf = (penRad >= 0.0) ? halfCone : std::max(0.0, halfCone + penRad);
+            double outerHalf = (penRad >= 0.0) ? std::min(1.56, halfCone + penRad) : halfCone;
+
+            slot.type = 2;
+            slot.posType[0] = static_cast<float>(wPos.x);
+            slot.posType[1] = static_cast<float>(wPos.y);
+            slot.posType[2] = static_cast<float>(wPos.z);
+            slot.posType[3] = 2.0f;
+            slot.dirFlags[0] = static_cast<float>(emitDir.x);
+            slot.dirFlags[1] = static_cast<float>(emitDir.y);
+            slot.dirFlags[2] = static_cast<float>(emitDir.z);
+            slot.extra[0] = static_cast<float>(std::cos(outerHalf));
+            slot.extra[1] = static_cast<float>(std::cos(innerHalf));
+            slot.extra[2] = static_cast<float>(dropoff);
+            slot.extra[3] = readFloatPlug(fnDep, "aiRadius", 0.0f);
+            slot.coneOuterRad = static_cast<float>(outerHalf);
+            slot.axisU[3] = aiDiff;
+            slot.axisV[3] = aiSpec;
+        } else {
+            // Maya areaLight or Arnold aiAreaLight (quad spanning [-1, 1] x [-1, 1] in local XY, emitting along -Z)
+            MVector vx = MVector(1.0, 0.0, 0.0) * world;
+            MVector vy = MVector(0.0, 1.0, 0.0) * world;
+            MVector emitDir = MVector(0.0, 0.0, -1.0) * world;
+            double halfW = std::max(vx.length(), 1e-4);
+            double halfH = std::max(vy.length(), 1e-4);
+            vx /= halfW;
+            vy /= halfH;
+            if (emitDir.length() > 1e-8) emitDir.normalize();
+            else emitDir = MVector(0.0, -1.0, 0.0);
+
+            float spread = readFloatPlug(fnDep, "aiSpread", 1.0f);
+            float area = static_cast<float>(4.0 * halfW * halfH);
+
+            slot.type = 3;
+            slot.posType[0] = static_cast<float>(wPos.x);
+            slot.posType[1] = static_cast<float>(wPos.y);
+            slot.posType[2] = static_cast<float>(wPos.z);
+            slot.posType[3] = 3.0f;
+            slot.dirFlags[0] = static_cast<float>(emitDir.x);
+            slot.dirFlags[1] = static_cast<float>(emitDir.y);
+            slot.dirFlags[2] = static_cast<float>(emitDir.z);
+            slot.extra[0] = static_cast<float>(halfW);
+            slot.extra[1] = static_cast<float>(halfH);
+            slot.extra[2] = spread;
+            slot.extra[3] = area;
+            slot.axisU[0] = static_cast<float>(vx.x);
+            slot.axisU[1] = static_cast<float>(vx.y);
+            slot.axisU[2] = static_cast<float>(vx.z);
+            slot.axisU[3] = aiDiff;
+            slot.axisV[0] = static_cast<float>(vy.x);
+            slot.axisV[1] = static_cast<float>(vy.y);
+            slot.axisV[2] = static_cast<float>(vy.z);
+            slot.axisV[3] = aiSpec;
+            slot.coneOuterRad = 1.15f; // ~132 deg full frustum for area shadow
+        }
+
+        // Assign shadow map slot (0..3)
+        int assignedSlot = -1;
+        if (gShadowsEnabled && slot.castShadows) {
+            if (hasDir0 && slot.type == 0 && nextShadowSlot == 0) {
+                assignedSlot = 0;
+                nextShadowSlot = 1;
+            } else {
+                if (hasDir0 && nextShadowSlot == 0) nextShadowSlot = 1;
+                if (nextShadowSlot < kMaxShadowSlots) {
+                    assignedSlot = nextShadowSlot++;
+                }
+            }
+        }
+        slot.shadowSlot = assignedSlot;
+        int packed = (flags & 15) | ((assignedSlot + 1) << 4);
+        slot.dirFlags[3] = static_cast<float>(packed);
+        ++gPbrLightCount;
+    }
+}
+
+static bool prepareOrthoShadowSlot(
+    int slotIdx, const float dir[3], float shadowDensity, unsigned res,
+    bool& needsShadowPass, bool inInteraction
+) {
     needsShadowPass = false;
-    if (!gShadowsEnabled || gLightCount <= 0 || !gLights[0].castShadows || gLights[0].shadowDensity <= 0.0f) {
-        return false;
-    }
+    if (slotIdx < 0 || slotIdx >= kMaxShadowSlots || !gShadowsEnabled || shadowDensity <= 0.0f) return false;
+    auto& st = gShadowSlots[slotIdx];
 
-    // Check if shadow map is already up-to-date (same light direction, resolution, and scene geometry)
-    float dx = std::abs(gLights[0].dirFlags[0] - gCachedLightDir[0]);
-    float dy = std::abs(gLights[0].dirFlags[1] - gCachedLightDir[1]);
-    float dz = std::abs(gLights[0].dirFlags[2] - gCachedLightDir[2]);
-    bool lightMoved = (dx + dy + dz) > 1e-5f;
-    bool resChanged = (gCachedShadowRes != gShadowRes);
-    bool geomChanged = (gCachedShadowGeomGen != gSceneGeomGeneration);
+    float dd = std::abs(dir[0] - st.cachedDir[0]) + std::abs(dir[1] - st.cachedDir[1]) + std::abs(dir[2] - st.cachedDir[2]);
+    bool changed = (st.cachedType != 0) || (dd > 1e-5f) || (st.cachedRes != res) || (st.cachedGeomGen != gSceneGeomGeneration);
 
-    if (gShadowMapValid && gShadowTargets.color && !lightMoved && !resChanged && !geomChanged) {
-        gShadowParams[3] = gLights[0].shadowDensity;
-        return true; // Reuse cached GPU shadow map -- ZERO shadow pass cost!
+    if (st.valid && st.targets.color && !changed) {
+        st.params[3] = shadowDensity;
+        return true;
     }
-    // During active rig/transform drag, reuse the last shadow map until DragRelease (avoids re-rendering 6.95M tris/frame)
-    if (inInteraction && gShadowEverRendered && gShadowTargets.color && !lightMoved && !resChanged) {
-        gShadowParams[3] = gLights[0].shadowDensity;
+    if (inInteraction && st.everRendered && st.targets.color && st.cachedType == 0 && dd <= 1e-5f && st.cachedRes == res) {
+        st.params[3] = shadowDensity;
         return true;
     }
 
@@ -697,7 +1263,7 @@ static bool prepareDirectionalShadow(bool& needsShadowPass, bool inInteraction =
     MPoint mx = box.max();
     MPoint center = box.center();
 
-    MVector Z(gLights[0].dirFlags[0], gLights[0].dirFlags[1], gLights[0].dirFlags[2]);
+    MVector Z(dir[0], dir[1], dir[2]);
     if (Z.length() < 1e-6) Z = MVector(0.0, 1.0, 0.0);
     Z.normalize();
 
@@ -707,20 +1273,11 @@ static bool prepareDirectionalShadow(bool& needsShadowPass, bool inInteraction =
     MVector Y = Z ^ X;
     Y.normalize();
 
-    double minX = 1e30, maxX = -1e30;
-    double minY = 1e30, maxY = -1e30;
-    double minZ = 1e30, maxZ = -1e30;
-
+    double minX = 1e30, maxX = -1e30, minY = 1e30, maxY = -1e30, minZ = 1e30, maxZ = -1e30;
     for (int i = 0; i < 8; ++i) {
-        MPoint corner(
-            (i & 1) ? mx.x : mn.x,
-            (i & 2) ? mx.y : mn.y,
-            (i & 4) ? mx.z : mn.z
-        );
+        MPoint corner((i & 1) ? mx.x : mn.x, (i & 2) ? mx.y : mn.y, (i & 4) ? mx.z : mn.z);
         MVector rel = corner - center;
-        double lx = rel * X;
-        double ly = rel * Y;
-        double lz = rel * Z;
+        double lx = rel * X, ly = rel * Y, lz = rel * Z;
         minX = std::min(minX, lx); maxX = std::max(maxX, lx);
         minY = std::min(minY, ly); maxY = std::max(maxY, ly);
         minZ = std::min(minZ, lz); maxZ = std::max(maxZ, lz);
@@ -729,7 +1286,6 @@ static bool prepareDirectionalShadow(bool& needsShadowPass, bool inInteraction =
     double spanX = std::max(maxX - minX, 0.1);
     double spanY = std::max(maxY - minY, 0.1);
     double spanZ = std::max(maxZ - minZ, 0.1);
-
     double halfXY = 0.5 * std::max(spanX, spanY) * 1.04;
     double cx = 0.5 * (minX + maxX);
     double cy = 0.5 * (minY + maxY);
@@ -745,35 +1301,265 @@ static bool prepareDirectionalShadow(bool& needsShadowPass, bool inInteraction =
         { X.z, Y.z, Z.z, 0.0 },
         { -(eyeVec * X), -(eyeVec * Y), -(eyeVec * Z), 1.0 }
     };
-    gShadowView = MMatrix(v);
+    st.view = MMatrix(v);
 
-    double l = -halfXY, r = halfXY;
-    double b = -halfXY, t = halfXY;
+    double l = -halfXY, r = halfXY, b = -halfXY, t = halfXY;
     double p[4][4] = {
         { 2.0 / (r - l), 0.0, 0.0, 0.0 },
         { 0.0, 2.0 / (t - b), 0.0, 0.0 },
         { 0.0, 0.0, -2.0 / (farP - nearP), 0.0 },
         { -(r + l) / (r - l), -(t + b) / (t - b), -(farP + nearP) / (farP - nearP), 1.0 }
     };
-    gShadowProj = MMatrix(p);
-    gShadowViewProj = gShadowView * gShadowProj;
+    st.proj = MMatrix(p);
+    st.viewProj = st.view * st.proj;
+    st.isPersp = false;
+    st.invFar = 1.0f;
 
     float orthoWidth = static_cast<float>(2.0 * halfXY);
-    gShadowParams[0] = orthoWidth / static_cast<float>(gShadowRes);
-    gShadowParams[1] = static_cast<float>(farP - nearP);
-    gShadowParams[2] = 1.0f / static_cast<float>(gShadowRes);
-    gShadowParams[3] = gLights[0].shadowDensity;
+    st.params[0] = orthoWidth / static_cast<float>(res);
+    st.params[1] = static_cast<float>(farP - nearP);
+    st.params[2] = 1.0f / static_cast<float>(res);
+    st.params[3] = shadowDensity;
 
-    if (!gShadowTargets.ensure(gShadowRes)) return false;
+    if (!st.targets.ensure(res, slotIdx)) return false;
 
-    gCachedLightDir[0] = gLights[0].dirFlags[0];
-    gCachedLightDir[1] = gLights[0].dirFlags[1];
-    gCachedLightDir[2] = gLights[0].dirFlags[2];
-    gCachedShadowRes = gShadowRes;
-    gCachedShadowGeomGen = gSceneGeomGeneration;
-    gShadowMapValid = true;
-    gShadowEverRendered = true;
+    st.cachedType = 0;
+    st.cachedDir[0] = dir[0]; st.cachedDir[1] = dir[1]; st.cachedDir[2] = dir[2];
+    st.cachedRes = res;
+    st.cachedGeomGen = gSceneGeomGeneration;
+    st.valid = true;
+    st.everRendered = true;
     needsShadowPass = true;
+    return true;
+}
+
+static bool preparePerspShadowSlot(
+    int slotIdx, const PbrLightSlot& lt, unsigned res,
+    bool& needsShadowPass, bool inInteraction
+) {
+    needsShadowPass = false;
+    if (slotIdx < 0 || slotIdx >= kMaxShadowSlots || !gShadowsEnabled || lt.shadowDensity <= 0.0f) return false;
+    auto& st = gShadowSlots[slotIdx];
+
+    MVector emitDir(lt.dirFlags[0], lt.dirFlags[1], lt.dirFlags[2]);
+    if (emitDir.length() < 1e-6) emitDir = MVector(0.0, -1.0, 0.0);
+    emitDir.normalize();
+
+    float pullBack = (lt.type == 3) ? std::max(lt.extra[0], lt.extra[1]) * 0.65f : 0.0f;
+    MVector eyeVec(
+        lt.posType[0] - emitDir.x * pullBack,
+        lt.posType[1] - emitDir.y * pullBack,
+        lt.posType[2] - emitDir.z * pullBack
+    );
+    float fovY = (lt.type == 2)
+        ? std::clamp(2.0f * lt.coneOuterRad * 1.04f, 0.15f, 2.65f)
+        : 2.28f; // ~131 deg for quad area light
+
+    float dp = std::abs(static_cast<float>(eyeVec.x) - st.cachedPos[0])
+             + std::abs(static_cast<float>(eyeVec.y) - st.cachedPos[1])
+             + std::abs(static_cast<float>(eyeVec.z) - st.cachedPos[2]);
+    float dd = std::abs(static_cast<float>(emitDir.x) - st.cachedDir[0])
+             + std::abs(static_cast<float>(emitDir.y) - st.cachedDir[1])
+             + std::abs(static_cast<float>(emitDir.z) - st.cachedDir[2]);
+    bool lightMoved = (dp > 1e-4f) || (dd > 1e-5f) || (std::abs(fovY - st.cachedFov) > 1e-4f);
+    bool changed = (st.cachedType != lt.type) || lightMoved || (st.cachedRes != res) || (st.cachedGeomGen != gSceneGeomGeneration);
+
+    if (st.valid && st.targets.color && !changed) {
+        st.params[3] = lt.shadowDensity;
+        return true;
+    }
+    if (inInteraction && st.everRendered && st.targets.color && st.cachedType == lt.type && !lightMoved && st.cachedRes == res) {
+        st.params[3] = lt.shadowDensity;
+        return true;
+    }
+
+    MBoundingBox box;
+    if (!computeSceneShadowBounds(box)) return false;
+
+    MPoint mn = box.min();
+    MPoint mx = box.max();
+    double minDist = 1e30, maxDist = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        MVector corner((i & 1) ? mx.x : mn.x, (i & 2) ? mx.y : mn.y, (i & 4) ? mx.z : mn.z);
+        double d = (corner - eyeVec) * emitDir;
+        minDist = std::min(minDist, d);
+        maxDist = std::max(maxDist, d);
+    }
+    if (maxDist <= 0.1) return false;
+    double nearP = std::max(0.5, std::min(maxDist * 0.01, std::max(0.5, minDist * 0.5)));
+    if (lt.type == 3) nearP = std::max(0.5, static_cast<double>(pullBack) * 0.4);
+    double farP = std::max(nearP + 10.0, maxDist * 1.06);
+
+    MVector Z = -emitDir; // Camera looks down -Z
+    MVector upRef = (std::abs(Z.y) < 0.99) ? MVector(0.0, 1.0, 0.0) : MVector(1.0, 0.0, 0.0);
+    MVector X = upRef ^ Z;
+    X.normalize();
+    MVector Y = Z ^ X;
+    Y.normalize();
+
+    double v[4][4] = {
+        { X.x, Y.x, Z.x, 0.0 },
+        { X.y, Y.y, Z.y, 0.0 },
+        { X.z, Y.z, Z.z, 0.0 },
+        { -(eyeVec * X), -(eyeVec * Y), -(eyeVec * Z), 1.0 }
+    };
+    st.view = MMatrix(v);
+
+    double f = 1.0 / std::tan(0.5 * static_cast<double>(fovY));
+    double p[4][4] = {
+        { f, 0.0, 0.0, 0.0 },
+        { 0.0, f, 0.0, 0.0 },
+        { 0.0, 0.0, -(farP + nearP) / (farP - nearP), -1.0 },
+        { 0.0, 0.0, -(2.0 * farP * nearP) / (farP - nearP), 0.0 }
+    };
+    st.proj = MMatrix(p);
+    st.viewProj = st.view * st.proj;
+    st.isPersp = true;
+    st.invFar = static_cast<float>(1.0 / farP);
+
+    double midDist = std::max(nearP * 2.0, 0.45 * farP);
+    double texelWorld = (2.0 * midDist * std::tan(0.5 * static_cast<double>(fovY))) / static_cast<double>(res);
+    double biasMul = (lt.type == 3) ? 1.85 : 1.05;
+    st.params[0] = static_cast<float>(std::max((lt.type == 3) ? 0.16 : 0.06, texelWorld * biasMul));
+    st.params[1] = -static_cast<float>(farP); // negative -> perspective flag in shader
+    st.params[2] = 1.0f / static_cast<float>(res);
+    st.params[3] = lt.shadowDensity;
+
+    if (!st.targets.ensure(res, slotIdx)) return false;
+
+    st.cachedType = lt.type;
+    st.cachedPos[0] = static_cast<float>(eyeVec.x);
+    st.cachedPos[1] = static_cast<float>(eyeVec.y);
+    st.cachedPos[2] = static_cast<float>(eyeVec.z);
+    st.cachedDir[0] = static_cast<float>(emitDir.x);
+    st.cachedDir[1] = static_cast<float>(emitDir.y);
+    st.cachedDir[2] = static_cast<float>(emitDir.z);
+    st.cachedFov = fovY;
+    st.cachedRes = res;
+    st.cachedGeomGen = gSceneGeomGeneration;
+    st.valid = true;
+    st.everRendered = true;
+    needsShadowPass = true;
+    return true;
+}
+
+static bool prepareDirectionalShadow(bool& needsShadowPass, bool inInteraction = false) {
+    needsShadowPass = false;
+    if (!gShadowsEnabled || gLightCount <= 0 || !gLights[0].castShadows || gLights[0].shadowDensity <= 0.0f) {
+        return false;
+    }
+    return prepareOrthoShadowSlot(0, gLights[0].dirFlags, gLights[0].shadowDensity, gShadowRes, needsShadowPass, inInteraction);
+}
+
+static bool prepareSkyVisAtlas(bool& needsPass, bool inInteraction = false) {
+    needsPass = false;
+    if (!gShadowsEnabled || !gSkyDomeActive || !gSkyCastShadows) return false;
+    if (gSkyVisValid && gSkyVisTargets.color && gSkyVisCachedGeomGen == gSceneGeomGeneration) {
+        return true;
+    }
+    if (inInteraction && gSkyVisEverRendered && gSkyVisTargets.color) {
+        return true;
+    }
+
+    MBoundingBox box;
+    if (!computeSceneShadowBounds(box)) return false;
+    if (!gSkyVisTargets.ensure()) return false;
+
+    static const double kDirs[kSkyVisTiles][3] = {
+        {  0.99,  0.14,  0.00 }, // 0: +X horizon
+        {  0.70,  0.14,  0.70 }, // 1: +X+Z horizon
+        {  0.00,  0.14,  0.99 }, // 2: +Z horizon
+        { -0.70,  0.14,  0.70 }, // 3: -X+Z horizon
+        { -0.99,  0.14,  0.00 }, // 4: -X horizon
+        { -0.70,  0.14, -0.70 }, // 5: -X-Z horizon
+        {  0.00,  0.14, -0.99 }, // 6: -Z horizon
+        {  0.70,  0.14, -0.70 }, // 7: +X-Z horizon
+        {  0.47,  0.74,  0.47 }, // 8: +X+Z upper
+        { -0.47,  0.74,  0.47 }, // 9: -X+Z upper
+        {  0.47,  0.74, -0.47 }, // 10: +X-Z upper
+        { -0.47,  0.74, -0.47 }, // 11: -X-Z upper
+        {  0.00,  1.00,  0.00 }, // 12: +Y zenith (roof)
+        {  0.86, -0.42,  0.28 }, // 13: lower +X
+        { -0.86, -0.42,  0.28 }, // 14: lower -X
+        {  0.00, -0.42, -0.91 }, // 15: lower -Z
+    };
+
+    static const float kOmega[kSkyVisTiles] = {
+        0.55f, 0.55f, 0.55f, 0.55f, 0.55f, 0.55f, 0.55f, 0.55f,
+        0.785f, 0.785f, 0.785f, 0.785f,
+        0.94f,
+        1.36f, 1.36f, 1.36f
+    };
+
+    MPoint mn = box.min();
+    MPoint mx = box.max();
+    MPoint center = box.center();
+
+    for (int k = 0; k < kSkyVisTiles; ++k) {
+        MVector Z(kDirs[k][0], kDirs[k][1], kDirs[k][2]);
+        Z.normalize();
+        MVector upRef = (std::abs(Z.y) < 0.99) ? MVector(0.0, 1.0, 0.0) : MVector(1.0, 0.0, 0.0);
+        MVector X = upRef ^ Z;
+        X.normalize();
+        MVector Y = Z ^ X;
+        Y.normalize();
+
+        double minX = 1e30, maxX = -1e30, minY = 1e30, maxY = -1e30, minZ = 1e30, maxZ = -1e30;
+        for (int i = 0; i < 8; ++i) {
+            MPoint corner((i & 1) ? mx.x : mn.x, (i & 2) ? mx.y : mn.y, (i & 4) ? mx.z : mn.z);
+            MVector rel = corner - center;
+            double lx = rel * X, ly = rel * Y, lz = rel * Z;
+            minX = std::min(minX, lx); maxX = std::max(maxX, lx);
+            minY = std::min(minY, ly); maxY = std::max(maxY, ly);
+            minZ = std::min(minZ, lz); maxZ = std::max(maxZ, lz);
+        }
+
+        double spanX = std::max(maxX - minX, 0.1);
+        double spanY = std::max(maxY - minY, 0.1);
+        double spanZ = std::max(maxZ - minZ, 0.1);
+        double halfXY = 0.5 * std::max(spanX, spanY) * 1.04;
+        double cx = 0.5 * (minX + maxX);
+        double cy = 0.5 * (minY + maxY);
+        double zMargin = std::max(spanZ * 0.15, halfXY * 0.1);
+
+        MVector eyeVec = MVector(center.x, center.y, center.z) + X * cx + Y * cy + Z * (maxZ + zMargin);
+        double nearP = zMargin * 0.5;
+        double farP = spanZ + 2.5 * zMargin;
+
+        double v[4][4] = {
+            { X.x, Y.x, Z.x, 0.0 },
+            { X.y, Y.y, Z.y, 0.0 },
+            { X.z, Y.z, Z.z, 0.0 },
+            { -(eyeVec * X), -(eyeVec * Y), -(eyeVec * Z), 1.0 }
+        };
+        gSkyVisView[k] = MMatrix(v);
+
+        double l = -halfXY, r = halfXY, b = -halfXY, t = halfXY;
+        double p[4][4] = {
+            { 2.0 / (r - l), 0.0, 0.0, 0.0 },
+            { 0.0, 2.0 / (t - b), 0.0, 0.0 },
+            { 0.0, 0.0, -2.0 / (farP - nearP), 0.0 },
+            { -(r + l) / (r - l), -(t + b) / (t - b), -(farP + nearP) / (farP - nearP), 1.0 }
+        };
+        gSkyVisProj[k] = MMatrix(p);
+        gSkyVisVP[k] = gSkyVisView[k] * gSkyVisProj[k];
+
+        float texelWorld = static_cast<float>((2.0 * halfXY) / static_cast<double>(kSkyVisTileRes));
+        gSkyVisDirBias[k * 4 + 0] = static_cast<float>(Z.x);
+        gSkyVisDirBias[k * 4 + 1] = static_cast<float>(Z.y);
+        gSkyVisDirBias[k * 4 + 2] = static_cast<float>(Z.z);
+        gSkyVisDirBias[k * 4 + 3] = texelWorld;
+
+        gSkyVisRange[k * 4 + 0] = static_cast<float>(farP - nearP);
+        gSkyVisRange[k * 4 + 1] = 1.0f / static_cast<float>(kSkyVisTileRes);
+        gSkyVisRange[k * 4 + 2] = 1.0f / static_cast<float>(kSkyVisAtlasRes);
+        gSkyVisRange[k * 4 + 3] = kOmega[k];
+    }
+
+    gSkyVisCachedGeomGen = gSceneGeomGeneration;
+    gSkyVisValid = true;
+    gSkyVisEverRendered = true;
+    needsPass = true;
     return true;
 }
 
@@ -823,11 +1609,35 @@ static void bindMaterialUniforms(MShaderInstance* shader, const MaterialParams& 
     bindTex(p.highlightFacingTexId, "highlightFacingTex", "hasHighlightFacing");
     bindTex(p.highlightTexId, "highlightTexture", "hasHighlightTexture");
     bindTex(p.opacityTexId, "opacityTexture", "hasOpacityTexture");
-    bindTex(p.projTexId, "projTexture", "hasProjTexture");
+    if (p.toonMode == 2 && p.pbrMapsTexId >= 0) {
+        bindTex(p.pbrMapsTexId, "projTexture", "hasPbrMapsTex");
+        shader->setParameter("hasProjTexture", false);
+    } else {
+        bindTex(p.projTexId, "projTexture", "hasProjTexture");
+        shader->setParameter("hasPbrMapsTex", false);
+    }
     shader->setParameter("opacitySource", p.opacitySource);
     shader->setParameter("projTarget", p.projTarget);
-    if (p.projTexId >= 0) {
+    if (p.projTexId >= 0 && p.toonMode != 2) {
         shader->setParameter("projMatrix", p.projMatrix);
+    }
+
+    if (p.toonMode == 2) {
+        shader->setParameter("pbrDiffuseRoughness", p.pbrDiffuseRoughness);
+        shader->setParameter("pbrMetalness", p.pbrMetalness);
+        shader->setParameter("pbrSpecIOR", p.pbrSpecIOR);
+        shader->setParameter("pbrSubsurface", p.pbrSubsurface);
+        shader->setParameter("pbrCoatWeight", p.pbrCoatWeight);
+        shader->setParameter("pbrCoatRoughness", p.pbrCoatRoughness);
+        shader->setParameter("pbrCoatIOR", p.pbrCoatIOR);
+        shader->setParameter("pbrCoatColor", p.pbrCoatColor);
+        shader->setParameter("pbrSheenWeight", p.pbrSheenWeight);
+        shader->setParameter("pbrSheenRoughness", p.pbrSheenRoughness);
+        shader->setParameter("pbrSheenColor", p.pbrSheenColor);
+        shader->setParameter("pbrScalarOpacity", p.pbrScalarOpacity);
+        shader->setParameter("pbrAlphaCutout", p.pbrAlphaCutout);
+        shader->setParameter("normalStrength", p.normalStrength);
+        bindTex(p.normalTexId, "normalTexture", "hasNormalTex");
     }
 }
 
@@ -846,6 +1656,7 @@ static void bindAnisoSamplersOnce(MShaderInstance* shader) {
         shader->setParameter("shadowSampler", *gAnisoSampler);
         shader->setParameter("highlightSampler", *gAnisoSampler);
         shader->setParameter("opacitySampler", *gAnisoSampler);
+        shader->setParameter("normalSampler", *gAnisoSampler);
     }
 }
 
@@ -902,7 +1713,16 @@ static int lookupItemBucket(const MRenderItem* item) {
 
 static void shadowPreDraw(MDrawContext& context, const MRenderItemList&, MShaderInstance* shader) {
     if (!shader) return;
-    shader->setParameter("shadowViewProj", gShadowViewProj);
+    if (gCurrentSkyVisTile >= 0 && gCurrentSkyVisTile < kSkyVisTiles) {
+        shader->setParameter("shadowViewProj", gSkyVisVP[gCurrentSkyVisTile]);
+        shader->setParameter("shadowPassIsPersp", false);
+        shader->setParameter("shadowPassInvFar", 1.0f);
+    } else {
+        int s = std::clamp(gCurrentShadowSlot, 0, kMaxShadowSlots - 1);
+        shader->setParameter("shadowViewProj", gShadowSlots[s].viewProj);
+        shader->setParameter("shadowPassIsPersp", gShadowSlots[s].isPersp);
+        shader->setParameter("shadowPassInvFar", gShadowSlots[s].invFar);
+    }
     shader->updateParameters(context);
 
     auto stateMgr = context.getStateManager();
@@ -970,17 +1790,75 @@ static void bindFrameUniforms(const MDrawContext& context, MShaderInstance* shad
         shader->setParameter(kColNames[i], gLights[i].colorLum);
     }
 
-    bool bindShadow = gShadowReadyThisFrame && gShadowTargets.color != nullptr;
-    if (bindShadow) {
-        MRenderTargetAssignment rtAssign;
-        rtAssign.target = gShadowTargets.color;
-        bindShadow = static_cast<bool>(shader->setParameter("shadowMapTex", rtAssign));
-        if (bindShadow) {
-            shader->setParameter("shadowViewProj", gShadowViewProj);
-            shader->setParameter("shadowParams", gShadowParams);
+    static const char* kShdTexNames[kMaxShadowSlots] = {"shadowMapTex", "shadowMapTex1", "shadowMapTex2", "shadowMapTex3"};
+    static const char* kShdVpNames[kMaxShadowSlots]  = {"shadowViewProj", "shadowViewProj1", "shadowViewProj2", "shadowViewProj3"};
+    static const char* kShdParNames[kMaxShadowSlots] = {"shadowParams", "shadowParams1", "shadowParams2", "shadowParams3"};
+    static const char* kShdEnNames[kMaxShadowSlots]  = {"shadowMapEnabled", "shadowMapEnabled1", "shadowMapEnabled2", "shadowMapEnabled3"};
+    for (int s = 0; s < kMaxShadowSlots; ++s) {
+        bool bindS = gShadowSlots[s].readyThisFrame && gShadowSlots[s].targets.color != nullptr;
+        if (bindS) {
+            MRenderTargetAssignment rtAssign;
+            rtAssign.target = gShadowSlots[s].targets.color;
+            bindS = static_cast<bool>(shader->setParameter(kShdTexNames[s], rtAssign));
+            if (bindS) {
+                shader->setParameter(kShdVpNames[s], gShadowSlots[s].viewProj);
+                shader->setParameter(kShdParNames[s], gShadowSlots[s].params);
+            }
+        }
+        shader->setParameter(kShdEnNames[s], bindS);
+    }
+
+    // PBR Multi-Light & SkyDome IBL uniforms
+    shader->setParameter("pbrLightCount", gPbrLightCount);
+    if (gPbrLightCount > 0) {
+        float posBuf[kMaxPbrLights * 4] = {};
+        float dirBuf[kMaxPbrLights * 4] = {};
+        float colBuf[kMaxPbrLights * 4] = {};
+        float extBuf[kMaxPbrLights * 4] = {};
+        float axUBuf[kMaxPbrLights * 4] = {};
+        float axVBuf[kMaxPbrLights * 4] = {};
+        for (int i = 0; i < gPbrLightCount && i < kMaxPbrLights; ++i) {
+            std::memcpy(posBuf + i * 4, gPbrLights[i].posType, 4 * sizeof(float));
+            std::memcpy(dirBuf + i * 4, gPbrLights[i].dirFlags, 4 * sizeof(float));
+            std::memcpy(colBuf + i * 4, gPbrLights[i].colorInt, 4 * sizeof(float));
+            std::memcpy(extBuf + i * 4, gPbrLights[i].extra, 4 * sizeof(float));
+            std::memcpy(axUBuf + i * 4, gPbrLights[i].axisU, 4 * sizeof(float));
+            std::memcpy(axVBuf + i * 4, gPbrLights[i].axisV, 4 * sizeof(float));
+        }
+        shader->setArrayParameter("pbrLightPosType", posBuf, kMaxPbrLights);
+        shader->setArrayParameter("pbrLightDirFlags", dirBuf, kMaxPbrLights);
+        shader->setArrayParameter("pbrLightColorInt", colBuf, kMaxPbrLights);
+        shader->setArrayParameter("pbrLightExtra", extBuf, kMaxPbrLights);
+        shader->setArrayParameter("pbrLightAxisU", axUBuf, kMaxPbrLights);
+        shader->setArrayParameter("pbrLightAxisV", axVBuf, kMaxPbrLights);
+    }
+
+    bool bindSky = gSkyDomeActive;
+    if (bindSky) {
+        shader->setParameter("skyInvRot", gSkyInvRot);
+        shader->setParameter("skyParams", gSkyParams);
+        shader->setParameter("skyColorTint", gSkyColorTint);
+        shader->setArrayParameter("skySH", gSkySH, 9);
+        if (gSkyEnvTexId >= 0 && static_cast<size_t>(gSkyEnvTexId) < gTextures.size() && gTextures[gSkyEnvTexId].texture) {
+            MTextureAssignment skyAssign;
+            skyAssign.texture = gTextures[gSkyEnvTexId].texture;
+            shader->setParameter("skyEnvTex", skyAssign);
         }
     }
-    shader->setParameter("shadowMapEnabled", bindShadow);
+    shader->setParameter("hasSkyDome", bindSky);
+
+    bool bindSkyVis = bindSky && gSkyVisReadyThisFrame && gSkyVisTargets.color != nullptr;
+    if (bindSkyVis) {
+        MRenderTargetAssignment visAssign;
+        visAssign.target = gSkyVisTargets.color;
+        bindSkyVis = static_cast<bool>(shader->setParameter("skyVisTex", visAssign));
+        if (bindSkyVis) {
+            shader->setArrayParameter("skyVisVP", gSkyVisVP, kSkyVisTiles);
+            shader->setArrayParameter("skyVisDirBias", gSkyVisDirBias, kSkyVisTiles);
+            shader->setArrayParameter("skyVisRange", gSkyVisRange, kSkyVisTiles);
+        }
+    }
+    shader->setParameter("skyVisEnabled", bindSkyVis);
 }
 
 // Single-pass ToonScenePass preDraw: resolves bucket in O(1) per MRenderItemList
@@ -1004,6 +1882,9 @@ static void toonSinglePreDraw(MDrawContext& context, const MRenderItemList& item
     }
 
     bool allowed = (bucketIdx >= 0 && static_cast<size_t>(bucketIdx) < gActiveBuckets.size());
+    if (allowed && gRtxActiveThisFrame && gActiveBuckets[bucketIdx]->params.toonMode == 2) {
+        allowed = false;
+    }
     if (allowed && gActiveBuckets[bucketIdx]->params.isTransparent != gTransparentPassActive) {
         allowed = false;
     }
@@ -1120,7 +2001,14 @@ static bool syncBucketsToGpu() {
     if (gUploadedRevision == gBucketRevision && (gForceMultiPass ? !gMultiShaders.empty() : gToonShader != nullptr)) {
         return true;
     }
-    uploadTextures();
+    bool pendingAllPbr = !gPendingBuckets.empty();
+    for (const auto& pb : gPendingBuckets) {
+        if (pb && pb->params.toonMode != 2) { pendingAllPbr = false; break; }
+    }
+    // Skip heavy Maya VP2 MTexture + mipmap generation when pure-PBR scene uses DXR 1.1 RTX!
+    if (!(gRtxEnabled && pendingAllPbr)) {
+        uploadTextures();
+    }
 
     if (!gToonShader) {
         gToonShader = shaderMgr->getEffectsFileShader(
@@ -1143,6 +2031,8 @@ static bool syncBucketsToGpu() {
     gHasTransparentToon = false;
     gHasMultiShaderOpaque = false;
     gHasMultiShaderTransparent = false;
+    gHasPbrBuckets = false;
+    gHasAiToonBuckets = false;
     for (auto& pending : gPendingBuckets) {
         if (!pending) continue;
         auto active = std::make_unique<ToonBucket>();
@@ -1150,8 +2040,17 @@ static bool syncBucketsToGpu() {
         active->params = pending->params;
         active->selection = pending->selection;
         active->hasPartialFaces = pending->hasPartialFaces;
+        if (active->params.toonMode == 2) gHasPbrBuckets = true;
+        else gHasAiToonBuckets = true;
         gActiveBuckets.push_back(std::move(active));
     }
+    auto castsShadowMesh = [](const MDagPath& p) -> bool {
+        MStatus st;
+        MFnDependencyNode fn(p.node(), &st);
+        if (!st) return true;
+        MPlug pl = fn.findPlug("castsShadows", true, &st);
+        return (!st) || pl.asBool();
+    };
     gActiveMeshMap = gPendingMeshMap;
     gActiveToonObjects.clear();
     for (const auto& kv : gActiveMeshMap) {
@@ -1165,7 +2064,9 @@ static bool syncBucketsToGpu() {
                 gHasTransparentToon = true;
             } else {
                 gActiveOpaqueToonObjects.add(entry.dagPath, MObject::kNullObj, true);
-                gShadowCasterObjects.add(entry.dagPath, MObject::kNullObj, true);
+                if (castsShadowMesh(entry.dagPath)) {
+                    gShadowCasterObjects.add(entry.dagPath, MObject::kNullObj, true);
+                }
                 gHasOpaqueToon = true;
             }
         } else if (!entry.partialBuckets.empty()) {
@@ -1179,7 +2080,9 @@ static bool syncBucketsToGpu() {
             }
             if (anyOpaque) {
                 gHasMultiShaderOpaque = true;
-                gShadowCasterObjects.add(entry.dagPath, MObject::kNullObj, true);
+                if (castsShadowMesh(entry.dagPath)) {
+                    gShadowCasterObjects.add(entry.dagPath, MObject::kNullObj, true);
+                }
             }
             if (anyTrans) {
                 gHasMultiShaderTransparent = true;
@@ -1204,7 +2107,12 @@ static bool syncBucketsToGpu() {
         }
     }
     if (gHasNonToonObjects) {
-        gShadowCasterObjects.merge(gNonToonObjects);
+        for (unsigned i = 0; i < gNonToonObjects.length(); ++i) {
+            MDagPath dp;
+            if (gNonToonObjects.getDagPath(i, dp) && dp.isValid() && castsShadowMesh(dp)) {
+                gShadowCasterObjects.add(dp, MObject::kNullObj, true);
+            }
+        }
     }
     gLastBoundBucket = -2;
 
@@ -1234,18 +2142,24 @@ static bool syncBucketsToGpu() {
 
 class ShadowDepthPass : public MSceneRender {
 public:
+    int slotIdx = 0;
     MCameraOverride lightCam;
-    ShadowDepthPass() : MSceneRender("ReaPencil_toon_shadow") {}
+    explicit ShadowDepthPass(int idx = 0)
+        : MSceneRender(MString("ReaPencil_toon_shadow_") + idx), slotIdx(idx) {}
 
-    void preRender() override { ++gShadowRenders; }
+    void preRender() override {
+        gCurrentSkyVisTile = -1;
+        gCurrentShadowSlot = slotIdx;
+        ++gShadowRenders;
+    }
     const MCameraOverride* cameraOverride() override { return &lightCam; }
     MRenderTarget* const* targetOverrideList(unsigned& count) override {
         count = 2;
-        return gShadowTargets.list;
+        return gShadowSlots[slotIdx].targets.list;
     }
     MSceneFilterOption renderFilterOverride() override { return kRenderShadedItems; }
     const MSelectionList* objectSetOverride() override {
-        return gHasTransparentToon ? &gShadowCasterObjects : nullptr;
+        return gShadowCasterObjects.length() > 0 ? &gShadowCasterObjects : nullptr;
     }
     MUint64 getObjectTypeExclusions() override {
         return kExcludeNurbsCurves | kExcludeLocators | kExcludeJoints | kExcludeCameras | kExcludeLights;
@@ -1258,6 +2172,51 @@ public:
         mClearOperation.setClearGradient(false);
         mClearOperation.setOverridesColors(true);
         mClearOperation.setClearDepth(1.0f);
+        return mClearOperation;
+    }
+};
+
+class SkyVisDepthPass : public MSceneRender {
+public:
+    int tileIdx = 0;
+    MCameraOverride lightCam;
+    MFloatPoint vpRect;
+    explicit SkyVisDepthPass(int idx = 0)
+        : MSceneRender(MString("ReaPencil_sky_vis_") + idx),
+          tileIdx(idx),
+          vpRect(static_cast<float>(idx & 3) * 0.25f, static_cast<float>(idx >> 2) * 0.25f, 0.25f, 0.25f) {}
+
+    void preRender() override {
+        gCurrentSkyVisTile = tileIdx;
+    }
+    void postRender() override {
+        gCurrentSkyVisTile = -1;
+    }
+    const MCameraOverride* cameraOverride() override { return &lightCam; }
+    const MFloatPoint* viewportRectangleOverride() override { return &vpRect; }
+    MRenderTarget* const* targetOverrideList(unsigned& count) override {
+        count = 2;
+        return gSkyVisTargets.list;
+    }
+    MSceneFilterOption renderFilterOverride() override { return kRenderShadedItems; }
+    const MSelectionList* objectSetOverride() override {
+        return gShadowCasterObjects.length() > 0 ? &gShadowCasterObjects : nullptr;
+    }
+    MUint64 getObjectTypeExclusions() override {
+        return kExcludeNurbsCurves | kExcludeLocators | kExcludeJoints | kExcludeCameras | kExcludeLights;
+    }
+    const MShaderInstance* shaderOverride() override { return gShadowShader; }
+    MClearOperation& clearOperation() override {
+        if (tileIdx == 0) {
+            float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            mClearOperation.setMask(MClearOperation::kClearAll);
+            mClearOperation.setClearColor(white);
+            mClearOperation.setClearGradient(false);
+            mClearOperation.setOverridesColors(true);
+            mClearOperation.setClearDepth(1.0f);
+        } else {
+            mClearOperation.setMask(MClearOperation::kClearNone);
+        }
         return mClearOperation;
     }
 };
@@ -1372,10 +2331,30 @@ public:
 static bool isPathInIsolateList(const MDagPath& path, const MSelectionList& isoList) {
     MDagPath cur = path;
     while (cur.length() > 0) {
-        if (isoList.hasItem(cur)) return true;
+        if (isoList.hasItem(cur) || isoList.hasItemPartly(cur, MObject::kNullObj)) return true;
         if (!cur.pop()) break;
     }
     return false;
+}
+
+// Full Maya viewport shaded visibility check:
+// honors Ctrl+H (visibility), lodVisibility, Display Layer V=off (drawOverride),
+// direct Drawing Overrides, Display Layer Template (T), and Shading-off wireframe layers!
+static bool isDagPathShadedVisible(const MDagPath& path) {
+    if (!path.isValid() || !path.isVisible()) return false;
+    MDagPath cur = path;
+    MStatus st;
+    while (cur.length() > 0) {
+        MFnDependencyNode fn(cur.node(), &st);
+        if (st && readBoolPlug(fn, "overrideEnabled", false)) {
+            if (!readBoolPlug(fn, "overrideVisibility", true)) return false;
+            if (!readBoolPlug(fn, "overrideShading", true)) return false;
+            MPlug dtPlug = fn.findPlug("overrideDisplayType", true, &st);
+            if (st && dtPlug.asInt() == 1) return false; // 1 = Template (wireframe only)
+        }
+        if (!cur.pop()) break;
+    }
+    return true;
 }
 
 static bool resolveToonAttribLocations(GLuint prog, GLint& locPos, GLint& locNorm, GLint& locUv) {
@@ -1665,7 +2644,7 @@ public:
         for (const auto& kv : gActiveMeshMap) {
             const auto& entry = kv.second;
             if (entry.fullBucket >= 0 || entry.partialBuckets.empty()) continue;
-            if (!entry.dagPath.isValid() || !entry.dagPath.isVisible()) continue;
+            if (!isDagPathShadedVisible(entry.dagPath)) continue;
             if (hasIsoFilter && !isPathInIsolateList(entry.dagPath, isoList)) continue;
 
             MultiShaderGpuMesh* gpu = nullptr;
@@ -1794,11 +2773,1634 @@ public:
     }
 };
 
+static void releaseRtxGlResources() {
+    if (gRtxGlColorTex) { glDeleteTextures(1, &gRtxGlColorTex); gRtxGlColorTex = 0; }
+    if (gRtxGlDepthTex) { glDeleteTextures(1, &gRtxGlDepthTex); gRtxGlDepthTex = 0; }
+    if (gGl.loaded) {
+        if (gRtxGlVao) { gGl.deleteVertexArrays(1, &gRtxGlVao); gRtxGlVao = 0; }
+        if (gRtxGlProg) { gGl.deleteProgram(gRtxGlProg); gRtxGlProg = 0; }
+    } else {
+        gRtxGlVao = 0;
+        gRtxGlProg = 0;
+    }
+    gRtxGlColorW = 0;
+    gRtxGlColorH = 0;
+    gRtxGlDepthW = 0;
+    gRtxGlDepthH = 0;
+}
+
+static bool ensureRtxGlPipeline() {
+    if (!gGl.ensure()) return false;
+    if (gRtxGlProg && gRtxGlVao) return true;
+
+    const char* vsSrc =
+        "#version 330 core\n"
+        "out vec2 vUv;\n"
+        "void main() {\n"
+        "    vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);\n"
+        "    vUv = p * 0.5 + 0.5;\n"
+        "    gl_Position = vec4(p, 0.0, 1.0);\n"
+        "}\n";
+    const char* fsSrc =
+        "#version 330 core\n"
+        "in vec2 vUv;\n"
+        "uniform sampler2D uColorTex;\n"
+        "uniform sampler2D uDepthTex;\n"
+        "out vec4 outColor;\n"
+        "void main() {\n"
+        "    vec4 c = texture(uColorTex, vUv);\n"
+        "    if (c.a < 0.5) discard;\n"
+        "    gl_FragDepth = max(texture(uDepthTex, vUv).r - 1e-5, 0.0);\n"
+        "    outColor = vec4(c.rgb, 1.0);\n"
+        "}\n";
+
+    auto compile = [](GLenum type, const char* src) -> GLuint {
+        GLuint s = gGl.createShader(type);
+        gGl.shaderSource(s, 1, &src, nullptr);
+        gGl.compileShader(s);
+        GLint ok = 0;
+        gGl.getShaderiv(s, GL_COMPILE_STATUS, &ok);
+        if (!ok) { gGl.deleteShader(s); return 0; }
+        return s;
+    };
+    GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
+    GLuint fs = compile(GL_FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) {
+        if (vs) gGl.deleteShader(vs);
+        if (fs) gGl.deleteShader(fs);
+        return false;
+    }
+    GLuint prog = gGl.createProgram();
+    gGl.attachShader(prog, vs);
+    gGl.attachShader(prog, fs);
+    gGl.linkProgram(prog);
+    gGl.deleteShader(vs);
+    gGl.deleteShader(fs);
+    GLint ok = 0;
+    gGl.getProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) { gGl.deleteProgram(prog); return false; }
+
+    gRtxGlProg = prog;
+    gGl.genVertexArrays(1, &gRtxGlVao);
+    return true;
+}
+
+static bool extractMeshToRtxGroup(
+    const MDagPath& path,
+    int fullMatIdx,
+    const std::vector<MeshMaterialLookup::FaceRangeBucket>* partialBuckets,
+    const std::vector<reatoon_rtx::RtxMaterial>& materials,
+    reatoon_rtx::RtxGeometryGroup& grp,
+    RtxDynMeshBinding* outBind = nullptr,
+    const MMatrix* customWorldMat = nullptr
+) {
+    MStatus st;
+    MFnMesh fnMesh(path, &st);
+    if (!st) return false;
+
+    int numPolys = fnMesh.numPolygons(&st);
+    if (!st || numPolys <= 0) return false;
+
+    MMatrix worldMat = customWorldMat ? *customWorldMat : path.inclusiveMatrix(&st);
+    if (!customWorldMat && !st) worldMat.setToIdentity();
+    MMatrix normalMat = worldMat.inverse().transpose();
+
+    // Bulk object-space points via zero-copy getRawPoints -> transform once to world space
+    const float* rawPts = fnMesh.getRawPoints(&st);
+    const unsigned nPts = static_cast<unsigned>(fnMesh.numVertices(&st));
+    if (!st || !rawPts || nPts == 0) return false;
+    std::vector<float> wPts(static_cast<size_t>(nPts) * 3u);
+    const double* wm = &worldMat.matrix[0][0];
+    const float m00 = static_cast<float>(wm[0]), m01 = static_cast<float>(wm[1]), m02 = static_cast<float>(wm[2]);
+    const float m10 = static_cast<float>(wm[4]), m11 = static_cast<float>(wm[5]), m12 = static_cast<float>(wm[6]);
+    const float m20 = static_cast<float>(wm[8]), m21 = static_cast<float>(wm[9]), m22 = static_cast<float>(wm[10]);
+    const float tx  = static_cast<float>(wm[12]), ty = static_cast<float>(wm[13]), tz = static_cast<float>(wm[14]);
+    for (unsigned i = 0; i < nPts; ++i) {
+        float x = rawPts[i * 3 + 0], y = rawPts[i * 3 + 1], z = rawPts[i * 3 + 2];
+        wPts[i * 3 + 0] = x * m00 + y * m10 + z * m20 + tx;
+        wPts[i * 3 + 1] = x * m01 + y * m11 + z * m21 + ty;
+        wPts[i * 3 + 2] = x * m02 + y * m12 + z * m22 + tz;
+    }
+
+    MIntArray polyCounts, polyVerts;
+    if (!fnMesh.getVertices(polyCounts, polyVerts)) return false;
+
+    // Check if mesh has any n-gons (>4 verts); 99% of meshes are pure tris/quads and skip getTriangles() completely!
+    bool hasNgon = false;
+    for (unsigned f = 0; f < polyCounts.length(); ++f) {
+        if (polyCounts[f] > 4) { hasNgon = true; break; }
+    }
+    MIntArray triCounts, triVerts;
+    if (hasNgon) {
+        if (!fnMesh.getTriangles(triCounts, triVerts) || triVerts.length() < 3) return false;
+    }
+
+    // Bulk normals via zero-copy getRawNormals -> transform once to world space
+    const float* rawNorms = fnMesh.getRawNormals(&st);
+    const unsigned nNorms = static_cast<unsigned>(fnMesh.numNormals(&st));
+    MIntArray normCounts, normIds;
+    bool hasNorms = st && rawNorms && nNorms > 0 &&
+                    static_cast<bool>(fnMesh.getNormalIds(normCounts, normIds)) &&
+                    normCounts.length() == static_cast<unsigned>(numPolys);
+    std::vector<float> wNorms;
+    if (hasNorms) {
+        wNorms.resize(static_cast<size_t>(nNorms) * 3u);
+        const double* nm = &normalMat.matrix[0][0];
+        const float n00 = static_cast<float>(nm[0]), n01 = static_cast<float>(nm[1]), n02 = static_cast<float>(nm[2]);
+        const float n10 = static_cast<float>(nm[4]), n11 = static_cast<float>(nm[5]), n12 = static_cast<float>(nm[6]);
+        const float n20 = static_cast<float>(nm[8]), n21 = static_cast<float>(nm[9]), n22 = static_cast<float>(nm[10]);
+        for (unsigned i = 0; i < nNorms; ++i) {
+            float nx = rawNorms[i * 3 + 0], ny = rawNorms[i * 3 + 1], nz = rawNorms[i * 3 + 2];
+            float rx = nx * n00 + ny * n10 + nz * n20;
+            float ry = nx * n01 + ny * n11 + nz * n21;
+            float rz = nx * n02 + ny * n12 + nz * n22;
+            float len = std::sqrt(rx * rx + ry * ry + rz * rz);
+            if (len > 1e-8f) { float inv = 1.0f / len; rx *= inv; ry *= inv; rz *= inv; }
+            else { rx = 0.0f; ry = 1.0f; rz = 0.0f; }
+            wNorms[i * 3 + 0] = rx;
+            wNorms[i * 3 + 1] = ry;
+            wNorms[i * 3 + 2] = rz;
+        }
+    }
+
+    // Bulk UVs: extract up to 2 non-empty UV sets (uv0 = Arnold primary uvlist, uv1 = secondary uvLink set e.g. uvSet)
+    MFloatArray uArr, vArr, uArr1, vArr1;
+    MIntArray uvCounts, uvIds, uvCounts1, uvIds1;
+    bool hasUvs = false;
+    bool hasUvs1 = false;
+    {
+        MStringArray uvSetNames;
+        fnMesh.getUVSetNames(uvSetNames);
+        for (unsigned ui = 0; ui < uvSetNames.length(); ++ui) {
+            MFloatArray tmpU, tmpV;
+            MIntArray tmpCounts, tmpIds;
+            if (fnMesh.getUVs(tmpU, tmpV, &uvSetNames[ui]) &&
+                fnMesh.getAssignedUVs(tmpCounts, tmpIds, &uvSetNames[ui]) &&
+                tmpU.length() > 0 && tmpCounts.length() == static_cast<unsigned>(numPolys)) {
+                unsigned totalAssigned = 0;
+                for (unsigned fi = 0; fi < tmpCounts.length(); ++fi) {
+                    totalAssigned += static_cast<unsigned>(tmpCounts[fi]);
+                }
+                if (totalAssigned > 0) {
+                    if (!hasUvs) {
+                        uArr = tmpU; vArr = tmpV;
+                        uvCounts = tmpCounts; uvIds = tmpIds;
+                        hasUvs = true;
+                    } else if (!hasUvs1) {
+                        uArr1 = tmpU; vArr1 = tmpV;
+                        uvCounts1 = tmpCounts; uvIds1 = tmpIds;
+                        hasUvs1 = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!hasUvs) {
+            hasUvs = static_cast<bool>(fnMesh.getUVs(uArr, vArr)) &&
+                     static_cast<bool>(fnMesh.getAssignedUVs(uvCounts, uvIds)) &&
+                     uArr.length() > 0 && uvCounts.length() == static_cast<unsigned>(numPolys);
+        }
+    }
+
+    // Optional per-face material lookup table
+    std::vector<int> faceMat;
+    if (fullMatIdx < 0 && partialBuckets && !partialBuckets->empty()) {
+        faceMat.assign(static_cast<size_t>(numPolys), -1);
+        for (const auto& pb : *partialBuckets) {
+            for (int f : pb.faces) {
+                if (f >= 0 && f < numPolys) faceMat[static_cast<size_t>(f)] = pb.bucketIdx;
+            }
+        }
+    }
+
+    // NOTE: Do NOT call grp.vertices.reserve(size + smallDelta) per mesh -- that causes O(N^2) reallocations!
+    // std::vector's built-in exponential growth is O(N) amortized.
+
+    unsigned triCursor = 0;
+    unsigned polyCursor = 0;
+    unsigned normCursor = 0;
+    unsigned uvCursor = 0;
+    unsigned uvCursor1 = 0;
+    const unsigned nNormIds = normIds.length();
+    const unsigned nUvIds = uvIds.length();
+    const unsigned nUvs = uArr.length();
+    const unsigned nUvIds1 = uvIds1.length();
+    const unsigned nUvs1 = uArr1.length();
+
+    const uint32_t startVertOffset = static_cast<uint32_t>(grp.vertices.size());
+    if (outBind) {
+        outBind->dagPath = path;
+        outBind->numPts = nPts;
+        outBind->numPolys = static_cast<uint32_t>(numPolys);
+        outBind->localVertOffset = startVertOffset;
+        outBind->cornerVertIds.clear();
+        outBind->cornerNormIds.clear();
+    }
+
+    auto emitCorner = [&](int vid, int loc, unsigned fNorms, unsigned fUvs, unsigned fUvs1, float gnx, float gny, float gnz) {
+        float nx = gnx, ny = gny, nz = gnz;
+        int32_t usedNid = -1;
+        if (hasNorms && loc >= 0 && static_cast<unsigned>(loc) < fNorms && (normCursor + loc) < nNormIds) {
+            int nid = normIds[normCursor + loc];
+            if (nid >= 0 && static_cast<size_t>(nid) * 3u + 2u < wNorms.size()) {
+                nx = wNorms[static_cast<size_t>(nid) * 3u + 0u];
+                ny = wNorms[static_cast<size_t>(nid) * 3u + 1u];
+                nz = wNorms[static_cast<size_t>(nid) * 3u + 2u];
+                usedNid = nid;
+            }
+        }
+        float u = 0.0f, v = 0.0f;
+        if (hasUvs && loc >= 0 && static_cast<unsigned>(loc) < fUvs && (uvCursor + loc) < nUvIds) {
+            int uid = uvIds[uvCursor + loc];
+            if (uid >= 0 && static_cast<unsigned>(uid) < nUvs) {
+                u = uArr[uid];
+                v = vArr[uid];
+            }
+        }
+        float u1 = u, v1 = v;
+        if (hasUvs1 && loc >= 0 && static_cast<unsigned>(loc) < fUvs1 && (uvCursor1 + loc) < nUvIds1) {
+            int uid1 = uvIds1[uvCursor1 + loc];
+            if (uid1 >= 0 && static_cast<unsigned>(uid1) < nUvs1) {
+                u1 = uArr1[uid1];
+                v1 = vArr1[uid1];
+            }
+        }
+        const float* pp = &wPts[static_cast<size_t>(vid) * 3u];
+        reatoon_rtx::RtxVertex rv;
+        rv.pos[0] = pp[0]; rv.pos[1] = pp[1]; rv.pos[2] = pp[2];
+        rv.nx = nx; rv.ny = ny; rv.nz = nz;
+        rv.uv[0] = u; rv.uv[1] = v;
+        rv.uv1[0] = u1; rv.uv1[1] = v1;
+        grp.vertices.push_back(rv);
+        if (outBind) {
+            outBind->cornerVertIds.push_back(static_cast<uint32_t>(vid));
+            outBind->cornerNormIds.push_back(usedNid);
+        }
+    };
+
+    for (int f = 0; f < numPolys; ++f) {
+        const unsigned fVerts = (static_cast<unsigned>(f) < polyCounts.length()) ? static_cast<unsigned>(polyCounts[f]) : 0u;
+        const unsigned fTris = hasNgon
+            ? ((static_cast<unsigned>(f) < triCounts.length()) ? static_cast<unsigned>(triCounts[f]) : 0u)
+            : ((fVerts >= 3u) ? (fVerts - 2u) : 0u);
+        const unsigned fNorms = (hasNorms && static_cast<unsigned>(f) < normCounts.length()) ? static_cast<unsigned>(normCounts[f]) : 0u;
+        const unsigned fUvs = (hasUvs && static_cast<unsigned>(f) < uvCounts.length()) ? static_cast<unsigned>(uvCounts[f]) : 0u;
+        const unsigned fUvs1 = (hasUvs1 && static_cast<unsigned>(f) < uvCounts1.length()) ? static_cast<unsigned>(uvCounts1[f]) : 0u;
+
+        int matIdx = (fullMatIdx >= 0) ? fullMatIdx : (!faceMat.empty() ? faceMat[static_cast<size_t>(f)] : -1);
+        if (fTris > 0 && matIdx >= 0 && static_cast<size_t>(matIdx) < materials.size()) {
+            const auto& mat = materials[matIdx];
+            bool isNonOpaque = (mat.opacity < 0.995f) || (mat.opacityTexIdx >= 0);
+            auto& dstIdx = isNonOpaque ? grp.nonOpaqueIndices : grp.opaqueIndices;
+            auto& dstMat = isNonOpaque ? grp.nonOpaqueTriMats : grp.opaqueTriMats;
+
+            if (!hasNgon) {
+                // Fast path for triangles & quads: emit vertices once per polygon and index directly!
+                int v0 = polyVerts[polyCursor + 0];
+                int v1 = polyVerts[polyCursor + 1];
+                int v2 = polyVerts[polyCursor + 2];
+                if (v0 >= 0 && static_cast<unsigned>(v0) < nPts &&
+                    v1 >= 0 && static_cast<unsigned>(v1) < nPts &&
+                    v2 >= 0 && static_cast<unsigned>(v2) < nPts) {
+                    const float* p0 = &wPts[static_cast<size_t>(v0) * 3u];
+                    const float* p1 = &wPts[static_cast<size_t>(v1) * 3u];
+                    const float* p2 = &wPts[static_cast<size_t>(v2) * 3u];
+                    float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+                    float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+                    float gnx = e1y * e2z - e1z * e2y;
+                    float gny = e1z * e2x - e1x * e2z;
+                    float gnz = e1x * e2y - e1y * e2x;
+                    float gLen = std::sqrt(gnx * gnx + gny * gny + gnz * gnz);
+                    if (gLen > 1e-8f) { float inv = 1.0f / gLen; gnx *= inv; gny *= inv; gnz *= inv; }
+                    else { gnx = 0.0f; gny = 1.0f; gnz = 0.0f; }
+
+                    uint32_t baseV = static_cast<uint32_t>(grp.vertices.size());
+                    if (fVerts == 3u) {
+                        emitCorner(v0, 0, fNorms, fUvs, fUvs1, gnx, gny, gnz);
+                        emitCorner(v1, 1, fNorms, fUvs, fUvs1, gnx, gny, gnz);
+                        emitCorner(v2, 2, fNorms, fUvs, fUvs1, gnx, gny, gnz);
+                        dstIdx.push_back(baseV + 0); dstIdx.push_back(baseV + 1); dstIdx.push_back(baseV + 2);
+                        dstMat.push_back(static_cast<uint32_t>(matIdx));
+                    } else if (fVerts == 4u) {
+                        int v3 = polyVerts[polyCursor + 3];
+                        if (v3 >= 0 && static_cast<unsigned>(v3) < nPts) {
+                            emitCorner(v0, 0, fNorms, fUvs, fUvs1, gnx, gny, gnz);
+                            emitCorner(v1, 1, fNorms, fUvs, fUvs1, gnx, gny, gnz);
+                            emitCorner(v2, 2, fNorms, fUvs, fUvs1, gnx, gny, gnz);
+                            emitCorner(v3, 3, fNorms, fUvs, fUvs1, gnx, gny, gnz);
+                            dstIdx.push_back(baseV + 0); dstIdx.push_back(baseV + 1); dstIdx.push_back(baseV + 2);
+                            dstMat.push_back(static_cast<uint32_t>(matIdx));
+                            dstIdx.push_back(baseV + 0); dstIdx.push_back(baseV + 2); dstIdx.push_back(baseV + 3);
+                            dstMat.push_back(static_cast<uint32_t>(matIdx));
+                        }
+                    }
+                }
+            } else {
+                for (unsigned t = 0; t < fTris; ++t) {
+                    unsigned ti = (triCursor + t) * 3u;
+                    if (ti + 2 >= triVerts.length()) break;
+                    int vIds[3] = { triVerts[ti], triVerts[ti + 1], triVerts[ti + 2] };
+                    if (vIds[0] < 0 || static_cast<unsigned>(vIds[0]) >= nPts ||
+                        vIds[1] < 0 || static_cast<unsigned>(vIds[1]) >= nPts ||
+                        vIds[2] < 0 || static_cast<unsigned>(vIds[2]) >= nPts) continue;
+                    const float* p0 = &wPts[static_cast<size_t>(vIds[0]) * 3u];
+                    const float* p1 = &wPts[static_cast<size_t>(vIds[1]) * 3u];
+                    const float* p2 = &wPts[static_cast<size_t>(vIds[2]) * 3u];
+                    float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+                    float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+                    float gnx = e1y * e2z - e1z * e2y;
+                    float gny = e1z * e2x - e1x * e2z;
+                    float gnz = e1x * e2y - e1y * e2x;
+                    float gLen = std::sqrt(gnx * gnx + gny * gny + gnz * gnz);
+                    if (gLen > 1e-8f) { float inv = 1.0f / gLen; gnx *= inv; gny *= inv; gnz *= inv; }
+                    else { gnx = 0.0f; gny = 1.0f; gnz = 0.0f; }
+
+                    uint32_t baseV = static_cast<uint32_t>(grp.vertices.size());
+                    for (int c = 0; c < 3; ++c) {
+                        int vid = vIds[c];
+                        int loc = -1;
+                        for (unsigned k = 0; k < fVerts; ++k) {
+                            if (polyVerts[polyCursor + k] == vid) { loc = static_cast<int>(k); break; }
+                        }
+                        emitCorner(vid, loc, fNorms, fUvs, fUvs1, gnx, gny, gnz);
+                    }
+                    dstIdx.push_back(baseV + 0); dstIdx.push_back(baseV + 1); dstIdx.push_back(baseV + 2);
+                    dstMat.push_back(static_cast<uint32_t>(matIdx));
+                }
+            }
+        }
+
+        triCursor += fTris;
+        polyCursor += fVerts;
+        normCursor += fNorms;
+        uvCursor += fUvs;
+        uvCursor1 += fUvs1;
+    }
+    if (outBind) {
+        outBind->vertCount = static_cast<uint32_t>(grp.vertices.size()) - startVertOffset;
+    }
+    return true;
+}
+
+// Automatically detects whether a Maya mesh has an upstream deformer / cache / cloth / animation (zero user setup!)
+static bool isMeshAutoDeforming(const MDagPath& path) {
+    MStatus st;
+    MFnDependencyNode fn(path.node(), &st);
+    if (!st) return false;
+    MPlug inPlug = fn.findPlug("inMesh", true, &st);
+    if (!st || !inPlug.isDestination()) return false;
+    MItDependencyGraph it(
+        inPlug,
+        MFn::kInvalid,
+        MItDependencyGraph::kUpstream,
+        MItDependencyGraph::kBreadthFirst,
+        MItDependencyGraph::kNodeLevel,
+        &st
+    );
+    if (!st) return false;
+    int visited = 0;
+    for (; !it.isDone() && visited < 32; it.next(), ++visited) {
+        MObject cur = it.currentItem();
+        if (cur == path.node()) continue;
+        MFnDependencyNode fnCur(cur, &st);
+        if (!st) continue;
+        MString tn = fnCur.typeName();
+        if (cur.hasFn(MFn::kGeometryFilt) && tn != "tweak") return true;
+        if (cur.hasFn(MFn::kAnimCurve) || cur.hasFn(MFn::kExpression) || cur.hasFn(MFn::kTime)) return true;
+        if (tn == "AlembicNode" || tn == "cacheFile" || tn == "nCloth" || tn == "nRigid" ||
+            tn == "bifrostGeoToMaya" || tn == "usdProxyShape" || tn == "gpuCache") {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline uint64_t rtxHashMix64(uint64_t h, uint64_t v) {
+    v ^= v >> 33;
+    v *= 0xff51afd7ed558ccdULL;
+    v ^= v >> 33;
+    v *= 0xc4ceb9fe1a85ec53ULL;
+    v ^= v >> 33;
+    return h ^ v;
+}
+
+// Ultra-fast (<0.005ms) pose + deformation fingerprint: worldMatrix + 8 evenly-spaced raw vertex samples + counts
+static uint64_t computeMeshPoseHash(const MDagPath& path, uint32_t& outNPts, uint32_t& outNPolys) {
+    outNPts = 0;
+    outNPolys = 0;
+    MStatus st;
+    MFnMesh fnMesh(path, &st);
+    if (!st) return 0ull;
+    outNPts = static_cast<uint32_t>(std::max(fnMesh.numVertices(&st), 0));
+    outNPolys = static_cast<uint32_t>(std::max(fnMesh.numPolygons(&st), 0));
+    uint64_t h = rtxHashMix64(static_cast<uint64_t>(outNPts), static_cast<uint64_t>(outNPolys));
+
+    MMatrix wm = path.inclusiveMatrix(&st);
+    if (st) {
+        const double* m = &wm.matrix[0][0];
+        for (int i = 0; i < 16; ++i) {
+            float f = static_cast<float>(m[i]);
+            if (f == 0.0f) f = 0.0f;
+            uint32_t bits = 0;
+            std::memcpy(&bits, &f, 4);
+            h = rtxHashMix64(h, (static_cast<uint64_t>(bits) << 16) ^ static_cast<uint64_t>(i));
+        }
+    }
+    const float* rawPts = fnMesh.getRawPoints(&st);
+    if (st && rawPts && outNPts > 0) {
+        const uint32_t samples = std::min<uint32_t>(outNPts, 8u);
+        for (uint32_t s = 0; s < samples; ++s) {
+            uint32_t idx = (samples <= 1u) ? 0u : static_cast<uint32_t>((static_cast<uint64_t>(s) * (outNPts - 1u)) / (samples - 1u));
+            for (int c = 0; c < 3; ++c) {
+                float f = rawPts[static_cast<size_t>(idx) * 3u + c];
+                if (f == 0.0f) f = 0.0f;
+                uint32_t bits = 0;
+                std::memcpy(&bits, &f, 4);
+                h = rtxHashMix64(h, (static_cast<uint64_t>(bits) << 8) ^ static_cast<uint64_t>(s * 3 + c));
+            }
+        }
+    }
+    return h;
+}
+
+// Updates ONLY changed dynamic/deforming meshes in-place into gRtxDynVerts (preserving UVs/indices/topology)
+// Returns: 0 = no change, 1 = updated cleanly (ready for ~0.5ms GPU BLAS Refit!), -1 = topology changed (need full upload)
+static int updateDynamicMeshVerticesCpu(bool& outAnyChanged) {
+    outAnyChanged = false;
+    if (gRtxDynBindings.empty() || gRtxDynVerts.empty()) return 0;
+    std::vector<float> wPts;
+    std::vector<float> wNorms;
+
+    for (auto& b : gRtxDynBindings) {
+        if (!b.dagPath.isValid()) return -1;
+        uint32_t nPts = 0, nPolys = 0;
+        uint64_t curHash = computeMeshPoseHash(b.dagPath, nPts, nPolys);
+        if (nPts != b.numPts || nPolys != b.numPolys) return -1;
+        if (curHash == b.lastPoseHash) continue;
+
+        MStatus st;
+        MFnMesh fnMesh(b.dagPath, &st);
+        if (!st) return -1;
+        const float* rawPts = fnMesh.getRawPoints(&st);
+        if (!st || !rawPts || nPts == 0) return -1;
+
+        MMatrix worldMat = b.dagPath.inclusiveMatrix(&st);
+        if (!st) worldMat.setToIdentity();
+        MMatrix normalMat = worldMat.inverse().transpose();
+
+        wPts.resize(static_cast<size_t>(nPts) * 3u);
+        const double* wm = &worldMat.matrix[0][0];
+        const float m00 = static_cast<float>(wm[0]), m01 = static_cast<float>(wm[1]), m02 = static_cast<float>(wm[2]);
+        const float m10 = static_cast<float>(wm[4]), m11 = static_cast<float>(wm[5]), m12 = static_cast<float>(wm[6]);
+        const float m20 = static_cast<float>(wm[8]), m21 = static_cast<float>(wm[9]), m22 = static_cast<float>(wm[10]);
+        const float tx  = static_cast<float>(wm[12]), ty = static_cast<float>(wm[13]), tz = static_cast<float>(wm[14]);
+        for (uint32_t i = 0; i < nPts; ++i) {
+            float x = rawPts[i * 3 + 0], y = rawPts[i * 3 + 1], z = rawPts[i * 3 + 2];
+            wPts[i * 3 + 0] = x * m00 + y * m10 + z * m20 + tx;
+            wPts[i * 3 + 1] = x * m01 + y * m11 + z * m21 + ty;
+            wPts[i * 3 + 2] = x * m02 + y * m12 + z * m22 + tz;
+        }
+
+        MFloatVectorArray rawNorms;
+        bool hasNorms = static_cast<bool>(fnMesh.getNormals(rawNorms, MSpace::kObject)) && rawNorms.length() > 0;
+        const uint32_t nRawNorms = hasNorms ? rawNorms.length() : 0u;
+        if (hasNorms) {
+            wNorms.resize(static_cast<size_t>(nRawNorms) * 3u);
+            const double* nm = &normalMat.matrix[0][0];
+            const float n00 = static_cast<float>(nm[0]), n01 = static_cast<float>(nm[1]), n02 = static_cast<float>(nm[2]);
+            const float n10 = static_cast<float>(nm[4]), n11 = static_cast<float>(nm[5]), n12 = static_cast<float>(nm[6]);
+            const float n20 = static_cast<float>(nm[8]), n21 = static_cast<float>(nm[9]), n22 = static_cast<float>(nm[10]);
+            for (uint32_t i = 0; i < nRawNorms; ++i) {
+                float nx = rawNorms[i].x, ny = rawNorms[i].y, nz = rawNorms[i].z;
+                float rx = nx * n00 + ny * n10 + nz * n20;
+                float ry = nx * n01 + ny * n11 + nz * n21;
+                float rz = nx * n02 + ny * n12 + nz * n22;
+                float len = std::sqrt(rx * rx + ry * ry + rz * rz);
+                if (len > 1e-8f) { float inv = 1.0f / len; rx *= inv; ry *= inv; rz *= inv; }
+                else { rx = 0.0f; ry = 1.0f; rz = 0.0f; }
+                wNorms[i * 3 + 0] = rx; wNorms[i * 3 + 1] = ry; wNorms[i * 3 + 2] = rz;
+            }
+        }
+
+        if (b.globalDynVertOffset + b.vertCount > gRtxDynVerts.size()) return -1;
+        reatoon_rtx::RtxVertex* dst = gRtxDynVerts.data() + b.globalDynVertOffset;
+        for (uint32_t k = 0; k < b.vertCount; ++k) {
+            uint32_t vid = b.cornerVertIds[k];
+            const float* pp = &wPts[static_cast<size_t>(vid) * 3u];
+            dst[k].pos[0] = pp[0];
+            dst[k].pos[1] = pp[1];
+            dst[k].pos[2] = pp[2];
+            int32_t nid = b.cornerNormIds[k];
+            if (hasNorms && nid >= 0 && static_cast<uint32_t>(nid) < nRawNorms) {
+                const float* nn = &wNorms[static_cast<size_t>(nid) * 3u];
+                dst[k].nx = nn[0];
+                dst[k].ny = nn[1];
+                dst[k].nz = nn[2];
+            }
+        }
+        b.lastPoseHash = curHash;
+        outAnyChanged = true;
+    }
+    return outAnyChanged ? 1 : 0;
+}
+
+// Convert Maya row-vector MMatrix (translation in row 3) to DXR 1.1 column-vector 3x4 Transform (translation in col 3)
+static void mayaMatrixToDxr3x4(const MMatrix& m, float out[12]) {
+    out[0]  = static_cast<float>(m(0, 0)); out[1]  = static_cast<float>(m(1, 0)); out[2]  = static_cast<float>(m(2, 0)); out[3]  = static_cast<float>(m(3, 0));
+    out[4]  = static_cast<float>(m(0, 1)); out[5]  = static_cast<float>(m(1, 1)); out[6]  = static_cast<float>(m(2, 1)); out[7]  = static_cast<float>(m(3, 1));
+    out[8]  = static_cast<float>(m(0, 2)); out[9]  = static_cast<float>(m(1, 2)); out[10] = static_cast<float>(m(2, 2)); out[11] = static_cast<float>(m(3, 2));
+}
+
+static uint64_t hashDxr3x4(uint64_t h, const float t[12]) {
+    for (int i = 0; i < 12; ++i) {
+        int32_t q = static_cast<int32_t>(std::llround(static_cast<double>(t[i]) * 1000.0));
+        uint64_t v = static_cast<uint64_t>(static_cast<uint32_t>(q));
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    }
+    return h;
+}
+
+static bool hasAnyVisibleInstancer() {
+    MStatus st;
+    MItDag it(MItDag::kDepthFirst, MFn::kInstancer, &st);
+    if (!st) return false;
+    for (; !it.isDone(); it.next()) {
+        MDagPath dp;
+        if (it.getPath(dp) && isDagPathShadedVisible(dp)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void collectLiveInstances(
+    std::vector<reatoon_rtx::RtxInstanceDesc>& outInsts,
+    uint64_t& outHash,
+    bool& outUnknownProto
+) {
+    outInsts.clear();
+    outHash = 0x7a319c5e2b4d8f01ULL;
+    outUnknownProto = false;
+
+    for (const auto& lp : gRtxLiveProxies) {
+        if (!lp.dagPath.isValid()) { outUnknownProto = true; return; }
+        MStatus st;
+        MMatrix wm = lp.dagPath.inclusiveMatrix(&st);
+        if (!st) wm.setToIdentity();
+        reatoon_rtx::RtxInstanceDesc desc = {};
+        desc.meshIdx = lp.instMeshIdx;
+        desc.instanceMask = lp.instanceMask;
+        desc.overrideMatIdx = lp.overrideMatIdx;
+        mayaMatrixToDxr3x4(wm, desc.transform);
+        outHash = hashDxr3x4(outHash ^ (static_cast<uint64_t>(desc.meshIdx) * 0xbf58476d1ce4e5b9ULL), desc.transform);
+        outInsts.push_back(desc);
+    }
+
+    for (const auto& li : gRtxLiveInstancers) {
+        if (!li.instancerPath.isValid()) { outUnknownProto = true; return; }
+        MStatus st;
+        MFnInstancer fnInst(li.instancerPath, &st);
+        if (!st) { outUnknownProto = true; return; }
+        MDagPathArray allPaths;
+        MMatrixArray allMats;
+        MIntArray startIdx, pathIdx;
+        MStatus instSt = fnInst.allInstances(allPaths, allMats, startIdx, pathIdx);
+        if (!instSt) { outUnknownProto = true; return; }
+        const int nMat = static_cast<int>(allMats.length());
+        const int nStart = static_cast<int>(startIdx.length());
+        const int nPathIdx = static_cast<int>(pathIdx.length());
+        const int nPaths = static_cast<int>(allPaths.length());
+        const int count = std::min(nMat, nStart);
+        outHash ^= static_cast<uint64_t>(count) * 0x94d049bb133111ebULL;
+        for (int i = 0; i < count; ++i) {
+            int s = startIdx[i];
+            int e = (i + 1 < nStart) ? startIdx[i + 1] : nPathIdx;
+            if (e > nPathIdx) e = nPathIdx;
+            const MMatrix& instMat = allMats[i];
+            for (int k = s; k < e; ++k) {
+                int pi = pathIdx[k];
+                if (pi < 0 || pi >= nPaths) continue;
+                unsigned long long pk = dagPathKey(allPaths[pi]);
+                auto itP = li.protoMap.find(pk);
+                if (itP == li.protoMap.end()) {
+                    outUnknownProto = true;
+                    return;
+                }
+                for (const auto& sub : itP->second) {
+                    reatoon_rtx::RtxInstanceDesc desc = {};
+                    desc.meshIdx = sub.instMeshIdx;
+                    desc.instanceMask = li.instanceMask;
+                    desc.overrideMatIdx = sub.overrideMatIdx;
+                    MMatrix wm = sub.hasRelMat ? (sub.relMat * instMat) : instMat;
+                    mayaMatrixToDxr3x4(wm, desc.transform);
+                    outHash = hashDxr3x4(outHash ^ (static_cast<uint64_t>(desc.meshIdx) * 0x517cc1b727220a95ULL), desc.transform);
+                    outInsts.push_back(desc);
+                }
+            }
+        }
+    }
+}
+
+static bool syncRtxSceneFromMaya(const MString& destination) {
+    auto tStart = std::chrono::steady_clock::now();
+    if (!gRtxInitTried) {
+        gRtxInitTried = true;
+        std::string shaderDir = gShaderPath;
+        size_t pos = shaderDir.find_last_of("\\/");
+        if (pos != std::string::npos) shaderDir = shaderDir.substr(0, pos);
+        if (!gRtxEngine.initialize(shaderDir)) {
+            gLastError = "RTX init failed: " + gRtxEngine.lastError();
+            return false;
+        }
+    }
+    if (!gRtxEngine.isAvailable()) return false;
+    auto tInit = std::chrono::steady_clock::now();
+
+    if (gRtxSkyDirty && gRtxSkyW > 0 && gRtxSkyH > 0 && !gRtxSkyRgba.empty()) {
+        gRtxEngine.uploadSkyEnv(gRtxSkyW, gRtxSkyH, gRtxSkyRgba.data());
+        gRtxSkyDirty = false;
+    }
+    auto tSky = std::chrono::steady_clock::now();
+
+    // Query active viewport panel's Isolate Select state (Shift+I / Show > Isolate Select)
+    bool hasIsoFilter = false;
+    MSelectionList isoList;
+    if (destination.length() > 0) {
+        M3dView view;
+        if (M3dView::getM3dViewFromModelPanel(destination, view) && view.viewIsFiltered()) {
+            if (view.filteredObjectList(isoList)) {
+                hasIsoFilter = true;
+            }
+        }
+    }
+
+    // Fast (<0.1ms) per-frame visibility + Display Layer + Isolate Select + Render Layer signature hash
+    auto hashMix = [](uint64_t h, uint64_t v) -> uint64_t {
+        v ^= v >> 33;
+        v *= 0xff51afd7ed558ccdULL;
+        v ^= v >> 33;
+        v *= 0xc4ceb9fe1a85ec53ULL;
+        v ^= v >> 33;
+        return h ^ v;
+    };
+    auto readVisFlags = [&](const MDagPath& path, bool& outVis, bool& outPv, bool& outCs) {
+        outVis = isDagPathShadedVisible(path) && (!hasIsoFilter || isPathInIsolateList(path, isoList));
+        if (!outVis) { outPv = false; outCs = false; return; }
+        MStatus st;
+        MFnDependencyNode fn(path.node(), &st);
+        outPv = st ? readBoolPlug(fn, "primaryVisibility", true) : true;
+        outCs = st ? readBoolPlug(fn, "castsShadows", true) : true;
+    };
+
+    uint64_t visHash = hasIsoFilter ? 0x9e3779b97f4a7c15ULL : 0x517cc1b727220a95ULL;
+    visHash = hashMix(visHash, static_cast<uint64_t>(isoList.length()) + 1ULL);
+    for (const auto& kv : gActiveMeshMap) {
+        bool v = false, pv = false, cs = false;
+        readVisFlags(kv.second.dagPath, v, pv, cs);
+        uint64_t bits = (v ? 1ULL : 0ULL) | (pv ? 2ULL : 0ULL) | (cs ? 4ULL : 0ULL);
+        visHash = hashMix(visHash, (kv.first * 1099511628211ULL) ^ (bits * 0xbf58476d1ce4e5b9ULL));
+    }
+    if (gHasNonToonObjects) {
+        for (unsigned i = 0; i < gNonToonObjects.length(); ++i) {
+            MDagPath dp;
+            if (!gNonToonObjects.getDagPath(i, dp) || !dp.isValid()) continue;
+            bool v = false, pv = false, cs = false;
+            readVisFlags(dp, v, pv, cs);
+            uint64_t bits = (v ? 1ULL : 0ULL) | (pv ? 2ULL : 0ULL) | (cs ? 4ULL : 0ULL);
+            visHash = hashMix(visHash, (dagPathKey(dp) * 1099511628211ULL) ^ ((bits + 8ULL) * 0x94d049bb133111ebULL));
+        }
+    }
+    for (const auto& pn : gRtxActiveProxyNodes) {
+        if (!pn.dagPath.isValid()) continue;
+        bool v = false, pv = false, cs = false;
+        readVisFlags(pn.dagPath, v, pv, cs);
+        uint64_t bits = (v ? 1ULL : 0ULL) | (pv ? 2ULL : 0ULL) | (cs ? 4ULL : 0ULL);
+        visHash = hashMix(visHash, (pn.dagKey * 1099511628211ULL) ^ ((bits + 16ULL) * 0xbf58476d1ce4e5b9ULL));
+    }
+    {
+        MStatus ist;
+        MItDag itInst(MItDag::kDepthFirst, MFn::kInstancer, &ist);
+        for (; ist && !itInst.isDone(); itInst.next()) {
+            MDagPath dp;
+            if (!itInst.getPath(dp) || !dp.isValid()) continue;
+            bool v = false, pv = false, cs = false;
+            readVisFlags(dp, v, pv, cs);
+            uint64_t bits = (v ? 1ULL : 0ULL) | (pv ? 2ULL : 0ULL) | (cs ? 4ULL : 0ULL);
+            visHash = hashMix(visHash, (dagPathKey(dp) * 1099511628211ULL) ^ ((bits + 24ULL) * 0x9e3779b97f4a7c15ULL));
+        }
+    }
+
+    gRtxDeformedThisFrame = false;
+
+    bool fullRebuildNeeded = (gRtxUploadedRev != gBucketRevision)
+                          || (gRtxUploadedVisHash != visHash)
+                          || (gRtxUploadedProxyRev != gRtxProxyRevision);
+
+    // Check if any previously-static mesh moved or deformed -> auto-promote it into Dynamic BLAS pool!
+    if (!fullRebuildNeeded && gRtxUploadedHasAnyMesh) {
+        bool promotedStatic = false;
+        for (const auto& kv : gActiveMeshMap) {
+            auto itH = gRtxStaticPoseHashes.find(kv.first);
+            if (itH == gRtxStaticPoseHashes.end()) continue;
+            uint32_t np = 0, nf = 0;
+            uint64_t ch = computeMeshPoseHash(kv.second.dagPath, np, nf);
+            if (ch != itH->second) {
+                gRtxDynamicMeshKeys.insert(kv.first);
+                promotedStatic = true;
+            }
+        }
+        if (gHasNonToonObjects) {
+            for (unsigned i = 0; i < gNonToonObjects.length(); ++i) {
+                MDagPath dp;
+                if (!gNonToonObjects.getDagPath(i, dp) || !dp.isValid()) continue;
+                unsigned long long k = dagPathKey(dp);
+                auto itH = gRtxStaticPoseHashes.find(k);
+                if (itH == gRtxStaticPoseHashes.end()) continue;
+                uint32_t np = 0, nf = 0;
+                uint64_t ch = computeMeshPoseHash(dp, np, nf);
+                if (ch != itH->second) {
+                    gRtxDynamicMeshKeys.insert(k);
+                    promotedStatic = true;
+                }
+            }
+        }
+        if (promotedStatic) {
+            fullRebuildNeeded = true;
+            gRtxDeformedThisFrame = true;
+        }
+    }
+
+    // FAST PATH (~0.1-2ms): If topology & visibility match, refit dynamic BLASes AND/OR update Proxy/MASH TLAS instances!
+    if (!fullRebuildNeeded && gRtxUploadedHasAnyMesh) {
+        bool anyDynChanged = false;
+        auto tRefitStart = std::chrono::steady_clock::now();
+        int dynRes = updateDynamicMeshVerticesCpu(anyDynChanged);
+        if (dynRes < 0) {
+            fullRebuildNeeded = true;
+        } else {
+            if (dynRes == 1 && anyDynChanged) {
+                if (gRtxEngine.updateDynamicVertices(gRtxDynVerts.data(), static_cast<uint32_t>(gRtxDynVerts.size()))) {
+                    gRtxDeformedThisFrame = true;
+                } else {
+                    fullRebuildNeeded = true;
+                }
+            }
+            if (!fullRebuildNeeded && (!gRtxLiveProxies.empty() || !gRtxLiveInstancers.empty())) {
+                std::vector<reatoon_rtx::RtxInstanceDesc> liveInsts;
+                uint64_t instHash = 0ull;
+                bool unknownProto = false;
+                collectLiveInstances(liveInsts, instHash, unknownProto);
+                if (unknownProto) {
+                    fullRebuildNeeded = true;
+                } else if (instHash != gRtxUploadedInstHash) {
+                    if (gRtxEngine.updateInstances(liveInsts)) {
+                        gRtxUploadedInstHash = instHash;
+                        gRtxDeformedThisFrame = true;
+                    } else {
+                        fullRebuildNeeded = true;
+                    }
+                }
+            }
+            if (!fullRebuildNeeded) {
+                if (gRtxDeformedThisFrame) {
+                    auto tRefitEnd = std::chrono::steady_clock::now();
+                    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+                    std::ostringstream oss;
+                    oss << "FAST_UPDATE total=" << ms(tRefitStart, tRefitEnd)
+                        << "ms dynVerts=" << gRtxDynVerts.size()
+                        << " proxies=" << gRtxLiveProxies.size()
+                        << " instancers=" << gRtxLiveInstancers.size();
+                    gRtxPerfLog = oss.str();
+                }
+                gRtxUploadedGeomGen = gSceneGeomGeneration;
+                return true;
+            }
+        }
+    }
+
+    if (!fullRebuildNeeded) {
+        return gRtxUploadedHasAnyMesh;
+    }
+
+    reatoon_rtx::RtxSceneUpload upload;
+    upload.materials.reserve(gActiveBuckets.size() + 32);
+
+    // 1. Convert all active Arnold buckets -> RtxMaterial
+    for (size_t i = 0; i < gActiveBuckets.size(); ++i) {
+        const auto& p = gActiveBuckets[i]->params;
+        reatoon_rtx::RtxMaterial m = {};
+        m.baseColor[0] = p.baseColor[0]; m.baseColor[1] = p.baseColor[1]; m.baseColor[2] = p.baseColor[2];
+        m.baseWeight = p.baseWeight;
+        m.specColor[0] = p.specColor[0]; m.specColor[1] = p.specColor[1]; m.specColor[2] = p.specColor[2];
+        m.specWeight = p.specWeight;
+        m.specRoughness = p.specRoughness;
+        m.specIOR = (p.pbrSpecIOR > 1.0f) ? p.pbrSpecIOR : 1.5f;
+        m.metalness = p.pbrMetalness;
+        m.diffRoughness = p.pbrDiffuseRoughness;
+        m.coatColor[0] = p.pbrCoatColor[0]; m.coatColor[1] = p.pbrCoatColor[1]; m.coatColor[2] = p.pbrCoatColor[2];
+        m.coatWeight = p.pbrCoatWeight;
+        m.coatRoughness = p.pbrCoatRoughness;
+        m.coatIOR = (p.pbrCoatIOR > 1.0f) ? p.pbrCoatIOR : 1.5f;
+        m.sssWeight = p.pbrSubsurface;
+        m.transmission = 0.0f;
+        m.sssColor[0] = p.shadowColor[0]; m.sssColor[1] = p.shadowColor[1]; m.sssColor[2] = p.shadowColor[2];
+        m.opacity = p.pbrScalarOpacity;
+        m.emissionColor[0] = p.emissionColor[0]; m.emissionColor[1] = p.emissionColor[1]; m.emissionColor[2] = p.emissionColor[2];
+        m.emissionWeight = p.emissionWeight;
+        m.baseTexIdx = p.baseTexId;
+        m.pbrTexIdx = (p.toonMode == 2) ? p.pbrMapsTexId : -1;
+        m.opacityTexIdx = p.opacityTexId;
+        m.normalTexIdx = p.normalTexId;
+        m.emissionTexIdx = p.highlightTexId;
+        m.flags = (p.pbrAlphaCutout ? 1u : 0u) | (p.toonMode == 2 ? 2u : 0u) | (p.normalTexId >= 0 ? 4u : 0u)
+                | (p.rtxBaseUvSet != 0 ? 16u : 0u) | (p.rtxDetailUvSet != 0 ? 32u : 0u);
+        if (p.baseWeight <= 1e-4f && p.specWeight <= 1e-4f && p.pbrMetalness <= 1e-4f && p.emissionWeight > 0.0f) {
+            m.flags |= 8u;
+        }
+        m.normalStrength = p.normalStrength;
+        m.detailTexIdx = p.rtxDetailTexId;
+        m.detailBlendMode = static_cast<uint32_t>(std::max(p.rtxDetailBlendMode, 0));
+        m.detailAlpha = p.rtxDetailAlpha;
+        upload.materials.push_back(m);
+    }
+
+    // 2. Pack retained textures WITH persistent revision keys (unchanged textures skip GPU upload -> 0ms!)
+    upload.textures.resize(gTextures.size());
+    for (size_t i = 0; i < gTextures.size(); ++i) {
+        const auto& slot = gTextures[i];
+        auto& tu = upload.textures[i];
+        tu.width = static_cast<int>(slot.width);
+        tu.height = static_cast<int>(slot.height);
+        tu.revision = (static_cast<uint64_t>(slot.revision) << 32)
+                    ^ (static_cast<uint64_t>(slot.width) << 16)
+                    ^ static_cast<uint64_t>(slot.height)
+                    ^ (slot.isMaskR8 ? 0x1000000000000000ULL : 0x2000000000000000ULL);
+        if (!slot.rtxRgba.empty()) {
+            tu.isFloat = true;
+            tu.rgba32f = slot.rtxRgba.data();
+        } else if (!slot.rtxRgba8.empty()) {
+            tu.isFloat = false;
+            tu.rgba8 = slot.rtxRgba8.data();
+        }
+    }
+
+    auto pickGroupSlot = [&](const MDagPath& path, bool isDyn, uint32_t& outSlot) -> reatoon_rtx::RtxGeometryGroup* {
+        MStatus st;
+        MFnDependencyNode fn(path.node(), &st);
+        bool pv = st ? readBoolPlug(fn, "primaryVisibility", true) : true;
+        bool cs = st ? readBoolPlug(fn, "castsShadows", true) : true;
+        if (pv && cs) { outSlot = 0u; return isDyn ? &upload.dynGroupBoth : &upload.groupBoth; }
+        if (!pv && cs) { outSlot = 1u; return isDyn ? &upload.dynGroupShadowOnly : &upload.groupShadowOnly; }
+        if (pv && !cs) { outSlot = 2u; return isDyn ? &upload.dynGroupPrimaryOnly : &upload.groupPrimaryOnly; }
+        return nullptr;
+    };
+
+    gRtxStaticPoseHashes.clear();
+    gRtxDynBindings.clear();
+    gRtxDynVerts.clear();
+
+    // 3. Extract all visible & isolated Arnold-shaded meshes (auto-splitting Static vs Dynamic/Deforming!)
+    std::unordered_set<unsigned long long> visited;
+    size_t visibleArnoldMeshes = 0;
+    for (const auto& kv : gActiveMeshMap) {
+        const auto& entry = kv.second;
+        if (!isDagPathShadedVisible(entry.dagPath)) continue;
+        if (hasIsoFilter && !isPathInIsolateList(entry.dagPath, isoList)) continue;
+        visited.insert(kv.first);
+
+        bool isDyn = (gRtxDynamicMeshKeys.count(kv.first) > 0);
+        if (!isDyn && isMeshAutoDeforming(entry.dagPath)) {
+            gRtxDynamicMeshKeys.insert(kv.first);
+            isDyn = true;
+        }
+
+        uint32_t gSlot = 0u;
+        auto* grp = pickGroupSlot(entry.dagPath, isDyn, gSlot);
+        if (!grp) continue;
+
+        uint32_t pPts = 0, pPolys = 0;
+        uint64_t pHash = computeMeshPoseHash(entry.dagPath, pPts, pPolys);
+        if (isDyn) {
+            RtxDynMeshBinding bind;
+            bind.key = kv.first;
+            bind.groupSlot = gSlot;
+            bind.lastPoseHash = pHash;
+            if (extractMeshToRtxGroup(
+                    entry.dagPath,
+                    entry.fullBucket,
+                    entry.partialBuckets.empty() ? nullptr : &entry.partialBuckets,
+                    upload.materials,
+                    *grp,
+                    &bind)) {
+                ++visibleArnoldMeshes;
+                if (bind.vertCount > 0) gRtxDynBindings.push_back(std::move(bind));
+            }
+        } else {
+            if (extractMeshToRtxGroup(
+                    entry.dagPath,
+                    entry.fullBucket,
+                    entry.partialBuckets.empty() ? nullptr : &entry.partialBuckets,
+                    upload.materials,
+                    *grp)) {
+                ++visibleArnoldMeshes;
+                gRtxStaticPoseHashes[kv.first] = pHash;
+            }
+        }
+    }
+
+    // 4. Also extract visible & isolated non-Arnold meshes (lambert/blinn/surfaceShader) for GI/reflections/shadows
+    if (gHasNonToonObjects) {
+        std::unordered_map<std::string, int> nonArnoldMatCache;
+        for (unsigned i = 0; i < gNonToonObjects.length(); ++i) {
+            MDagPath dp;
+            if (!gNonToonObjects.getDagPath(i, dp) || !isDagPathShadedVisible(dp)) continue;
+            if (hasIsoFilter && !isPathInIsolateList(dp, isoList)) continue;
+            unsigned long long k = dagPathKey(dp);
+            if (visited.count(k)) continue;
+
+            bool isDyn = (gRtxDynamicMeshKeys.count(k) > 0);
+            if (!isDyn && isMeshAutoDeforming(dp)) {
+                gRtxDynamicMeshKeys.insert(k);
+                isDyn = true;
+            }
+            uint32_t gSlot = 0u;
+            auto* grp = pickGroupSlot(dp, isDyn, gSlot);
+            if (!grp) continue;
+
+            // Inspect first connected shader on this non-Arnold mesh for albedo/transparency/emission
+            int matIdx = -1;
+            MStatus st;
+            MFnMesh fnMesh(dp, &st);
+            if (st) {
+                MObjectArray shaders;
+                MIntArray polyShaderIdx;
+                if (fnMesh.getConnectedShaders(dp.instanceNumber(), shaders, polyShaderIdx) && shaders.length() > 0) {
+                    MFnDependencyNode fnSg(shaders[0], &st);
+                    if (st) {
+                        std::string sgKey = fnSg.name().asChar();
+                        auto it = nonArnoldMatCache.find(sgKey);
+                        if (it != nonArnoldMatCache.end()) {
+                            matIdx = it->second;
+                        } else {
+                            reatoon_rtx::RtxMaterial m = {};
+                            m.baseColor[0] = m.baseColor[1] = m.baseColor[2] = 0.5f;
+                            m.baseWeight = 0.8f;
+                            m.specIOR = 1.5f;
+                            m.opacity = 1.0f;
+                            m.baseTexIdx = m.pbrTexIdx = m.opacityTexIdx = m.normalTexIdx = m.emissionTexIdx = m.detailTexIdx = -1;
+                            m.flags = 0u; // NOT Arnold-owned -> skipped on primary ray when onlyArnoldPrimary=1
+
+                            MPlug ssPlug = fnSg.findPlug("surfaceShader", true, &st);
+                            MPlugArray conns;
+                            if (st && ssPlug.connectedTo(conns, true, false) && conns.length() > 0) {
+                                MFnDependencyNode fnMat(conns[0].node(), &st);
+                                if (st) {
+                                    MString mt = fnMat.typeName();
+                                    if (mt == "surfaceShader") {
+                                        m.baseWeight = 0.0f;
+                                        m.emissionWeight = 1.0f;
+                                        readColorPlug(fnMat, "outColor", m.emissionColor[0], m.emissionColor[1], m.emissionColor[2]);
+                                        m.flags |= 8u;
+                                    } else {
+                                        m.baseWeight = readFloatPlug(fnMat, "diffuse", 0.8f);
+                                        readColorPlug(fnMat, "color", m.baseColor[0], m.baseColor[1], m.baseColor[2]);
+                                        float tr = 0.0f, tg = 0.0f, tb = 0.0f;
+                                        readColorPlug(fnMat, "transparency", tr, tg, tb);
+                                        m.opacity = std::clamp(1.0f - (tr + tg + tb) / 3.0f, 0.0f, 1.0f);
+                                        float er = 0.0f, eg = 0.0f, eb = 0.0f;
+                                        readColorPlug(fnMat, "incandescence", er, eg, eb);
+                                        if (er > 1e-4f || eg > 1e-4f || eb > 1e-4f) {
+                                            m.emissionWeight = 1.0f;
+                                            m.emissionColor[0] = er; m.emissionColor[1] = eg; m.emissionColor[2] = eb;
+                                        }
+                                    }
+                                }
+                            }
+                            matIdx = static_cast<int>(upload.materials.size());
+                            upload.materials.push_back(m);
+                            nonArnoldMatCache[sgKey] = matIdx;
+                        }
+                    }
+                }
+            }
+            if (matIdx >= 0) {
+                uint32_t pPts = 0, pPolys = 0;
+                uint64_t pHash = computeMeshPoseHash(dp, pPts, pPolys);
+                if (isDyn) {
+                    RtxDynMeshBinding bind;
+                    bind.key = k;
+                    bind.groupSlot = gSlot;
+                    bind.lastPoseHash = pHash;
+                    if (extractMeshToRtxGroup(dp, matIdx, nullptr, upload.materials, *grp, &bind) && bind.vertCount > 0) {
+                        gRtxDynBindings.push_back(std::move(bind));
+                    }
+                } else {
+                    if (extractMeshToRtxGroup(dp, matIdx, nullptr, upload.materials, *grp)) {
+                        gRtxStaticPoseHashes[k] = pHash;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Hardware DXR 1.1 Instanced Proxies (aiStandIn / gpuCache / mayaUsdProxyShape) + MASH Instancers (MFn::kInstancer)!
+    gRtxLiveProxies.clear();
+    gRtxLiveInstancers.clear();
+    std::unordered_map<std::string, uint32_t> proxyAssetToInstMesh;
+    std::unordered_map<std::string, int> bucketNameToMatIdx;
+    for (size_t i = 0; i < gActiveBuckets.size(); ++i) {
+        if (gActiveBuckets[i]) bucketNameToMatIdx[gActiveBuckets[i]->name] = static_cast<int>(i);
+    }
+
+    auto ensureProxyAssetUploaded = [&](const std::string& assetKey) -> int32_t {
+        auto itFound = proxyAssetToInstMesh.find(assetKey);
+        if (itFound != proxyAssetToInstMesh.end()) return static_cast<int32_t>(itFound->second);
+        auto itAsset = gRtxActiveProxyAssets.find(assetKey);
+        if (itAsset == gRtxActiveProxyAssets.end() || itAsset->second.geom.vertices.empty()) return -1;
+        const auto& src = itAsset->second;
+        uint32_t matBase = static_cast<uint32_t>(upload.materials.size());
+        for (const auto& sm : src.materials) {
+            reatoon_rtx::RtxMaterial m = sm;
+            m.flags |= 2u; // arnoldOwned -> always visible on primary rays
+            upload.materials.push_back(m);
+        }
+        reatoon_rtx::RtxInstanceMesh im;
+        im.geom.vertices = src.geom.vertices;
+        im.geom.opaqueIndices = src.geom.opaqueIndices;
+        im.geom.opaqueTriMats.reserve(src.geom.opaqueTriMats.size());
+        for (uint32_t lm : src.geom.opaqueTriMats) im.geom.opaqueTriMats.push_back(matBase + lm);
+        im.geom.nonOpaqueIndices = src.geom.nonOpaqueIndices;
+        im.geom.nonOpaqueTriMats.reserve(src.geom.nonOpaqueTriMats.size());
+        for (uint32_t lm : src.geom.nonOpaqueTriMats) im.geom.nonOpaqueTriMats.push_back(matBase + lm);
+        uint32_t meshIdx = static_cast<uint32_t>(upload.instanceMeshes.size());
+        upload.instanceMeshes.push_back(std::move(im));
+        proxyAssetToInstMesh[assetKey] = meshIdx;
+        return static_cast<int32_t>(meshIdx);
+    };
+
+    std::unordered_map<std::string, int> proxyMayaOverrideMatCache;
+    auto resolveProxyOverrideMat = [&](const RtxProxyNodeRecord& rec) -> int32_t {
+        if (!rec.forceOverrideShader || rec.overrideSgName.empty()) return -1;
+        auto itB = bucketNameToMatIdx.find(rec.overrideSgName);
+        if (itB != bucketNameToMatIdx.end()) return itB->second;
+        auto itC = proxyMayaOverrideMatCache.find(rec.overrideSgName);
+        if (itC != proxyMayaOverrideMatCache.end()) return itC->second;
+
+        // Direct fallback extraction when a Maya ShadingEngine is assigned ONLY to a proxy/gpuCache (not to regular meshes)
+        MSelectionList sgSel;
+        MObject sgObj;
+        if (!sgSel.add(utf8ToMString(rec.overrideSgName)) || !sgSel.getDependNode(0, sgObj)) return -1;
+        MStatus st;
+        MFnDependencyNode fnSg(sgObj, &st);
+        if (!st) return -1;
+        MPlug ssPlug = fnSg.findPlug("aiSurfaceShader", true, &st);
+        MPlugArray conns;
+        if (!st || !ssPlug.connectedTo(conns, true, false) || conns.length() == 0) {
+            ssPlug = fnSg.findPlug("surfaceShader", true, &st);
+            conns.clear();
+            if (!st || !ssPlug.connectedTo(conns, true, false) || conns.length() == 0) return -1;
+        }
+        MFnDependencyNode fnMat(conns[0].node(), &st);
+        if (!st) return -1;
+        reatoon_rtx::RtxMaterial m = {};
+        m.baseColor[0] = m.baseColor[1] = m.baseColor[2] = 0.65f;
+        m.baseWeight = 0.85f;
+        m.specColor[0] = m.specColor[1] = m.specColor[2] = 1.0f;
+        m.specWeight = 0.5f;
+        m.specRoughness = 0.25f;
+        m.specIOR = 1.5f;
+        m.opacity = 1.0f;
+        m.baseTexIdx = m.pbrTexIdx = m.opacityTexIdx = m.normalTexIdx = m.emissionTexIdx = m.detailTexIdx = -1;
+        m.flags = 2u;
+        MString mt = fnMat.typeName();
+        if (mt == "surfaceShader") {
+            m.baseWeight = 0.0f;
+            m.emissionWeight = 1.0f;
+            readColorPlug(fnMat, "outColor", m.emissionColor[0], m.emissionColor[1], m.emissionColor[2]);
+            m.flags |= 8u;
+        } else if (mt == "aiStandardSurface" || mt == "standardSurface") {
+            m.baseWeight = readFloatPlug(fnMat, "base", 1.0f);
+            readColorPlug(fnMat, "baseColor", m.baseColor[0], m.baseColor[1], m.baseColor[2]);
+            m.specWeight = readFloatPlug(fnMat, "specular", 1.0f);
+            readColorPlug(fnMat, "specularColor", m.specColor[0], m.specColor[1], m.specColor[2]);
+            m.specRoughness = std::max(0.02f, readFloatPlug(fnMat, "specularRoughness", 0.2f));
+            m.specIOR = std::max(1.01f, readFloatPlug(fnMat, "specularIOR", 1.5f));
+            m.metalness = std::clamp(readFloatPlug(fnMat, "metalness", 0.0f), 0.0f, 1.0f);
+            m.coatWeight = readFloatPlug(fnMat, "coat", 0.0f);
+            m.coatRoughness = std::max(0.01f, readFloatPlug(fnMat, "coatRoughness", 0.1f));
+            m.emissionWeight = readFloatPlug(fnMat, "emission", 0.0f);
+            readColorPlug(fnMat, "emissionColor", m.emissionColor[0], m.emissionColor[1], m.emissionColor[2]);
+        } else {
+            m.baseWeight = readFloatPlug(fnMat, "diffuse", 0.8f);
+            readColorPlug(fnMat, "color", m.baseColor[0], m.baseColor[1], m.baseColor[2]);
+        }
+        int matIdx = static_cast<int>(upload.materials.size());
+        upload.materials.push_back(m);
+        proxyMayaOverrideMatCache[rec.overrideSgName] = matIdx;
+        return matIdx;
+    };
+
+    // 5A. Standalone Proxies (aiStandIn / gpuCache / mayaUsdProxyShape)
+    for (const auto& pn : gRtxActiveProxyNodes) {
+        if (!pn.dagPath.isValid()) continue;
+        bool v = false, pv = false, cs = false;
+        readVisFlags(pn.dagPath, v, pv, cs);
+        if (!v || (!pv && !cs)) continue;
+        int32_t imIdx = ensureProxyAssetUploaded(pn.assetKey);
+        if (imIdx < 0) continue;
+
+        RtxLiveProxyBinding lp;
+        lp.dagPath = pn.dagPath;
+        lp.instMeshIdx = static_cast<uint32_t>(imIdx);
+        lp.instanceMask = static_cast<uint8_t>((pv ? 0x01u : 0u) | (cs ? 0x02u : 0u));
+        lp.overrideMatIdx = resolveProxyOverrideMat(pn);
+        gRtxLiveProxies.push_back(lp);
+        ++visibleArnoldMeshes;
+    }
+
+    // 5B. MASH Instancers & Maya Particle Instancers (MFn::kInstancer)
+    {
+        std::unordered_map<std::string, int> instancerFallbackMatCache;
+        std::unordered_map<unsigned long long, std::vector<RtxProtoSubInstance>> globalProtoCache;
+
+        auto resolveMeshMatForPrototype = [&](const MDagPath& meshDp, int& outFullMat, const std::vector<MeshMaterialLookup::FaceRangeBucket>*& outPartial) {
+            outFullMat = -1;
+            outPartial = nullptr;
+            unsigned long long mk = dagPathKey(meshDp);
+            auto itA = gActiveMeshMap.find(mk);
+            if (itA != gActiveMeshMap.end()) {
+                outFullMat = itA->second.fullBucket;
+                if (!itA->second.partialBuckets.empty()) outPartial = &itA->second.partialBuckets;
+                // Ensure Arnold-owned flag so MASH prototype always renders in RTX
+                if (outFullMat >= 0 && static_cast<size_t>(outFullMat) < upload.materials.size()) {
+                    upload.materials[outFullMat].flags |= 2u;
+                }
+                if (outPartial) {
+                    for (const auto& pb : *outPartial) {
+                        if (pb.bucketIdx >= 0 && static_cast<size_t>(pb.bucketIdx) < upload.materials.size()) {
+                            upload.materials[pb.bucketIdx].flags |= 2u;
+                        }
+                    }
+                }
+                return;
+            }
+            // Fallback: inspect Maya ShadingEngine (lambert/blinn/phong/standardSurface/surfaceShader)
+            MStatus st;
+            MFnMesh fnM(meshDp, &st);
+            if (!st) return;
+            MObjectArray shaders;
+            MIntArray polyShaderIdx;
+            if (!fnM.getConnectedShaders(meshDp.instanceNumber(), shaders, polyShaderIdx) || shaders.length() == 0) return;
+            MFnDependencyNode fnSg(shaders[0], &st);
+            if (!st) return;
+            std::string sgKey = fnSg.name().asChar();
+            auto itB = bucketNameToMatIdx.find(sgKey);
+            if (itB != bucketNameToMatIdx.end()) {
+                outFullMat = itB->second;
+                upload.materials[outFullMat].flags |= 2u;
+                return;
+            }
+            auto itC = instancerFallbackMatCache.find(sgKey);
+            if (itC != instancerFallbackMatCache.end()) {
+                outFullMat = itC->second;
+                return;
+            }
+            reatoon_rtx::RtxMaterial m = {};
+            m.baseColor[0] = m.baseColor[1] = m.baseColor[2] = 0.65f;
+            m.baseWeight = 0.85f;
+            m.specColor[0] = m.specColor[1] = m.specColor[2] = 1.0f;
+            m.specWeight = 0.35f;
+            m.specRoughness = 0.35f;
+            m.specIOR = 1.5f;
+            m.opacity = 1.0f;
+            m.baseTexIdx = m.pbrTexIdx = m.opacityTexIdx = m.normalTexIdx = m.emissionTexIdx = m.detailTexIdx = -1;
+            m.flags = 2u; // always visible in RTX for MASH prototypes
+            MPlug ssPlug = fnSg.findPlug("surfaceShader", true, &st);
+            MPlugArray conns;
+            if (st && ssPlug.connectedTo(conns, true, false) && conns.length() > 0) {
+                MFnDependencyNode fnMat(conns[0].node(), &st);
+                if (st) {
+                    MString mt = fnMat.typeName();
+                    if (mt == "surfaceShader") {
+                        m.baseWeight = 0.0f;
+                        m.emissionWeight = 1.0f;
+                        readColorPlug(fnMat, "outColor", m.emissionColor[0], m.emissionColor[1], m.emissionColor[2]);
+                        m.flags |= 8u;
+                    } else if (mt == "standardSurface" || mt == "aiStandardSurface") {
+                        m.baseWeight = readFloatPlug(fnMat, "base", 1.0f);
+                        readColorPlug(fnMat, "baseColor", m.baseColor[0], m.baseColor[1], m.baseColor[2]);
+                        m.specWeight = readFloatPlug(fnMat, "specular", 1.0f);
+                        m.specRoughness = std::max(0.02f, readFloatPlug(fnMat, "specularRoughness", 0.2f));
+                        m.metalness = std::clamp(readFloatPlug(fnMat, "metalness", 0.0f), 0.0f, 1.0f);
+                        m.emissionWeight = readFloatPlug(fnMat, "emission", 0.0f);
+                        readColorPlug(fnMat, "emissionColor", m.emissionColor[0], m.emissionColor[1], m.emissionColor[2]);
+                    } else {
+                        m.baseWeight = readFloatPlug(fnMat, "diffuse", 0.8f);
+                        readColorPlug(fnMat, "color", m.baseColor[0], m.baseColor[1], m.baseColor[2]);
+                        float tr = 0.0f, tg = 0.0f, tb = 0.0f;
+                        readColorPlug(fnMat, "transparency", tr, tg, tb);
+                        m.opacity = std::clamp(1.0f - (tr + tg + tb) / 3.0f, 0.0f, 1.0f);
+                    }
+                }
+            }
+            int matIdx = static_cast<int>(upload.materials.size());
+            upload.materials.push_back(m);
+            instancerFallbackMatCache[sgKey] = matIdx;
+            outFullMat = matIdx;
+        };
+
+        MStatus ist;
+        MItDag itInst(MItDag::kDepthFirst, MFn::kInstancer, &ist);
+        for (; ist && !itInst.isDone(); itInst.next()) {
+            MDagPath instDp;
+            if (!itInst.getPath(instDp) || !instDp.isValid()) continue;
+            bool v = false, pv = false, cs = false;
+            readVisFlags(instDp, v, pv, cs);
+            if (!v || (!pv && !cs)) continue;
+
+            MFnInstancer fnInst(instDp, &ist);
+            if (!ist) continue;
+            MDagPathArray allPaths;
+            MMatrixArray allMats;
+            MIntArray startIdx, pathIdx;
+            if (!fnInst.allInstances(allPaths, allMats, startIdx, pathIdx) || allMats.length() == 0 || allPaths.length() == 0) continue;
+
+            RtxLiveInstancerBinding liveInst;
+            liveInst.instancerPath = instDp;
+            liveInst.instanceMask = static_cast<uint8_t>((pv ? 0x01u : 0u) | (cs ? 0x02u : 0u));
+
+            for (unsigned pi = 0; pi < allPaths.length(); ++pi) {
+                MDagPath protoRoot = allPaths[pi];
+                if (!protoRoot.isValid()) continue;
+                unsigned long long pk = dagPathKey(protoRoot);
+                auto itG = globalProtoCache.find(pk);
+                if (itG != globalProtoCache.end()) {
+                    liveInst.protoMap[pk] = itG->second;
+                    continue;
+                }
+
+                std::vector<RtxProtoSubInstance> subs;
+                reatoon_rtx::RtxInstanceMesh mergedMesh;
+                MStatus pst;
+                MMatrix rootInv = protoRoot.inclusiveMatrixInverse(&pst);
+                if (!pst) rootInv.setToIdentity();
+
+                MItDag subIt;
+                subIt.reset(protoRoot, MItDag::kDepthFirst, MFn::kInvalid);
+                for (; !subIt.isDone(); subIt.next()) {
+                    MDagPath cdp;
+                    if (!subIt.getPath(cdp) || !cdp.isValid()) continue;
+                    MFnDagNode fnC(cdp, &pst);
+                    if (!pst || fnC.isIntermediateObject()) continue;
+
+                    unsigned long long ck = dagPathKey(cdp);
+                    auto itProxy = gRtxProxyNodeByDagKey.find(ck);
+                    if (itProxy != gRtxProxyNodeByDagKey.end()) {
+                        const auto& pRec = gRtxActiveProxyNodes[itProxy->second];
+                        int32_t imIdx = ensureProxyAssetUploaded(pRec.assetKey);
+                        if (imIdx >= 0) {
+                            RtxProtoSubInstance sub;
+                            sub.instMeshIdx = static_cast<uint32_t>(imIdx);
+                            MMatrix cm = cdp.inclusiveMatrix(&pst);
+                            if (pst) {
+                                sub.relMat = cm * rootInv;
+                                sub.hasRelMat = true;
+                            }
+                            sub.overrideMatIdx = resolveProxyOverrideMat(pRec);
+                            subs.push_back(sub);
+                        }
+                        continue;
+                    }
+
+                    if (cdp.node().hasFn(MFn::kMesh)) {
+                        int fMat = -1;
+                        const std::vector<MeshMaterialLookup::FaceRangeBucket>* pB = nullptr;
+                        resolveMeshMatForPrototype(cdp, fMat, pB);
+                        if (fMat >= 0 || (pB && !pB->empty())) {
+                            MMatrix relMat = cdp.inclusiveMatrix(&pst) * rootInv;
+                            if (!pst) relMat.setToIdentity();
+                            extractMeshToRtxGroup(cdp, fMat, pB, upload.materials, mergedMesh.geom, nullptr, &relMat);
+                        }
+                    }
+                }
+
+                if (!mergedMesh.geom.vertices.empty()) {
+                    uint32_t meshIdx = static_cast<uint32_t>(upload.instanceMeshes.size());
+                    upload.instanceMeshes.push_back(std::move(mergedMesh));
+                    RtxProtoSubInstance sub;
+                    sub.instMeshIdx = meshIdx;
+                    sub.hasRelMat = false;
+                    sub.overrideMatIdx = -1;
+                    subs.push_back(sub);
+                }
+
+                globalProtoCache[pk] = subs;
+                liveInst.protoMap[pk] = std::move(subs);
+            }
+
+            if (!liveInst.protoMap.empty()) {
+                gRtxLiveInstancers.push_back(std::move(liveInst));
+                ++visibleArnoldMeshes;
+            }
+        }
+    }
+
+    uint64_t curInstHash = 0ull;
+    bool unusedUnknownProto = false;
+    collectLiveInstances(upload.instances, curInstHash, unusedUnknownProto);
+
+    // Build contiguous CPU mirror of dynamic vertices matching RtxEngine's (dynGroupBoth, dynGroupShadowOnly, dynGroupPrimaryOnly) order
+    uint32_t dynSlotOff[3] = {
+        0u,
+        static_cast<uint32_t>(upload.dynGroupBoth.vertices.size()),
+        static_cast<uint32_t>(upload.dynGroupBoth.vertices.size() + upload.dynGroupShadowOnly.vertices.size())
+    };
+    gRtxDynVerts.reserve(upload.dynGroupBoth.vertices.size() + upload.dynGroupShadowOnly.vertices.size() + upload.dynGroupPrimaryOnly.vertices.size());
+    gRtxDynVerts.insert(gRtxDynVerts.end(), upload.dynGroupBoth.vertices.begin(), upload.dynGroupBoth.vertices.end());
+    gRtxDynVerts.insert(gRtxDynVerts.end(), upload.dynGroupShadowOnly.vertices.begin(), upload.dynGroupShadowOnly.vertices.end());
+    gRtxDynVerts.insert(gRtxDynVerts.end(), upload.dynGroupPrimaryOnly.vertices.begin(), upload.dynGroupPrimaryOnly.vertices.end());
+    for (auto& b : gRtxDynBindings) {
+        b.globalDynVertOffset = dynSlotOff[std::min(b.groupSlot, 2u)] + b.localVertOffset;
+    }
+
+    auto tExtract = std::chrono::steady_clock::now();
+    if (visibleArnoldMeshes == 0) {
+        // All Arnold meshes hidden by Display Layer / Isolate Select / Ctrl+H -> disable RTX cleanly for this view
+        gRtxUploadedRev = gBucketRevision;
+        gRtxUploadedGeomGen = gSceneGeomGeneration;
+        gRtxUploadedVisHash = visHash;
+        gRtxUploadedHasAnyMesh = false;
+        gRtxEngine.resetAccumulation();
+        return false;
+    }
+    if (!gRtxEngine.uploadScene(upload)) {
+        gLastError = "RTX uploadScene failed: " + gRtxEngine.lastError();
+        gRtxUploadedHasAnyMesh = false;
+        return false;
+    }
+    auto tUpload = std::chrono::steady_clock::now();
+    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    size_t staticTris = (upload.groupBoth.opaqueTriMats.size() + upload.groupBoth.nonOpaqueTriMats.size() +
+                         upload.groupShadowOnly.opaqueTriMats.size() + upload.groupShadowOnly.nonOpaqueTriMats.size() +
+                         upload.groupPrimaryOnly.opaqueTriMats.size() + upload.groupPrimaryOnly.nonOpaqueTriMats.size());
+    size_t dynTris = (upload.dynGroupBoth.opaqueTriMats.size() + upload.dynGroupBoth.nonOpaqueTriMats.size() +
+                      upload.dynGroupShadowOnly.opaqueTriMats.size() + upload.dynGroupShadowOnly.nonOpaqueTriMats.size() +
+                      upload.dynGroupPrimaryOnly.opaqueTriMats.size() + upload.dynGroupPrimaryOnly.nonOpaqueTriMats.size());
+    std::ostringstream oss;
+    oss << "init=" << static_cast<int>(ms(tStart, tInit))
+        << "ms sky=" << static_cast<int>(ms(tInit, tSky))
+        << "ms extract=" << static_cast<int>(ms(tSky, tExtract))
+        << "ms gpuUpload+BVH=" << static_cast<int>(ms(tExtract, tUpload))
+        << "ms staticTris=" << staticTris << " dynTris=" << dynTris
+        << " dynMeshes=" << gRtxDynBindings.size()
+        << " instMeshes=" << upload.instanceMeshes.size()
+        << " instances=" << upload.instances.size()
+        << " tex=" << upload.textures.size();
+    gRtxPerfLog = oss.str();
+    gRtxUploadedRev = gBucketRevision;
+    gRtxUploadedGeomGen = gSceneGeomGeneration;
+    gRtxUploadedVisHash = visHash;
+    gRtxUploadedProxyRev = gRtxProxyRevision;
+    gRtxUploadedInstHash = curInstHash;
+    gRtxUploadedHasAnyMesh = true;
+    return true;
+}
+
+class RtxCompositePass : public MUserRenderOperation {
+public:
+    RtxCompositePass() : MUserRenderOperation("ReaPencil_rtx_composite") {}
+    const MCameraOverride* cameraOverride() override {
+        return gHasMainCam ? &gMainCam : nullptr;
+    }
+
+    MStatus execute(const MDrawContext& context) override {
+        if (!gRtxActiveThisFrame || !gRtxEngine.isAvailable()) return MS::kSuccess;
+        unsigned int style = context.getDisplayStyle();
+        bool isShaded = (style & (MFrameContext::kGouraudShaded | MFrameContext::kFlatShaded | MFrameContext::kTextured)) != 0;
+        if (!isShaded) return MS::kSuccess;
+        if (context.objectTypeExclusions() & MFrameContext::kExcludeMeshes) return MS::kSuccess;
+        if (!ensureRtxGlPipeline()) return MS::kSuccess;
+
+        int ox = 0, oy = 0, vw = 0, vh = 0;
+        context.getViewportDimensions(ox, oy, vw, vh);
+        if (vw <= 0 || vh <= 0) return MS::kSuccess;
+
+        MStatus st;
+        MMatrix viewProj = context.getMatrix(MFrameContext::kViewProjMtx, &st);
+        if (!st) return MS::kSuccess;
+        MMatrix invViewProj = viewProj.inverse();
+        MStatus stView, stProj;
+        MMatrix viewMtx = context.getMatrix(MFrameContext::kViewMtx, &stView);
+        MMatrix projMtx = context.getMatrix(MFrameContext::kProjectionMtx, &stProj);
+
+        reatoon_rtx::RtxFrameParams fp = {};
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                fp.viewProj[r * 4 + c] = static_cast<float>(viewProj(r, c));
+                fp.invViewProj[r * 4 + c] = static_cast<float>(invViewProj(r, c));
+                fp.skyInvRot[r * 4 + c] = static_cast<float>(gSkyInvRot(r, c));
+            }
+        }
+        if (stView && stProj) {
+            for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    fp.viewMatrix[r * 4 + c] = static_cast<float>(viewMtx(r, c));
+                }
+                // Match bottom-up OpenGL texture coordinates & [0..1] D3D12 depth used in rtx_pathtracer.hlsl
+                fp.projMatrix[r * 4 + 0] = static_cast<float>(projMtx(r, 0));
+                fp.projMatrix[r * 4 + 1] = static_cast<float>(-projMtx(r, 1));
+                fp.projMatrix[r * 4 + 2] = static_cast<float>(0.5 * projMtx(r, 2) + 0.5 * projMtx(r, 3));
+                fp.projMatrix[r * 4 + 3] = static_cast<float>(projMtx(r, 3));
+            }
+            fp.hasViewProjMatrices = true;
+        }
+        fp.camPos[0] = gMainEyeVector[0];
+        fp.camPos[1] = gMainEyeVector[1];
+        fp.camPos[2] = gMainEyeVector[2];
+        fp.skyColorTint[0] = gSkyColorTint[0];
+        fp.skyColorTint[1] = gSkyColorTint[1];
+        fp.skyColorTint[2] = gSkyColorTint[2];
+        fp.skyIntensity = gSkyDomeActive ? gSkyParams[2] : 0.0f;
+        fp.skyDiffScale = gSkyParams[0];
+        fp.skySpecScale = gSkyParams[1];
+        fp.skyCameraVis = gSkyCameraVis;
+        fp.onlyArnoldPrimary = gRtxOnlyArnoldPrimary ? 1u : 0u;
+        // Read Arnold's exact GI_diffuse_depth & GI_specular_depth from defaultArnoldRenderOptions if present
+        uint32_t arnDiffDepth = 1u, arnSpecDepth = 1u;
+        {
+            MSelectionList arnOptSel;
+            MObject arnOptObj;
+            if (arnOptSel.add("defaultArnoldRenderOptions") && arnOptSel.getDependNode(0, arnOptObj)) {
+                MFnDependencyNode fnArn(arnOptObj);
+                MStatus s1, s2;
+                MPlug p1 = fnArn.findPlug("GIDiffuseDepth", true, &s1);
+                MPlug p2 = fnArn.findPlug("GISpecularDepth", true, &s2);
+                if (s1) arnDiffDepth = static_cast<uint32_t>(std::clamp(p1.asInt(), 0, 8));
+                if (s2) arnSpecDepth = static_cast<uint32_t>(std::clamp(p2.asInt(), 0, 8));
+            }
+        }
+        fp.maxDiffDepth = arnDiffDepth;
+        fp.maxSpecDepth = arnSpecDepth;
+        fp.maxBounces = std::max(gRtxMaxBounces, arnDiffDepth + arnSpecDepth + 1u);
+        fp.enableDenoise = gRtxDenoise && (gRtxDenoiseMode != 0u);
+        fp.denoiseMode = gRtxDenoise ? gRtxDenoiseMode : 0u;
+        fp.dlssMode = gRtxDlssMode;
+        bool isInteractive = (MGlobal::mayaState() == MGlobal::kInteractive);
+        bool inFastMotion = isInteractive && (gInInteractionThisFrame || gRtxDeformedThisFrame);
+        fp.inInteraction = inFastMotion;
+        fp.targetSamples = gRtxTargetSamples;
+        fp.indirectClamp = 30.0f;
+
+        if (inFastMotion) {
+            fp.sppThisFrame = gRtxSppInteractive;
+        } else if (!isInteractive) {
+            fp.sppThisFrame = gRtxBatchSpp;
+        } else {
+            fp.sppThisFrame = gRtxSppIdle;
+        }
+
+        // Dynamic Resolution (50% during active camera drag or live mesh deformation when DLSS SR & RR are both off)
+        bool dlssActive = (((gRtxDlssMode >= 1u && gRtxDlssMode <= 5u && gRtxEngine.isDlssAvailable()) ||
+                            (gRtxDenoise && gRtxDenoiseMode == 3u && gRtxEngine.isDlssRrAvailable())) &&
+                           vw >= 64 && vh >= 64);
+        bool useHalfRes = (!dlssActive) && isInteractive && gRtxDynamicResEnabled && inFastMotion && vw >= 256 && vh >= 256;
+        uint32_t rw = useHalfRes ? static_cast<uint32_t>(std::max(vw / 2, 64)) : static_cast<uint32_t>(vw);
+        uint32_t rh = useHalfRes ? static_cast<uint32_t>(std::max(vh / 2, 64)) : static_cast<uint32_t>(vh);
+        gRtxLastFrameHalfRes = useHalfRes;
+
+        // Convert active PBR lights -> RtxLight
+        std::vector<reatoon_rtx::RtxLight> rtxLights;
+        rtxLights.reserve(static_cast<size_t>(gPbrLightCount));
+        for (int i = 0; i < gPbrLightCount; ++i) {
+            const auto& sl = gPbrLights[i];
+            reatoon_rtx::RtxLight rl = {};
+            rl.pos[0] = sl.posType[0]; rl.pos[1] = sl.posType[1]; rl.pos[2] = sl.posType[2];
+            rl.type = static_cast<uint32_t>(sl.type);
+            rl.dir[0] = sl.dirFlags[0]; rl.dir[1] = sl.dirFlags[1]; rl.dir[2] = sl.dirFlags[2];
+            uint32_t baseFlags = static_cast<uint32_t>(static_cast<int>(sl.dirFlags[3] + 0.5f)) & 7u;
+            rl.flags = baseFlags | (sl.castShadows ? 8u : 0u);
+            rl.colorInt[0] = sl.colorInt[0]; rl.colorInt[1] = sl.colorInt[1]; rl.colorInt[2] = sl.colorInt[2];
+            rl.radius = sl.extra[3];
+            rl.extra[0] = sl.extra[0]; rl.extra[1] = sl.extra[1]; rl.extra[2] = sl.extra[2]; rl.extra[3] = sl.extra[3];
+            rl.axisU[0] = sl.axisU[0]; rl.axisU[1] = sl.axisU[1]; rl.axisU[2] = sl.axisU[2];
+            rl.diffScale = sl.axisU[3];
+            rl.axisV[0] = sl.axisV[0]; rl.axisV[1] = sl.axisV[1]; rl.axisV[2] = sl.axisV[2];
+            rl.specScale = sl.axisV[3];
+            rtxLights.push_back(rl);
+        }
+
+        const uint16_t* rgba16f = nullptr;
+        const float* depth32f = nullptr;
+        uint32_t outColorW = 0, outColorH = 0, outDepthW = 0, outDepthH = 0;
+        if (!gRtxEngine.renderFrame(
+                fp, rtxLights,
+                static_cast<uint32_t>(vw), static_cast<uint32_t>(vh),
+                rw, rh,
+                rgba16f, outColorW, outColorH,
+                depth32f, outDepthW, outDepthH)) {
+            return MS::kSuccess;
+        }
+
+        // Save OpenGL state
+        GLint prevProg = 0, prevVao = 0, prevActiveTex = 0, prevTex0 = 0, prevTex1 = 0;
+        GLboolean prevBlend = glIsEnabled(GL_BLEND);
+        GLboolean prevDepth = glIsEnabled(GL_DEPTH_TEST);
+        GLboolean prevCull = glIsEnabled(GL_CULL_FACE);
+        GLboolean prevDepthMask = GL_TRUE;
+        GLint prevDepthFunc = GL_LESS;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+        glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
+        glGetIntegerv(GL_DEPTH_FUNC, &prevDepthFunc);
+
+        if (!gRtxGlColorTex) glGenTextures(1, &gRtxGlColorTex);
+        if (!gRtxGlDepthTex) glGenTextures(1, &gRtxGlDepthTex);
+
+        GLint colFilter = (outColorW != static_cast<uint32_t>(vw) || outColorH != static_cast<uint32_t>(vh)) ? GL_LINEAR : GL_NEAREST;
+        gGl.activeTexture(GL_TEXTURE0);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex0);
+        glBindTexture(GL_TEXTURE_2D, gRtxGlColorTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, colFilter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, colFilter);
+        if (gRtxGlColorW != outColorW || gRtxGlColorH != outColorH) {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, static_cast<GLsizei>(outColorW), static_cast<GLsizei>(outColorH), 0, GL_RGBA, GL_HALF_FLOAT, rgba16f);
+            gRtxGlColorW = outColorW;
+            gRtxGlColorH = outColorH;
+        } else {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(outColorW), static_cast<GLsizei>(outColorH), GL_RGBA, GL_HALF_FLOAT, rgba16f);
+        }
+
+        gGl.activeTexture(GL_TEXTURE1);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex1);
+        glBindTexture(GL_TEXTURE_2D, gRtxGlDepthTex);
+        if (gRtxGlDepthW != outDepthW || gRtxGlDepthH != outDepthH) {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, static_cast<GLsizei>(outDepthW), static_cast<GLsizei>(outDepthH), 0, GL_RED, GL_FLOAT, depth32f);
+            gRtxGlDepthW = outDepthW;
+            gRtxGlDepthH = outDepthH;
+        } else {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(outDepthW), static_cast<GLsizei>(outDepthH), GL_RED, GL_FLOAT, depth32f);
+        }
+
+        glDisable(GL_BLEND);
+        glDisable(GL_CULL_FACE);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        glDepthMask(GL_TRUE);
+
+        gGl.useProgram(gRtxGlProg);
+        gGl.uniform1i(gGl.getUniformLocation(gRtxGlProg, "uColorTex"), 0);
+        gGl.uniform1i(gGl.getUniformLocation(gRtxGlProg, "uDepthTex"), 1);
+        gGl.bindVertexArray(gRtxGlVao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        // Restore OpenGL state cleanly
+        gGl.bindVertexArray(static_cast<GLuint>(prevVao));
+        gGl.useProgram(static_cast<GLuint>(prevProg));
+        gGl.activeTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex1));
+        gGl.activeTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex0));
+        gGl.activeTexture(static_cast<GLenum>(prevActiveTex));
+        if (prevBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+        if (prevDepth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+        if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+        glDepthFunc(static_cast<GLenum>(prevDepthFunc));
+        glDepthMask(prevDepthMask);
+
+        // Schedule smooth progressive convergence in interactive Maya viewport via debounced Qt timer:
+        // - During camera/rig drag (inFastMotion): debounced 110ms settle timer guarantees snapping back to 100% full-res after mouse-up!
+        // - When idle: 16ms progressive refinement ticks until targetSamples (upgrading to Intel OIDN at >= 16 spp).
+        if (isInteractive && (inFastMotion || useHalfRes || gRtxEngine.sampleCount() < gRtxTargetSamples)) {
+            const char* cmd = inFastMotion
+                ? "import reatoon.toon_viewport as _tv; _tv._schedule_rtx_refine(110)"
+                : "import reatoon.toon_viewport as _tv; _tv._schedule_rtx_refine(16)";
+            MGlobal::executePythonCommandOnIdle(cmd, false);
+        }
+        return MS::kSuccess;
+    }
+};
+
 class PreviewToonOverride : public MRenderOverride {
-    ShadowDepthPass shadowPass;
+    ShadowDepthPass shadowPasses[kMaxShadowSlots]{
+        ShadowDepthPass(0), ShadowDepthPass(1), ShadowDepthPass(2), ShadowDepthPass(3)
+    };
+    SkyVisDepthPass skyVisPasses[kSkyVisTiles]{
+        SkyVisDepthPass(0),  SkyVisDepthPass(1),  SkyVisDepthPass(2),  SkyVisDepthPass(3),
+        SkyVisDepthPass(4),  SkyVisDepthPass(5),  SkyVisDepthPass(6),  SkyVisDepthPass(7),
+        SkyVisDepthPass(8),  SkyVisDepthPass(9),  SkyVisDepthPass(10), SkyVisDepthPass(11),
+        SkyVisDepthPass(12), SkyVisDepthPass(13), SkyVisDepthPass(14), SkyVisDepthPass(15)
+    };
     StandardScenePass stdScene{"ReaPencil_scene", false};
     StandardScenePass alphaSurface{"ReaPencil_alpha_surface", true};
     BaseNonToonPass toonBase;
+    RtxCompositePass rtxComposite;
     ToonSinglePass toonSingle;
     MultiShaderToonPass multiShaderOpaque{"ReaPencil_toon_multi_opaque", false};
     ToonTransparentPass toonTransparent;
@@ -1862,7 +4464,10 @@ public:
         }
 
         ops.clear();
-        gShadowReadyThisFrame = false;
+        for (int s = 0; s < kMaxShadowSlots; ++s) {
+            gShadowSlots[s].readyThisFrame = false;
+        }
+        gSkyVisReadyThisFrame = false;
         gHasMainCam = false;
         gHasMainEye = false;
         bool inInteraction = false;
@@ -1911,52 +4516,131 @@ public:
             return MS::kSuccess;
         }
 
+        bool hasProxyOrInstancer = !gRtxActiveProxyNodes.empty() || hasAnyVisibleInstancer();
         bool useToon = gToonEnabled && !gShaderPath.empty() && !gPendingBuckets.empty();
         if (useToon) {
             updateDirectionalLights();
             useToon = syncBucketsToGpu() && !gActiveBuckets.empty();
+            if (useToon && (gHasPbrBuckets || hasProxyOrInstancer)) {
+                updatePbrLightsAndSky();
+            }
         }
 
+        MString panelDest = destination;
+        if (auto ctx = getFrameContext()) {
+            MString d;
+            if (ctx->renderingDestination(d) == MFrameContext::k3dViewport && d.length() > 0) {
+                panelDest = d;
+            }
+        }
+
+        gRtxActiveThisFrame = false;
         if (useToon) {
-            bool needsShadowPass = false;
-            if (gShadowShader && prepareDirectionalShadow(needsShadowPass, inInteraction)) {
-                gShadowReadyThisFrame = true;
-                if (needsShadowPass) {
-                    shadowPass.lightCam.mUseViewMatrix = true;
-                    shadowPass.lightCam.mViewMatrix = gShadowView;
-                    shadowPass.lightCam.mUseProjectionMatrix = true;
-                    shadowPass.lightCam.mProjectionMatrix = gShadowProj;
-                    ops.push_back(&shadowPass);
+            if ((gHasPbrBuckets || hasProxyOrInstancer) && gRtxEnabled) {
+                gRtxActiveThisFrame = syncRtxSceneFromMaya(panelDest);
+            }
+
+            // Slot 0: Directional shadow for aiToon (if directional light 0 exists and aiToon buckets are present)
+            if (gShadowShader && gHasAiToonBuckets && gLightCount > 0 && gLights[0].castShadows && gLights[0].shadowDensity > 0.0f) {
+                bool needsShadowPass = false;
+                if (prepareDirectionalShadow(needsShadowPass, inInteraction)) {
+                    gShadowSlots[0].readyThisFrame = true;
+                    if (needsShadowPass) {
+                        shadowPasses[0].lightCam.mUseViewMatrix = true;
+                        shadowPasses[0].lightCam.mViewMatrix = gShadowSlots[0].view;
+                        shadowPasses[0].lightCam.mUseProjectionMatrix = true;
+                        shadowPasses[0].lightCam.mProjectionMatrix = gShadowSlots[0].proj;
+                        ops.push_back(&shadowPasses[0]);
+                    }
+                }
+            }
+            // Fallback VP2 PBR Multi-Light shadow slots & SkyVis (ONLY when hardware DXR RTX is NOT active!)
+            if (gShadowShader && gHasPbrBuckets && !gRtxActiveThisFrame) {
+                for (int i = 0; i < gPbrLightCount; ++i) {
+                    const auto& lt = gPbrLights[i];
+                    int s = lt.shadowSlot;
+                    if (s < 0 || s >= kMaxShadowSlots || gShadowSlots[s].readyThisFrame) continue;
+                    unsigned slotRes = (s == 0) ? gShadowRes : std::min<unsigned>(gShadowRes, 2048);
+                    bool needsPass = false;
+                    bool ok = false;
+                    if (lt.type == 0) {
+                        ok = prepareOrthoShadowSlot(s, lt.dirFlags, lt.shadowDensity, slotRes, needsPass, inInteraction);
+                    } else if (lt.type == 2 || lt.type == 3) {
+                        ok = preparePerspShadowSlot(s, lt, slotRes, needsPass, inInteraction);
+                    }
+                    if (ok) {
+                        gShadowSlots[s].readyThisFrame = true;
+                        if (needsPass) {
+                            shadowPasses[s].lightCam.mUseViewMatrix = true;
+                            shadowPasses[s].lightCam.mViewMatrix = gShadowSlots[s].view;
+                            shadowPasses[s].lightCam.mUseProjectionMatrix = true;
+                            shadowPasses[s].lightCam.mProjectionMatrix = gShadowSlots[s].proj;
+                            ops.push_back(&shadowPasses[s]);
+                        }
+                    }
+                }
+                bool needsSkyVis = false;
+                if (prepareSkyVisAtlas(needsSkyVis, inInteraction)) {
+                    gSkyVisReadyThisFrame = true;
+                    if (needsSkyVis) {
+                        for (int k = 0; k < kSkyVisTiles; ++k) {
+                            skyVisPasses[k].lightCam.mUseViewMatrix = true;
+                            skyVisPasses[k].lightCam.mViewMatrix = gSkyVisView[k];
+                            skyVisPasses[k].lightCam.mUseProjectionMatrix = true;
+                            skyVisPasses[k].lightCam.mProjectionMatrix = gSkyVisProj[k];
+                            ops.push_back(&skyVisPasses[k]);
+                        }
+                    }
                 }
             }
 
             applyBackgroundClear(toonBase);
             ops.push_back(&toonBase);
 
-            if (!gForceMultiPass) {
-                if (gHasOpaqueToon) {
-                    ops.push_back(&toonSingle);
-                }
-                if (gHasMultiShaderOpaque) {
-                    ops.push_back(&multiShaderOpaque);
-                }
-                if (gHasTransparentToon) {
-                    ops.push_back(&toonTransparent);
-                }
-                if (gHasMultiShaderTransparent) {
-                    ops.push_back(&multiShaderTransparent);
-                }
-            } else {
-                while (toonMultiPasses.size() < gActiveBuckets.size()) {
-                    MString pname = MString("ReaPencil_toon_mat_") + static_cast<int>(toonMultiPasses.size());
-                    toonMultiPasses.push_back(std::make_unique<ToonMultiPass>(pname));
-                }
-                for (size_t i = 0; i < gActiveBuckets.size(); ++i) {
-                    toonMultiPasses[i]->bucketIndex = i;
-                    ops.push_back(toonMultiPasses[i].get());
+            if (gRtxActiveThisFrame) {
+                ops.push_back(&rtxComposite);
+            }
+
+            bool needVp2ToonPass = (!gRtxActiveThisFrame) || gHasAiToonBuckets;
+            if (needVp2ToonPass) {
+                if (!gForceMultiPass) {
+                    if (gHasOpaqueToon) {
+                        ops.push_back(&toonSingle);
+                    }
+                    if (gHasMultiShaderOpaque) {
+                        ops.push_back(&multiShaderOpaque);
+                    }
+                    if (gHasTransparentToon) {
+                        ops.push_back(&toonTransparent);
+                    }
+                    if (gHasMultiShaderTransparent) {
+                        ops.push_back(&multiShaderTransparent);
+                    }
+                } else {
+                    while (toonMultiPasses.size() < gActiveBuckets.size()) {
+                        MString pname = MString("ReaPencil_toon_mat_") + static_cast<int>(toonMultiPasses.size());
+                        toonMultiPasses.push_back(std::make_unique<ToonMultiPass>(pname));
+                    }
+                    for (size_t i = 0; i < gActiveBuckets.size(); ++i) {
+                        toonMultiPasses[i]->bucketIndex = i;
+                        ops.push_back(toonMultiPasses[i].get());
+                    }
                 }
             }
 
+            if (gAlphaMode) ops.push_back(&alphaDepth);
+            ops.push_back(&overlay);
+            ops.push_back(&hud);
+            ops.push_back(&present);
+        } else if (gToonEnabled && gRtxEnabled && !gShaderPath.empty() && hasProxyOrInstancer) {
+            // Proxy-only / MASH-Instancer-only scene (no regular aiStandardSurface/aiToon meshes)
+            updatePbrLightsAndSky();
+            gRtxActiveThisFrame = syncRtxSceneFromMaya(panelDest);
+            applyBackgroundClear(stdScene);
+            ops.push_back(&stdScene);
+            if (gRtxActiveThisFrame) {
+                ops.push_back(&rtxComposite);
+            }
             if (gAlphaMode) ops.push_back(&alphaDepth);
             ops.push_back(&overlay);
             ops.push_back(&hud);
@@ -2005,7 +4689,9 @@ extern "C" __declspec(dllexport) int rp_toon_get_enabled() {
 
 extern "C" __declspec(dllexport) void rp_toon_set_shadows_enabled(int enabled) {
     gShadowsEnabled = (enabled != 0);
-    if (gShadowsEnabled) gShadowMapValid = false;
+    if (gShadowsEnabled) {
+        for (int s = 0; s < kMaxShadowSlots; ++s) gShadowSlots[s].valid = false;
+    }
 }
 
 extern "C" __declspec(dllexport) int rp_toon_get_shadows_enabled() {
@@ -2015,7 +4701,7 @@ extern "C" __declspec(dllexport) int rp_toon_get_shadows_enabled() {
 extern "C" __declspec(dllexport) void rp_toon_set_shadow_res(unsigned res) {
     if (res >= 512 && res <= 4096 && gShadowRes != res) {
         gShadowRes = res;
-        gShadowMapValid = false;
+        for (int s = 0; s < kMaxShadowSlots; ++s) gShadowSlots[s].valid = false;
     }
 }
 
@@ -2025,7 +4711,8 @@ extern "C" __declspec(dllexport) void rp_toon_set_python_dirty(int dirty) {
 
 extern "C" __declspec(dllexport) void rp_toon_invalidate_shadows() {
     ++gSceneGeomGeneration;
-    gShadowMapValid = false;
+    for (int s = 0; s < kMaxShadowSlots; ++s) gShadowSlots[s].valid = false;
+    gSkyVisValid = false;
 }
 
 extern "C" __declspec(dllexport) void rp_toon_set_multipass(int enabled) {
@@ -2083,6 +4770,8 @@ extern "C" __declspec(dllexport) void rp_toon_set_texture(unsigned id, const flo
     slot.height = h;
     slot.revision = rev;
     slot.rgba.assign(rgba, rgba + static_cast<size_t>(w) * h * 4);
+    slot.rtxRgba = slot.rgba;
+    std::vector<uint8_t>().swap(slot.rtxRgba8);
 }
 
 extern "C" __declspec(dllexport) void rp_toon_set_texture_r8(unsigned id, const uint8_t* r8, unsigned w, unsigned h, unsigned rev) {
@@ -2092,16 +4781,47 @@ extern "C" __declspec(dllexport) void rp_toon_set_texture_r8(unsigned id, const 
     if (slot.isMaskR8 && slot.revision == rev && slot.width == w && slot.height == h && slot.uploaded == rev) return;
     slot.isMaskR8 = true;
     std::vector<float>().swap(slot.rgba);
+    std::vector<float>().swap(slot.rtxRgba);
     slot.width = w;
     slot.height = h;
     slot.revision = rev;
-    slot.r8.assign(r8, r8 + static_cast<size_t>(w) * h);
+    size_t npx = static_cast<size_t>(w) * h;
+    slot.r8.assign(r8, r8 + npx);
+    slot.rtxRgba8.resize(npx * 4);
+    for (size_t i = 0; i < npx; ++i) {
+        uint8_t v = r8[i];
+        slot.rtxRgba8[i * 4 + 0] = v;
+        slot.rtxRgba8[i * 4 + 1] = v;
+        slot.rtxRgba8[i * 4 + 2] = v;
+        slot.rtxRgba8[i * 4 + 3] = 255;
+    }
 }
 
 extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     releaseToonShaders();
     releaseShadowResources();
     releaseTextures();
+    releaseRtxGlResources();
+    gRtxUploadedRev = ~0u;
+    gRtxUploadedGeomGen = ~0u;
+    gRtxUploadedVisHash = 0ull;
+    gRtxUploadedProxyRev = ~0u;
+    gRtxUploadedInstHash = 0ull;
+    gRtxUploadedHasAnyMesh = false;
+    gRtxDeformedThisFrame = false;
+    gRtxLastFrameHalfRes = false;
+    gRtxDynamicMeshKeys.clear();
+    gRtxStaticPoseHashes.clear();
+    gRtxDynBindings.clear();
+    gRtxDynVerts.clear();
+    gRtxPendingProxyAssets.clear();
+    gRtxActiveProxyAssets.clear();
+    gRtxPendingProxyNodes.clear();
+    gRtxActiveProxyNodes.clear();
+    gRtxProxyNodeByDagKey.clear();
+    gRtxLiveProxies.clear();
+    gRtxLiveInstancers.clear();
+    gRtxEngine.resetAccumulation();
     gActiveBuckets.clear();
     gPendingBuckets.clear();
     gActiveMeshMap.clear();
@@ -2117,6 +4837,10 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gHasMultiShaderOpaque = false;
     gHasMultiShaderTransparent = false;
     gHasNonToonObjects = false;
+    gHasPbrBuckets = false;
+    gSkyIblUploaded = false;
+    gSkyDomeActive = false;
+    gSkyEnvTexId = -1;
     gUploadedRevision = ~0u;
     gPythonNeedsSetup = true;
 }
@@ -2291,10 +5015,437 @@ extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_spec_aniso(
     p.specRotation = specRotation;
 }
 
+extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_pbr(
+    float diffuseRoughness,
+    float metalness,
+    float specIOR,
+    float subsurface,
+    float coatWeight,
+    float coatRoughness,
+    float coatIOR,
+    const float* coatColor,
+    float sheenWeight,
+    float sheenRoughness,
+    const float* sheenColor,
+    float scalarOpacity,
+    int alphaCutout,
+    int normalTexId,
+    float normalStrength,
+    int pbrMapsTexId
+) {
+    if (gPendingBuckets.empty() || !gPendingBuckets.back()) return;
+    auto& p = gPendingBuckets.back()->params;
+    p.pbrDiffuseRoughness = diffuseRoughness;
+    p.pbrMetalness = metalness;
+    p.pbrSpecIOR = specIOR;
+    p.pbrSubsurface = subsurface;
+    p.pbrCoatWeight = coatWeight;
+    p.pbrCoatRoughness = coatRoughness;
+    p.pbrCoatIOR = coatIOR;
+    if (coatColor) { p.pbrCoatColor[0] = coatColor[0]; p.pbrCoatColor[1] = coatColor[1]; p.pbrCoatColor[2] = coatColor[2]; }
+    p.pbrSheenWeight = sheenWeight;
+    p.pbrSheenRoughness = sheenRoughness;
+    if (sheenColor) { p.pbrSheenColor[0] = sheenColor[0]; p.pbrSheenColor[1] = sheenColor[1]; p.pbrSheenColor[2] = sheenColor[2]; }
+    p.pbrScalarOpacity = scalarOpacity;
+    p.pbrAlphaCutout = (alphaCutout != 0);
+    p.normalTexId = normalTexId;
+    p.normalStrength = normalStrength;
+    p.pbrMapsTexId = pbrMapsTexId;
+    // Alpha-cutout foliage stays in opaque pass (depth write + no sort issues); soft opacity uses transparent pass
+    if (p.toonMode == 2) {
+        p.isTransparent = (!p.pbrAlphaCutout) && ((p.opacitySource != 0) || (p.pbrScalarOpacity < 0.995f));
+    }
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_rtx_detail(
+    int baseUvSet,
+    int detailTexId,
+    int detailUvSet,
+    int detailBlendMode,
+    float detailAlpha
+) {
+    if (gPendingBuckets.empty()) return;
+    auto& p = gPendingBuckets.back()->params;
+    p.rtxBaseUvSet = baseUvSet;
+    p.rtxDetailTexId = detailTexId;
+    p.rtxDetailUvSet = detailUvSet;
+    p.rtxDetailBlendMode = detailBlendMode;
+    p.rtxDetailAlpha = detailAlpha;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_sky_ibl(
+    int enabled,
+    int envTexId,
+    float bandCount,
+    const float* sh27
+) {
+    gSkyIblUploaded = (enabled != 0);
+    gSkyEnvTexId = envTexId;
+    gSkyBandCount = std::max(1.0f, bandCount);
+    std::memset(gSkySH, 0, sizeof(gSkySH));
+    if (sh27) {
+        for (int i = 0; i < 9; ++i) {
+            gSkySH[i * 4 + 0] = sh27[i * 3 + 0];
+            gSkySH[i * 4 + 1] = sh27[i * 3 + 1];
+            gSkySH[i * 4 + 2] = sh27[i * 3 + 2];
+            gSkySH[i * 4 + 3] = 0.0f;
+        }
+    }
+}
+
+extern "C" __declspec(dllexport) int rp_toon_pbr_light_count() {
+    updatePbrLightsAndSky();
+    return gPbrLightCount;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_rtx_enabled(int enabled) {
+    gRtxEnabled = (enabled != 0);
+    gRtxEngine.resetAccumulation();
+}
+
+extern "C" __declspec(dllexport) int rp_toon_get_rtx_enabled() {
+    return gRtxEnabled ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_rtx_sky_env(int w, int h, const float* rgba32f) {
+    if (w <= 0 || h <= 0 || !rgba32f) {
+        gRtxSkyW = 0;
+        gRtxSkyH = 0;
+        gRtxSkyRgba.clear();
+        gRtxSkyDirty = false;
+        return;
+    }
+    gRtxSkyW = w;
+    gRtxSkyH = h;
+    gRtxSkyRgba.assign(rgba32f, rgba32f + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+    gRtxSkyDirty = true;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_rtx_settings(
+    int sppInteractive,
+    int sppIdle,
+    int targetSamples,
+    int batchSpp,
+    int maxBounces,
+    int enableDenoise,
+    int onlyArnoldPrimary
+) {
+    if (sppInteractive > 0) gRtxSppInteractive = static_cast<uint32_t>(sppInteractive);
+    if (sppIdle > 0) gRtxSppIdle = static_cast<uint32_t>(sppIdle);
+    if (targetSamples > 0) gRtxTargetSamples = static_cast<uint32_t>(targetSamples);
+    if (batchSpp > 0) gRtxBatchSpp = static_cast<uint32_t>(batchSpp);
+    if (maxBounces > 0) gRtxMaxBounces = static_cast<uint32_t>(maxBounces);
+    gRtxDenoise = (enableDenoise != 0);
+    gRtxOnlyArnoldPrimary = (onlyArnoldPrimary != 0);
+    gRtxEngine.resetAccumulation();
+}
+
+extern "C" __declspec(dllexport) int rp_toon_rtx_available() {
+    return gRtxEngine.isAvailable() ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_rtx_denoise_mode(int mode) {
+    uint32_t m = (mode <= 0) ? 0u : static_cast<uint32_t>(std::min(mode, 3));
+    if (gRtxDenoiseMode != m || gRtxDenoise != (m != 0u)) {
+        gRtxDenoiseMode = m;
+        gRtxDenoise = (m != 0u);
+        gRtxEngine.resetAccumulation();
+    }
+}
+
+extern "C" __declspec(dllexport) int rp_toon_get_rtx_denoise_mode() {
+    return gRtxDenoise ? static_cast<int>(gRtxDenoiseMode) : 0;
+}
+
+// Returns OIDN status: 0=not found, -1=DLL found (RTX not initialized yet), 1=CPU active, 2=SYCL, 3=CUDA GPU, 4=HIP
+extern "C" __declspec(dllexport) int rp_toon_rtx_oidn_status() {
+    if (gRtxEngine.isAvailable()) {
+        return gRtxEngine.oidnDeviceType();
+    }
+    std::string hintDir;
+    if (!gShaderPath.empty()) {
+        size_t p = gShaderPath.find_last_of("\\/");
+        if (p != std::string::npos) hintDir = gShaderPath.substr(0, p);
+    }
+    return reatoon_rtx::RtxEngine::probeOidnInstalled(hintDir) ? -1 : 0;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_rtx_dlss_mode(int mode) {
+    uint32_t m = (mode <= 0) ? 0u : static_cast<uint32_t>(std::min(mode, 5));
+    if (gRtxDlssMode != m) {
+        gRtxDlssMode = m;
+        gRtxEngine.resetAccumulation();
+    }
+}
+
+extern "C" __declspec(dllexport) int rp_toon_get_rtx_dlss_mode() {
+    return static_cast<int>(gRtxDlssMode);
+}
+
+// Returns DLSS status: 1=active & supported, -1=DLL found (RTX not initialized yet), 0=unavailable
+extern "C" __declspec(dllexport) int rp_toon_rtx_dlss_status() {
+    if (gRtxEngine.isAvailable()) {
+        return gRtxEngine.isDlssAvailable() ? 1 : 0;
+    }
+    std::string hintDir;
+    if (!gShaderPath.empty()) {
+        size_t p = gShaderPath.find_last_of("\\/");
+        if (p != std::string::npos) hintDir = gShaderPath.substr(0, p);
+    }
+    return reatoon_rtx::RtxEngine::probeDlssInstalled(hintDir) ? -1 : 0;
+}
+
+extern "C" __declspec(dllexport) const char* rp_toon_rtx_dlss_info() {
+    return gRtxEngine.dlssStatusString().c_str();
+}
+
+// Returns DLSS Ray Reconstruction status: 1=active & supported, -1=DLL found (RTX not initialized yet), 0=unavailable
+extern "C" __declspec(dllexport) int rp_toon_rtx_dlss_rr_status() {
+    if (gRtxEngine.isAvailable()) {
+        return gRtxEngine.isDlssRrAvailable() ? 1 : 0;
+    }
+    std::string hintDir;
+    if (!gShaderPath.empty()) {
+        size_t p = gShaderPath.find_last_of("\\/");
+        if (p != std::string::npos) hintDir = gShaderPath.substr(0, p);
+    }
+    return reatoon_rtx::RtxEngine::probeDlssRrInstalled(hintDir) ? -1 : 0;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_rtx_proxy_begin() {
+    gRtxPendingProxyAssets.clear();
+    gRtxPendingProxyNodes.clear();
+}
+
+extern "C" __declspec(dllexport) void rp_toon_rtx_proxy_add_asset(
+    const char* assetKey,
+    int numVerts,
+    const float* verts10f,
+    int numOpIdx,
+    const uint32_t* opIdx,
+    const uint32_t* opTriMat,
+    int numNoIdx,
+    const uint32_t* noIdx,
+    const uint32_t* noTriMat,
+    int numMats,
+    const void* mats160
+) {
+    if (!assetKey || !assetKey[0] || numVerts <= 0 || !verts10f) return;
+    RtxProxyAssetData data;
+    data.key = assetKey;
+    data.geom.vertices.resize(static_cast<size_t>(numVerts));
+    std::memcpy(data.geom.vertices.data(), verts10f, static_cast<size_t>(numVerts) * sizeof(reatoon_rtx::RtxVertex));
+    if (numOpIdx >= 3 && opIdx && opTriMat) {
+        data.geom.opaqueIndices.assign(opIdx, opIdx + static_cast<size_t>(numOpIdx));
+        data.geom.opaqueTriMats.assign(opTriMat, opTriMat + static_cast<size_t>(numOpIdx / 3));
+    }
+    if (numNoIdx >= 3 && noIdx && noTriMat) {
+        data.geom.nonOpaqueIndices.assign(noIdx, noIdx + static_cast<size_t>(numNoIdx));
+        data.geom.nonOpaqueTriMats.assign(noTriMat, noTriMat + static_cast<size_t>(numNoIdx / 3));
+    }
+    if (numMats > 0 && mats160) {
+        data.materials.resize(static_cast<size_t>(numMats));
+        std::memcpy(data.materials.data(), mats160, static_cast<size_t>(numMats) * sizeof(reatoon_rtx::RtxMaterial));
+    } else {
+        reatoon_rtx::RtxMaterial def = {};
+        def.baseColor[0] = def.baseColor[1] = def.baseColor[2] = 0.65f;
+        def.baseWeight = 0.85f;
+        def.specIOR = 1.5f;
+        def.opacity = 1.0f;
+        def.baseTexIdx = def.pbrTexIdx = def.opacityTexIdx = def.normalTexIdx = def.emissionTexIdx = def.detailTexIdx = -1;
+        def.flags = 2u;
+        data.materials.push_back(def);
+    }
+    gRtxPendingProxyAssets[data.key] = std::move(data);
+}
+
+extern "C" __declspec(dllexport) void rp_toon_rtx_proxy_add_node(
+    const char* dagPathStr,
+    const char* assetKey,
+    const char* overrideSgName,
+    int forceOverrideShader
+) {
+    if (!dagPathStr || !dagPathStr[0] || !assetKey || !assetKey[0]) return;
+    MSelectionList sel;
+    if (!sel.add(utf8ToMString(dagPathStr)) || sel.length() == 0) return;
+    MDagPath dp;
+    if (!sel.getDagPath(0, dp) || !dp.isValid()) return;
+    RtxProxyNodeRecord rec;
+    rec.dagPathStr = dagPathStr;
+    rec.dagPath = dp;
+    rec.dagKey = dagPathKey(dp);
+    rec.assetKey = assetKey;
+    rec.overrideSgName = overrideSgName ? overrideSgName : "";
+    rec.forceOverrideShader = (forceOverrideShader != 0);
+    gRtxPendingProxyNodes.push_back(std::move(rec));
+}
+
+extern "C" __declspec(dllexport) void rp_toon_rtx_proxy_end() {
+    gRtxActiveProxyAssets = std::move(gRtxPendingProxyAssets);
+    gRtxActiveProxyNodes = std::move(gRtxPendingProxyNodes);
+    gRtxProxyNodeByDagKey.clear();
+    for (size_t i = 0; i < gRtxActiveProxyNodes.size(); ++i) {
+        gRtxProxyNodeByDagKey[gRtxActiveProxyNodes[i].dagKey] = i;
+    }
+    ++gRtxProxyRevision;
+}
+
+extern "C" __declspec(dllexport) const char* rp_toon_rtx_oidn_info() {
+    return gRtxEngine.oidnStatusString().c_str();
+}
+
+extern "C" __declspec(dllexport) unsigned rp_toon_rtx_samples() {
+    return gRtxEngine.sampleCount();
+}
+
+extern "C" __declspec(dllexport) const char* rp_toon_rtx_last_error() {
+    return gRtxEngine.lastError().c_str();
+}
+
+extern "C" __declspec(dllexport) const char* rp_toon_rtx_perf() {
+    return gRtxPerfLog.c_str();
+}
+
+extern "C" __declspec(dllexport) void rp_toon_rtx_reset() {
+    gRtxEngine.resetAccumulation();
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_rtx_dynamic_res(int enabled) {
+    gRtxDynamicResEnabled = (enabled != 0);
+}
+
+extern "C" __declspec(dllexport) int rp_toon_get_rtx_dynamic_res() {
+    return gRtxDynamicResEnabled ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) int rp_toon_rtx_needs_refine() {
+    if (!gRtxActiveThisFrame || !gRtxEngine.isAvailable()) return 0;
+    return (gInInteractionThisFrame || gRtxLastFrameHalfRes || gRtxEngine.sampleCount() < gRtxTargetSamples) ? 1 : 0;
+}
+
+// Fast native C++ Radiance .hdr (32-bit RLE RGBE) loader + box-downsample to 1024x512 RGBA32F (~15 ms vs ~3.5s in Python!)
+extern "C" __declspec(dllexport) int rp_toon_load_rtx_sky_hdr(const char* utf8Path, const float* colorMat9) {
+    if (!utf8Path || !utf8Path[0]) return 0;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8Path, -1, nullptr, 0);
+    if (wlen <= 0) return 0;
+    std::wstring wpath(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8Path, -1, &wpath[0], wlen);
+    std::ifstream ifs(wpath, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) return 0;
+    std::streamsize sz = ifs.tellg();
+    if (sz <= 16) return 0;
+    ifs.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return 0;
+
+    // Parse Radiance header
+    size_t pos = 0;
+    auto readLine = [&]() -> std::string {
+        size_t start = pos;
+        while (pos < buf.size() && buf[pos] != '\n') ++pos;
+        size_t end = pos;
+        if (end > start && buf[end - 1] == '\r') --end;
+        if (pos < buf.size()) ++pos;
+        return std::string(reinterpret_cast<const char*>(buf.data() + start), end - start);
+    };
+    while (pos < buf.size()) {
+        std::string line = readLine();
+        if (line.empty()) break;
+    }
+    std::string resLine = readLine();
+    int h = 0, w = 0;
+    char s1[16] = {}, s2[16] = {};
+    if (std::sscanf(resLine.c_str(), "%15s %d %15s %d", s1, &h, s2, &w) != 4 || w <= 0 || h <= 0 || w > 16384 || h > 8192) {
+        return 0;
+    }
+
+    // Precompute RGBE exponent scale LUT
+    float expLut[256];
+    expLut[0] = 0.0f;
+    for (int e = 1; e < 256; ++e) {
+        expLut[e] = std::ldexp(1.0f, e - 136);
+    }
+
+    // Target downsampled size (max 1024x512)
+    int tw = std::min(w, 1024);
+    int th = std::min(h, 512);
+    std::vector<float> accum(static_cast<size_t>(tw) * th * 4u, 0.0f);
+    std::vector<uint32_t> counts(static_cast<size_t>(tw) * th, 0u);
+    std::vector<uint8_t> scan(static_cast<size_t>(w) * 4u);
+
+    const bool hasMat = (colorMat9 != nullptr);
+    for (int y = 0; y < h; ++y) {
+        if (pos + 4 <= buf.size() && buf[pos] == 2 && buf[pos + 1] == 2 && (((buf[pos + 2] << 8) | buf[pos + 3]) == w)) {
+            pos += 4;
+            for (int c = 0; c < 4; ++c) {
+                int x = 0;
+                while (x < w && pos < buf.size()) {
+                    uint8_t code = buf[pos++];
+                    if (code > 128) {
+                        int run = code - 128;
+                        if (pos >= buf.size()) break;
+                        uint8_t val = buf[pos++];
+                        int endX = std::min(w, x + run);
+                        for (; x < endX; ++x) scan[static_cast<size_t>(x) * 4u + c] = val;
+                    } else {
+                        int cnt = code;
+                        int endX = std::min(w, x + cnt);
+                        for (; x < endX && pos < buf.size(); ++x) scan[static_cast<size_t>(x) * 4u + c] = buf[pos++];
+                    }
+                }
+            }
+        } else {
+            size_t rowBytes = static_cast<size_t>(w) * 4u;
+            if (pos + rowBytes > buf.size()) return 0;
+            std::memcpy(scan.data(), buf.data() + pos, rowBytes);
+            pos += rowBytes;
+        }
+
+        int dy = (y * th) / h;
+        size_t dstRow = static_cast<size_t>(dy) * static_cast<size_t>(tw);
+        for (int x = 0; x < w; ++x) {
+            const uint8_t* p = &scan[static_cast<size_t>(x) * 4u];
+            float sc = expLut[p[3]];
+            float r = p[0] * sc;
+            float g = p[1] * sc;
+            float b = p[2] * sc;
+            if (hasMat) {
+                float nr = colorMat9[0] * r + colorMat9[1] * g + colorMat9[2] * b;
+                float ng = colorMat9[3] * r + colorMat9[4] * g + colorMat9[5] * b;
+                float nb = colorMat9[6] * r + colorMat9[7] * g + colorMat9[8] * b;
+                r = nr; g = ng; b = nb;
+            }
+            int dx = (x * tw) / w;
+            size_t di = dstRow + static_cast<size_t>(dx);
+            accum[di * 4u + 0u] += std::max(r, 0.0f);
+            accum[di * 4u + 1u] += std::max(g, 0.0f);
+            accum[di * 4u + 2u] += std::max(b, 0.0f);
+            counts[di] += 1u;
+        }
+    }
+
+    size_t nDst = static_cast<size_t>(tw) * static_cast<size_t>(th);
+    for (size_t i = 0; i < nDst; ++i) {
+        float inv = (counts[i] > 0u) ? (1.0f / static_cast<float>(counts[i])) : 0.0f;
+        accum[i * 4u + 0u] *= inv;
+        accum[i * 4u + 1u] *= inv;
+        accum[i * 4u + 2u] *= inv;
+        accum[i * 4u + 3u] = 1.0f;
+    }
+
+    gRtxSkyW = tw;
+    gRtxSkyH = th;
+    gRtxSkyRgba = std::move(accum);
+    gRtxSkyDirty = true;
+    gSkyIblUploaded = true;
+    return 1;
+}
+
 extern "C" __declspec(dllexport) void rp_toon_end() {
     ++gBucketRevision;
     ++gSceneGeomGeneration;
-    gShadowMapValid = false;
+    for (int s = 0; s < kMaxShadowSlots; ++s) gShadowSlots[s].valid = false;
+    gSkyVisValid = false;
     gMixedBatchCount = 0;
 }
 
@@ -2395,6 +5546,8 @@ MStatus uninitializePlugin(MObject) {
     gHasNonToonObjects = false;
     releaseShadowResources();
     releaseTextures();
+    releaseRtxGlResources();
+    gRtxEngine.shutdown();
 
     if (gOpaqueBlend) { MStateManager::releaseBlendState(gOpaqueBlend); gOpaqueBlend = nullptr; }
     if (gAlphaBlend) { MStateManager::releaseBlendState(gAlphaBlend); gAlphaBlend = nullptr; }

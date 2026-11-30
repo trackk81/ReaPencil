@@ -1,0 +1,201 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace reatoon_rtx {
+
+struct RtxVertex {
+    float pos[3];
+    float nx, ny, nz;
+    float uv[2];
+    float uv1[2];
+};
+static_assert(sizeof(RtxVertex) == 40, "RtxVertex must be 40 bytes");
+
+struct RtxMaterial {
+    float baseColor[3];
+    float baseWeight;
+    float specColor[3];
+    float specWeight;
+    float specRoughness;
+    float specIOR;
+    float metalness;
+    float diffRoughness;
+    float coatColor[3];
+    float coatWeight;
+    float coatRoughness;
+    float coatIOR;
+    float sssWeight;
+    float transmission;
+    float sssColor[3];
+    float opacity;
+    float emissionColor[3];
+    float emissionWeight;
+    int32_t baseTexIdx;
+    int32_t pbrTexIdx;
+    int32_t opacityTexIdx;
+    int32_t normalTexIdx;
+    int32_t emissionTexIdx;
+    uint32_t flags;        // bit0=alphaCutout, bit1=arnoldOwned, bit2=hasNormalTex, bit3=unlitEmission, bit4=baseUsesUv1, bit5=detailUsesUv1
+    float normalStrength;
+    int32_t detailTexIdx;
+    uint32_t detailBlendMode;
+    float detailAlpha;
+    float pad0;
+    float pad1;
+};
+static_assert(sizeof(RtxMaterial) == 160, "RtxMaterial size mismatch");
+
+struct RtxLight {
+    float pos[3];
+    uint32_t type;         // 0=dir, 1=point, 2=spot, 3=quadArea
+    float dir[3];
+    uint32_t flags;        // bit0=emitDiff, bit1=emitSpec, bit2=normalize, bit3=castShadows
+    float colorInt[3];
+    float radius;
+    float extra[4];
+    float axisU[3];
+    float diffScale;
+    float axisV[3];
+    float specScale;
+};
+static_assert(sizeof(RtxLight) == 96, "RtxLight size mismatch");
+
+struct RtxTextureUpload {
+    int width = 0;
+    int height = 0;
+    bool isFloat = false;               // true=RGBA32F, false=RGBA8_UNORM
+    uint64_t revision = 0;              // non-zero cache key; unchanged slots skip GPU re-upload!
+    const uint8_t* rgba8 = nullptr;     // size = width * height * 4
+    const float* rgba32f = nullptr;     // size = width * height * 4
+};
+
+struct RtxGeometryGroup {
+    std::vector<RtxVertex> vertices;
+    std::vector<uint32_t> opaqueIndices;      // triangle indices (3*N)
+    std::vector<uint32_t> opaqueTriMats;      // material index per opaque triangle
+    std::vector<uint32_t> nonOpaqueIndices;   // alpha-cutout or transparent glass triangles
+    std::vector<uint32_t> nonOpaqueTriMats;   // material index per non-opaque triangle
+};
+
+struct RtxInstanceMesh {
+    // Local-space prototype geometry (built once into 1 shared PREFER_FAST_TRACE BLAS per opaque/non-opaque part)
+    RtxGeometryGroup geom;
+};
+
+struct RtxInstanceDesc {
+    uint32_t meshIdx = 0;         // Index into RtxSceneUpload::instanceMeshes
+    float transform[12] = {       // Row-major 3x4 Object-to-World matrix (DXR layout)
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f
+    };
+    uint8_t instanceMask = 0x03;  // 0x03=both, 0x02=shadowOnly, 0x01=primaryOnly
+    int32_t overrideMatIdx = -1;  // -1 = per-triangle gTriMat; >=0 = override all triangles of this instance
+};
+
+struct RtxSceneUpload {
+    // Static visibility groups (PREFER_FAST_TRACE BLAS, built once):
+    //   group 0: mask 0x03 (primaryVisibility=1 && castsShadows=1)
+    //   group 1: mask 0x02 (primaryVisibility=0 && castsShadows=1, e.g. shadow blockers)
+    //   group 2: mask 0x01 (primaryVisibility=1 && castsShadows=0)
+    RtxGeometryGroup groupBoth;
+    RtxGeometryGroup groupShadowOnly;
+    RtxGeometryGroup groupPrimaryOnly;
+    // Dynamic/Deforming visibility groups (ALLOW_UPDATE BLAS -> ~0.5ms GPU In-Place Refit!):
+    RtxGeometryGroup dynGroupBoth;
+    RtxGeometryGroup dynGroupShadowOnly;
+    RtxGeometryGroup dynGroupPrimaryOnly;
+    // Hardware DXR 1.1 Instanced Prototype Assets & Instances (aiStandIn / gpuCache / USD / MASH Instancer!)
+    std::vector<RtxInstanceMesh> instanceMeshes;
+    std::vector<RtxInstanceDesc> instances;
+    std::vector<RtxMaterial> materials;
+    std::vector<RtxTextureUpload> textures;
+};
+
+struct RtxFrameParams {
+    float invViewProj[16];
+    float viewProj[16];
+    float viewMatrix[16];          // Row-major world-to-view (Maya MMatrix) for DLSS-RR
+    float projMatrix[16];          // Row-major D3D12-NDC view-to-clip for DLSS-RR
+    float skyInvRot[16];
+    float camPos[3];
+    float skyColorTint[3];
+    float skyIntensity = 0.0f;
+    float skyDiffScale = 1.0f;
+    float skySpecScale = 1.0f;
+    uint32_t skyCameraVis = 0;
+    uint32_t onlyArnoldPrimary = 0;
+    uint32_t maxBounces = 5;
+    uint32_t maxDiffDepth = 1;
+    uint32_t maxSpecDepth = 1;
+    uint32_t sppThisFrame = 2;
+    float indirectClamp = 12.0f;
+    bool enableDenoise = true;
+    uint32_t denoiseMode = 3;      // 0=Off, 1=GPU A-Trous, 2=Hybrid (GPU A-Trous + Intel OIDN AI), 3=NVIDIA DLSS Ray Reconstruction
+    uint32_t dlssMode = 0;         // 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)
+    bool inInteraction = false;    // true while camera/object dragging -> always use fast GPU A-Trous / 1-spp RR
+    uint32_t targetSamples = 256;
+    bool forceResetAccum = false;
+    bool hasViewProjMatrices = false;
+};
+
+class RtxEngine {
+public:
+    RtxEngine();
+    ~RtxEngine();
+
+    bool initialize(const std::string& shaderDir);
+    void shutdown();
+    bool isAvailable() const;
+    const std::string& lastError() const;
+
+    // Returns OIDN device type: 0=unavailable, 1=CPU, 2=SYCL, 3=CUDA, 4=HIP
+    int oidnDeviceType() const;
+    const std::string& oidnStatusString() const;
+    // Lightweight filesystem check (no DLL load) for UI status before RTX initializes
+    static bool probeOidnInstalled(const std::string& hintDir = "");
+
+    // NVIDIA DLSS 4.5+ (Super Resolution K/L/M & Ray Reconstruction RR2) status
+    bool isDlssAvailable() const;
+    bool isDlssRrAvailable() const;
+    const std::string& dlssStatusString() const;
+    static bool probeDlssInstalled(const std::string& hintDir = "");
+    static bool probeDlssRrInstalled(const std::string& hintDir = "");
+
+    bool uploadScene(const RtxSceneUpload& scene);
+    // Ultra-fast (~0.5-1.5ms) GPU vertex copy + DXR 1.1 BLAS In-Place Refit + TLAS update for deforming/moving meshes!
+    // dynVerts must match the exact concatenated vertex layout of (dynGroupBoth, dynGroupShadowOnly, dynGroupPrimaryOnly).
+    bool updateDynamicVertices(const RtxVertex* dynVerts, uint32_t dynVertCount);
+    uint32_t dynamicVertexCount() const;
+    // Ultra-fast (~0.1ms) TLAS-only update when proxies move or MASH instancers animate (zero BLAS rebuild!)
+    bool updateInstances(const std::vector<RtxInstanceDesc>& newInstances);
+    bool uploadSkyEnv(int width, int height, const float* rgba32f);
+    void resetAccumulation();
+    uint32_t sampleCount() const;
+
+    // Renders frame and outputs host-readable RGBA16F (outColorW x outColorH) + R32F depth (outDepthW x outDepthH).
+    // When DLSS is active, traces at optimal render resolution and upscales on GPU to full (displayW x displayH)!
+    bool renderFrame(
+        const RtxFrameParams& params,
+        const std::vector<RtxLight>& lights,
+        uint32_t displayWidth,
+        uint32_t displayHeight,
+        uint32_t renderWidthOverride,
+        uint32_t renderHeightOverride,
+        const uint16_t*& outRgba16f,
+        uint32_t& outColorW,
+        uint32_t& outColorH,
+        const float*& outDepth32f,
+        uint32_t& outDepthW,
+        uint32_t& outDepthH
+    );
+
+private:
+    struct Impl;
+    Impl* m_impl = nullptr;
+};
+
+} // namespace reatoon_rtx
