@@ -31,15 +31,30 @@ def remove_menu():
         cmds.deleteUI(MENU)
 
 
-def install_menu():
+def _main_window():
+    try:
+        from maya import mel
+        win = mel.eval('$rea_tmp_mw = $gMainWindow')
+        if win and cmds.window(win, exists=True):
+            return win
+    except Exception:
+        pass
+    return "MayaWindow"
+
+
+def install_menu(_attempt=0):
     global _menu_watcher
     # Deferred callbacks can arrive after unload.
     if not hasattr(cmds, "reaToonUI"):
         return
-    from . import preview_renderers
-    preview_renderers.register()
+    parent = _main_window()
+    if not cmds.window(parent, exists=True):
+        if _attempt < 15:
+            from maya import utils
+            utils.executeDeferred(lambda: install_menu(_attempt + 1))
+        return
     remove_menu()
-    cmds.menu(MENU, label=tr("ReaPencil"), parent="MayaWindow", tearOff=True)
+    cmds.menu(MENU, label=tr("ReaPencil"), parent=parent, tearOff=True)
     cmds.menuItem(label=tr("Open Line Window"), command=lambda *_: show())
     from . import menu_actions
     cmds.menuItem(label=tr("Pencil+ 장면 가져오기 / 이전"),command=lambda *_:_safe(menu_actions.import_pencil_scene))
@@ -49,7 +64,6 @@ def install_menu():
     from . import alpha_boundary
     cmds.menuItem(label=tr("Alpha Boundary"),command=lambda *_:_safe(alpha_boundary.show))
     cmds.menuItem(divider=True)
-    from . import fast_viewport
     cmds.menuItem(label=tr("Use ReaPencil in Render Settings"), command=lambda *_: _safe(_select_renderer))
     cmds.menuItem(label=tr("Inspect Pencil+ compatibility"), command=lambda *_: _safe(_pencil_import, True))
     cmds.menuItem(label=tr("Import Pencil+ settings"), command=lambda *_: _safe(menu_actions.import_pencil_scene))
@@ -67,7 +81,16 @@ def install_menu():
     from . import i18n
     cmds.menuItem(divider=True)
     cmds.menuItem(label=tr('ReaPencil Settings…'),command=lambda *_:i18n.show_settings())
-    _menu_watcher=_AdjacentMenu()
+    try:
+        from . import preview_renderers
+        preview_renderers.register()
+    except Exception:
+        traceback.print_exc()
+    try:
+        _menu_watcher=_AdjacentMenu()
+    except Exception:
+        _menu_watcher=None
+        traceback.print_exc()
 
 
 class _AdjacentMenu:
@@ -101,26 +124,34 @@ class _AdjacentMenu:
 
     def place(self):
         if not self.active:return
-        actions=self.bar.actions()
-        def label(action):return action.text().replace('&','').replace(' ','').lower()
-        own=next((a for a in actions if label(a)=='reapencil'),None)
-        pencil=next((a for a in actions if label(a).startswith('pencil+')),None)
-        if own is None or pencil is None:return
-        index=actions.index(pencil)
-        if index+1<len(actions) and actions[index+1]==own:return
-        self.bar.removeAction(own)
-        actions=self.bar.actions()
-        index=actions.index(pencil)
-        self.bar.insertAction(actions[index+1] if index+1<len(actions) else None,own)
+        try:
+            actions=self.bar.actions()
+            def label(action):return action.text().replace('&','').replace(' ','').lower()
+            own=next((a for a in actions if label(a)=='reapencil'),None)
+            pencil=next((a for a in actions if label(a).startswith('pencil+')),None)
+            if own is None or pencil is None:return
+            index=actions.index(pencil)
+            if index+1<len(actions) and actions[index+1]==own:return
+            self.bar.removeAction(own)
+            actions=self.bar.actions()
+            index=actions.index(pencil)
+            self.bar.insertAction(actions[index+1] if index+1<len(actions) else None,own)
+        except RuntimeError:
+            self.active=False
 
     def stop(self):
         self.active=False
-        self.timer.stop()
-        self.bar.removeEventFilter(self.watch)
-        self.watch.deleteLater()
+        try:
+            self.timer.stop()
+            self.bar.removeEventFilter(self.watch)
+            self.watch.deleteLater()
+        except RuntimeError:
+            pass
 
 
 def show():
+    if not cmds.about(batch=True) and not cmds.menu(MENU, exists=True):
+        install_menu()
     from . import line_editor
     return line_editor.show()
 

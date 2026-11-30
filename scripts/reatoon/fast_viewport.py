@@ -31,7 +31,8 @@ def register():
         root=Path(__file__).resolve().parents[2]
         path=root/'plug-ins'/str(cmds.about(version=True))/'reaPencilFast159.mll'
         if not path.is_file():raise RuntimeError('Fast preview module is unavailable for this Maya version')
-        _plugin=cmds.loadPlugin(str(path),quiet=True)[0]
+        loaded=cmds.loadPlugin(str(path),quiet=True)
+        _plugin=loaded[0] if loaded else path.stem
         cmds.pluginInfo(_plugin,e=True,autoload=False)
         _library=ctypes.CDLL(str(path))
         _library.rp_fast_config.argtypes=[ctypes.c_char_p,ctypes.c_float,ctypes.c_float,ctypes.POINTER(ctypes.c_float)]

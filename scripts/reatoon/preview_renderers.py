@@ -71,13 +71,29 @@ class Preview(render.MRenderOverride):
 def register():
     global _override
     if _override is not None:return
+    from pathlib import Path
+    from maya.api import OpenMaya as om
     from . import fast_viewport,toon_viewport
-    fast_viewport.register()
-    mel.eval('source "reaPencilPreviewOptionBox.mel"; source "reaPencilFastPreviewOptionBox.mel";')
-    if toon_viewport.register():
-        _override='native'
-        return
-    _override=Preview();render.MRenderer.registerOverride(_override)
+    try:
+        fast_viewport.register()
+    except Exception as exc:
+        om.MGlobal.displayWarning('ReaPencil Fast Preview unavailable: %s' % exc)
+    scripts_dir=Path(__file__).resolve().parents[1]
+    for mel_name in ('reaPencilPreviewOptionBox.mel','reaPencilFastPreviewOptionBox.mel'):
+        mel_file=scripts_dir/mel_name
+        try:
+            target=mel_file.as_posix() if mel_file.is_file() else mel_name
+            mel.eval('source "%s";' % target)
+        except Exception as exc:
+            om.MGlobal.displayWarning('ReaPencil MEL source warning (%s): %s' % (mel_name,exc))
+    try:
+        if toon_viewport.register():
+            _override='native'
+            return
+        _override=Preview();render.MRenderer.registerOverride(_override)
+    except Exception as exc:
+        _override=None
+        om.MGlobal.displayWarning('ReaPencil Preview override unavailable: %s' % exc)
 
 _release_pending=False
 
