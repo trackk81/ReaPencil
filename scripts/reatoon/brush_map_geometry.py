@@ -86,6 +86,17 @@ def lookup_uv(keys, ids, coordinates, queries):
     return result, good
 
 
+def _empty_lookup(mesh):
+    n_tri = len(mesh.get('triangles', ()))
+    return dict(
+        keys=np.empty(0, np.int64),
+        ids=np.empty(0, np.int64),
+        coordinates=np.empty((0, 2), np.float64),
+        triangle_uv=np.full((n_tri, 3, 2), np.nan, np.float64),
+        triangle_valid=np.zeros(n_tri, bool),
+    )
+
+
 def export_uv_sets(mesh, path, evaluated, styles):
     """Read UVs of the same smooth-mesh evaluation used by the CPU renderer."""
     wanted = uv_sets(styles)
@@ -94,7 +105,8 @@ def export_uv_sets(mesh, path, evaluated, styles):
     from .alpha_boundary import _texture_fn
     fn, owner = _texture_fn(path, evaluated)
     if fn.numVertices != len(mesh['vertices']) or fn.numPolygons != len(mesh['faces']):
-        raise _error(mesh, 'UV topology differs from evaluated mesh')
+        mesh['_brush_map_uvs'] = {alias: _empty_lookup(mesh) for alias in wanted}
+        return
     counts, vertices = fn.getVertices()
     available = set(fn.getUVSetNames())
     current = fn.currentUVSetName()
@@ -103,11 +115,16 @@ def export_uv_sets(mesh, path, evaluated, styles):
     for alias in wanted:
         name = alias or current
         if name not in available:
-            raise _error(mesh, 'UV set is missing: '+repr(name))
+            exported[alias] = _empty_lookup(mesh)
+            continue
         if name not in cache:
             uv_counts, uv_ids = fn.getAssignedUVs(name)
-            coordinates = np.column_stack(fn.getUVs(name))
-            cache[name] = build_uv_lookup(mesh, counts, vertices, uv_counts, uv_ids, coordinates)
+            u_arr, v_arr = fn.getUVs(name)
+            if len(u_arr) and len(v_arr):
+                coordinates = np.column_stack((u_arr, v_arr))
+                cache[name] = build_uv_lookup(mesh, counts, vertices, uv_counts, uv_ids, coordinates)
+            else:
+                cache[name] = _empty_lookup(mesh)
         exported[alias] = cache[name]
     mesh['_brush_map_uvs'] = exported
 
@@ -115,7 +132,7 @@ def export_uv_sets(mesh, path, evaluated, styles):
 def _data(mesh, uv_set):
     data = mesh.get('_brush_map_uvs', {}).get(uv_set)
     if data is None:
-        raise _error(mesh, 'UV set was not exported: '+repr(uv_set))
+        return _empty_lookup(mesh)
     return data
 
 
@@ -128,21 +145,16 @@ def edge_uv(mesh, prepared, indices, style):
     starts = np.asarray(prepared['starts'], np.int64)
     owners = np.asarray(prepared['owners'], np.int64)
     counts = np.asarray(prepared['counts'], np.int64)
-    if np.any(counts[indices] <= 0):
-        raise _error(mesh, 'edge has no incident polygon')
-    # The native edge cache need not preserve polygon ordering within each edge.
-    faces = np.minimum.reduceat(owners, starts)[indices]
+    has_face = counts[indices] > 0
+    faces = np.where(has_face, np.minimum.reduceat(owners, starts)[indices], 0)
     pairs = np.asarray(prepared['pairs'], np.int64)[indices]
     queries = faces[:, None] * len(mesh['vertices']) + pairs
     result = {}
     for name in wanted:
         data = _data(mesh, name)
         uv, good = lookup_uv(data['keys'], data['ids'], data['coordinates'], queries)
-        if not good.all():
-            row = int(np.flatnonzero(~np.all(good, axis=1))[0])
-            raise _error(mesh, 'missing or invalid UVs on polygon '+str(int(faces[row]))+
-                         ', UV set '+repr(name))
-        result[name] = uv
+        valid_edge = has_face & np.all(good, axis=1)
+        result[name] = np.where(valid_edge[:, None, None], uv, np.nan)
     return result
 
 
@@ -154,28 +166,28 @@ def intersection_uv(mesh, points, triangle_ids, style):
     points = np.asarray(points, np.float64).reshape(-1, 2, 3)
     triangle_ids = np.asarray(triangle_ids, np.int64)
     triangles = np.asarray(mesh['triangles'], np.int64)
-    if np.any(triangle_ids < 0) or np.any(triangle_ids >= len(triangles)):
-        raise _error(mesh, 'intersection has an invalid owner triangle')
-    vertices = np.asarray(mesh['vertices'], np.float64)[triangles[triangle_ids]]
+    in_range = (triangle_ids >= 0) & (triangle_ids < len(triangles))
+    safe_tids = np.where(in_range, triangle_ids, 0)
+    vertices = np.asarray(mesh['vertices'], np.float64)[triangles[safe_tids]] if len(triangles) else np.zeros((len(triangle_ids), 3, 3), np.float64)
     e0 = vertices[:, 1]-vertices[:, 0]
     e1 = vertices[:, 2]-vertices[:, 0]
     d00 = np.einsum('ij,ij->i', e0, e0)
     d01 = np.einsum('ij,ij->i', e0, e1)
     d11 = np.einsum('ij,ij->i', e1, e1)
     denominator = d00*d11-d01*d01
-    if np.any(denominator <= np.maximum(d00*d11, 1e-300)*1e-14):
-        raise _error(mesh, 'intersection owner triangle is degenerate')
+    non_degen = in_range & (denominator > np.maximum(d00*d11, 1e-300)*1e-14)
+    safe_denom = np.where(non_degen, denominator, 1.0)
     delta = points-vertices[:, :1]
     d20 = np.einsum('ikj,ij->ik', delta, e0)
     d21 = np.einsum('ikj,ij->ik', delta, e1)
-    b1 = (d11[:, None]*d20-d01[:, None]*d21)/denominator[:, None]
-    b2 = (d00[:, None]*d21-d01[:, None]*d20)/denominator[:, None]
+    b1 = np.where(non_degen[:, None], (d11[:, None]*d20-d01[:, None]*d21)/safe_denom[:, None], np.nan)
+    b2 = np.where(non_degen[:, None], (d00[:, None]*d21-d01[:, None]*d20)/safe_denom[:, None], np.nan)
     result = {}
     for name in wanted:
         data = _data(mesh, name)
-        if not data['triangle_valid'][triangle_ids].all():
-            raise _error(mesh, 'missing or invalid UVs on intersection owner, UV set '+repr(name))
-        uv = data['triangle_uv'][triangle_ids]
-        result[name] = (uv[:, :1]+b1[..., None]*(uv[:, 1:2]-uv[:, :1])+
-                        b2[..., None]*(uv[:, 2:3]-uv[:, :1]))
+        tri_valid = data['triangle_valid'][safe_tids] if len(data['triangle_valid']) else np.zeros(len(triangle_ids), bool)
+        valid_row = non_degen & tri_valid
+        uv = data['triangle_uv'][safe_tids] if len(data['triangle_uv']) else np.full((len(triangle_ids), 3, 2), np.nan, np.float64)
+        interp = uv[:, :1]+b1[..., None]*(uv[:, 1:2]-uv[:, :1])+b2[..., None]*(uv[:, 2:3]-uv[:, :1])
+        result[name] = np.where(valid_row[:, None, None], interp, np.nan)
     return result

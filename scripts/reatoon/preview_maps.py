@@ -160,9 +160,9 @@ def pack_uv(uvs,style,count):
         descriptor=style.get('brush_maps',{}).get(channel)
         if not maps.active(descriptor):continue
         uv=uvs[descriptor.get('uv_set','')]
-        if not np.isfinite(uv).all() or np.any(uv < -1e-6) or np.any(uv > 1.+1e-6):
-            raise ValueError('Brush maps require assigned UVs in the 0..1 tile')
-        values[:,:,start:start+2]=uv
+        if not np.isfinite(uv).all():
+            raise ValueError('Brush maps require assigned UVs')
+        values[:,:,start:start+2]=np.clip(uv, 0., 1.)
     return values
 
 

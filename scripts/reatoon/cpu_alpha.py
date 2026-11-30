@@ -314,8 +314,8 @@ def append_boundaries(mesh,index,face_styles,styles,line,segments,camera,triangl
                             map_uvs={}
                             for uv_set in uv_sets(style):
                                 data=_data(mesh,uv_set)
-                                if not data['triangle_valid'][source_ids].all():raise _error(mesh,'missing or invalid UVs on alpha contour owner, UV set '+repr(uv_set))
-                                map_uvs[uv_set]=np.einsum('sab,tbc->tsac',bary,data['triangle_uv'][source_ids]).reshape(-1,2,2)
+                                tri_uv=np.where(data['triangle_valid'][source_ids,None,None],data['triangle_uv'][source_ids],np.nan)
+                                map_uvs[uv_set]=np.einsum('sab,tbc->tsac',bary,tri_uv).reshape(-1,2,2)
                         _add(segments,mesh,index,points,2,style,line,keys,map_uvs)
 
 

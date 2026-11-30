@@ -20,10 +20,9 @@ def sample(texture, uv):
         raise ValueError('Brush map must contain finite RGB samples')
     uv = np.asarray(uv, np.float64)
     if not np.isfinite(uv).all():
-        raise ValueError('Brush map UV coordinates must be finite')
-    if texture.get('uv_domain') and (np.any(uv < -1e-6) or np.any(uv > 1.+1e-6)):
-        raise ValueError('Brush maps currently require UVs in the 0..1 tile; tiled/UDIM UVs are not supported')
+        uv = np.where(np.isfinite(uv), uv, 0.0)
     # Maya samples are at texel centres, bottom row first (v increases upwards).
+    # Clamp/wrap out-of-tile UVs smoothly instead of aborting the whole render.
     h, w = pixels.shape[:2]
     repeat = texture.get('repeat', True)
     q = (uv % 1. if repeat else np.clip(uv, 0., 1.))*[w, h]-.5
@@ -85,7 +84,11 @@ def _piece_batches(part, camera, ss, textures):
         hi=np.where(parallel & ((a < -margin)|(a>extent+margin)), -1., hi)
     ids=np.flatnonzero(hi>lo)
     for source in ids:
-        count=max(1,int(np.ceil(np.linalg.norm(delta[source])*(hi[source]-lo[source])*2./ss)))
+        has_valid_uv = any(
+            np.isfinite(part['map_uvs'][m.get('uv_set','')][source]).all()
+            for m in maps.values()
+        )
+        count=max(1,int(np.ceil(np.linalg.norm(delta[source])*(hi[source]-lo[source])*2./ss))) if has_valid_uv else 1
         for first in range(0,count,BATCH_SIZE):
             last=min(first+BATCH_SIZE,count)
             t=lo[source]+(hi[source]-lo[source])*np.arange(first,last+1)/count
@@ -105,6 +108,8 @@ def _piece_batches(part, camera, ss, textures):
             item['profile_u']=u[0]+np.stack([t[:-1],t[1:]],axis=1)*(u[1]-u[0])
             for channel,m in maps.items():
                 uv=part['map_uvs'][m.get('uv_set','')][source]
+                if not np.isfinite(uv).all():
+                    continue
                 rgb=np.clip(sample(textures[m['texture_id']],uv[0]+rmid[:,None]*(uv[1]-uv[0])),0.,1.)
                 amount=float(m.get('amount',1.))
                 if channel=='color':item['mapped_colors']=np.asarray(s['line_color'])*(1-amount)+rgb*amount
