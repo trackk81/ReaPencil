@@ -366,7 +366,24 @@ def _node_changed(node,*_,added=False):
         if kind=='revToonLine':_graph_mode=True
         request_refresh(graph_changed=True)
         return
-    if kind in ('mesh','shadingEngine','instancer','polyCrease','polySoftEdge') or node.hasFn(om.MFn.kMesh):
+    if kind=='shadingEngine':
+        # Newly created shadingEngine in Hypershade has 0 members: attach lightweight
+        # callbacks directly instead of triggering a full scene/GPU rebuild!
+        try:
+            key = om.MObjectHandle(node).hashCode()
+            if added:
+                _sg_member_snapshots[key] = _sg_real_members(node) or ()
+                _node_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(node, _attribute_changed))
+                _node_callbacks.append(om.MObjectSetMessage.addSetMembersModifiedCallback(node, _targets_changed))
+                return
+            prev_snap = _sg_member_snapshots.pop(key, None)
+            if prev_snap == ():
+                return
+        except RuntimeError:
+            pass
+        _scene_changed()
+        return
+    if kind in ('mesh','instancer','polyCrease','polySoftEdge') or node.hasFn(om.MFn.kMesh):
         _scene_changed()
         return
     if kind=='transform' and _has_mesh_descendant(node):
@@ -411,6 +428,13 @@ def _attribute_changed(message, *args):
                 # querying set members mid-connection breaks Maya's per-face `sets -e -fe` assignment.
                 # Real membership edits are safely handled by _targets_changed (addSetMembersModifiedCallback).
                 return
+            if kind=='shadingEngine':
+                try:
+                    if _sg_member_snapshots.get(om.MObjectHandle(plug.node()).hashCode()) == ():
+                        # Unassigned shadingEngine being wired in Hypershade: zero scene impact!
+                        return
+                except RuntimeError:
+                    pass
             _invalidate(plug.node())
             if om.MObjectHandle(plug.node()).hashCode() in _alpha_dependency_hashes:
                 _gpu_rebuild=True;_smooth_rebuild_only=False

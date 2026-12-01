@@ -38,6 +38,7 @@ _sky_ibl_cache = {}    # signature -> (sh_27_float32, env_atlas_rgba_float32)
 _sg_spec_cache = {}    # (sg, include_maya_std, uv1_key) -> spec dict or None
 _sync_eval_cache = {}  # ephemeral per-sync node -> (const_rgb, rgba_2d, sig) to avoid double traversal
 _in_sync_eval = False
+_active_sgs = set()  # shadingEngine names currently assigned to at least one mesh in the scene
 _node_to_sgs = {}      # upstream node name -> set of dependent SG names
 _dirty_sgs = set()     # SGs whose upstream attributes changed since last sync
 _all_sgs_dirty = True  # True on initial sync / scene reset / global structural edits
@@ -383,6 +384,7 @@ def release_gpu(*_):
     _sg_spec_cache.clear()
     _node_to_sgs.clear()
     _dirty_sgs.clear()
+    _active_sgs.clear()
     _watched_node_keys.clear()
     _next_tex_id = 0
     _tex_revision += 1
@@ -415,8 +417,39 @@ def _watch_single_obj(obj):
         pass
 
 
-def _node_added_or_removed(node, *_):
-    global _dirty, _watchers_stale, _all_sgs_dirty
+_LIGHT_NODE_TYPES = frozenset((
+    'aiAreaLight', 'aiSkyDomeLight', 'aiMeshLight', 'aiPhotometricLight',
+))
+
+
+def _node_added(node, *_):
+    global _watchers_stale, _all_sgs_dirty
+    try:
+        fn = om.MFnDependencyNode(node)
+        t = fn.typeName
+    except RuntimeError:
+        mark_dirty()
+        _watchers_stale = True
+        _all_sgs_dirty = True
+        return
+    if t == 'mesh':
+        if _is_internal_preview_geom(node):
+            return
+        # Adding a mesh does NOT invalidate cached ShadingEngine specs or shader watchers!
+        mark_dirty()
+        return
+    if t in _TOON_NODE_TYPES:
+        _watch_single_obj(node)
+        if t in _LIGHT_NODE_TYPES:
+            # Adding an Arnold light affects scene illumination immediately.
+            mark_dirty()
+        # Newly created shaders / shadingEngines / texture / utility nodes in Hypershade
+        # are unassigned at creation time: just watch them and do NOT trigger sync/RTX rebuild
+        # until they are actually assigned to a mesh or connected into an active shader!
+
+
+def _node_removed(node, *_):
+    global _watchers_stale, _all_sgs_dirty
     try:
         fn = om.MFnDependencyNode(node)
         t = fn.typeName
@@ -429,18 +462,23 @@ def _node_added_or_removed(node, *_):
     if t == 'mesh':
         if _is_internal_preview_geom(node):
             return
-        # Adding/removing a mesh does NOT invalidate cached ShadingEngine specs or shader watchers!
         mark_dirty()
         return
     if t in _TOON_NODE_TYPES:
-        _watch_single_obj(node)
-        if t in ('aiAreaLight', 'aiSkyDomeLight', 'aiMeshLight', 'aiPhotometricLight', 'aiStandardSurface', 'standardSurface'):
-            _all_sgs_dirty = True
-        elif nname in _node_to_sgs:
-            _dirty_sgs.update(_node_to_sgs[nname])
+        if t in _LIGHT_NODE_TYPES:
+            mark_dirty()
         elif t == 'shadingEngine':
-            _dirty_sgs.add(nname)
-        mark_dirty()
+            if nname in _active_sgs:
+                _dirty_sgs.add(nname)
+                mark_dirty()
+            else:
+                _dirty_sgs.discard(nname)
+        elif nname in _node_to_sgs:
+            sgs = _node_to_sgs[nname]
+            _dirty_sgs.update(sgs)
+            if sgs & _active_sgs:
+                mark_dirty()
+        # Deleting unused shaders/textures in Hypershade causes zero viewport work!
 
 
 _sg_snapshots = {}
@@ -540,22 +578,54 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             return
     except Exception:
         pass
-    global _watchers_stale, _all_sgs_dirty
+    global _watchers_stale
+    is_conn = bool(msg & (om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken))
     try:
         node_obj = plug.node()
         fn_dep = om.MFnDependencyNode(node_obj)
         nname = fn_dep.name()
+        ntype = fn_dep.typeName
         if node_obj.hasFn(om.MFn.kShadingEngine):
             _dirty_sgs.add(nname)
-        elif nname in _node_to_sgs:
-            _dirty_sgs.update(_node_to_sgs[nname])
-        else:
-            _all_sgs_dirty = True
+            if nname not in _active_sgs:
+                # Unassigned shadingEngine (e.g. freshly created in Hypershade): skip viewport rebuild!
+                return
+            if is_conn and other_plug is not None and not other_plug.isNull:
+                try:
+                    o_obj = other_plug.node()
+                    _watch_single_obj(o_obj)
+                    _node_to_sgs.setdefault(om.MFnDependencyNode(o_obj).name(), set()).add(nname)
+                except Exception:
+                    _watchers_stale = True
+            mark_dirty()
+            return
+        if nname in _node_to_sgs:
+            sgs = _node_to_sgs[nname]
+            _dirty_sgs.update(sgs)
+            affected = sgs & _active_sgs
+            if not affected:
+                # Node only feeds unassigned shadingEngines: skip viewport rebuild!
+                return
+            if is_conn and other_plug is not None and not other_plug.isNull:
+                try:
+                    o_obj = other_plug.node()
+                    _watch_single_obj(o_obj)
+                    _node_to_sgs.setdefault(om.MFnDependencyNode(o_obj).name(), set()).update(affected)
+                except Exception:
+                    _watchers_stale = True
+            mark_dirty()
+            return
+        if ntype in _LIGHT_NODE_TYPES:
+            mark_dirty()
+            return
+        # Brand-new / unassigned shader, texture, or utility node being created or wired in Hypershade:
+        # ignore until it is connected into an active shader/SG (which fires on the active node too)
+        # or assigned to a scene mesh!
+        return
     except Exception:
-        _all_sgs_dirty = True
-    mark_dirty()
-    if msg & (om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken):
-        _watchers_stale = True
+        mark_dirty()
+        if is_conn:
+            _watchers_stale = True
 
 
 def _remove_callbacks(cb_list):
@@ -570,8 +640,8 @@ def _remove_callbacks(cb_list):
 def _start_scene_callbacks():
     if _callbacks:
         return
-    _callbacks.append(om.MDGMessage.addNodeAddedCallback(_node_added_or_removed, 'dependNode'))
-    _callbacks.append(om.MDGMessage.addNodeRemovedCallback(_node_added_or_removed, 'dependNode'))
+    _callbacks.append(om.MDGMessage.addNodeAddedCallback(_node_added, 'dependNode'))
+    _callbacks.append(om.MDGMessage.addNodeRemovedCallback(_node_removed, 'dependNode'))
     _callbacks.append(om.MSceneMessage.addCallback(om.MSceneMessage.kBeforeOpen, release_gpu))
     _callbacks.append(om.MSceneMessage.addCallback(om.MSceneMessage.kBeforeNew, release_gpu))
     _callbacks.append(om.MSceneMessage.addCallback(om.MSceneMessage.kAfterOpen, _scene_reset))
@@ -4339,6 +4409,14 @@ def sync(force=False):
                 try:
                     for un in (cmds.listHistory(sg, pruneDagObjects=True) or []):
                         _node_to_sgs.setdefault(un, set()).add(sg)
+                        try:
+                            sel_u = om.MSelectionList()
+                            sel_u.add(un)
+                            u_obj = sel_u.getDependNode(0)
+                            if om.MFnDependencyNode(u_obj).typeName in _TOON_NODE_TYPES:
+                                _watch_single_obj(u_obj)
+                        except RuntimeError:
+                            pass
                 except Exception:
                     pass
             if spec is not None:
@@ -4346,6 +4424,8 @@ def sync(force=False):
     finally:
         _in_sync_eval = False
         _sync_eval_cache.clear()
+    _active_sgs.clear()
+    _active_sgs.update(used_sgs)
     _dirty_sgs.difference_update(sgs_to_extract)
     _all_sgs_dirty = False
 
