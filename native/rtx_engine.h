@@ -89,6 +89,11 @@ struct RtxTriMatPatch {
     std::vector<uint32_t> triMats;
 };
 
+struct RtxVertRange {
+    uint32_t firstVert = 0;
+    uint32_t vertCount = 0;
+};
+
 struct RtxGeometryGroup {
     std::vector<RtxVertex> vertices;
     std::vector<uint32_t> opaqueIndices;      // triangle indices (3*N)
@@ -198,9 +203,26 @@ public:
         const std::vector<RtxTriMatPatch>& triMatPatches,
         const std::vector<RtxInstanceDesc>& liveInstances
     );
-    // Ultra-fast (~0.5-1.5ms) GPU vertex copy + DXR 1.1 BLAS In-Place Refit + TLAS update for deforming/moving meshes!
+    // Ultra-fast (~1-4ms) incremental Dynamic BLAS rebuild + optional Static NaN-retirement refit + Overlay + TLAS update
+    // Handles static->dynamic promotion, topology edits (extrude/bevel/delete/edge-loop), and mesh add/remove
+    // WITHOUT touching or rebuilding the large Base Static BLAS from scratch!
+    bool updateDynamicAndOverlay(
+        const RtxGeometryGroup& dynBoth,
+        const RtxGeometryGroup& dynShadowOnly,
+        const RtxGeometryGroup& dynPrimaryOnly,
+        const RtxGeometryGroup& ovBoth,
+        const RtxGeometryGroup& ovShadowOnly,
+        const RtxGeometryGroup& ovPrimaryOnly,
+        const std::vector<RtxVertRange>& retiredStaticVertRanges,
+        const std::vector<RtxMaterial>& materials,
+        const std::vector<RtxTextureUpload>& textures,
+        const std::vector<RtxTriMatPatch>& triMatPatches,
+        const std::vector<RtxInstanceDesc>& liveInstances
+    );
+    // Ultra-fast (<0.3ms CPU + fused GPU Refit inside renderFrame!) dynamic vertex update for deforming/moving meshes!
     // dynVerts must match the exact concatenated vertex layout of (dynGroupBoth, dynGroupShadowOnly, dynGroupPrimaryOnly).
-    bool updateDynamicVertices(const RtxVertex* dynVerts, uint32_t dynVertCount);
+    // When dirtyCount > 0, only [dirtyStart .. dirtyStart+dirtyCount) is copied to GPU!
+    bool updateDynamicVertices(const RtxVertex* dynVerts, uint32_t dynVertCount, uint32_t dirtyStart = 0u, uint32_t dirtyCount = 0u);
     uint32_t dynamicVertexCount() const;
     // Ultra-fast (~0.1ms) TLAS-only update when proxies move or MASH instancers animate (zero BLAS rebuild!)
     bool updateInstances(const std::vector<RtxInstanceDesc>& newInstances);

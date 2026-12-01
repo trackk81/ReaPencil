@@ -401,6 +401,7 @@ def release_gpu(*_):
     _last_sg_uv1_nodes.clear()
     _mesh_uv1_cache.clear()
     _watched_node_keys.clear()
+    _reset_cpp_sync_sig()
     _next_tex_id = 0
     _tex_revision += 1
     if _library is not None and hasattr(_library, 'rp_toon_release_gpu'):
@@ -451,6 +452,11 @@ def _node_added(node, *_):
     if t == 'mesh':
         if _is_internal_preview_geom(node):
             return
+        try:
+            if om.MFnDagNode(node).isIntermediateObject:
+                return
+        except RuntimeError:
+            pass
         # Adding a mesh does NOT invalidate cached ShadingEngine specs or shader watchers!
         _geom_dirty = True
         mark_dirty()
@@ -481,6 +487,11 @@ def _node_removed(node, *_):
     if t == 'mesh':
         if _is_internal_preview_geom(node):
             return
+        try:
+            if om.MFnDagNode(node).isIntermediateObject:
+                return
+        except RuntimeError:
+            pass
         _geom_dirty = True
         mark_dirty()
         return
@@ -4684,6 +4695,18 @@ def _push_bucket_to_cpp(sg, spec, targets_str):
     return True
 
 
+_last_cpp_sync_sig = None
+
+
+def _reset_cpp_sync_sig():
+    global _last_cpp_sync_sig
+    _last_cpp_sync_sig = None
+
+
+def _spec_sig(spec):
+    return tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in sorted(spec.items()))
+
+
 def sync(force=False):
     """Scan scene shadingEngines and meshes, and upload aiToon buckets to reaPencilToon.mll."""
     global _dirty, _last_summary, _all_sgs_dirty, _in_sync_eval, _geom_dirty, _last_include_maya_std, _sync_acescg
@@ -4739,6 +4762,7 @@ def sync(force=False):
                         break
                 if all_pushed:
                     _library.rp_toon_end_materials_only()
+                    _reset_cpp_sync_sig()
                     _dirty_sgs.difference_update(dirty_active)
                     _dirty = False
                     return _last_summary
@@ -4898,6 +4922,15 @@ def sync(force=False):
             ordered_sgs.append(sg)
             seen_ordered.add(sg)
     _sg_order[:] = ordered_sgs
+    global _last_cpp_sync_sig
+    cur_cpp_sig = (
+        tuple(non_toon_meshes),
+        tuple((sg, tuple(bucket_targets.get(sg) or ()), _spec_sig(sg_specs[sg])) for sg in ordered_sgs),
+    )
+    if (not force) and (_library is not None) and (cur_cpp_sig == _last_cpp_sync_sig):
+        _dirty = False
+        return _last_summary
+
     _sg_to_bucket_idx.clear()
 
     active_buckets = []
@@ -4947,6 +4980,7 @@ def sync(force=False):
         if has_pbr or proxy_count > 0 or has_instancers:
             _sync_sky_dome_ibl()
         _library.rp_toon_end()
+        _last_cpp_sync_sig = cur_cpp_sig
 
     _dirty = False
     _last_summary = dict(

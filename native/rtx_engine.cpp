@@ -24,6 +24,7 @@
 #include <functional>
 #include <immintrin.h>
 #include <intrin.h>
+#include <limits>
 #include <sstream>
 #include <thread>
 #include <type_traits>
@@ -633,6 +634,7 @@ struct DlssBackend {
 
     ComPtr<ID3D12Resource> outTex;          // RGBA16F (displayW x displayH)
     ComPtr<ID3D12Resource> outReadback;     // readback (displayW x displayH)
+    uint8_t* outReadbackPtr = nullptr;      // persistently mapped for zero-copy glTexSubImage2D!
     ComPtr<ID3D12Resource> inUploadBuf;     // staging upload (renderW x renderH) for OIDN -> DLSS path
     uint8_t* inUploadPtr = nullptr;
     uint32_t outRowPitch = 0;
@@ -772,6 +774,7 @@ struct DlssBackend {
             handle = nullptr;
         }
         if (inUploadBuf && inUploadPtr) { inUploadBuf->Unmap(0, nullptr); inUploadPtr = nullptr; }
+        if (outReadback && outReadbackPtr) { D3D12_RANGE wr = { 0, 0 }; outReadback->Unmap(0, &wr); outReadbackPtr = nullptr; }
         inUploadBuf.Reset();
         outTex.Reset();
         outReadback.Reset();
@@ -907,6 +910,7 @@ struct DlssBackend {
             releaseFeature();
             return false;
         }
+        outReadback->Map(0, nullptr, reinterpret_cast<void**>(&outReadbackPtr));
         inUploadPitch = static_cast<uint32_t>(alignUp(static_cast<uint64_t>(rw) * 8u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
         auto hpUp = makeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
         auto rdUp = makeBufferDesc(static_cast<uint64_t>(inUploadPitch) * rh);
@@ -997,7 +1001,7 @@ struct DlssBackend {
     void shutdown() {
         if (isProcessShuttingDown()) {
             handle = nullptr; params = nullptr; devRef = nullptr; ngxInited = false;
-            inUploadPtr = nullptr; available = false; rrAvailable = false; curIsRr = false;
+            inUploadPtr = nullptr; outReadbackPtr = nullptr; available = false; rrAvailable = false; curIsRr = false;
             return;
         }
         releaseFeature();
@@ -1069,6 +1073,14 @@ struct RtxEngine::Impl {
     uint32_t totalVertCount = 0;
     uint32_t staticVertCount = 0;
     uint32_t dynVertCount = 0;
+    uint32_t dynVertStart = 0;
+    uint32_t dynIdxStart = 0;
+    uint32_t dynTriStart = 0;
+    uint32_t dynVertCap = 0;
+    uint32_t dynIdxCap = 0;
+    uint32_t dynTriCap = 0;
+    uint32_t dynVbStagingCap = 0;
+    uint64_t dynBlasScratchCap = 0;
     uint32_t vbCapVerts = 0;
     uint32_t ibCapIndices = 0;
     uint32_t tmCapTris = 0;
@@ -1077,12 +1089,19 @@ struct RtxEngine::Impl {
     uint32_t overlayIdxStart = 0;
     uint32_t overlayTriStart = 0;
     std::vector<ComPtr<ID3D12Resource>> blasList;
+    std::vector<DynBlasRecord> staticBlasRecords;
+    ComPtr<ID3D12Resource> staticBlasScratch;
+    std::vector<D3D12_RAYTRACING_INSTANCE_DESC> staticTlasInstances;
+    std::vector<D3D12_RAYTRACING_INSTANCE_DESC> dynTlasInstances;
     std::vector<ComPtr<ID3D12Resource>> overlayBlasList;
     std::vector<D3D12_RAYTRACING_INSTANCE_DESC> overlayTlasInstances;
     std::vector<DynBlasRecord> dynBlasRecords;
     ComPtr<ID3D12Resource> dynVbStaging;
     uint8_t* dynVbStagingPtr = nullptr;
     ComPtr<ID3D12Resource> dynBlasScratch;
+    bool pendingDynRefit = false;
+    uint32_t pendingDynStart = 0;
+    uint32_t pendingDynCount = 0;
     struct InstMeshPart {
         uint64_t blasGpuVA = 0;
         uint32_t firstTri = 0;
@@ -1135,12 +1154,16 @@ struct RtxEngine::Impl {
         ComPtr<ID3D12Resource> depthReadback;
         ComPtr<ID3D12Resource> albedoReadback;
         ComPtr<ID3D12Resource> normDepthReadback;
+        uint8_t* colorReadbackPtr = nullptr;
+        uint8_t* depthReadbackPtr = nullptr;
         uint32_t colorRowPitch = 0;
         uint32_t depthRowPitch = 0;
         uint32_t normDepthRowPitch = 0;
 
         void reset() {
             w = 0; h = 0;
+            if (colorReadback && colorReadbackPtr) { D3D12_RANGE wr = { 0, 0 }; colorReadback->Unmap(0, &wr); colorReadbackPtr = nullptr; }
+            if (depthReadback && depthReadbackPtr) { D3D12_RANGE wr = { 0, 0 }; depthReadback->Unmap(0, &wr); depthReadbackPtr = nullptr; }
             accumTex.Reset(); accumSpecTex.Reset(); albedoTex.Reset();
             normDepthTex.Reset(); ndcDepthTex.Reset(); motionVecTex.Reset();
             rrDiffAlbedoTex.Reset(); rrSpecAlbedoTex.Reset();
@@ -1415,6 +1438,8 @@ struct RtxEngine::Impl {
         if (FAILED(device->CreateCommittedResource(&hpRb, D3D12_HEAP_FLAG_NONE, &rdDep, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rt.depthReadback)))) return false;
         if (FAILED(device->CreateCommittedResource(&hpRb, D3D12_HEAP_FLAG_NONE, &rdCol, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rt.albedoReadback)))) return false;
         if (FAILED(device->CreateCommittedResource(&hpRb, D3D12_HEAP_FLAG_NONE, &rdNd,  D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rt.normDepthReadback)))) return false;
+        rt.colorReadback->Map(0, nullptr, reinterpret_cast<void**>(&rt.colorReadbackPtr));
+        rt.depthReadback->Map(0, nullptr, reinterpret_cast<void**>(&rt.depthReadbackPtr));
 
         rt.w = w;
         rt.h = h;
@@ -1708,6 +1733,10 @@ struct RtxEngine::Impl {
         skyEnvTex.Reset(); skyMargBuf.Reset(); skyCondBuf.Reset();
         matTextures.clear(); matTexRevs.clear(); dummyTex.Reset();
         tlasBuf.Reset(); tlasScratch.Reset(); tlasInstUpload.Reset();
+        staticBlasRecords.clear(); staticBlasScratch.Reset();
+        staticTlasInstances.clear(); dynTlasInstances.clear();
+        pendingDynRefit = false; pendingDynStart = pendingDynCount = 0;
+        dynVbStagingCap = 0; dynBlasScratchCap = 0;
         tlasInstanceCount = tlasInstCapacity = 0;
         tlasBufCapacity = tlasScratchCapacity = 0;
         baseTlasInstances.clear(); instMeshParts.clear();
@@ -1988,8 +2017,16 @@ struct RtxEngine::Impl {
         if (dynVbStaging && dynVbStagingPtr) { dynVbStaging->Unmap(0, nullptr); dynVbStagingPtr = nullptr; }
         if (tlasInstUpload && tlasInstUploadPtr) { tlasInstUpload->Unmap(0, nullptr); tlasInstUploadPtr = nullptr; }
         dynVbStaging.Reset();
+        dynVbStagingCap = 0;
         dynBlasRecords.clear();
         dynBlasScratch.Reset();
+        dynBlasScratchCap = 0;
+        staticBlasRecords.clear();
+        staticBlasScratch.Reset();
+        staticTlasInstances.clear();
+        dynTlasInstances.clear();
+        pendingDynRefit = false;
+        pendingDynStart = pendingDynCount = 0;
         blasList.clear();
         overlayBlasList.clear();
         overlayTlasInstances.clear();
@@ -2005,11 +2042,14 @@ struct RtxEngine::Impl {
         triMatBuf.Reset();
         matBuf.Reset();
         totalVertCount = staticVertCount = dynVertCount = 0;
+        dynVertStart = dynIdxStart = dynTriStart = 0;
+        dynVertCap = dynIdxCap = dynTriCap = 0;
 
-        // Pack all vertices, indices, and per-triangle material IDs into contiguous buffers:
-        //   [0 .. staticVertCount)                            : Static meshes (PREFER_FAST_TRACE BLAS, built once)
-        //   [staticVertCount .. staticVertCount+dynVertCount) : Dynamic/Deforming meshes (ALLOW_UPDATE BLAS -> ~0.5ms GPU Refit!)
-        //   [staticVertCount+dynVertCount .. totalVertCount)  : Instanced Proxy / MASH prototype meshes (1 shared BLAS each!)
+        // Pack all vertices, indices, and per-triangle material IDs into contiguous regions:
+        //   [0 .. staticVertCount)                   : Static meshes (ALLOW_UPDATE | PREFER_FAST_TRACE BLAS -> NaN-retirable!)
+        //   [staticVertCount .. dynVertStart)        : Instanced Proxy / MASH prototype meshes (1 shared BLAS each!)
+        //   [dynVertStart .. overlayVertStart)       : Dynamic/Deforming meshes + generous headroom (ALLOW_UPDATE BLAS!)
+        //   [overlayVertStart .. vbCapVerts)         : Incremental Overlay meshes (mesh add/move without base rebuild!)
         struct SubGeom {
             uint32_t firstIndex;
             uint32_t indexCount;
@@ -2058,15 +2098,21 @@ struct RtxEngine::Impl {
         appendGroup(scene.groupPrimaryOnly, 0x01u, false, -1);
         staticVertCount = static_cast<uint32_t>(allVerts.size());
 
-        appendGroup(scene.dynGroupBoth, 0x03u, true, -1);
-        appendGroup(scene.dynGroupShadowOnly, 0x02u, true, -1);
-        appendGroup(scene.dynGroupPrimaryOnly, 0x01u, true, -1);
-        dynVertCount = static_cast<uint32_t>(allVerts.size()) - staticVertCount;
-
         instMeshParts.resize(scene.instanceMeshes.size());
         for (size_t mi = 0; mi < scene.instanceMeshes.size(); ++mi) {
             appendGroup(scene.instanceMeshes[mi].geom, 0x03u, false, static_cast<int32_t>(mi));
         }
+
+        dynVertStart = static_cast<uint32_t>(allVerts.size());
+        dynIdxStart = static_cast<uint32_t>(allIndices.size());
+        dynTriStart = static_cast<uint32_t>(allTriMats.size());
+
+        appendGroup(scene.dynGroupBoth, 0x03u, true, -1);
+        appendGroup(scene.dynGroupShadowOnly, 0x02u, true, -1);
+        appendGroup(scene.dynGroupPrimaryOnly, 0x01u, true, -1);
+        dynVertCount = static_cast<uint32_t>(allVerts.size()) - dynVertStart;
+        const uint32_t dynIdxCount = static_cast<uint32_t>(allIndices.size()) - dynIdxStart;
+        const uint32_t dynTriCount = static_cast<uint32_t>(allTriMats.size()) - dynTriStart;
         totalVertCount = static_cast<uint32_t>(allVerts.size());
 
         if (allVerts.empty() || allIndices.empty() || subGeoms.empty()) {
@@ -2085,12 +2131,15 @@ struct RtxEngine::Impl {
             mats.push_back(def);
         }
 
+        dynVertCap = std::max<uint32_t>(dynVertCount * 2u, 262144u);
+        dynIdxCap = std::max<uint32_t>(dynIdxCount * 2u, 786432u);
+        dynTriCap = std::max<uint32_t>(dynTriCount * 2u, 262144u);
         constexpr uint32_t kOverlayVertReserve = 131072u;
         constexpr uint32_t kOverlayIdxReserve = 393216u;
         constexpr uint32_t kOverlayTriReserve = 131072u;
-        overlayVertStart = static_cast<uint32_t>(allVerts.size());
-        overlayIdxStart = static_cast<uint32_t>(allIndices.size());
-        overlayTriStart = static_cast<uint32_t>(allTriMats.size());
+        overlayVertStart = dynVertStart + dynVertCap;
+        overlayIdxStart = dynIdxStart + dynIdxCap;
+        overlayTriStart = dynTriStart + dynTriCap;
         vbCapVerts = overlayVertStart + kOverlayVertReserve;
         ibCapIndices = overlayIdxStart + kOverlayIdxReserve;
         tmCapTris = overlayTriStart + kOverlayTriReserve;
@@ -2116,11 +2165,15 @@ struct RtxEngine::Impl {
 
         uploadDirtyTextures(scene.textures, keepAlive);
 
-        // Build one BLAS per SubGeom: Static -> PREFER_FAST_TRACE; Dynamic -> ALLOW_UPDATE | PREFER_FAST_BUILD
+        // Build one BLAS per SubGeom:
+        //   Static base: ALLOW_UPDATE | PREFER_FAST_TRACE (supports ~1ms NaN-vertex retirement without rebuild!)
+        //   Dynamic:     ALLOW_UPDATE | PREFER_FAST_BUILD (~0.5ms GPU Refit!)
+        //   Instanced:   PREFER_FAST_TRACE
         std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
         instances.reserve(subGeoms.size());
         auto hpDef = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
         uint64_t maxDynUpdateScratch = 0ull;
+        uint64_t maxStaticUpdateScratch = 0ull;
 
         for (const auto& sg : subGeoms) {
             D3D12_RAYTRACING_GEOMETRY_DESC gd = {};
@@ -2128,7 +2181,7 @@ struct RtxEngine::Impl {
             gd.Flags = sg.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
             gd.Triangles.VertexBuffer.StartAddress = vbBuf->GetGPUVirtualAddress();
             gd.Triangles.VertexBuffer.StrideInBytes = sizeof(RtxVertex);
-            gd.Triangles.VertexCount = static_cast<UINT>(allVerts.size());
+            gd.Triangles.VertexCount = vbCapVerts;
             gd.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
             gd.Triangles.IndexBuffer = ibBuf->GetGPUVirtualAddress() + static_cast<uint64_t>(sg.firstIndex) * sizeof(uint32_t);
             gd.Triangles.IndexCount = sg.indexCount;
@@ -2136,10 +2189,15 @@ struct RtxEngine::Impl {
 
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs = {};
             inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
-            inputs.Flags = sg.isDynamic
-                ? (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
-                   D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD)
-                : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            if (sg.isDynamic) {
+                inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
+                               D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+            } else if (sg.instMeshIdx < 0) {
+                inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
+                               D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            } else {
+                inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            }
             inputs.NumDescs = 1;
             inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
             inputs.pGeometryDescs = &gd;
@@ -2148,11 +2206,13 @@ struct RtxEngine::Impl {
             device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &info);
             if (sg.isDynamic) {
                 maxDynUpdateScratch = std::max<uint64_t>(maxDynUpdateScratch, std::max(info.UpdateScratchDataSizeInBytes, info.ScratchDataSizeInBytes));
+            } else if (sg.instMeshIdx < 0) {
+                maxStaticUpdateScratch = std::max<uint64_t>(maxStaticUpdateScratch, info.UpdateScratchDataSizeInBytes);
             }
 
             ComPtr<ID3D12Resource> scratch, blas;
-            auto rdScratch = makeBufferDesc(info.ScratchDataSizeInBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-            auto rdBlas = makeBufferDesc(info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            auto rdScratch = makeBufferDesc(std::max<uint64_t>(info.ScratchDataSizeInBytes, 256u), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            auto rdBlas = makeBufferDesc(std::max<uint64_t>(info.ResultDataMaxSizeInBytes, 256u), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdScratch, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&scratch))) ||
                 FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdBlas, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, IID_PPV_ARGS(&blas)))) {
                 cmdList->Close();
@@ -2186,8 +2246,8 @@ struct RtxEngine::Impl {
                 inst.InstanceContributionToHitGroupIndex = 0;
                 inst.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
                 inst.AccelerationStructure = blas->GetGPUVirtualAddress();
-                baseTlasInstances.push_back(inst);
                 if (sg.isDynamic) {
+                    dynTlasInstances.push_back(inst);
                     DynBlasRecord rec;
                     rec.blas = blas;
                     rec.firstIndex = sg.firstIndex;
@@ -2195,10 +2255,29 @@ struct RtxEngine::Impl {
                     rec.opaque = sg.opaque;
                     dynBlasRecords.push_back(rec);
                 } else {
+                    staticTlasInstances.push_back(inst);
+                    DynBlasRecord rec;
+                    rec.blas = blas;
+                    rec.firstIndex = sg.firstIndex;
+                    rec.indexCount = sg.indexCount;
+                    rec.opaque = sg.opaque;
+                    staticBlasRecords.push_back(rec);
                     blasList.push_back(blas);
                 }
             }
         }
+
+        if (!staticBlasRecords.empty() && maxStaticUpdateScratch > 0) {
+            auto rdStRefit = makeBufferDesc(std::max<uint64_t>(maxStaticUpdateScratch, 256u), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdStRefit, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&staticBlasScratch)))) {
+                cmdList->Close();
+                err = "Failed allocating static BLAS refit scratch";
+                return false;
+            }
+        }
+
+        baseTlasInstances = staticTlasInstances;
+        baseTlasInstances.insert(baseTlasInstances.end(), dynTlasInstances.begin(), dynTlasInstances.end());
 
         // Expand base scene instances + hardware DXR 1.1 Proxy / MASH instances
         instances = baseTlasInstances;
@@ -2223,15 +2302,17 @@ struct RtxEngine::Impl {
         }
 
         // Allocate persistent dynamic staging & refit scratch buffers (zero allocations during deformation!)
-        if (dynVertCount > 0 && !dynBlasRecords.empty()) {
-            if (!createUploadBuffer(nullptr, static_cast<size_t>(dynVertCount) * sizeof(RtxVertex), dynVbStaging)) {
+        {
+            dynVbStagingCap = dynVertCap;
+            if (!createUploadBuffer(nullptr, static_cast<size_t>(dynVbStagingCap) * sizeof(RtxVertex), dynVbStaging)) {
                 cmdList->Close();
                 err = "Failed allocating dynamic VB staging buffer";
                 return false;
             }
             D3D12_RANGE zRange = { 0, 0 };
             dynVbStaging->Map(0, &zRange, reinterpret_cast<void**>(&dynVbStagingPtr));
-            auto rdRefit = makeBufferDesc(std::max<uint64_t>(maxDynUpdateScratch, 256u), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            dynBlasScratchCap = std::max<uint64_t>(maxDynUpdateScratch, 4ull * 1024ull * 1024ull);
+            auto rdRefit = makeBufferDesc(dynBlasScratchCap, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdRefit, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&dynBlasScratch)))) {
                 cmdList->Close();
                 err = "Failed allocating dynamic BLAS refit scratch";
@@ -2316,6 +2397,9 @@ struct RtxEngine::Impl {
         cmdAlloc->Reset();
         cmdList->Reset(cmdAlloc.Get(), nullptr);
         std::vector<ComPtr<ID3D12Resource>> keepAlive;
+        if (pendingDynRefit) {
+            recordPendingDynRefit(cmdList.Get(), true);
+        }
         ComPtr<ID3D12Resource> stMat;
         const size_t matBytes = mats.size() * sizeof(RtxMaterial);
         if (!createUploadBuffer(mats.data(), matBytes, stMat)) {
@@ -2405,6 +2489,9 @@ struct RtxEngine::Impl {
         cmdAlloc->Reset();
         cmdList->Reset(cmdAlloc.Get(), nullptr);
         std::vector<ComPtr<ID3D12Resource>> keepAlive;
+        if (pendingDynRefit) {
+            recordPendingDynRefit(cmdList.Get(), false);
+        }
 
         // 1. Upload materials
         {
@@ -2617,35 +2704,541 @@ struct RtxEngine::Impl {
         return true;
     }
 
-    // Ultra-fast (~0.5-1.5ms) GPU In-Place Dynamic Vertex Upload + DXR 1.1 BLAS Refit + TLAS Update
-    bool updateDynamicVertices(const RtxVertex* dynVerts, uint32_t count) {
-        if (!available || !hasScene || !dynVerts || count == 0 || count != dynVertCount) return false;
-        if (!dynVbStaging || !dynVbStagingPtr || !dynBlasScratch || dynBlasRecords.empty() || !tlasBuf || !tlasScratch || !tlasInstUpload) {
+    // Ultra-fast (~1-4ms) incremental Dynamic BLAS rebuild + optional Static NaN-retirement refit + Overlay + TLAS update
+    bool updateDynamicAndOverlay(
+        const RtxGeometryGroup& dynBoth,
+        const RtxGeometryGroup& dynShadowOnly,
+        const RtxGeometryGroup& dynPrimaryOnly,
+        const RtxGeometryGroup& ovBoth,
+        const RtxGeometryGroup& ovShadowOnly,
+        const RtxGeometryGroup& ovPrimaryOnly,
+        const std::vector<RtxVertRange>& retiredStaticVertRanges,
+        const std::vector<RtxMaterial>& materials,
+        const std::vector<RtxTextureUpload>& textures,
+        const std::vector<RtxTriMatPatch>& triMatPatches,
+        const std::vector<RtxInstanceDesc>& liveInstances
+    ) {
+        if (!available || !hasScene || !vbBuf || !ibBuf || !triMatBuf || !matBuf) return false;
+        if (materials.empty() || materials.size() > matCapCount) return false;
+
+        struct SubRec {
+            uint32_t firstIndex;
+            uint32_t indexCount;
+            uint32_t firstTri;
+            uint8_t instanceMask;
+            bool opaque;
+        };
+
+        std::vector<RtxVertex> dVerts;
+        std::vector<uint32_t> dIndices;
+        std::vector<uint32_t> dTriMats;
+        std::vector<SubRec> dSubs;
+        auto appendDyn = [&](const RtxGeometryGroup& g, uint8_t mask) {
+            if (g.vertices.empty()) return;
+            uint32_t vBase = dynVertStart + static_cast<uint32_t>(dVerts.size());
+            dVerts.insert(dVerts.end(), g.vertices.begin(), g.vertices.end());
+            auto addPart = [&](const std::vector<uint32_t>& idx, const std::vector<uint32_t>& tm, bool opaque) {
+                if (idx.size() < 3 || tm.empty()) return;
+                SubRec sg;
+                sg.firstIndex = dynIdxStart + static_cast<uint32_t>(dIndices.size());
+                sg.indexCount = static_cast<uint32_t>(idx.size());
+                sg.firstTri = dynTriStart + static_cast<uint32_t>(dTriMats.size());
+                sg.instanceMask = mask;
+                sg.opaque = opaque;
+                dSubs.push_back(sg);
+                dIndices.reserve(dIndices.size() + idx.size());
+                for (uint32_t i : idx) dIndices.push_back(i + vBase);
+                dTriMats.insert(dTriMats.end(), tm.begin(), tm.end());
+            };
+            addPart(g.opaqueIndices, g.opaqueTriMats, true);
+            addPart(g.nonOpaqueIndices, g.nonOpaqueTriMats, false);
+        };
+        appendDyn(dynBoth, 0x03u);
+        appendDyn(dynShadowOnly, 0x02u);
+        appendDyn(dynPrimaryOnly, 0x01u);
+
+        if (dVerts.size() > dynVertCap || dIndices.size() > dynIdxCap || dTriMats.size() > dynTriCap) {
+            return false; // Overflowed dynamic headroom -> caller falls back to uploadScene() with larger cap
+        }
+
+        std::vector<RtxVertex> ovVerts;
+        std::vector<uint32_t> ovIndices;
+        std::vector<uint32_t> ovTriMats;
+        std::vector<SubRec> ovSubs;
+        auto appendOv = [&](const RtxGeometryGroup& g, uint8_t mask) {
+            if (g.vertices.empty()) return;
+            uint32_t vBase = overlayVertStart + static_cast<uint32_t>(ovVerts.size());
+            ovVerts.insert(ovVerts.end(), g.vertices.begin(), g.vertices.end());
+            auto addPart = [&](const std::vector<uint32_t>& idx, const std::vector<uint32_t>& tm, bool opaque) {
+                if (idx.size() < 3 || tm.empty()) return;
+                SubRec sg;
+                sg.firstIndex = overlayIdxStart + static_cast<uint32_t>(ovIndices.size());
+                sg.indexCount = static_cast<uint32_t>(idx.size());
+                sg.firstTri = overlayTriStart + static_cast<uint32_t>(ovTriMats.size());
+                sg.instanceMask = mask;
+                sg.opaque = opaque;
+                ovSubs.push_back(sg);
+                ovIndices.reserve(ovIndices.size() + idx.size());
+                for (uint32_t i : idx) ovIndices.push_back(i + vBase);
+                ovTriMats.insert(ovTriMats.end(), tm.begin(), tm.end());
+            };
+            addPart(g.opaqueIndices, g.opaqueTriMats, true);
+            addPart(g.nonOpaqueIndices, g.nonOpaqueTriMats, false);
+        };
+        appendOv(ovBoth, 0x03u);
+        appendOv(ovShadowOnly, 0x02u);
+        appendOv(ovPrimaryOnly, 0x01u);
+
+        if (overlayVertStart + ovVerts.size() > vbCapVerts ||
+            overlayIdxStart + ovIndices.size() > ibCapIndices ||
+            overlayTriStart + ovTriMats.size() > tmCapTris) {
             return false;
         }
 
-        const uint64_t dynBytes = static_cast<uint64_t>(count) * sizeof(RtxVertex);
-        const uint64_t dstOffset = static_cast<uint64_t>(staticVertCount) * sizeof(RtxVertex);
-        std::memcpy(dynVbStagingPtr, dynVerts, static_cast<size_t>(dynBytes));
+        waitGpu();
+        pendingDynRefit = false;
+        pendingDynStart = pendingDynCount = 0;
 
         cmdAlloc->Reset();
         cmdList->Reset(cmdAlloc.Get(), nullptr);
+        std::vector<ComPtr<ID3D12Resource>> keepAlive;
+        if (pendingDynRefit) {
+            recordPendingDynRefit(cmdList.Get(), false);
+        }
 
-        // 1. Copy only dynamic vertex slice into vbBuf
+        // 1. Upload materials
+        {
+            ComPtr<ID3D12Resource> stMat;
+            const size_t matBytes = materials.size() * sizeof(RtxMaterial);
+            if (!createUploadBuffer(materials.data(), matBytes, stMat)) { cmdList->Close(); return false; }
+            keepAlive.push_back(stMat);
+            auto b1 = makeTransition(matBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            cmdList->ResourceBarrier(1, &b1);
+            cmdList->CopyBufferRegion(matBuf.Get(), 0, stMat.Get(), 0, matBytes);
+            auto b2 = makeTransition(matBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            cmdList->ResourceBarrier(1, &b2);
+        }
+
+        // 2. Patch base triMat slices if any static mesh changed shader
+        if (!triMatPatches.empty()) {
+            size_t totalPatchTris = 0;
+            for (const auto& p : triMatPatches) totalPatchTris += p.triMats.size();
+            if (totalPatchTris > 0) {
+                std::vector<uint32_t> flat;
+                flat.reserve(totalPatchTris);
+                for (const auto& p : triMatPatches) flat.insert(flat.end(), p.triMats.begin(), p.triMats.end());
+                ComPtr<ID3D12Resource> stPatch;
+                if (!createUploadBuffer(flat.data(), flat.size() * sizeof(uint32_t), stPatch)) { cmdList->Close(); return false; }
+                keepAlive.push_back(stPatch);
+                auto b1 = makeTransition(triMatBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                cmdList->ResourceBarrier(1, &b1);
+                size_t srcOff = 0;
+                for (const auto& p : triMatPatches) {
+                    if (p.triMats.empty()) continue;
+                    if (p.firstTri + p.triMats.size() <= dynTriStart) {
+                        cmdList->CopyBufferRegion(
+                            triMatBuf.Get(), static_cast<uint64_t>(p.firstTri) * sizeof(uint32_t),
+                            stPatch.Get(), static_cast<uint64_t>(srcOff) * sizeof(uint32_t),
+                            static_cast<uint64_t>(p.triMats.size()) * sizeof(uint32_t));
+                    }
+                    srcOff += p.triMats.size();
+                }
+                auto b2 = makeTransition(triMatBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                cmdList->ResourceBarrier(1, &b2);
+            }
+        }
+
+        // 3. Batch all VB/IB/TriMat uploads (NaN retirement + Dynamic region + Overlay region)
+        size_t totalNanVerts = 0;
+        for (const auto& r : retiredStaticVertRanges) {
+            if (r.vertCount > 0 && r.firstVert + r.vertCount <= staticVertCount) totalNanVerts += r.vertCount;
+        }
+        const bool hasNan = (totalNanVerts > 0 && !staticBlasRecords.empty() && staticBlasScratch != nullptr);
+        const bool hasDyn = (!dVerts.empty() && !dIndices.empty());
+        const bool hasOv = (!ovVerts.empty() && !ovIndices.empty());
+
+        if (hasNan || hasDyn || hasOv) {
+            D3D12_RESOURCE_BARRIER toCopy[3] = {
+                makeTransition(vbBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                makeTransition(ibBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                makeTransition(triMatBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)
+            };
+            cmdList->ResourceBarrier(3, toCopy);
+
+            if (hasNan) {
+                // DXR 1.1 Inactive Primitives: setting vertex X=NaN hardware-deactivates triangles on PERFORM_UPDATE!
+                const float qnan = std::numeric_limits<float>::quiet_NaN();
+                RtxVertex nanV = {};
+                nanV.pos[0] = qnan; nanV.pos[1] = qnan; nanV.pos[2] = qnan;
+                std::vector<RtxVertex> nanBuf(totalNanVerts, nanV);
+                ComPtr<ID3D12Resource> stNan;
+                if (!createUploadBuffer(nanBuf.data(), nanBuf.size() * sizeof(RtxVertex), stNan)) { cmdList->Close(); return false; }
+                keepAlive.push_back(stNan);
+                size_t srcVert = 0;
+                for (const auto& r : retiredStaticVertRanges) {
+                    if (r.vertCount == 0 || r.firstVert + r.vertCount > staticVertCount) continue;
+                    cmdList->CopyBufferRegion(
+                        vbBuf.Get(), static_cast<uint64_t>(r.firstVert) * sizeof(RtxVertex),
+                        stNan.Get(), static_cast<uint64_t>(srcVert) * sizeof(RtxVertex),
+                        static_cast<uint64_t>(r.vertCount) * sizeof(RtxVertex));
+                    srcVert += r.vertCount;
+                }
+            }
+            if (hasDyn) {
+                if (dVerts.size() <= dynVbStagingCap && dynVbStaging && dynVbStagingPtr) {
+                    std::memcpy(dynVbStagingPtr, dVerts.data(), dVerts.size() * sizeof(RtxVertex));
+                    cmdList->CopyBufferRegion(vbBuf.Get(), static_cast<uint64_t>(dynVertStart) * sizeof(RtxVertex), dynVbStaging.Get(), 0, dVerts.size() * sizeof(RtxVertex));
+                } else {
+                    ComPtr<ID3D12Resource> stDV;
+                    if (!createUploadBuffer(dVerts.data(), dVerts.size() * sizeof(RtxVertex), stDV)) { cmdList->Close(); return false; }
+                    keepAlive.push_back(stDV);
+                    cmdList->CopyBufferRegion(vbBuf.Get(), static_cast<uint64_t>(dynVertStart) * sizeof(RtxVertex), stDV.Get(), 0, dVerts.size() * sizeof(RtxVertex));
+                }
+                ComPtr<ID3D12Resource> stDI, stDT;
+                if (!createUploadBuffer(dIndices.data(), dIndices.size() * sizeof(uint32_t), stDI) ||
+                    !createUploadBuffer(dTriMats.data(), dTriMats.size() * sizeof(uint32_t), stDT)) {
+                    cmdList->Close(); return false;
+                }
+                keepAlive.push_back(stDI); keepAlive.push_back(stDT);
+                cmdList->CopyBufferRegion(ibBuf.Get(), static_cast<uint64_t>(dynIdxStart) * sizeof(uint32_t), stDI.Get(), 0, dIndices.size() * sizeof(uint32_t));
+                cmdList->CopyBufferRegion(triMatBuf.Get(), static_cast<uint64_t>(dynTriStart) * sizeof(uint32_t), stDT.Get(), 0, dTriMats.size() * sizeof(uint32_t));
+            }
+            if (hasOv) {
+                ComPtr<ID3D12Resource> stV, stI, stT;
+                if (!createUploadBuffer(ovVerts.data(), ovVerts.size() * sizeof(RtxVertex), stV) ||
+                    !createUploadBuffer(ovIndices.data(), ovIndices.size() * sizeof(uint32_t), stI) ||
+                    !createUploadBuffer(ovTriMats.data(), ovTriMats.size() * sizeof(uint32_t), stT)) {
+                    cmdList->Close(); return false;
+                }
+                keepAlive.push_back(stV); keepAlive.push_back(stI); keepAlive.push_back(stT);
+                cmdList->CopyBufferRegion(vbBuf.Get(), static_cast<uint64_t>(overlayVertStart) * sizeof(RtxVertex), stV.Get(), 0, ovVerts.size() * sizeof(RtxVertex));
+                cmdList->CopyBufferRegion(ibBuf.Get(), static_cast<uint64_t>(overlayIdxStart) * sizeof(uint32_t), stI.Get(), 0, ovIndices.size() * sizeof(uint32_t));
+                cmdList->CopyBufferRegion(triMatBuf.Get(), static_cast<uint64_t>(overlayTriStart) * sizeof(uint32_t), stT.Get(), 0, ovTriMats.size() * sizeof(uint32_t));
+            }
+
+            D3D12_RESOURCE_BARRIER toSrv[3] = {
+                makeTransition(vbBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                makeTransition(ibBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                makeTransition(triMatBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            };
+            cmdList->ResourceBarrier(3, toSrv);
+        }
+
+        // 4. Upload any new/dirty textures
+        uploadDirtyTextures(textures, keepAlive);
+
+        auto hpDef = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+
+        // 5. Fast DXR 1.1 PERFORM_UPDATE refit on Static BLASes if any static mesh was NaN-retired (~1-2ms!)
+        if (hasNan) {
+            for (const auto& sr : staticBlasRecords) {
+                D3D12_RAYTRACING_GEOMETRY_DESC gd = {};
+                gd.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+                gd.Flags = sr.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+                gd.Triangles.VertexBuffer.StartAddress = vbBuf->GetGPUVirtualAddress();
+                gd.Triangles.VertexBuffer.StrideInBytes = sizeof(RtxVertex);
+                gd.Triangles.VertexCount = vbCapVerts;
+                gd.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+                gd.Triangles.IndexBuffer = ibBuf->GetGPUVirtualAddress() + static_cast<uint64_t>(sr.firstIndex) * sizeof(uint32_t);
+                gd.Triangles.IndexCount = sr.indexCount;
+                gd.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+
+                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs = {};
+                inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+                inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+                             | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE
+                             | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+                inputs.NumDescs = 1;
+                inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+                inputs.pGeometryDescs = &gd;
+
+                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC refitDesc = {};
+                refitDesc.Inputs = inputs;
+                refitDesc.SourceAccelerationStructureData = sr.blas->GetGPUVirtualAddress();
+                refitDesc.DestAccelerationStructureData = sr.blas->GetGPUVirtualAddress();
+                refitDesc.ScratchAccelerationStructureData = staticBlasScratch->GetGPUVirtualAddress();
+                cmdList->BuildRaytracingAccelerationStructure(&refitDesc, 0, nullptr);
+
+                D3D12_RESOURCE_BARRIER uavBars[2] = {
+                    makeUavBarrier(sr.blas.Get()),
+                    makeUavBarrier(staticBlasScratch.Get())
+                };
+                cmdList->ResourceBarrier(2, uavBars);
+            }
+        }
+
+        // 6. Rebuild tiny Dynamic BLAS(es) only (ALLOW_UPDATE | PREFER_FAST_BUILD)
+        dynBlasRecords.clear();
+        dynTlasInstances.clear();
+        dynVertCount = static_cast<uint32_t>(dVerts.size());
+        for (const auto& sg : dSubs) {
+            D3D12_RAYTRACING_GEOMETRY_DESC gd = {};
+            gd.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+            gd.Flags = sg.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+            gd.Triangles.VertexBuffer.StartAddress = vbBuf->GetGPUVirtualAddress();
+            gd.Triangles.VertexBuffer.StrideInBytes = sizeof(RtxVertex);
+            gd.Triangles.VertexCount = vbCapVerts;
+            gd.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+            gd.Triangles.IndexBuffer = ibBuf->GetGPUVirtualAddress() + static_cast<uint64_t>(sg.firstIndex) * sizeof(uint32_t);
+            gd.Triangles.IndexCount = sg.indexCount;
+            gd.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs = {};
+            inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+            inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+                         | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+            inputs.NumDescs = 1;
+            inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            inputs.pGeometryDescs = &gd;
+
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info = {};
+            device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &info);
+            uint64_t needScratch = std::max<uint64_t>(std::max(info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes), 256u);
+            if (needScratch > dynBlasScratchCap || !dynBlasScratch) {
+                ComPtr<ID3D12Resource> newScratch;
+                uint64_t nextCap = std::max<uint64_t>(needScratch * 2u, 4ull * 1024ull * 1024ull);
+                auto rdS = makeBufferDesc(nextCap, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&newScratch)))) {
+                    cmdList->Close(); return false;
+                }
+                if (dynBlasScratch) keepAlive.push_back(dynBlasScratch);
+                dynBlasScratch = newScratch;
+                dynBlasScratchCap = nextCap;
+            }
+            ComPtr<ID3D12Resource> blas;
+            auto rdBlas = makeBufferDesc(std::max<uint64_t>(info.ResultDataMaxSizeInBytes, 256u), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdBlas, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, IID_PPV_ARGS(&blas)))) {
+                cmdList->Close(); return false;
+            }
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC buildDesc = {};
+            buildDesc.Inputs = inputs;
+            buildDesc.ScratchAccelerationStructureData = dynBlasScratch->GetGPUVirtualAddress();
+            buildDesc.DestAccelerationStructureData = blas->GetGPUVirtualAddress();
+            cmdList->BuildRaytracingAccelerationStructure(&buildDesc, 0, nullptr);
+            D3D12_RESOURCE_BARRIER uavBars[2] = {
+                makeUavBarrier(blas.Get()),
+                makeUavBarrier(dynBlasScratch.Get())
+            };
+            cmdList->ResourceBarrier(2, uavBars);
+
+            DynBlasRecord rec;
+            rec.blas = blas;
+            rec.firstIndex = sg.firstIndex;
+            rec.indexCount = sg.indexCount;
+            rec.opaque = sg.opaque;
+            dynBlasRecords.push_back(rec);
+
+            D3D12_RAYTRACING_INSTANCE_DESC inst = {};
+            inst.Transform[0][0] = 1.0f;
+            inst.Transform[1][1] = 1.0f;
+            inst.Transform[2][2] = 1.0f;
+            inst.InstanceID = sg.firstTri;
+            inst.InstanceMask = sg.instanceMask;
+            inst.InstanceContributionToHitGroupIndex = 0;
+            inst.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+            inst.AccelerationStructure = blas->GetGPUVirtualAddress();
+            dynTlasInstances.push_back(inst);
+        }
+
+        // 7. Rebuild tiny Overlay BLAS(es) only
+        overlayBlasList.clear();
+        overlayTlasInstances.clear();
+        for (const auto& sg : ovSubs) {
+            D3D12_RAYTRACING_GEOMETRY_DESC gd = {};
+            gd.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+            gd.Flags = sg.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+            gd.Triangles.VertexBuffer.StartAddress = vbBuf->GetGPUVirtualAddress();
+            gd.Triangles.VertexBuffer.StrideInBytes = sizeof(RtxVertex);
+            gd.Triangles.VertexCount = vbCapVerts;
+            gd.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+            gd.Triangles.IndexBuffer = ibBuf->GetGPUVirtualAddress() + static_cast<uint64_t>(sg.firstIndex) * sizeof(uint32_t);
+            gd.Triangles.IndexCount = sg.indexCount;
+            gd.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs = {};
+            inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+            inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+            inputs.NumDescs = 1;
+            inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            inputs.pGeometryDescs = &gd;
+
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info = {};
+            device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &info);
+            ComPtr<ID3D12Resource> scratch, blas;
+            auto rdScratch = makeBufferDesc(std::max<uint64_t>(info.ScratchDataSizeInBytes, 256u), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            auto rdBlas = makeBufferDesc(std::max<uint64_t>(info.ResultDataMaxSizeInBytes, 256u), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdScratch, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&scratch))) ||
+                FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdBlas, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, IID_PPV_ARGS(&blas)))) {
+                cmdList->Close(); return false;
+            }
+            keepAlive.push_back(scratch);
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC buildDesc = {};
+            buildDesc.Inputs = inputs;
+            buildDesc.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
+            buildDesc.DestAccelerationStructureData = blas->GetGPUVirtualAddress();
+            cmdList->BuildRaytracingAccelerationStructure(&buildDesc, 0, nullptr);
+            auto uavBar = makeUavBarrier(blas.Get());
+            cmdList->ResourceBarrier(1, &uavBar);
+
+            D3D12_RAYTRACING_INSTANCE_DESC inst = {};
+            inst.Transform[0][0] = 1.0f;
+            inst.Transform[1][1] = 1.0f;
+            inst.Transform[2][2] = 1.0f;
+            inst.InstanceID = sg.firstTri;
+            inst.InstanceMask = sg.instanceMask;
+            inst.InstanceContributionToHitGroupIndex = 0;
+            inst.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+            inst.AccelerationStructure = blas->GetGPUVirtualAddress();
+            overlayTlasInstances.push_back(inst);
+            overlayBlasList.push_back(blas);
+        }
+
+        // 8. Rebuild lightweight TLAS over static + dynamic + overlay + live instances (~0.1ms!)
+        baseTlasInstances = staticTlasInstances;
+        baseTlasInstances.insert(baseTlasInstances.end(), dynTlasInstances.begin(), dynTlasInstances.end());
+        std::vector<D3D12_RAYTRACING_INSTANCE_DESC> allInsts = baseTlasInstances;
+        allInsts.insert(allInsts.end(), overlayTlasInstances.begin(), overlayTlasInstances.end());
+        for (const auto& idesc : liveInstances) {
+            if (idesc.meshIdx >= instMeshParts.size()) continue;
+            for (const auto& part : instMeshParts[idesc.meshIdx]) {
+                D3D12_RAYTRACING_INSTANCE_DESC inst = {};
+                std::memcpy(&inst.Transform[0][0], idesc.transform, sizeof(float) * 12u);
+                inst.InstanceID = part.firstTri;
+                inst.InstanceMask = idesc.instanceMask;
+                inst.InstanceContributionToHitGroupIndex = (idesc.overrideMatIdx >= 0) ? static_cast<UINT>(idesc.overrideMatIdx + 1) : 0u;
+                inst.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+                inst.AccelerationStructure = part.blasGpuVA;
+                allInsts.push_back(inst);
+            }
+        }
+        if (allInsts.empty()) { cmdList->Close(); return false; }
+
+        const uint32_t newCount = static_cast<uint32_t>(allInsts.size());
+        if (newCount > tlasInstCapacity || !tlasInstUpload || !tlasInstUploadPtr) {
+            if (tlasInstUpload && tlasInstUploadPtr) { tlasInstUpload->Unmap(0, nullptr); tlasInstUploadPtr = nullptr; }
+            tlasInstUpload.Reset();
+            tlasInstCapacity = std::max<uint32_t>(newCount * 2u, 64u);
+            if (!createUploadBuffer(nullptr, static_cast<size_t>(tlasInstCapacity) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), tlasInstUpload)) {
+                cmdList->Close(); return false;
+            }
+            D3D12_RANGE zTlas = { 0, 0 };
+            tlasInstUpload->Map(0, &zTlas, reinterpret_cast<void**>(&tlasInstUploadPtr));
+        }
+        std::memcpy(tlasInstUploadPtr, allInsts.data(), allInsts.size() * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+        tlasInstanceCount = newCount;
+
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlasIn = {};
+        tlasIn.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+        tlasIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+        tlasIn.NumDescs = tlasInstanceCount;
+        tlasIn.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+        tlasIn.InstanceDescs = tlasInstUpload->GetGPUVirtualAddress();
+
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO tlasInfo = {};
+        device->GetRaytracingAccelerationStructurePrebuildInfo(&tlasIn, &tlasInfo);
+        if (tlasInfo.ScratchDataSizeInBytes > tlasScratchCapacity) {
+            tlasScratchCapacity = std::max<uint64_t>(tlasInfo.ScratchDataSizeInBytes * 2u, 4096u);
+            auto rdTS = makeBufferDesc(tlasScratchCapacity, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdTS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&tlasScratch)))) {
+                cmdList->Close(); return false;
+            }
+        }
+        bool tlasRealloc = false;
+        if (tlasInfo.ResultDataMaxSizeInBytes > tlasBufCapacity) {
+            tlasBufCapacity = std::max<uint64_t>(tlasInfo.ResultDataMaxSizeInBytes * 2u, 4096u);
+            auto rdTR = makeBufferDesc(tlasBufCapacity, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdTR, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, IID_PPV_ARGS(&tlasBuf)))) {
+                cmdList->Close(); return false;
+            }
+            tlasRealloc = true;
+        }
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tlasBuild = {};
+        tlasBuild.Inputs = tlasIn;
+        tlasBuild.ScratchAccelerationStructureData = tlasScratch->GetGPUVirtualAddress();
+        tlasBuild.DestAccelerationStructureData = tlasBuf->GetGPUVirtualAddress();
+        cmdList->BuildRaytracingAccelerationStructure(&tlasBuild, 0, nullptr);
+        auto tlasBar = makeUavBarrier(tlasBuf.Get());
+        cmdList->ResourceBarrier(1, &tlasBar);
+
+        cmdList->Close();
+        ID3D12CommandList* lists[] = { cmdList.Get() };
+        queue->ExecuteCommandLists(1, lists);
+        waitGpu();
+
+        if (tlasRealloc) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC tlasSrv = {};
+            tlasSrv.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+            tlasSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            tlasSrv.RaytracingAccelerationStructure.Location = tlasBuf->GetGPUVirtualAddress();
+            device->CreateShaderResourceView(nullptr, &tlasSrv, cpuHandle(kDescTlas));
+        }
+
+        sampleIdx = 0;
+        oidnAuxDirty = true;
+        nextCpuOidnTarget = 16u;
+        dlssResetPending = true;
+        return true;
+    }
+
+    // Ultra-fast (<0.2ms CPU + fused GPU Refit inside renderFrame!) dynamic vertex staging
+    bool updateDynamicVertices(const RtxVertex* dynVerts, uint32_t count, uint32_t dirtyStart = 0u, uint32_t dirtyCount = 0u) {
+        if (!available || !hasScene || !dynVerts || count == 0 || count != dynVertCount) return false;
+        if (!dynVbStaging || !dynVbStagingPtr || count > dynVbStagingCap || !dynBlasScratch || dynBlasRecords.empty() || !tlasBuf || !tlasScratch || !tlasInstUpload) {
+            return false;
+        }
+
+        uint32_t sStart = 0u;
+        uint32_t sCount = count;
+        if (dirtyCount > 0u && dirtyStart + dirtyCount <= count) {
+            sStart = dirtyStart;
+            sCount = dirtyCount;
+        }
+        const uint64_t copyOffsetBytes = static_cast<uint64_t>(sStart) * sizeof(RtxVertex);
+        const uint64_t copyBytes = static_cast<uint64_t>(sCount) * sizeof(RtxVertex);
+        std::memcpy(dynVbStagingPtr + copyOffsetBytes, dynVerts + sStart, static_cast<size_t>(copyBytes));
+
+        if (pendingDynRefit) {
+            uint32_t curEnd = pendingDynStart + pendingDynCount;
+            uint32_t newStart = std::min(pendingDynStart, sStart);
+            uint32_t newEnd = std::max(curEnd, sStart + sCount);
+            pendingDynStart = newStart;
+            pendingDynCount = newEnd - newStart;
+        } else {
+            pendingDynRefit = true;
+            pendingDynStart = sStart;
+            pendingDynCount = sCount;
+        }
+
+        // Fuse GPU Copy + DXR 1.1 BLAS Refit + TLAS Rebuild directly into renderFrame()'s single command list!
+        // Keep DLSS-RR temporally warm during continuous smooth deformation (only reset on topology/scene rebuild).
+        sampleIdx = 0;
+        oidnAuxDirty = true;
+        nextCpuOidnTarget = 16u;
+        return true;
+    }
+
+    void recordPendingDynRefit(ID3D12GraphicsCommandList4* cl, bool rebuildTlas = true) {
+        if (!pendingDynRefit || pendingDynCount == 0u || !dynVbStaging || !dynBlasScratch || dynBlasRecords.empty()) {
+            pendingDynRefit = false;
+            return;
+        }
+        const uint64_t srcOff = static_cast<uint64_t>(pendingDynStart) * sizeof(RtxVertex);
+        const uint64_t dstOff = static_cast<uint64_t>(dynVertStart + pendingDynStart) * sizeof(RtxVertex);
+        const uint64_t dynBytes = static_cast<uint64_t>(pendingDynCount) * sizeof(RtxVertex);
+
         auto bToCopy = makeTransition(vbBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-        cmdList->ResourceBarrier(1, &bToCopy);
-        cmdList->CopyBufferRegion(vbBuf.Get(), dstOffset, dynVbStaging.Get(), 0, dynBytes);
+        cl->ResourceBarrier(1, &bToCopy);
+        cl->CopyBufferRegion(vbBuf.Get(), dstOff, dynVbStaging.Get(), srcOff, dynBytes);
         auto bToSrv = makeTransition(vbBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        cmdList->ResourceBarrier(1, &bToSrv);
+        cl->ResourceBarrier(1, &bToSrv);
 
-        // 2. In-Place DXR 1.1 BLAS Refit (PERFORM_UPDATE) on dynamic BLASes only
         for (const auto& dr : dynBlasRecords) {
             D3D12_RAYTRACING_GEOMETRY_DESC gd = {};
             gd.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
             gd.Flags = dr.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
             gd.Triangles.VertexBuffer.StartAddress = vbBuf->GetGPUVirtualAddress();
             gd.Triangles.VertexBuffer.StrideInBytes = sizeof(RtxVertex);
-            gd.Triangles.VertexCount = totalVertCount;
+            gd.Triangles.VertexCount = vbCapVerts;
             gd.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
             gd.Triangles.IndexBuffer = ibBuf->GetGPUVirtualAddress() + static_cast<uint64_t>(dr.firstIndex) * sizeof(uint32_t);
             gd.Triangles.IndexCount = dr.indexCount;
@@ -2665,41 +3258,34 @@ struct RtxEngine::Impl {
             refitDesc.SourceAccelerationStructureData = dr.blas->GetGPUVirtualAddress();
             refitDesc.DestAccelerationStructureData = dr.blas->GetGPUVirtualAddress();
             refitDesc.ScratchAccelerationStructureData = dynBlasScratch->GetGPUVirtualAddress();
-            cmdList->BuildRaytracingAccelerationStructure(&refitDesc, 0, nullptr);
+            cl->BuildRaytracingAccelerationStructure(&refitDesc, 0, nullptr);
 
             D3D12_RESOURCE_BARRIER uavBars[2] = {
                 makeUavBarrier(dr.blas.Get()),
                 makeUavBarrier(dynBlasScratch.Get())
             };
-            cmdList->ResourceBarrier(2, uavBars);
+            cl->ResourceBarrier(2, uavBars);
         }
 
-        // 3. Rebuild lightweight TLAS (<= 12 instances -> ~0.05ms)
-        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlasIn = {};
-        tlasIn.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-        tlasIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
-        tlasIn.NumDescs = tlasInstanceCount;
-        tlasIn.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-        tlasIn.InstanceDescs = tlasInstUpload->GetGPUVirtualAddress();
+        if (rebuildTlas) {
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlasIn = {};
+            tlasIn.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+            tlasIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            tlasIn.NumDescs = tlasInstanceCount;
+            tlasIn.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            tlasIn.InstanceDescs = tlasInstUpload->GetGPUVirtualAddress();
 
-        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tlasBuild = {};
-        tlasBuild.Inputs = tlasIn;
-        tlasBuild.ScratchAccelerationStructureData = tlasScratch->GetGPUVirtualAddress();
-        tlasBuild.DestAccelerationStructureData = tlasBuf->GetGPUVirtualAddress();
-        cmdList->BuildRaytracingAccelerationStructure(&tlasBuild, 0, nullptr);
-        auto tlasBar = makeUavBarrier(tlasBuf.Get());
-        cmdList->ResourceBarrier(1, &tlasBar);
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tlasBuild = {};
+            tlasBuild.Inputs = tlasIn;
+            tlasBuild.ScratchAccelerationStructureData = tlasScratch->GetGPUVirtualAddress();
+            tlasBuild.DestAccelerationStructureData = tlasBuf->GetGPUVirtualAddress();
+            cl->BuildRaytracingAccelerationStructure(&tlasBuild, 0, nullptr);
+            auto tlasBar = makeUavBarrier(tlasBuf.Get());
+            cl->ResourceBarrier(1, &tlasBar);
+        }
 
-        cmdList->Close();
-        ID3D12CommandList* lists[] = { cmdList.Get() };
-        queue->ExecuteCommandLists(1, lists);
-        waitGpu();
-
-        sampleIdx = 0;
-        oidnAuxDirty = true;
-        nextCpuOidnTarget = 16u;
-        dlssResetPending = true;
-        return true;
+        pendingDynRefit = false;
+        pendingDynStart = pendingDynCount = 0;
     }
 
     // Ultra-fast (~0.1ms) TLAS-only update when proxies move or MASH instancers animate (zero BLAS rebuild!)
@@ -2773,6 +3359,10 @@ struct RtxEngine::Impl {
 
         cmdAlloc->Reset();
         cmdList->Reset(cmdAlloc.Get(), nullptr);
+
+        if (pendingDynRefit) {
+            recordPendingDynRefit(cmdList.Get(), false);
+        }
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tlasBuild = {};
         tlasBuild.Inputs = tlasIn;
@@ -2937,7 +3527,9 @@ struct RtxEngine::Impl {
         cb.height = height;
         cb.sampleIndex = sampleIdx;
         cb.sppThisFrame = spp;
-        cb.maxBounces = std::clamp(params.maxBounces, 1u, 14u);
+        cb.maxBounces = params.inInteraction
+            ? std::clamp(params.maxBounces, 1u, 3u)
+            : std::clamp(params.maxBounces, 1u, 14u);
         cb.lightCount = lCount;
         cb.skyWidth = skyWidth;
         cb.skyHeight = skyHeight;
@@ -2948,13 +3540,15 @@ struct RtxEngine::Impl {
         cb.skyCameraVis = params.skyCameraVis;
         cb.onlyArnoldPrimary = params.onlyArnoldPrimary;
         cb.indirectClamp = params.indirectClamp;
-        cb.maxDiffDepth = params.maxDiffDepth;
-        cb.maxSpecDepth = params.maxSpecDepth;
+        cb.maxDiffDepth = params.inInteraction ? std::min(params.maxDiffDepth, 1u) : params.maxDiffDepth;
+        cb.maxSpecDepth = params.inInteraction ? std::min(params.maxSpecDepth, 1u) : params.maxSpecDepth;
         cb.useDlss = useDlss ? 1u : 0u;
         std::memcpy(cb.prevViewProj, hasPrevFrame ? prevFrameViewProj : params.viewProj, sizeof(cb.prevViewProj));
         cb.jitterOffset[0] = jitterX;
         cb.jitterOffset[1] = jitterY;
-        cb.maxTransDepth = std::clamp(params.maxTransDepth, 0u, 12u);
+        cb.maxTransDepth = params.inInteraction
+            ? std::clamp(params.maxTransDepth, 0u, 4u)
+            : std::clamp(params.maxTransDepth, 0u, 12u);
         cb.maxVolumeDepth = std::clamp(params.maxVolumeDepth, 0u, 8u);
         std::memcpy(frameCbPtr, &cb, sizeof(cb));
 
@@ -2962,6 +3556,11 @@ struct RtxEngine::Impl {
 
         cmdAlloc->Reset();
         cmdList->Reset(cmdAlloc.Get(), nullptr);
+
+        // Execute any queued dynamic vertex upload + BLAS Refit + TLAS rebuild right inside THIS single GPU submit!
+        if (pendingDynRefit) {
+            recordPendingDynRefit(cmdList.Get());
+        }
 
         ID3D12DescriptorHeap* heaps[] = { descHeap.Get() };
         cmdList->SetDescriptorHeaps(1, heaps);
@@ -3026,7 +3625,7 @@ struct RtxEngine::Impl {
         uint32_t specPasses = 0u;
         uint32_t cbSlot = 0u;
         if (runGpuAtrous) {
-            specPasses = (newSampleCount <= 32u) ? 4u : 3u;
+            specPasses = params.inInteraction ? 1u : ((newSampleCount <= 32u) ? 4u : 3u);
             for (uint32_t p = 0; p < specPasses; ++p) {
                 DenoiseCBData dcb = {};
                 dcb.width = width;
@@ -3070,7 +3669,8 @@ struct RtxEngine::Impl {
         // 2B. Multi-Pass Edge-Preserving Diffuse A-Trous Denoiser OR 1-Pass Raw Diff+Spec Combine (for Off / OIDN input)
         uint32_t numPasses = 1u;
         if (runGpuAtrous) {
-            if (newSampleCount <= 16u) numPasses = 5u;
+            if (params.inInteraction) numPasses = useDlss ? 1u : 2u;
+            else if (newSampleCount <= 16u) numPasses = 5u;
             else if (newSampleCount <= 64u) numPasses = 4u;
             else numPasses = 3u;
         }
@@ -3137,8 +3737,12 @@ struct RtxEngine::Impl {
             D3D12_RANGE rdRange = { 0, static_cast<SIZE_T>(rowPitch) * rh };
             if (FAILED(rb->Map(0, &rdRange, reinterpret_cast<void**>(&mapped)))) return false;
             uint8_t* dst = reinterpret_cast<uint8_t*>(dstPtr);
-            for (uint32_t y = 0; y < rh; ++y) {
-                std::memcpy(dst + y * tightRow, mapped + static_cast<size_t>(y) * rowPitch, tightRow);
+            if (static_cast<size_t>(rowPitch) == tightRow) {
+                std::memcpy(dst, mapped, tightRow * rh);
+            } else {
+                for (uint32_t y = 0; y < rh; ++y) {
+                    std::memcpy(dst + y * tightRow, mapped + static_cast<size_t>(y) * rowPitch, tightRow);
+                }
             }
             D3D12_RANGE wrRange = { 0, 0 };
             rb->Unmap(0, &wrRange);
@@ -3146,20 +3750,33 @@ struct RtxEngine::Impl {
         };
 
         auto patchDisplayAlpha = [&]() {
-            const float sxScale = static_cast<float>(width) / static_cast<float>(displayWidth);
-            const float syScale = static_cast<float>(height) / static_cast<float>(displayHeight);
-            for (uint32_t y = 0; y < displayHeight; ++y) {
-                uint32_t sy = std::min<uint32_t>(height - 1u, static_cast<uint32_t>((static_cast<float>(y) + 0.5f) * syScale));
+            if (displayWidth == width && displayHeight == height) {
+                const uint16_t* src = hostColorRgba16f.data();
+                uint16_t* dst = hostDisplayColorRgba16f.data();
+                const size_t total = static_cast<size_t>(displayWidth) * displayHeight;
+                for (size_t i = 0; i < total; ++i) dst[i * 4u + 3u] = src[i * 4u + 3u];
+                return;
+            }
+            const uint32_t stepX = (width << 16) / std::max(displayWidth, 1u);
+            const uint32_t stepY = (height << 16) / std::max(displayHeight, 1u);
+            const uint32_t maxSx = width - 1u;
+            const uint32_t maxSy = height - 1u;
+            uint32_t accY = stepY >> 1;
+            for (uint32_t y = 0; y < displayHeight; ++y, accY += stepY) {
+                const uint32_t sy = std::min(accY >> 16, maxSy);
                 const uint16_t* srcRow = hostColorRgba16f.data() + static_cast<size_t>(sy) * width * 4u;
                 uint16_t* dstRow = hostDisplayColorRgba16f.data() + static_cast<size_t>(y) * displayWidth * 4u;
-                for (uint32_t x = 0; x < displayWidth; ++x) {
-                    uint32_t sx = std::min<uint32_t>(width - 1u, static_cast<uint32_t>((static_cast<float>(x) + 0.5f) * sxScale));
+                uint32_t accX = stepX >> 1;
+                for (uint32_t x = 0; x < displayWidth; ++x, accX += stepX) {
+                    const uint32_t sx = std::min(accX >> 16, maxSx);
                     dstRow[x * 4u + 3u] = srcRow[sx * 4u + 3u];
                 }
             }
         };
 
         bool dlssOutputReady = false;
+        const uint16_t* directColorPtr = nullptr;
+        const float* directDepthPtr = nullptr;
         const bool dlssReset = dlssResetPending || params.forceResetAccum || !hasPrevFrame || (prevUsedOidn != useOidn) || (prevUsedRr != useDlssRr) || (changed && spp > 1u);
 
         if (useDlss && !useOidn) {
@@ -3217,11 +3834,15 @@ struct RtxEngine::Impl {
                 );
             }
 
+            // RtxCompositePass derives exact hit/miss alpha directly from uDepthTex (dC < 0.99999) whenever DLSS is active,
+            // eliminating the extra low-res colorReadback copy + CPU patchDisplayAlpha loop on every frame!
+            const bool needCpuAlphaPatch = false;
+
             std::vector<D3D12_RESOURCE_BARRIER> bCopyIn;
             bCopyIn.push_back(makeTransition(rt.ndcDepthTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE));
             if (dlssOk) {
                 bCopyIn.push_back(makeTransition(dlss.outTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
-                if (!dlss.upscalesAlpha) {
+                if (needCpuAlphaPatch) {
                     bCopyIn.push_back(makeTransition(finalColorTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE));
                 }
             } else {
@@ -3232,7 +3853,7 @@ struct RtxEngine::Impl {
             copyTexToRb(rt.ndcDepthTex.Get(), rt.depthReadback.Get(), DXGI_FORMAT_R32_FLOAT, width, height, rt.depthRowPitch);
             if (dlssOk) {
                 copyTexToRb(dlss.outTex.Get(), dlss.outReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, displayWidth, displayHeight, dlss.outRowPitch);
-                if (!dlss.upscalesAlpha) {
+                if (needCpuAlphaPatch) {
                     copyTexToRb(finalColorTex, rt.colorReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
                 }
             } else {
@@ -3252,7 +3873,7 @@ struct RtxEngine::Impl {
                 bRestore.push_back(makeTransition(rt.rrNormRoughTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 bRestore.push_back(makeTransition(rt.rrSpecHitDistTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             }
-            bool copiedFinal = (!dlssOk) || (!dlss.upscalesAlpha);
+            bool copiedFinal = (!dlssOk) || needCpuAlphaPatch;
             bRestore.push_back(makeTransition(finalColorTex, copiedFinal ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             if (dlssOk) {
                 bRestore.push_back(makeTransition(dlss.outTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
@@ -3274,17 +3895,29 @@ struct RtxEngine::Impl {
             queue->ExecuteCommandLists(1, lists);
             waitGpu();
 
-            if (!unpackReadback(rt.depthReadback.Get(), height, rt.depthRowPitch, static_cast<size_t>(width) * 4u, hostDepth32f.data())) return false;
+            if (rt.depthReadbackPtr && static_cast<size_t>(rt.depthRowPitch) == static_cast<size_t>(width) * 4u) {
+                directDepthPtr = reinterpret_cast<const float*>(rt.depthReadbackPtr);
+            } else {
+                if (!unpackReadback(rt.depthReadback.Get(), height, rt.depthRowPitch, static_cast<size_t>(width) * 4u, hostDepth32f.data())) return false;
+            }
             if (dlssOk) {
-                if (!unpackReadback(dlss.outReadback.Get(), displayHeight, dlss.outRowPitch, static_cast<size_t>(displayWidth) * 8u, hostDisplayColorRgba16f.data())) return false;
-                if (!dlss.upscalesAlpha) {
-                    if (unpackReadback(rt.colorReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostColorRgba16f.data())) {
-                        patchDisplayAlpha();
+                if (!needCpuAlphaPatch && dlss.outReadbackPtr && static_cast<size_t>(dlss.outRowPitch) == static_cast<size_t>(displayWidth) * 8u) {
+                    directColorPtr = reinterpret_cast<const uint16_t*>(dlss.outReadbackPtr);
+                } else {
+                    if (!unpackReadback(dlss.outReadback.Get(), displayHeight, dlss.outRowPitch, static_cast<size_t>(displayWidth) * 8u, hostDisplayColorRgba16f.data())) return false;
+                    if (needCpuAlphaPatch) {
+                        if (unpackReadback(rt.colorReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostColorRgba16f.data())) {
+                            patchDisplayAlpha();
+                        }
                     }
                 }
                 dlssOutputReady = true;
             } else {
-                if (!unpackReadback(rt.colorReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostColorRgba16f.data())) return false;
+                if (rt.colorReadbackPtr && static_cast<size_t>(rt.colorRowPitch) == static_cast<size_t>(width) * 8u) {
+                    directColorPtr = reinterpret_cast<const uint16_t*>(rt.colorReadbackPtr);
+                } else {
+                    if (!unpackReadback(rt.colorReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostColorRgba16f.data())) return false;
+                }
             }
         } else {
             // 3. Copy final RGBA16F color & R32F NDC depth (plus albedo + normalDepth ONCE per camera stop for OIDN)
@@ -3329,8 +3962,16 @@ struct RtxEngine::Impl {
             queue->ExecuteCommandLists(1, lists);
             waitGpu();
 
-            if (!unpackReadback(rt.colorReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostColorRgba16f.data())) return false;
-            if (!unpackReadback(rt.depthReadback.Get(), height, rt.depthRowPitch, static_cast<size_t>(width) * 4u, hostDepth32f.data())) return false;
+            if (!useOidn && !useDlss && rt.colorReadbackPtr && static_cast<size_t>(rt.colorRowPitch) == static_cast<size_t>(width) * 8u) {
+                directColorPtr = reinterpret_cast<const uint16_t*>(rt.colorReadbackPtr);
+            } else {
+                if (!unpackReadback(rt.colorReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostColorRgba16f.data())) return false;
+            }
+            if (rt.depthReadbackPtr && static_cast<size_t>(rt.depthRowPitch) == static_cast<size_t>(width) * 4u) {
+                directDepthPtr = reinterpret_cast<const float*>(rt.depthReadbackPtr);
+            } else {
+                if (!unpackReadback(rt.depthReadback.Get(), height, rt.depthRowPitch, static_cast<size_t>(width) * 4u, hostDepth32f.data())) return false;
+            }
 
             // 4. Hybrid AI Denoise (Intel OIDN 2.x CUDA/CPU in-place on RGBA16F at render res, preserving exact hitAlpha!)
             if (useOidn) {
@@ -3430,15 +4071,15 @@ struct RtxEngine::Impl {
 
         sampleIdx = newSampleCount;
         if (dlssOutputReady) {
-            outRgba16f = hostDisplayColorRgba16f.data();
+            outRgba16f = directColorPtr ? directColorPtr : hostDisplayColorRgba16f.data();
             outColorW = displayWidth;
             outColorH = displayHeight;
         } else {
-            outRgba16f = hostColorRgba16f.data();
+            outRgba16f = directColorPtr ? directColorPtr : hostColorRgba16f.data();
             outColorW = width;
             outColorH = height;
         }
-        outDepth32f = hostDepth32f.data();
+        outDepth32f = directDepthPtr ? directDepthPtr : hostDepth32f.data();
         outDepthW = width;
         outDepthH = height;
         return true;
@@ -3481,7 +4122,28 @@ bool RtxEngine::updateOverlay(
 ) {
     return m_impl->updateOverlay(ovBoth, ovShadowOnly, ovPrimaryOnly, materials, textures, triMatPatches, liveInstances);
 }
-bool RtxEngine::updateDynamicVertices(const RtxVertex* dynVerts, uint32_t dynVertCount) { return m_impl->updateDynamicVertices(dynVerts, dynVertCount); }
+bool RtxEngine::updateDynamicAndOverlay(
+    const RtxGeometryGroup& dynBoth,
+    const RtxGeometryGroup& dynShadowOnly,
+    const RtxGeometryGroup& dynPrimaryOnly,
+    const RtxGeometryGroup& ovBoth,
+    const RtxGeometryGroup& ovShadowOnly,
+    const RtxGeometryGroup& ovPrimaryOnly,
+    const std::vector<RtxVertRange>& retiredStaticVertRanges,
+    const std::vector<RtxMaterial>& materials,
+    const std::vector<RtxTextureUpload>& textures,
+    const std::vector<RtxTriMatPatch>& triMatPatches,
+    const std::vector<RtxInstanceDesc>& liveInstances
+) {
+    return m_impl->updateDynamicAndOverlay(
+        dynBoth, dynShadowOnly, dynPrimaryOnly,
+        ovBoth, ovShadowOnly, ovPrimaryOnly,
+        retiredStaticVertRanges, materials, textures, triMatPatches, liveInstances
+    );
+}
+bool RtxEngine::updateDynamicVertices(const RtxVertex* dynVerts, uint32_t dynVertCount, uint32_t dirtyStart, uint32_t dirtyCount) {
+    return m_impl->updateDynamicVertices(dynVerts, dynVertCount, dirtyStart, dirtyCount);
+}
 uint32_t RtxEngine::dynamicVertexCount() const { return m_impl ? m_impl->dynVertCount : 0u; }
 bool RtxEngine::updateInstances(const std::vector<RtxInstanceDesc>& newInstances) { return m_impl->updateInstances(newInstances); }
 bool RtxEngine::uploadSkyEnv(int width, int height, const float* rgba32f) { return m_impl->uploadSkyEnv(width, height, rgba32f); }
