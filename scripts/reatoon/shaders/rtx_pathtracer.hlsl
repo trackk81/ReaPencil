@@ -140,7 +140,7 @@ cbuffer FrameCB : register(b0) {
     float gSkyVolumeScale;     // aiSkyDomeLight.aiVolume
     uint gLightLinkObjCount;   // 0=off; >0=per-obj 256-bit light link mask count
     uint gLightBlockerCount;   // number of active aiLightBlocker entries (0..64)
-    float gVolPad;
+    uint gSceneFlags;          // bit0=hasNonOpaqueOrTrans, bit1=inInteraction
 };
 
 RaytracingAccelerationStructure gScene : register(t0);
@@ -234,10 +234,21 @@ float evalLightBlockers(RtxLight lt, float3 pos, float3 lightPos) {
     if (gLightBlockerCount == 0u || (lt.blockerMaskLo == 0u && lt.blockerMaskHi == 0u)) return 1.0f;
     float atten = 1.0f;
     uint n = min(gLightBlockerCount, 64u);
+    uint mLo = lt.blockerMaskLo;
     [loop]
-    for (uint b = 0u; b < n; ++b) {
-        uint bit = (b < 32u) ? ((lt.blockerMaskLo >> b) & 1u) : ((lt.blockerMaskHi >> (b - 32u)) & 1u);
-        if (bit == 0u) continue;
+    while (mLo != 0u) {
+        uint b = firstbitlow(mLo);
+        mLo &= (mLo - 1u);
+        if (b >= n) break;
+        atten *= evalSingleLightBlocker(gLightBlockers[b], pos, lightPos);
+        if (atten <= 1e-5f) return 0.0f;
+    }
+    uint mHi = lt.blockerMaskHi;
+    [loop]
+    while (mHi != 0u) {
+        uint b = firstbitlow(mHi) + 32u;
+        mHi &= (mHi - 1u);
+        if (b >= n) break;
         atten *= evalSingleLightBlocker(gLightBlockers[b], pos, lightPos);
         if (atten <= 1e-5f) return 0.0f;
     }
@@ -400,6 +411,10 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
     float3 transmittance = float3(1.0f, 1.0f, 1.0f);
     float3 curOrig = origin;
     float remT = max(tMax - 2e-3f, 2e-3f);
+    const bool opaqueOnly = ((gSceneFlags & 1u) == 0u);
+    const uint rayFlags = opaqueOnly
+        ? (RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER)
+        : RAY_FLAG_NONE;
 
     [loop]
     for (uint step = 0u; step < 4u; ++step) {
@@ -411,7 +426,12 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
         ray.TMax = remT;
 
         RayQuery<RAY_FLAG_NONE> q;
-        q.TraceRayInline(gScene, RAY_FLAG_NONE, 0x02u, ray);
+        q.TraceRayInline(gScene, rayFlags, 0x02u, ray);
+
+        if (opaqueOnly) {
+            q.Proceed();
+            return (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? float3(0.0f, 0.0f, 0.0f) : float3(1.0f, 1.0f, 1.0f);
+        }
 
         while (q.Proceed()) {
             if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
@@ -588,15 +608,21 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
     ray.TMin = 1e-3f;
     ray.TMax = 1e20f;
 
+    const bool opaqueOnly = ((gSceneFlags & 1u) == 0u);
+    const uint rayFlags = opaqueOnly ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
     RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(gScene, RAY_FLAG_NONE, mask, ray);
+    q.TraceRayInline(gScene, rayFlags, mask, ray);
 
-    while (q.Proceed()) {
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-            uint triIdx = q.CandidateInstanceID() + q.CandidatePrimitiveIndex();
-            float op = evalHitOpacity(triIdx, q.CandidateInstanceContributionToHitGroupIndex(), q.CandidateTriangleBarycentrics());
-            if (op >= 0.995f || (op > 0.005f && rand01(rng) < op)) {
-                q.CommitNonOpaqueTriangleHit();
+    if (opaqueOnly) {
+        q.Proceed();
+    } else {
+        while (q.Proceed()) {
+            if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+                uint cTriIdx = q.CandidateInstanceID() + q.CandidatePrimitiveIndex();
+                float op = evalHitOpacity(cTriIdx, q.CandidateInstanceContributionToHitGroupIndex(), q.CandidateTriangleBarycentrics());
+                if (op >= 0.995f || (op > 0.005f && rand01(rng) < op)) {
+                    q.CommitNonOpaqueTriangleHit();
+                }
             }
         }
     }
@@ -1152,7 +1178,7 @@ float3 sampleSphQuad(SphQuad sq, float2 xi, float halfW, float halfH, out float 
     return sq.o + xu * sq.x + yv * sq.y + sq.z0 * sq.z;
 }
 
-// --- Direct Analytical Light Evaluation (Exact Arnold Units + Quad Area MIS + Colored Transmissive Shadows) ---
+// --- Direct Analytical Light Evaluation (Exact Arnold Units + Quad Area MIS + Zero-Spill Stratified Ring Sampling) ---
 void evalAnalyticalLightsSplit(
     EvalMat em, float3 pos, float3 geomN, float3 N, float3 V, uint objId,
     float2 qmcAreaXi, bool useQmc, bool evalAllPrimary, inout uint rng,
@@ -1162,24 +1188,26 @@ void evalAnalyticalLightsSplit(
     outSpec = float3(0, 0, 0);
     if (gLightCount == 0u) return;
 
-    uint startIdx = 0u;
-    uint endIdx = gLightCount;
-    float lightPickScale = 1.0f;
-    // Evaluate all lights on bounce 0 (up to 64) so multi-light production scenes
-    // never suffer 1-light random-pick variance; keep 1-light stochastic selection on indirect bounces.
-    uint stochThresh = evalAllPrimary ? 64u : 4u;
-    if (gLightCount > stochThresh) {
-        startIdx = min((uint)(rand01(rng) * float(gLightCount)), gLightCount - 1u);
-        endIdx = startIdx + 1u;
-        lightPickScale = float(gLightCount);
-    }
+    uint maxEval = evalAllPrimary
+        ? (((gSceneFlags & 2u) != 0u) ? 4u : ((gSppThisFrame >= 4u) ? 6u : 8u))
+        : 4u;
+    uint nEval = min(gLightCount, maxEval);
+    bool stratified = (gLightCount > maxEval);
+    uint ringOffset = stratified ? min((uint)(rand01(rng) * float(gLightCount)), gLightCount - 1u) : 0u;
+    float lightPickScale = stratified ? (float(gLightCount) / float(nEval)) : 1.0f;
 
     float3 shadowOrig = pos + geomN * 2e-3f;
 
-    for (uint i = startIdx; i < endIdx; ++i) {
+    [loop]
+    for (uint k = 0u; k < nEval; ++k) {
+        uint i = stratified ? ((ringOffset + (k * gLightCount) / nEval) % gLightCount) : k;
         if (!isLightLinked(objId, i)) continue;
         RtxLight lt = gLights[i];
         if (!evalAllPrimary && lt.indirectScale <= 1e-5f) continue;
+        float dScale = ((lt.flags & 1u) != 0u) ? lt.diffScale : 0.0f;
+        float sScale = ((lt.flags & 2u) != 0u) ? lt.specScale : 0.0f;
+        if (dScale <= 1e-5f && sScale <= 1e-5f) continue;
+
         float3 L;
         float dist = 1e15f;
         float3 Li = lt.colorInt * (evalAllPrimary ? 1.0f : lt.indirectScale);
@@ -1191,6 +1219,7 @@ void evalAnalyticalLightsSplit(
             float3 toL = lt.pos - pos;
             float d2 = max(dot(toL, toL), 1e-4f);
             dist = sqrt(d2);
+            if (lt.decay.w > lt.decay.z + 1e-5f && dist >= lt.decay.w) continue;
             L = toL / dist;
             Li *= 1.0f / max(d2, lt.radius * lt.radius + 1e-4f);
             if (lt.type == 2u) {
@@ -1208,6 +1237,12 @@ void evalAnalyticalLightsSplit(
             float h = dot(dPos, lDir);
             if (h <= 1e-4f) continue;
 
+            float dCenterSq = dot(dPos, dPos);
+            if (lt.decay.w > lt.decay.z + 1e-5f) {
+                float farBound = lt.decay.w + lt.extra.x + lt.extra.y;
+                if (dCenterSq >= farBound * farBound) continue;
+            }
+
             float spread = clamp(lt.extra.z, 0.005f, 1.0f);
             float invS = (1.0f / spread) - 1.0f;
             float spreadP = invS * invS;
@@ -1218,7 +1253,8 @@ void evalAnalyticalLightsSplit(
             float su, sv;
             float3 sp;
 
-            if (spreadP < 12.0f) {
+            bool nearQuad = (dCenterSq < 9.0f * area) || (h < 2.0f * max(lt.extra.x, lt.extra.y));
+            if (spreadP < 12.0f && nearQuad) {
                 SphQuad sq = initSphQuad(pos, lt.pos, lt.axisU, lt.axisV, lt.extra.x, lt.extra.y);
                 if (sq.S > 1e-4f) {
                     sp = sampleSphQuad(sq, xi, lt.extra.x, lt.extra.y, su, sv);
@@ -1245,8 +1281,20 @@ void evalAnalyticalLightsSplit(
                     Li *= evalQuadColorTex(lt, su, sv) * spreadAtten * (isNorm ? (cosL / d2) : (area * cosL / d2));
                     quadLightPdf = (d2 / max(area * cosL, 1e-8f)) / lightPickScale;
                 }
+            } else if (spreadP < 12.0f) {
+                su = (xi.x * 2.0f - 1.0f) * lt.extra.x;
+                sv = (xi.y * 2.0f - 1.0f) * lt.extra.y;
+                sp = lt.pos + lt.axisU * su + lt.axisV * sv;
+                float3 toL = sp - pos;
+                float d2 = max(dot(toL, toL), 1e-4f);
+                dist = sqrt(d2);
+                L = toL / dist;
+                float cosL = dot(-L, lDir);
+                if (cosL <= 1e-5f) continue;
+                float spreadAtten = (spreadP > 1e-5f) ? (spreadNorm * pow(cosL, spreadP)) : 1.0f;
+                Li *= evalQuadColorTex(lt, su, sv) * spreadAtten * (isNorm ? (cosL / d2) : (area * cosL / d2));
+                quadLightPdf = (d2 / max(area * cosL, 1e-8f)) / lightPickScale;
             } else {
-                // Tight Arnold spread (spread <= ~0.22): clip quad to cos^p >= 1e-4 cone for zero-noise sampling
                 float minCos = clamp(exp(-9.21f / spreadP), 0.01f, 0.9999f);
                 float tanHalf = sqrt(max(1.0f - minCos * minCos, 0.0f)) / minCos;
                 float R = h * tanHalf;
@@ -1273,26 +1321,25 @@ void evalAnalyticalLightsSplit(
             }
         }
 
+        // Backfacing early-out BEFORE light blockers and BSDF!
+        float ndotl = dot(N, L);
+        if (ndotl <= 0.0f) continue;
+
         if (lt.type != 0u) {
             float dec = evalLightDecay(lt.decay, dist);
             if (dec <= 1e-5f) continue;
             Li *= dec;
         }
-        {
+        if (gLightBlockerCount != 0u && (lt.blockerMaskLo != 0u || lt.blockerMaskHi != 0u)) {
             float3 lSamplePos = (lt.type == 0u) ? (pos + L * 1e5f) : (pos + L * dist);
             float blkA = evalLightBlockers(lt, pos, lSamplePos);
             if (blkA <= 1e-5f) continue;
             Li *= blkA;
         }
 
-        float ndotl = dot(N, L);
-        if (ndotl <= 0.0f) continue;
-
         float3 specT, diffT;
         float bsdfPdf;
         evalBSDFSplit(em, N, V, L, specT, diffT, bsdfPdf);
-        float dScale = ((lt.flags & 1u) != 0u) ? lt.diffScale : 0.0f;
-        float sScale = ((lt.flags & 2u) != 0u) ? lt.specScale : 0.0f;
         float3 fD = diffT * dScale;
         float3 fS = specT * sScale;
         if (luminance(fD + fS) <= 1e-7f) continue;
@@ -1603,6 +1650,12 @@ float4 evalAtmosphericVolume(float3 camPos, float3 rayDir, float tGeom, bool has
 
     float g = clamp(gVolFogAniso, -0.95f, 0.95f);
     uint nVol = clamp(gVolFogSamples, 1u, 16u);
+    if ((gSceneFlags & 2u) != 0u) {
+        nVol = min(nVol, 2u);
+    } else if (gSppThisFrame > 1u) {
+        // Total volumetric samples/frame = gSppThisFrame * nVol -> distribute across spp cleanly
+        nVol = max(1u, (nVol + gSppThisFrame / 2u) / gSppThisFrame);
+    }
     float invN = 1.0f / float(nVol);
     float3 accumIn = float3(0.0f, 0.0f, 0.0f);
 
@@ -1617,7 +1670,7 @@ float4 evalAtmosphericVolume(float3 camPos, float3 rayDir, float tGeom, bool has
             }
         }
         if (volCount > 0u) {
-            bool pickOne = (volCount > 6u);
+            bool pickOne = (volCount > 2u);
             uint targetVol = pickOne ? min((uint)(rand01(rng) * float(volCount)), volCount - 1u) : 0u;
             float lightPickScale = pickOne ? float(volCount) : 1.0f;
             uint seenVol = 0u;
@@ -1730,8 +1783,10 @@ float4 evalAtmosphericVolume(float3 camPos, float3 rayDir, float tGeom, bool has
 // Evaluate BSDF-sampled ray hits against Quad Area Lights (enables razor-sharp mirror/glossy/refractive reflections!)
 float3 evalAreaLightRayHits(float3 rayOrig, float3 rayDir, float tMaxHit, float prevBsdfPdf, bool prevSampledSpec, bool fromPrimaryBounce, uint prevObjId) {
     if (gLightCount == 0u) return float3(0, 0, 0);
-    uint stochThresh = fromPrimaryBounce ? 64u : 4u;
-    float pickInv = (gLightCount > stochThresh) ? (1.0f / float(gLightCount)) : 1.0f;
+    uint maxEval = fromPrimaryBounce
+        ? (((gSceneFlags & 2u) != 0u) ? 4u : ((gSppThisFrame >= 4u) ? 6u : 8u))
+        : 4u;
+    float pickInv = (gLightCount > maxEval) ? (float(maxEval) / float(gLightCount)) : 1.0f;
     float3 accum = float3(0, 0, 0);
     for (uint i = 0u; i < gLightCount; ++i) {
         if (!isLightLinked(prevObjId, i)) continue;
@@ -1784,8 +1839,13 @@ float3 evalAreaLightRayHits(float3 rayOrig, float3 rayDir, float tMaxHit, float 
         float3 rad = lt.colorInt * qTex * (dec * blkRefl * spreadAtten * lobeScale / (isNorm ? area : 1.0f));
         float lightPdf = (tQ * tQ / max(subArea * cosL, 1e-8f)) * pickInv;
         if (spreadP < 12.0f) {
-            SphQuad sq = initSphQuad(rayOrig, lt.pos, lt.axisU, lt.axisV, lt.extra.x, lt.extra.y);
-            if (sq.S > 1e-4f) lightPdf = (1.0f / sq.S) * pickInv;
+            float3 dPosO = rayOrig - lt.pos;
+            float hO = dot(dPosO, lDir);
+            bool nearQuad = (dot(dPosO, dPosO) < 9.0f * area) || (hO < 2.0f * max(lt.extra.x, lt.extra.y));
+            if (nearQuad) {
+                SphQuad sq = initSphQuad(rayOrig, lt.pos, lt.axisU, lt.axisV, lt.extra.x, lt.extra.y);
+                if (sq.S > 1e-4f) lightPdf = (1.0f / sq.S) * pickInv;
+            }
         }
         float wMis = (prevBsdfPdf < 0.0f) ? 1.0f : misWeight(prevBsdfPdf, lightPdf);
         accum += rad * wMis;

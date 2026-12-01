@@ -1,2 +1,2 @@
 """ReaPencil: independent Maya NPR rendering (legacy package name reatoon)."""
-__version__ = "0.8.99"
+__version__ = "0.9.0"

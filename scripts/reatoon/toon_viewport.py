@@ -50,7 +50,26 @@ _last_include_maya_std = False
 _mesh_uv1_cache = {}   # (fp_name, uv_names_tuple) -> tuple of uv1 linked texture node names
 _node_to_sgs = {}      # upstream node name -> set of dependent SG names
 _dirty_sgs = set()     # SGs whose upstream attributes changed since last sync
+_dirty_sgs_full = set()      # SGs requiring full texture/graph re-eval (not scalar-only)
+_dirty_sgs_has_file = set()  # SGs whose upstream file node changed (requires _predecode_scene_textures)
+_dirty_sgs_has_conn = set()  # SGs whose connections changed (requires _register_sg_upstream)
 _all_sgs_dirty = True  # True on initial sync / scene reset / global structural edits
+
+_SCALAR_PBR_ATTRS = frozenset((
+    'base', 'baseColor', 'baseColorR', 'baseColorG', 'baseColorB',
+    'diffuseRoughness', 'metalness',
+    'specular', 'specularColor', 'specularColorR', 'specularColorG', 'specularColorB',
+    'specularRoughness', 'specularIOR', 'specularAnisotropy', 'specularRotation',
+    'transmission', 'transmissionColor', 'transmissionColorR', 'transmissionColorG', 'transmissionColorB',
+    'transmissionDepth', 'transmissionScatter', 'transmissionScatterR', 'transmissionScatterG', 'transmissionScatterB',
+    'transmissionScatterAnisotropy', 'transmissionExtraRoughness', 'thinWalled',
+    'subsurface', 'subsurfaceColor', 'subsurfaceColorR', 'subsurfaceColorG', 'subsurfaceColorB',
+    'subsurfaceRadius', 'subsurfaceRadiusR', 'subsurfaceRadiusG', 'subsurfaceRadiusB',
+    'subsurfaceScale', 'subsurfaceAnisotropy', 'subsurfaceType',
+    'coat', 'coatColor', 'coatColorR', 'coatColorG', 'coatColorB', 'coatRoughness', 'coatIOR',
+    'sheen', 'sheenColor', 'sheenColorR', 'sheenColorG', 'sheenColorB', 'sheenRoughness',
+    'emission', 'emissionColor', 'emissionColorR', 'emissionColorG', 'emissionColorB',
+))
 _watched_node_keys = set()  # MObjectHandle hashCodes already watched
 _next_tex_id = 0
 _tex_revision = 1
@@ -517,6 +536,9 @@ def release_gpu(*_):
     _sg_spec_cache.clear()
     _node_to_sgs.clear()
     _dirty_sgs.clear()
+    _dirty_sgs_full.clear()
+    _dirty_sgs_has_file.clear()
+    _dirty_sgs_has_conn.clear()
     _active_sgs.clear()
     _sg_order.clear()
     _sg_to_bucket_idx.clear()
@@ -624,13 +646,22 @@ def _node_removed(node, *_):
         elif t == 'shadingEngine':
             if nname in _active_sgs:
                 _dirty_sgs.add(nname)
+                _dirty_sgs_full.add(nname)
+                _dirty_sgs_has_file.add(nname)
+                _dirty_sgs_has_conn.add(nname)
                 _geom_dirty = True
                 mark_dirty()
             else:
                 _dirty_sgs.discard(nname)
+                _dirty_sgs_full.discard(nname)
+                _dirty_sgs_has_file.discard(nname)
+                _dirty_sgs_has_conn.discard(nname)
         elif nname in _node_to_sgs:
             sgs = _node_to_sgs[nname]
             _dirty_sgs.update(sgs)
+            _dirty_sgs_full.update(sgs)
+            _dirty_sgs_has_file.update(sgs)
+            _dirty_sgs_has_conn.update(sgs)
             if sgs & _active_sgs:
                 mark_dirty()
         # Deleting unused shaders/textures in Hypershade causes zero viewport work!
@@ -746,6 +777,9 @@ def _attr_changed(msg, plug, other_plug=None, *_):
         ntype = fn_dep.typeName
         if node_obj.hasFn(om.MFn.kShadingEngine):
             _dirty_sgs.add(nname)
+            _dirty_sgs_full.add(nname)
+            _dirty_sgs_has_file.add(nname)
+            _dirty_sgs_has_conn.add(nname)
             if nname not in _active_sgs:
                 # Unassigned shadingEngine (e.g. freshly created in Hypershade): skip viewport rebuild!
                 return
@@ -761,6 +795,18 @@ def _attr_changed(msg, plug, other_plug=None, *_):
         if nname in _node_to_sgs:
             sgs = _node_to_sgs[nname]
             _dirty_sgs.update(sgs)
+            is_scalar_pbr_edit = (
+                (not is_conn)
+                and ntype == 'aiStandardSurface'
+                and attr_name in _SCALAR_PBR_ATTRS
+                and (not plug.isDestination)
+            )
+            if not is_scalar_pbr_edit:
+                _dirty_sgs_full.update(sgs)
+                if ntype == 'file' or is_conn:
+                    _dirty_sgs_has_file.update(sgs)
+                if is_conn:
+                    _dirty_sgs_has_conn.update(sgs)
             affected = sgs & _active_sgs
             if not affected:
                 # Node only feeds unassigned shadingEngines: skip viewport rebuild!
@@ -1800,7 +1846,11 @@ def _apply_place2d_sample(arr, params, out_w=None, out_h=None):
 
 
 def _eval_2d_maya_ramp(ramp_node, w, h):
-    """Evaluate a 2D Maya ramp node into (H, W, 4) float32 RGBA (bottom-up v=0..1)."""
+    """Evaluate a 2D Maya ramp node into (H, W, 4) float32 RGBA (bottom-up v=0..1).
+
+    Uses 1D strips (256x1 / 1x256) for unrotated V/U ramps (~1024x fewer pixels, identical GPU filtering)
+    and 256x256 for 2D/rotated ramps (~4x faster interactive ramp dragging!).
+    """
     rtype = int(_get_float(ramp_node, 'type', 0.0))
     interp_mode = int(_get_float(ramp_node, 'interpolation', 1.0))
     indices = cmds.getAttr(f'{ramp_node}.colorEntryList', multiIndices=True) or []
@@ -1837,12 +1887,21 @@ def _eval_2d_maya_ramp(ramp_node, w, h):
                 cb_arr = np.asarray(cb, dtype=np.float32)
                 lut[mask] = ca_arr[None, :] * (1.0 - u[:, None]) + cb_arr[None, :] * u[:, None]
 
-    u_grid = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
-    v_grid = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    p2d = _get_place2d_params(ramp_node)
+    no_rot = (abs(p2d[4]) < 1e-4 and abs(p2d[5]) < 1e-4)
+    if rtype == 0 and no_rot:
+        rh, rw = min(h, 256), 1
+    elif rtype == 1 and no_rot:
+        rh, rw = 1, min(w, 256)
+    else:
+        rh, rw = min(h, 256), min(w, 256)
+
+    u_grid = np.linspace(0.0, 1.0, rw, dtype=np.float32)[None, :]
+    v_grid = np.linspace(0.0, 1.0, rh, dtype=np.float32)[:, None]
     if rtype == 0:      # V Ramp
-        coord = np.broadcast_to(v_grid, (h, w))
+        coord = np.broadcast_to(v_grid, (rh, rw))
     elif rtype == 1:    # U Ramp
-        coord = np.broadcast_to(u_grid, (h, w))
+        coord = np.broadcast_to(u_grid, (rh, rw))
     elif rtype == 2:    # Diagonal
         coord = 0.5 * (u_grid + v_grid)
     elif rtype == 3:    # Radial
@@ -1854,11 +1913,10 @@ def _eval_2d_maya_ramp(ramp_node, w, h):
 
     idx_f = np.clip(coord * 511.0, 0.0, 511.0).astype(np.int32)
     rgb = lut[idx_f]
-    rgba = np.empty((h, w, 4), dtype=np.float32)
+    rgba = np.empty((rh, rw, 4), dtype=np.float32)
     rgba[..., :3] = rgb
     rgba[..., 3] = np.mean(rgb, axis=-1)
-    p2d = _get_place2d_params(ramp_node)
-    return _apply_place2d_sample(rgba, p2d, w, h)
+    return _apply_place2d_sample(rgba, p2d, rw, rh)
 
 
 def _rgb_to_hsv_np(rgb):
@@ -2539,7 +2597,6 @@ def _preblend_layered_textures(used_sgs):
 
     def _run_ramp_job(job):
         rtype, interp_mode, entries, p2d = job
-        w = h = DEFAULT_TEX_RES
         t = np.linspace(0.0, 1.0, 512, dtype=np.float32)
         lut = np.zeros((512, 3), dtype=np.float32)
         if entries:
@@ -2561,29 +2618,43 @@ def _preblend_layered_textures(used_sgs):
                     ca_a = np.asarray(ca, dtype=np.float32)
                     cb_a = np.asarray(cb, dtype=np.float32)
                     lut[mask] = ca_a[None, :] * (1.0 - u[:, None]) + cb_a[None, :] * u[:, None]
-        u_grid = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
-        v_grid = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
-        if rtype == 0: coord = np.broadcast_to(v_grid, (h, w))
-        elif rtype == 1: coord = np.broadcast_to(u_grid, (h, w))
+        no_rot = (abs(p2d[4]) < 1e-4 and abs(p2d[5]) < 1e-4)
+        if rtype == 0 and no_rot:
+            rh, rw = 256, 1
+        elif rtype == 1 and no_rot:
+            rh, rw = 1, 256
+        else:
+            rh, rw = 256, 256
+        u_grid = np.linspace(0.0, 1.0, rw, dtype=np.float32)[None, :]
+        v_grid = np.linspace(0.0, 1.0, rh, dtype=np.float32)[:, None]
+        if rtype == 0: coord = np.broadcast_to(v_grid, (rh, rw))
+        elif rtype == 1: coord = np.broadcast_to(u_grid, (rh, rw))
         elif rtype == 2: coord = 0.5 * (u_grid + v_grid)
         elif rtype == 3: coord = (np.arctan2(v_grid - 0.5, u_grid - 0.5) / (2.0 * math.pi)) % 1.0
+        elif rtype == 5: coord = np.clip(np.maximum(np.abs(u_grid - 0.5), np.abs(v_grid - 0.5)) * 2.0, 0.0, 1.0)
         else: coord = np.clip(np.hypot(u_grid - 0.5, v_grid - 0.5) * 2.0, 0.0, 1.0)
         rgb = lut[np.clip(coord * 511.0, 0.0, 511.0).astype(np.int32)]
-        rgba = np.empty((h, w, 4), dtype=np.float32)
+        rgba = np.empty((rh, rw, 4), dtype=np.float32)
         rgba[..., :3] = rgb
         rgba[..., 3] = np.mean(rgb, axis=-1)
-        return _apply_place2d_sample(rgba, p2d, w, h)
+        return _apply_place2d_sample(rgba, p2d, rw, rh)
 
     if file_jobs or ramp_jobs:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            f_items = list(file_jobs.items())
-            r_items = list(ramp_jobs.items())
-            f_futs = [pool.submit(_apply_place2d_sample, raw, p2d) for _, (raw, p2d) in f_items]
-            r_futs = [pool.submit(_run_ramp_job, job) for _, job in r_items]
-            for (sig, _), fut in zip(f_items, f_futs):
-                _subgraph_cache[sig] = ((1.0, 1.0, 1.0), fut.result())
-            for (sig, _), fut in zip(r_items, r_futs):
-                _subgraph_cache[sig] = ((1.0, 1.0, 1.0), fut.result())
+        f_items = list(file_jobs.items())
+        r_items = list(ramp_jobs.items())
+        if len(f_items) + len(r_items) == 1:
+            for sig, (raw, p2d) in f_items:
+                _subgraph_cache[sig] = ((1.0, 1.0, 1.0), _apply_place2d_sample(raw, p2d))
+            for sig, job in r_items:
+                _subgraph_cache[sig] = ((1.0, 1.0, 1.0), _run_ramp_job(job))
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                f_futs = [pool.submit(_apply_place2d_sample, raw, p2d) for _, (raw, p2d) in f_items]
+                r_futs = [pool.submit(_run_ramp_job, job) for _, job in r_items]
+                for (sig, _), fut in zip(f_items, f_futs):
+                    _subgraph_cache[sig] = ((1.0, 1.0, 1.0), fut.result())
+                for (sig, _), fut in zip(r_items, r_futs):
+                    _subgraph_cache[sig] = ((1.0, 1.0, 1.0), fut.result())
 
     for node, sig in file_sig_map.items():
         cached = _subgraph_cache.get(sig)
@@ -2743,15 +2814,21 @@ def _preblend_layered_textures(used_sgs):
         return out
 
     if hsv_jobs or rv_jobs:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            h_items = list(hsv_jobs.items())
-            rv_items = list(rv_jobs.items())
-            h_futs = [pool.submit(_run_hsv_job, job) for _, job in h_items]
-            rv_futs = [pool.submit(_run_rv_job, job) for _, job in rv_items]
-            for (sig, _), fut in zip(h_items, h_futs):
-                _subgraph_cache[sig] = ((1.0, 1.0, 1.0), fut.result())
-            for (sig, _), fut in zip(rv_items, rv_futs):
-                _subgraph_cache[sig] = ((1.0, 1.0, 1.0), fut.result())
+        h_items = list(hsv_jobs.items())
+        rv_items = list(rv_jobs.items())
+        if len(h_items) + len(rv_items) == 1:
+            for sig, job in h_items:
+                _subgraph_cache[sig] = ((1.0, 1.0, 1.0), _run_hsv_job(job))
+            for sig, job in rv_items:
+                _subgraph_cache[sig] = ((1.0, 1.0, 1.0), _run_rv_job(job))
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                h_futs = [pool.submit(_run_hsv_job, job) for _, job in h_items]
+                rv_futs = [pool.submit(_run_rv_job, job) for _, job in rv_items]
+                for (sig, _), fut in zip(h_items, h_futs):
+                    _subgraph_cache[sig] = ((1.0, 1.0, 1.0), fut.result())
+                for (sig, _), fut in zip(rv_items, rv_futs):
+                    _subgraph_cache[sig] = ((1.0, 1.0, 1.0), fut.result())
 
     for node, sig in hsv_node_sig_map.items():
         cached = _subgraph_cache.get(sig)
@@ -5053,6 +5130,76 @@ def _spec_sig(spec):
     return tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in sorted(spec.items()))
 
 
+def _patch_pbr_scalar_spec(spec):
+    """Ultra-fast (<0.15ms) in-place update of unconnected scalar/color fields on an aiStandardSurface spec.
+
+    Returns True if patched cleanly, False if caller should fall back to full extract_shading_engine.
+    """
+    if not spec or spec.get('toon_mode') != 2 or spec.get('source_kind') != 'aiStandardSurface':
+        return False
+    shader = spec.get('source_node')
+    if not shader or not cmds.objExists(shader):
+        return False
+    # If transmission/subsurface/emission transitions from 0 -> >0 and has a connected color texture, fall back to full extract
+    tw = max(0.0, min(1.0, _get_float(shader, 'transmission', 0.0)))
+    if tw > 0.0 and spec.get('pbr_transmission', 0.0) <= 0.0 and _source_node(shader, 'transmissionColor')[0]:
+        return False
+    sw = max(0.0, min(1.0, _get_float(shader, 'subsurface', 0.0)))
+    if sw > 0.0 and spec.get('pbr_subsurface', 0.0) <= 0.0 and _source_node(shader, 'subsurfaceColor')[0]:
+        return False
+    ew = _get_float(shader, 'emission', 0.0)
+    if ew > 0.0 and spec.get('emission_weight', 0.0) <= 0.0 and _source_node(shader, 'emissionColor')[0]:
+        return False
+
+    spec['base_weight'] = _get_float(shader, 'base', 1.0)
+    if spec.get('base_tex_id', -1) < 0 and not _source_node(shader, 'baseColor')[0]:
+        spec['base_color'] = _get_rgb(shader, 'baseColor', (0.8, 0.8, 0.8))
+    spec['pbr_diffuse_roughness'] = _get_float(shader, 'diffuseRoughness', 0.0)
+    if not _source_node(shader, 'metalness')[0]:
+        spec['pbr_metalness'] = _get_float(shader, 'metalness', 0.0)
+    if not _source_node(shader, 'specular')[0]:
+        spec['spec_weight'] = _get_float(shader, 'specular', 1.0)
+    spec['spec_color'] = _get_rgb(shader, 'specularColor', (1.0, 1.0, 1.0))
+    if not _source_node(shader, 'specularRoughness')[0]:
+        spec['spec_roughness'] = _get_float(shader, 'specularRoughness', 0.2)
+    spec['pbr_spec_ior'] = _get_float(shader, 'specularIOR', 1.5)
+    spec['spec_anisotropy'] = _get_float(shader, 'specularAnisotropy', 0.0)
+    spec['spec_rotation'] = _get_float(shader, 'specularRotation', 0.0)
+
+    spec['pbr_transmission'] = tw
+    if tw > 0.0 and spec.get('pbr_trans_tex_id', -1) < 0 and not _source_node(shader, 'transmissionColor')[0]:
+        spec['pbr_trans_color'] = _get_rgb(shader, 'transmissionColor', (1.0, 1.0, 1.0))
+    spec['pbr_trans_depth'] = max(0.0, _get_float(shader, 'transmissionDepth', 0.0))
+    spec['pbr_trans_scatter'] = _get_rgb(shader, 'transmissionScatter', (0.0, 0.0, 0.0))
+    spec['pbr_trans_scatter_aniso'] = max(-0.95, min(0.95, _get_float(shader, 'transmissionScatterAnisotropy', 0.0)))
+    spec['pbr_trans_extra_rough'] = max(0.0, min(1.0, _get_float(shader, 'transmissionExtraRoughness', 0.0)))
+    spec['pbr_thin_walled'] = 1 if _get_bool(shader, 'thinWalled', False) else 0
+
+    spec['pbr_subsurface'] = sw
+    if sw > 0.0 and spec.get('shadow_tex_id', -1) < 0 and not _source_node(shader, 'subsurfaceColor')[0]:
+        spec['shadow_color'] = _get_rgb(shader, 'subsurfaceColor', (1.0, 1.0, 1.0))
+    spec['pbr_sss_radius'] = _get_rgb(shader, 'subsurfaceRadius', (1.0, 1.0, 1.0))
+    spec['pbr_sss_scale'] = max(0.0, _get_float(shader, 'subsurfaceScale', 1.0))
+    spec['pbr_sss_aniso'] = max(-0.95, min(0.95, _get_float(shader, 'subsurfaceAnisotropy', 0.0)))
+    spec['pbr_sss_type'] = int(_get_float(shader, 'subsurfaceType', 1.0))
+
+    spec['pbr_coat_weight'] = _get_float(shader, 'coat', 0.0)
+    spec['pbr_coat_color'] = _get_rgb(shader, 'coatColor', (1.0, 1.0, 1.0))
+    spec['pbr_coat_roughness'] = _get_float(shader, 'coatRoughness', 0.1)
+    spec['pbr_coat_ior'] = _get_float(shader, 'coatIOR', 1.5)
+    spec['pbr_sheen_weight'] = _get_float(shader, 'sheen', 0.0)
+    spec['pbr_sheen_color'] = _get_rgb(shader, 'sheenColor', (1.0, 1.0, 1.0))
+    spec['pbr_sheen_roughness'] = _get_float(shader, 'sheenRoughness', 0.3)
+
+    spec['emission_weight'] = ew
+    if ew > 0.0:
+        if spec.get('highlight_tex_id', -1) < 0 and not _source_node(shader, 'emissionColor')[0]:
+            spec['emission_color'] = _get_rgb(shader, 'emissionColor', (1.0, 1.0, 1.0))
+    else:
+        spec['emission_color'] = (0.0, 0.0, 0.0)
+    return True
+
+
 def sync(force=False):
     """Scan scene shadingEngines and meshes, and upload aiToon buckets to reaPencilToon.mll."""
     global _dirty, _last_summary, _all_sgs_dirty, _in_sync_eval, _geom_dirty, _last_include_maya_std, _sync_acescg
@@ -5066,7 +5213,7 @@ def sync(force=False):
     if _library is not None and rtx_enabled() and hasattr(_library, 'rp_toon_preinit_rtx_async'):
         _library.rp_toon_preinit_rtx_async(None)
 
-    # ULTRA-FAST MATERIAL-ONLY PATH (<5ms Python + <1ms C++):
+    # ULTRA-FAST MATERIAL-ONLY PATH (<0.3ms scalar / <2ms ramp Python + zero-stall C++):
     # When only shader parameters changed (no mesh/membership/layer edits), skip MItDag scan,
     # skip rp_toon_begin/end, and patch ONLY the dirty ShadingEngine bucket(s) in-place!
     if (not force and not _geom_dirty and not _all_sgs_dirty and _dirty_sgs
@@ -5081,18 +5228,32 @@ def sync(force=False):
             mat_ok = True
             updated_specs = []
             try:
-                _predecode_scene_textures(dirty_active)
-                _preblend_layered_textures(dirty_active)
+                full_sgs = set()
                 for sg in dirty_active:
                     uv1_set = _last_sg_uv1_nodes.get(sg)
                     uv1_key = tuple(sorted(uv1_set)) if uv1_set else ()
-                    spec = extract_shading_engine(sg, uv1_nodes=uv1_set, include_maya_standard=_last_include_maya_std)
-                    if spec is None:
-                        mat_ok = False
-                        break
-                    _sg_spec_cache[(sg, _last_include_maya_std, uv1_key)] = spec
-                    _register_sg_upstream(sg)
-                    updated_specs.append((sg, _sg_to_bucket_idx[sg], spec))
+                    ck = (sg, _last_include_maya_std, uv1_key)
+                    cached_spec = _sg_spec_cache.get(ck)
+                    if sg not in _dirty_sgs_full and cached_spec is not None and _patch_pbr_scalar_spec(cached_spec):
+                        updated_specs.append((sg, _sg_to_bucket_idx[sg], cached_spec))
+                    else:
+                        full_sgs.add(sg)
+                if full_sgs:
+                    file_sgs = full_sgs & _dirty_sgs_has_file
+                    if file_sgs:
+                        _predecode_scene_textures(file_sgs)
+                    _preblend_layered_textures(full_sgs)
+                    for sg in full_sgs:
+                        uv1_set = _last_sg_uv1_nodes.get(sg)
+                        uv1_key = tuple(sorted(uv1_set)) if uv1_set else ()
+                        spec = extract_shading_engine(sg, uv1_nodes=uv1_set, include_maya_standard=_last_include_maya_std)
+                        if spec is None:
+                            mat_ok = False
+                            break
+                        _sg_spec_cache[(sg, _last_include_maya_std, uv1_key)] = spec
+                        if sg in _dirty_sgs_has_conn:
+                            _register_sg_upstream(sg)
+                        updated_specs.append((sg, _sg_to_bucket_idx[sg], spec))
             finally:
                 _in_sync_eval = False
                 _sync_eval_cache.clear()
@@ -5110,6 +5271,9 @@ def sync(force=False):
                     _library.rp_toon_end_materials_only()
                     _reset_cpp_sync_sig()
                     _dirty_sgs.difference_update(dirty_active)
+                    _dirty_sgs_full.difference_update(dirty_active)
+                    _dirty_sgs_has_file.difference_update(dirty_active)
+                    _dirty_sgs_has_conn.difference_update(dirty_active)
                     _dirty = False
                     return _last_summary
 
@@ -5215,6 +5379,9 @@ def sync(force=False):
     _active_sgs.clear()
     _active_sgs.update(used_sgs)
     _dirty_sgs.difference_update(sgs_to_extract)
+    _dirty_sgs_full.difference_update(sgs_to_extract)
+    _dirty_sgs_has_file.difference_update(sgs_to_extract)
+    _dirty_sgs_has_conn.difference_update(sgs_to_extract)
     _all_sgs_dirty = False
     _geom_dirty = False
 

@@ -254,13 +254,19 @@ public:
         const std::vector<RtxMaterial>& materials,
         const std::vector<RtxTextureUpload>& textures,
         const std::vector<RtxTriMatPatch>& triMatPatches,
-        const std::vector<RtxInstanceDesc>& liveInstances
+        const std::vector<RtxInstanceDesc>& liveInstances,
+        bool reuseExistingDyn = false
     );
     // Ultra-fast (<0.3ms CPU + fused GPU Refit inside renderFrame!) dynamic vertex update for deforming/moving meshes!
     // dynVerts must match the exact concatenated vertex layout of (dynGroupBoth, dynGroupShadowOnly, dynGroupPrimaryOnly).
     // When dirtyCount > 0, only [dirtyStart .. dirtyStart+dirtyCount) is copied to GPU!
-    bool updateDynamicVertices(const RtxVertex* dynVerts, uint32_t dynVertCount, uint32_t dirtyStart = 0u, uint32_t dirtyCount = 0u);
+    // When uvOnly == true, skips BLAS refit & TLAS rebuild completely (zero BVH cost for UV editing!).
+    bool updateDynamicVertices(const RtxVertex* dynVerts, uint32_t dynVertCount, uint32_t dirtyStart = 0u, uint32_t dirtyCount = 0u, bool uvOnly = false);
+    bool updateOverlayVertices(const RtxVertex* ovVerts, uint32_t ovVertCount, uint32_t dirtyStart = 0u, uint32_t dirtyCount = 0u, bool uvOnly = false);
+    // Zero-BLAS-refit in-place static VB range update (e.g. UV editing on a static mesh without promoting or retiring it!)
+    bool updateStaticVerticesRange(uint32_t firstVert, const RtxVertex* verts, uint32_t vertCount);
     uint32_t dynamicVertexCount() const;
+    uint32_t overlayVertexCount() const;
     // Ultra-fast (~0.1ms) TLAS-only update when proxies move or MASH instancers animate (zero BLAS rebuild!)
     bool updateInstances(const std::vector<RtxInstanceDesc>& newInstances);
     bool uploadSkyEnv(int width, int height, const float* rgba32f);

@@ -14,9 +14,11 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <immintrin.h>
 #include <intrin.h>
 #include <memory>
@@ -630,35 +632,168 @@ struct RtxDynMeshBinding {
     uint32_t numPolys = 0;
     uint32_t groupSlot = 0;          // 0=both, 1=shadowOnly, 2=primaryOnly
     uint32_t localVertOffset = 0;    // offset within its dynGroup
-    uint32_t globalDynVertOffset = 0; // offset within gRtxDynVerts
+    uint32_t globalDynVertOffset = 0; // offset within gRtxDynVerts / gRtxOverlayDynVerts
     uint32_t vertCount = 0;
     uint64_t lastPoseHash = 0;
+    uint64_t lastUvHash = 0;
+    uint8_t rawNormMode = 0;         // 0=fallback getNormals, 1=zero-copy getRawNormals (face-vertex order)
+    uint32_t rawNormCount = 0;
+    std::string uvSet0;
+    std::string uvSet1;
     std::vector<uint32_t> cornerVertIds;
     std::vector<int32_t> cornerNormIds;
+    std::vector<int32_t> cornerRawNormIds;
+    std::vector<int32_t> cornerUvIds;
+    std::vector<int32_t> cornerUv1Ids;
 };
 static std::unordered_set<unsigned long long> gRtxDynamicMeshKeys;
+static std::unordered_set<unsigned long long> gRtxOverlayDynKeys;
 static std::unordered_map<unsigned long long, uint64_t> gRtxStaticPoseHashes;
 static std::vector<RtxDynMeshBinding> gRtxDynBindings;
 static std::vector<reatoon_rtx::RtxVertex> gRtxDynVerts;
+static std::vector<RtxDynMeshBinding> gRtxOverlayDynBindings;
+static std::vector<reatoon_rtx::RtxVertex> gRtxOverlayDynVerts;
+static bool gWireOnShadedThisFrame = false;
+static bool gHasSelectedMeshComponents = false;
+static MSelectionList gOverlayNonMeshCache;
+static MSelectionList gOverlayFrameSet;
+static bool gUseOverlayObjectSet = false;
+static unsigned gOverlayCacheRev = ~0u;
+static unsigned gOverlayCacheGeomGen = ~0u;
+static unsigned gOverlayCacheFrame = ~0u;
+
+// Persistent lightweight CPU thread pool for parallel vertex/normal/UV scatter (pure CPU math only, zero Maya API calls on workers)
+class RtxWorkerPool {
+    std::vector<std::thread> workers;
+    std::mutex mtx;
+    std::condition_variable cvWork;
+    std::condition_variable cvDone;
+    std::function<void(uint32_t)> curTask;
+    std::atomic<uint32_t> nextIdx{0u};
+    uint32_t totalTasks = 0u;
+    uint32_t generation = 0u;
+    uint32_t activeWorkers = 0u;
+    bool stopping = false;
+    bool initialized = false;
+
+    void ensureInit() {
+        if (initialized) return;
+        initialized = true;
+        unsigned hw = std::thread::hardware_concurrency();
+        unsigned nThreads = (hw >= 4u) ? std::min<unsigned>(hw - 1u, 7u) : 1u;
+        workers.reserve(nThreads);
+        for (unsigned t = 0; t < nThreads; ++t) {
+            workers.emplace_back([this]() {
+                uint32_t myGen = 0u;
+                while (true) {
+                    std::function<void(uint32_t)> taskCopy;
+                    uint32_t n = 0u;
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cvWork.wait(lk, [&]() { return stopping || generation != myGen; });
+                        if (stopping) return;
+                        myGen = generation;
+                        taskCopy = curTask;
+                        n = totalTasks;
+                        ++activeWorkers;
+                    }
+                    while (true) {
+                        uint32_t idx = nextIdx.fetch_add(1u, std::memory_order_relaxed);
+                        if (idx >= n) break;
+                        taskCopy(idx);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        if (--activeWorkers == 0u) {
+                            cvDone.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+public:
+    uint32_t workerCount() const {
+        unsigned hw = std::thread::hardware_concurrency();
+        return (hw >= 4u) ? std::min<unsigned>(hw, 8u) : 2u;
+    }
+
+    void parallelFor(uint32_t count, const std::function<void(uint32_t)>& fn) {
+        if (count == 0u) return;
+        if (count == 1u) {
+            fn(0u);
+            return;
+        }
+        ensureInit();
+        if (workers.empty()) {
+            for (uint32_t i = 0; i < count; ++i) fn(i);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            curTask = fn;
+            totalTasks = count;
+            nextIdx.store(0u, std::memory_order_relaxed);
+            ++generation;
+        }
+        cvWork.notify_all();
+        // Main thread participates as a worker too
+        while (true) {
+            uint32_t idx = nextIdx.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= count) break;
+            fn(idx);
+        }
+        std::unique_lock<std::mutex> lk(mtx);
+        cvDone.wait(lk, [&]() { return activeWorkers == 0u; });
+        curTask = nullptr;
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (!initialized || stopping) return;
+            stopping = true;
+        }
+        cvWork.notify_all();
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+        workers.clear();
+        initialized = false;
+        stopping = false;
+    }
+};
+static RtxWorkerPool gWorkerPool;
 
 // Per-mesh static RTX geometry cache: avoids re-extracting 100s of unchanged meshes via MFnMesh
 // whenever a single object is added, duplicated, deleted, or toggled in visibility!
 struct RtxCachedMeshGeom {
     uint64_t poseHash = 0;
+    uint64_t uvHash = 0;
     uint64_t matSig = 0;
+    std::string uvSet0;
+    std::string uvSet1;
     std::vector<reatoon_rtx::RtxVertex> vertices;
     std::vector<uint32_t> opaqueIndices;
     std::vector<uint32_t> opaqueTriMats;
     std::vector<uint32_t> nonOpaqueIndices;
     std::vector<uint32_t> nonOpaqueTriMats;
+    std::vector<int32_t> cornerUvIds;
+    std::vector<int32_t> cornerUv1Ids;
 };
 static std::unordered_map<unsigned long long, RtxCachedMeshGeom> gRtxMeshGeomCache;
 
 struct RtxCachedDynGeom {
     uint64_t poseHash = 0;
+    uint64_t uvHash = 0;
     uint64_t matSig = 0;
     uint32_t numPts = 0;
     uint32_t numPolys = 0;
+    uint8_t rawNormMode = 0;
+    uint32_t rawNormCount = 0;
+    std::string uvSet0;
+    std::string uvSet1;
     std::vector<reatoon_rtx::RtxVertex> vertices;
     std::vector<uint32_t> opaqueIndices;
     std::vector<uint32_t> opaqueTriMats;
@@ -666,6 +801,9 @@ struct RtxCachedDynGeom {
     std::vector<uint32_t> nonOpaqueTriMats;
     std::vector<uint32_t> cornerVertIds;
     std::vector<int32_t> cornerNormIds;
+    std::vector<int32_t> cornerRawNormIds;
+    std::vector<int32_t> cornerUvIds;
+    std::vector<int32_t> cornerUv1Ids;
 };
 static std::unordered_map<unsigned long long, RtxCachedDynGeom> gRtxDynGeomCache;
 static std::unordered_map<unsigned long long, uint64_t> gRtxStaticQuickHashes;
@@ -814,6 +952,7 @@ struct RtxBaseStaticRecord {
     int fullBucket = -1;
     bool isPartial = false;
     uint64_t poseHash = 0ull;
+    uint64_t uvHash = 0ull;
     uint8_t visBits = 0u;
     uint32_t objId = 0u;
 };
@@ -3109,6 +3248,12 @@ static bool ensureDefaultMatShader() {
 static void buildQuadDrawObjectSets(const MString& panelDest) {
     gQuadDrawBgObjects.clear();
     gQuadDrawActiveObjects.clear();
+    gOverlayNonMeshCache.clear();
+    gOverlayFrameSet.clear();
+    gUseOverlayObjectSet = false;
+    gOverlayCacheRev = ~0u;
+    gOverlayCacheGeomGen = ~0u;
+    gOverlayCacheFrame = ~0u;
     gHasQuadDrawBg = false;
     gHasQuadDrawActive = false;
 
@@ -3657,7 +3802,22 @@ public:
     void postRender() override {
         gFrameProf.ovPassMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gFrameProf.ovPre).count();
     }
+    const MSelectionList* objectSetOverride() override {
+        // Restrict VP2 OverlayPass to non-mesh UI objects (+ any component-selected mesh) when RTX owns rendering:
+        // prevents Maya VP2 from traversing 100s of meshes and re-evaluating dirty VP2 shader swatches/ramps!
+        return gUseOverlayObjectSet ? &gOverlayFrameSet : nullptr;
+    }
     MSceneFilterOption renderFilterOverride() override { return kRenderNonShadedItems; }
+    MDisplayMode displayModeOverride() override {
+        // Tell Maya VP2 not to evaluate/bake surface shaders or procedural ramps during OverlayPass!
+        return gUseOverlayObjectSet ? kWireFrame : kNoDisplayModeOverride;
+    }
+    MUint64 getObjectTypeExclusions() override {
+        if (gUseOverlayObjectSet && !gHasSelectedMeshComponents) {
+            return MFrameContext::kExcludeMeshes;
+        }
+        return MFrameContext::kExcludeNone;
+    }
     MClearOperation& clearOperation() override {
         mClearOperation.setMask(MClearOperation::kClearNone);
         return mClearOperation;
@@ -4150,28 +4310,63 @@ static bool extractMeshToRtxGroup(
                     static_cast<bool>(fnMesh.getNormalIds(normCounts, normIds)) &&
                     normCounts.length() == static_cast<unsigned>(numPolys);
     const unsigned nNorms = hasNorms ? objNorms.length() : 0u;
+    // Self-verifying check for zero-copy MFnMesh::getRawNormals() (face-vertex order, 0.001ms vs 2.5ms getNormals!)
+    uint8_t detectedRawNormMode = 0u;
+    uint32_t detectedRawNormCount = 0u;
+    if (hasNorms && outBind && normIds.length() > 0u) {
+        MStatus rnSt;
+        const float* rawN = fnMesh.getRawNormals(&rnSt);
+        if (rnSt && rawN) {
+            const unsigned nFV = normIds.length();
+            const unsigned probes[4] = { 0u, nFV / 3u, (nFV * 2u) / 3u, nFV - 1u };
+            bool fvMatch = true;
+            for (unsigned p : probes) {
+                int nid = normIds[p];
+                if (nid < 0 || static_cast<unsigned>(nid) >= nNorms) { fvMatch = false; break; }
+                const MFloatVector& ov = objNorms[nid];
+                const float* rn = rawN + static_cast<size_t>(p) * 3u;
+                if (std::fabs(rn[0] - ov.x) > 2e-3f || std::fabs(rn[1] - ov.y) > 2e-3f || std::fabs(rn[2] - ov.z) > 2e-3f) {
+                    fvMatch = false;
+                    break;
+                }
+            }
+            if (fvMatch) {
+                detectedRawNormMode = 1u;
+                detectedRawNormCount = nFV;
+            } else if (nNorms > 0u) {
+                // Mode 2: check if getRawNormals is indexed directly by normIds (0..numNormals-1)
+                const unsigned nProbes[4] = { 0u, nNorms / 3u, (nNorms * 2u) / 3u, nNorms - 1u };
+                bool nidMatch = true;
+                for (unsigned p : nProbes) {
+                    const MFloatVector& ov = objNorms[p];
+                    const float* rn = rawN + static_cast<size_t>(p) * 3u;
+                    if (std::fabs(rn[0] - ov.x) > 2e-3f || std::fabs(rn[1] - ov.y) > 2e-3f || std::fabs(rn[2] - ov.z) > 2e-3f) {
+                        nidMatch = false;
+                        break;
+                    }
+                }
+                if (nidMatch) {
+                    detectedRawNormMode = 2u;
+                    detectedRawNormCount = nNorms;
+                }
+            }
+        }
+    }
     const float* wNormsPtr = nullptr;
     size_t wNormsCount = 0u;
     if (hasNorms) {
         wNormsCount = static_cast<size_t>(nNorms);
         sExtWNorms.resize(static_cast<size_t>(nNorms) * 3u);
         float* wn = sExtWNorms.data();
-        if (isUnitRot) {
-            for (unsigned i = 0; i < nNorms; ++i) {
-                const MFloatVector& nv = objNorms[i];
-                wn[i * 3 + 0] = nv.x;
-                wn[i * 3 + 1] = nv.y;
-                wn[i * 3 + 2] = nv.z;
-            }
-        } else {
+        objNorms.get(reinterpret_cast<float(*)[3]>(wn));
+        if (!isUnitRot) {
             MMatrix normalMat = worldMat.inverse().transpose();
             const double* nm = &normalMat.matrix[0][0];
             const float n00 = static_cast<float>(nm[0]), n01 = static_cast<float>(nm[1]), n02 = static_cast<float>(nm[2]);
             const float n10 = static_cast<float>(nm[4]), n11 = static_cast<float>(nm[5]), n12 = static_cast<float>(nm[6]);
             const float n20 = static_cast<float>(nm[8]), n21 = static_cast<float>(nm[9]), n22 = static_cast<float>(nm[10]);
             for (unsigned i = 0; i < nNorms; ++i) {
-                const MFloatVector& nv = objNorms[i];
-                float nx = nv.x, ny = nv.y, nz = nv.z;
+                float nx = wn[i * 3 + 0], ny = wn[i * 3 + 1], nz = wn[i * 3 + 2];
                 float rx = nx * n00 + ny * n10 + nz * n20;
                 float ry = nx * n01 + ny * n11 + nz * n21;
                 float rz = nx * n02 + ny * n12 + nz * n22;
@@ -4189,6 +4384,7 @@ static bool extractMeshToRtxGroup(
     // Bulk UVs: fast path for common 1-UV-set meshes (zero extra array copies!), dual-UV support for uv1
     MFloatArray uArr, vArr, uArr1, vArr1;
     MIntArray uvCounts, uvIds, uvCounts1, uvIds1;
+    std::string usedUvSet0, usedUvSet1;
     bool hasUvs = false;
     bool hasUvs1 = false;
     {
@@ -4199,6 +4395,7 @@ static bool extractMeshToRtxGroup(
             hasUvs = static_cast<bool>(fnMesh.getUVs(uArr, vArr, sn)) &&
                      static_cast<bool>(fnMesh.getAssignedUVs(uvCounts, uvIds, sn)) &&
                      uArr.length() > 0 && uvIds.length() > 0 && uvCounts.length() == static_cast<unsigned>(numPolys);
+            if (hasUvs && sn) usedUvSet0 = sn->asChar();
         } else {
             for (unsigned ui = 0; ui < uvSetNames.length(); ++ui) {
                 MFloatArray tmpU, tmpV;
@@ -4209,10 +4406,12 @@ static bool extractMeshToRtxGroup(
                     if (!hasUvs) {
                         uArr = tmpU; vArr = tmpV;
                         uvCounts = tmpCounts; uvIds = tmpIds;
+                        usedUvSet0 = uvSetNames[ui].asChar();
                         hasUvs = true;
                     } else if (!hasUvs1) {
                         uArr1 = tmpU; vArr1 = tmpV;
                         uvCounts1 = tmpCounts; uvIds1 = tmpIds;
+                        usedUvSet1 = uvSetNames[ui].asChar();
                         hasUvs1 = true;
                         break;
                     }
@@ -4226,6 +4425,48 @@ static bool extractMeshToRtxGroup(
         }
     }
 
+    auto hashUvArraysLocal = [](const float* pu, const float* pv, unsigned n, uint64_t seed) -> uint64_t {
+        uint64_t h = seed ^ (static_cast<uint64_t>(n) * 0x9e3779b97f4a7c15ULL);
+        for (unsigned i = 0; i < n; ++i) {
+            uint32_t bu = 0, bv = 0;
+            float fu = pu[i], fv = pv[i];
+            if (fu == 0.0f) fu = 0.0f;
+            if (fv == 0.0f) fv = 0.0f;
+            std::memcpy(&bu, &fu, 4);
+            std::memcpy(&bv, &fv, 4);
+            uint64_t packed = (static_cast<uint64_t>(bu) << 32) | static_cast<uint64_t>(bv);
+            h ^= packed + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        }
+        return h;
+    };
+    // Bulk copy Maya MIntArray/MFloatArray into contiguous raw buffers (eliminates ~370K OpenMaya.dll operator[] calls!)
+    static std::vector<int> sPolyCounts, sPolyVerts, sNormCounts, sNormIds, sUvCounts, sUvIds, sUvCounts1, sUvIds1;
+    static std::vector<float> sU0, sV0, sU1, sV1;
+    const unsigned nPolyCounts = polyCounts.length();
+    const unsigned nPolyVerts = polyVerts.length();
+    sPolyCounts.resize(nPolyCounts); if (nPolyCounts) polyCounts.get(sPolyCounts.data());
+    sPolyVerts.resize(nPolyVerts); if (nPolyVerts) polyVerts.get(sPolyVerts.data());
+    const unsigned nNormCounts = hasNorms ? normCounts.length() : 0u;
+    const unsigned nNormIds = hasNorms ? normIds.length() : 0u;
+    if (nNormCounts) { sNormCounts.resize(nNormCounts); normCounts.get(sNormCounts.data()); }
+    if (nNormIds) { sNormIds.resize(nNormIds); normIds.get(sNormIds.data()); }
+    const unsigned nUvCounts = hasUvs ? uvCounts.length() : 0u;
+    const unsigned nUvIds = hasUvs ? uvIds.length() : 0u;
+    const unsigned nUvs = hasUvs ? std::min(uArr.length(), vArr.length()) : 0u;
+    if (nUvCounts) { sUvCounts.resize(nUvCounts); uvCounts.get(sUvCounts.data()); }
+    if (nUvIds) { sUvIds.resize(nUvIds); uvIds.get(sUvIds.data()); }
+    if (nUvs) { sU0.resize(nUvs); sV0.resize(nUvs); uArr.get(sU0.data()); vArr.get(sV0.data()); }
+    const unsigned nUvCounts1 = hasUvs1 ? uvCounts1.length() : 0u;
+    const unsigned nUvIds1 = hasUvs1 ? uvIds1.length() : 0u;
+    const unsigned nUvs1 = hasUvs1 ? std::min(uArr1.length(), vArr1.length()) : 0u;
+    if (nUvCounts1) { sUvCounts1.resize(nUvCounts1); uvCounts1.get(sUvCounts1.data()); }
+    if (nUvIds1) { sUvIds1.resize(nUvIds1); uvIds1.get(sUvIds1.data()); }
+    if (nUvs1) { sU1.resize(nUvs1); sV1.resize(nUvs1); uArr1.get(sU1.data()); vArr1.get(sV1.data()); }
+
+    uint64_t extractedUvHash = 0x4f1bbcdcbfa54001ULL;
+    if (hasUvs && nUvs > 0u) extractedUvHash = hashUvArraysLocal(sU0.data(), sV0.data(), nUvs, extractedUvHash);
+    if (hasUvs1 && nUvs1 > 0u) extractedUvHash = hashUvArraysLocal(sU1.data(), sV1.data(), nUvs1, extractedUvHash ^ 0x517cc1b727220a95ULL);
+
     // Optional per-face material lookup table
     std::vector<int> faceMat;
     if (fullMatIdx < 0 && partialBuckets && !partialBuckets->empty()) {
@@ -4237,30 +4478,52 @@ static bool extractMeshToRtxGroup(
         }
     }
 
-    // NOTE: Do NOT call grp.vertices.reserve(size + smallDelta) per mesh -- that causes O(N^2) reallocations!
-    // std::vector's built-in exponential growth is O(N) amortized.
-
     unsigned triCursor = 0;
     unsigned polyCursor = 0;
     unsigned normCursor = 0;
     unsigned uvCursor = 0;
     unsigned uvCursor1 = 0;
-    const unsigned nNormIds = normIds.length();
-    const unsigned nUvIds = uvIds.length();
-    const unsigned nUvs = uArr.length();
-    const unsigned nUvIds1 = uvIds1.length();
-    const unsigned nUvs1 = uArr1.length();
+    const int* pPolyCounts = sPolyCounts.data();
+    const int* pPolyVerts = sPolyVerts.data();
+    const int* pNormCounts = sNormCounts.data();
+    const int* pNormIds = sNormIds.data();
+    const int* pUvCounts = sUvCounts.data();
+    const int* pUvIds = sUvIds.data();
+    const int* pUvCounts1 = sUvCounts1.data();
+    const int* pUvIds1 = sUvIds1.data();
+    const float* pU0 = sU0.data();
+    const float* pV0 = sV0.data();
+    const float* pU1 = sU1.data();
+    const float* pV1 = sV1.data();
 
     const uint32_t startVertOffset = static_cast<uint32_t>(grp.vertices.size());
+    if (grp.vertices.empty() && nPts > 64u) {
+        const size_t estV = static_cast<size_t>(nPts) + static_cast<size_t>(nPts) / 4u;
+        grp.vertices.reserve(estV);
+        grp.opaqueIndices.reserve(static_cast<size_t>(numPolys) * 6u);
+        grp.opaqueTriMats.reserve(static_cast<size_t>(numPolys) * 2u);
+    }
     if (outBind) {
         outBind->dagPath = path;
         outBind->numPts = nPts;
         outBind->numPolys = static_cast<uint32_t>(numPolys);
         outBind->localVertOffset = startVertOffset;
+        outBind->lastUvHash = extractedUvHash;
+        outBind->rawNormMode = detectedRawNormMode;
+        outBind->rawNormCount = detectedRawNormCount;
+        outBind->uvSet0 = usedUvSet0;
+        outBind->uvSet1 = usedUvSet1;
         outBind->cornerVertIds.clear();
         outBind->cornerNormIds.clear();
-        outBind->cornerVertIds.reserve(static_cast<size_t>(nPts) + static_cast<size_t>(nPts) / 4u);
-        outBind->cornerNormIds.reserve(static_cast<size_t>(nPts) + static_cast<size_t>(nPts) / 4u);
+        outBind->cornerRawNormIds.clear();
+        outBind->cornerUvIds.clear();
+        outBind->cornerUv1Ids.clear();
+        const size_t estCap = static_cast<size_t>(nPts) + static_cast<size_t>(nPts) / 4u;
+        outBind->cornerVertIds.reserve(estCap);
+        outBind->cornerNormIds.reserve(estCap);
+        if (detectedRawNormMode == 1u) outBind->cornerRawNormIds.reserve(estCap);
+        outBind->cornerUvIds.reserve(estCap);
+        if (hasUvs1) outBind->cornerUv1Ids.reserve(estCap);
     }
 
     // O(1) flat-array vertex welding across shared smooth (vid, nid, uid, uid1) corners:
@@ -4274,32 +4537,34 @@ static bool extractMeshToRtxGroup(
     auto emitCorner = [&](int vid, int loc, unsigned fNorms, unsigned fUvs, unsigned fUvs1, float gnx, float gny, float gnz) -> uint32_t {
         float nx = gnx, ny = gny, nz = gnz;
         int32_t usedNid = -1;
+        int32_t usedRawNid = -1;
         if (hasNorms && wNormsPtr && loc >= 0 && static_cast<unsigned>(loc) < fNorms && (normCursor + loc) < nNormIds) {
-            int nid = normIds[normCursor + loc];
+            int nid = pNormIds[normCursor + loc];
             if (nid >= 0 && static_cast<size_t>(nid) < wNormsCount) {
                 nx = wNormsPtr[static_cast<size_t>(nid) * 3u + 0u];
                 ny = wNormsPtr[static_cast<size_t>(nid) * 3u + 1u];
                 nz = wNormsPtr[static_cast<size_t>(nid) * 3u + 2u];
                 usedNid = nid;
+                usedRawNid = static_cast<int32_t>(normCursor + loc);
             }
         }
         float u = 0.0f, v = 0.0f;
         int32_t usedUid = -1;
         if (hasUvs && loc >= 0 && static_cast<unsigned>(loc) < fUvs && (uvCursor + loc) < nUvIds) {
-            int uid = uvIds[uvCursor + loc];
+            int uid = pUvIds[uvCursor + loc];
             if (uid >= 0 && static_cast<unsigned>(uid) < nUvs) {
-                u = uArr[uid];
-                v = vArr[uid];
+                u = pU0[uid];
+                v = pV0[uid];
                 usedUid = uid;
             }
         }
         float u1 = u, v1 = v;
         int32_t usedUid1 = -1;
         if (hasUvs1 && loc >= 0 && static_cast<unsigned>(loc) < fUvs1 && (uvCursor1 + loc) < nUvIds1) {
-            int uid1 = uvIds1[uvCursor1 + loc];
+            int uid1 = pUvIds1[uvCursor1 + loc];
             if (uid1 >= 0 && static_cast<unsigned>(uid1) < nUvs1) {
-                u1 = uArr1[uid1];
-                v1 = vArr1[uid1];
+                u1 = pU1[uid1];
+                v1 = pV1[uid1];
                 usedUid1 = uid1;
             }
         }
@@ -4327,18 +4592,21 @@ static bool extractMeshToRtxGroup(
         if (outBind) {
             outBind->cornerVertIds.push_back(static_cast<uint32_t>(vid));
             outBind->cornerNormIds.push_back(usedNid);
+            if (detectedRawNormMode == 1u) outBind->cornerRawNormIds.push_back(usedRawNid);
+            outBind->cornerUvIds.push_back(usedUid);
+            if (hasUvs1) outBind->cornerUv1Ids.push_back(usedUid1);
         }
         return startVertOffset + newLocal;
     };
 
     for (int f = 0; f < numPolys; ++f) {
-        const unsigned fVerts = (static_cast<unsigned>(f) < polyCounts.length()) ? static_cast<unsigned>(polyCounts[f]) : 0u;
+        const unsigned fVerts = (static_cast<unsigned>(f) < nPolyCounts) ? static_cast<unsigned>(pPolyCounts[f]) : 0u;
         const unsigned fTris = hasNgon
             ? ((static_cast<unsigned>(f) < triCounts.length()) ? static_cast<unsigned>(triCounts[f]) : 0u)
             : ((fVerts >= 3u) ? (fVerts - 2u) : 0u);
-        const unsigned fNorms = (hasNorms && static_cast<unsigned>(f) < normCounts.length()) ? static_cast<unsigned>(normCounts[f]) : 0u;
-        const unsigned fUvs = (hasUvs && static_cast<unsigned>(f) < uvCounts.length()) ? static_cast<unsigned>(uvCounts[f]) : 0u;
-        const unsigned fUvs1 = (hasUvs1 && static_cast<unsigned>(f) < uvCounts1.length()) ? static_cast<unsigned>(uvCounts1[f]) : 0u;
+        const unsigned fNorms = (hasNorms && static_cast<unsigned>(f) < nNormCounts) ? static_cast<unsigned>(pNormCounts[f]) : 0u;
+        const unsigned fUvs = (hasUvs && static_cast<unsigned>(f) < nUvCounts) ? static_cast<unsigned>(pUvCounts[f]) : 0u;
+        const unsigned fUvs1 = (hasUvs1 && static_cast<unsigned>(f) < nUvCounts1) ? static_cast<unsigned>(pUvCounts1[f]) : 0u;
 
         int matIdx = (fullMatIdx >= 0) ? fullMatIdx : (!faceMat.empty() ? faceMat[static_cast<size_t>(f)] : -1);
         if (fTris > 0 && matIdx >= 0 && static_cast<size_t>(matIdx) < materials.size()) {
@@ -4350,9 +4618,9 @@ static bool extractMeshToRtxGroup(
 
             if (!hasNgon) {
                 // Fast path for triangles & quads: emit/weld vertices and index directly!
-                int v0 = polyVerts[polyCursor + 0];
-                int v1 = polyVerts[polyCursor + 1];
-                int v2 = polyVerts[polyCursor + 2];
+                int v0 = pPolyVerts[polyCursor + 0];
+                int v1 = pPolyVerts[polyCursor + 1];
+                int v2 = pPolyVerts[polyCursor + 2];
                 if (v0 >= 0 && static_cast<unsigned>(v0) < nPts &&
                     v1 >= 0 && static_cast<unsigned>(v1) < nPts &&
                     v2 >= 0 && static_cast<unsigned>(v2) < nPts) {
@@ -4378,7 +4646,7 @@ static bool extractMeshToRtxGroup(
                         dstIdx.push_back(i0); dstIdx.push_back(i1); dstIdx.push_back(i2);
                         dstMat.push_back(packedMat);
                     } else if (fVerts == 4u) {
-                        int v3 = polyVerts[polyCursor + 3];
+                        int v3 = pPolyVerts[polyCursor + 3];
                         if (v3 >= 0 && static_cast<unsigned>(v3) < nPts) {
                             uint32_t i0 = emitCorner(v0, 0, fNorms, fUvs, fUvs1, gnx, gny, gnz);
                             uint32_t i1 = emitCorner(v1, 1, fNorms, fUvs, fUvs1, gnx, gny, gnz);
@@ -4559,19 +4827,119 @@ static uint64_t computeMeshPoseHash(const MDagPath& path, uint32_t& outNPts, uin
     return h;
 }
 
-// Updates ONLY changed dynamic/deforming meshes in-place into gRtxDynVerts (preserving UVs/indices/topology)
-// Returns: 0 = no change, 1 = updated cleanly (ready for fused GPU BLAS Refit!), -1 = topology changed (use DYN_OVERLAY!)
-static int updateDynamicMeshVerticesCpu(bool& outAnyChanged, uint32_t& outDirtyStart, uint32_t& outDirtyCount) {
-    outAnyChanged = false;
+static uint64_t hashUvArrays(const MFloatArray& ua, const MFloatArray& va, uint64_t seed) {
+    const unsigned n = std::min(ua.length(), va.length());
+    uint64_t h = seed ^ (static_cast<uint64_t>(n) * 0x9e3779b97f4a7c15ULL);
+    if (n == 0u) return h;
+    static std::vector<float> sU, sV;
+    sU.resize(n);
+    sV.resize(n);
+    ua.get(sU.data());
+    va.get(sV.data());
+    const float* pu = sU.data();
+    const float* pv = sV.data();
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t bu = 0, bv = 0;
+        float fu = pu[i], fv = pv[i];
+        if (fu == 0.0f) fu = 0.0f;
+        if (fv == 0.0f) fv = 0.0f;
+        std::memcpy(&bu, &fu, 4);
+        std::memcpy(&bv, &fv, 4);
+        uint64_t packed = (static_cast<uint64_t>(bu) << 32) | static_cast<uint64_t>(bv);
+        h ^= packed + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    }
+    return h;
+}
+
+static uint64_t computeMeshUvHash(
+    MFnMesh& fnMesh,
+    const std::string& uvSet0,
+    const std::string& uvSet1,
+    MFloatArray* outU0 = nullptr,
+    MFloatArray* outV0 = nullptr,
+    MFloatArray* outU1 = nullptr,
+    MFloatArray* outV1 = nullptr
+) {
+    MFloatArray localU0, localV0, localU1, localV1;
+    MFloatArray& u0 = outU0 ? *outU0 : localU0;
+    MFloatArray& v0 = outV0 ? *outV0 : localV0;
+    MFloatArray& u1 = outU1 ? *outU1 : localU1;
+    MFloatArray& v1 = outV1 ? *outV1 : localV1;
+    u0.clear(); v0.clear(); u1.clear(); v1.clear();
+
+    uint64_t h = 0x4f1bbcdcbfa54001ULL;
+    MString sn0;
+    const MString* p0 = nullptr;
+    if (!uvSet0.empty()) { sn0 = uvSet0.c_str(); p0 = &sn0; }
+    if (fnMesh.getUVs(u0, v0, p0) && u0.length() > 0) {
+        h = hashUvArrays(u0, v0, h);
+    }
+    if (!uvSet1.empty()) {
+        MString sn1(uvSet1.c_str());
+        if (fnMesh.getUVs(u1, v1, &sn1) && u1.length() > 0) {
+            h = hashUvArrays(u1, v1, h ^ 0x517cc1b727220a95ULL);
+        }
+    }
+    return h;
+}
+
+// Multi-threaded in-place updater for a binding array (works for BOTH gRtxDynBindings and gRtxOverlayDynBindings!).
+// - Main thread collects raw Maya pointers/arrays (zero Maya API calls on workers!)
+// - Worker pool runs world-space transforms, orthonormal fast-path normals, and vertex/UV scatter in parallel!
+// Returns: 0 = no change, 1 = updated cleanly (check outPosChanged vs outUvChanged!), -1 = topology changed (rebuild BLAS)
+static int updateMeshBindingsCpu(
+    std::vector<RtxDynMeshBinding>& bindings,
+    std::vector<reatoon_rtx::RtxVertex>& verts,
+    const std::unordered_set<unsigned long long>& selectedKeys,
+    bool alwaysCheckUv,
+    bool& outPosChanged,
+    bool& outUvChanged,
+    uint32_t& outDirtyStart,
+    uint32_t& outDirtyCount
+) {
+    outPosChanged = false;
+    outUvChanged = false;
     outDirtyStart = 0u;
     outDirtyCount = 0u;
-    if (gRtxDynBindings.empty() || gRtxDynVerts.empty()) return 0;
-    static std::vector<float> sWPts;
-    static std::vector<float> sWNorms;
+    if (bindings.empty() || verts.empty()) return 0;
+
+    struct MeshJob {
+        RtxDynMeshBinding* bind = nullptr;
+        bool posDirty = false;
+        bool uvDirty = false;
+        uint64_t nextPoseHash = 0;
+        uint64_t nextUvHash = 0;
+        const float* rawPts = nullptr;
+        uint32_t nPts = 0;
+        float m00 = 1.0f, m01 = 0.0f, m02 = 0.0f;
+        float m10 = 0.0f, m11 = 1.0f, m12 = 0.0f;
+        float m20 = 0.0f, m21 = 0.0f, m22 = 1.0f;
+        float tx = 0.0f, ty = 0.0f, tz = 0.0f;
+        float n00 = 1.0f, n01 = 0.0f, n02 = 0.0f;
+        float n10 = 0.0f, n11 = 1.0f, n12 = 0.0f;
+        float n20 = 0.0f, n21 = 0.0f, n22 = 1.0f;
+        bool isUnitRot = false;
+        bool isIdentity = false;
+        bool isOrthonormal = false;
+        const float* rawNormsPtr = nullptr;
+        bool useRawNormIds = false;
+        std::vector<float> objNormsRaw;
+        uint32_t nRawNorms = 0;
+        std::vector<float> u0Raw, v0Raw, u1Raw, v1Raw;
+        uint32_t nUv0 = 0, nUv1 = 0;
+    };
+
+    std::vector<MeshJob> jobs;
+    jobs.reserve(bindings.size());
+
     uint32_t dirtyMin = UINT32_MAX;
     uint32_t dirtyMax = 0u;
+    const unsigned frameMod4 = gFrameCounter & 3u;
+    uint32_t bIdx = 0u;
 
-    for (auto& b : gRtxDynBindings) {
+    // Phase A (Main thread): Maya API reads + pose/UV fingerprinting
+    for (auto& b : bindings) {
+        const uint32_t myIdx = bIdx++;
         if (!b.dagPath.isValid()) return -1;
         MStatus st;
         MFnMesh fnMesh(b.dagPath, &st);
@@ -4579,6 +4947,7 @@ static int updateDynamicMeshVerticesCpu(bool& outAnyChanged, uint32_t& outDirtyS
         const uint32_t nPts = static_cast<uint32_t>(std::max(fnMesh.numVertices(&st), 0));
         const uint32_t nPolys = static_cast<uint32_t>(std::max(fnMesh.numPolygons(&st), 0));
         if (!st || nPts != b.numPts || nPolys != b.numPolys || nPts == 0) return -1;
+        if (b.globalDynVertOffset + b.vertCount > verts.size()) return -1;
 
         MMatrix worldMat = b.dagPath.inclusiveMatrix(&st);
         if (!st) worldMat.setToIdentity();
@@ -4609,139 +4978,282 @@ static int updateDynamicMeshVerticesCpu(bool& outAnyChanged, uint32_t& outDirtyS
             }
             curHash = vh;
         }
-        if (curHash == b.lastPoseHash) continue;
 
-        const float m00 = static_cast<float>(wm[0]), m01 = static_cast<float>(wm[1]), m02 = static_cast<float>(wm[2]);
-        const float m10 = static_cast<float>(wm[4]), m11 = static_cast<float>(wm[5]), m12 = static_cast<float>(wm[6]);
-        const float m20 = static_cast<float>(wm[8]), m21 = static_cast<float>(wm[9]), m22 = static_cast<float>(wm[10]);
-        const float tx  = static_cast<float>(wm[12]), ty = static_cast<float>(wm[13]), tz = static_cast<float>(wm[14]);
-
-        const bool isUnitRot =
-            (std::fabs(m00 - 1.0f) < 1e-6f && std::fabs(m11 - 1.0f) < 1e-6f && std::fabs(m22 - 1.0f) < 1e-6f &&
-             std::fabs(m01) < 1e-6f && std::fabs(m02) < 1e-6f &&
-             std::fabs(m10) < 1e-6f && std::fabs(m12) < 1e-6f &&
-             std::fabs(m20) < 1e-6f && std::fabs(m21) < 1e-6f);
-        const bool isIdentity = isUnitRot && (std::fabs(tx) < 1e-6f && std::fabs(ty) < 1e-6f && std::fabs(tz) < 1e-6f);
-
-        const float* posSrc = rawPts;
-        if (!isUnitRot) {
-            sWPts.resize(static_cast<size_t>(nPts) * 3u);
-            float* wp = sWPts.data();
-            for (uint32_t i = 0; i < nPts; ++i) {
-                const float x = rawPts[i * 3 + 0], y = rawPts[i * 3 + 1], z = rawPts[i * 3 + 2];
-                wp[i * 3 + 0] = x * m00 + y * m10 + z * m20 + tx;
-                wp[i * 3 + 1] = x * m01 + y * m11 + z * m21 + ty;
-                wp[i * 3 + 2] = x * m02 + y * m12 + z * m22 + tz;
-            }
-            posSrc = wp;
+        const bool posDirty = (curHash != b.lastPoseHash);
+        const bool isSel = (selectedKeys.count(b.key) > 0);
+        const bool checkUv = !b.cornerUvIds.empty() && (alwaysCheckUv || isSel || ((myIdx & 3u) == frameMod4));
+        MFloatArray u0, v0, u1, v1;
+        uint64_t curUvHash = b.lastUvHash;
+        bool uvDirty = false;
+        if (checkUv) {
+            curUvHash = computeMeshUvHash(fnMesh, b.uvSet0, b.uvSet1, &u0, &v0, &u1, &v1);
+            uvDirty = (curUvHash != b.lastUvHash);
         }
+        if (!posDirty && !uvDirty) continue;
 
-        // Bulk normals via getNormals(MSpace::kObject) — ALWAYS indexed 1:1 by cornerNormIds (matches getNormalIds on hard edges!)
-        MFloatVectorArray objNorms;
-        uint32_t nRawNorms = 0u;
-        if (fnMesh.getNormals(objNorms, MSpace::kObject) && objNorms.length() > 0) {
-            nRawNorms = objNorms.length();
-        }
-        const bool hasNorms = (nRawNorms > 0u);
-        const float* normSrc = nullptr;
-        if (hasNorms) {
-            sWNorms.resize(static_cast<size_t>(nRawNorms) * 3u);
-            float* wn = sWNorms.data();
-            if (isUnitRot) {
-                for (uint32_t i = 0; i < nRawNorms; ++i) {
-                    const MFloatVector& nv = objNorms[i];
-                    wn[i * 3 + 0] = nv.x;
-                    wn[i * 3 + 1] = nv.y;
-                    wn[i * 3 + 2] = nv.z;
-                }
-            } else {
-                MMatrix normalMat = worldMat.inverse().transpose();
-                const double* nm = &normalMat.matrix[0][0];
-                const float n00 = static_cast<float>(nm[0]), n01 = static_cast<float>(nm[1]), n02 = static_cast<float>(nm[2]);
-                const float n10 = static_cast<float>(nm[4]), n11 = static_cast<float>(nm[5]), n12 = static_cast<float>(nm[6]);
-                const float n20 = static_cast<float>(nm[8]), n21 = static_cast<float>(nm[9]), n22 = static_cast<float>(nm[10]);
-                for (uint32_t i = 0; i < nRawNorms; ++i) {
-                    const MFloatVector& nv = objNorms[i];
-                    const float nx = nv.x, ny = nv.y, nz = nv.z;
-                    float rx = nx * n00 + ny * n10 + nz * n20;
-                    float ry = nx * n01 + ny * n11 + nz * n21;
-                    float rz = nx * n02 + ny * n12 + nz * n22;
-                    float lenSq = rx * rx + ry * ry + rz * rz;
-                    if (lenSq > 1e-16f) {
-                        float inv = 1.0f / std::sqrt(lenSq);
-                        rx *= inv; ry *= inv; rz *= inv;
-                    } else {
-                        rx = 0.0f; ry = 1.0f; rz = 0.0f;
-                    }
-                    wn[i * 3 + 0] = rx; wn[i * 3 + 1] = ry; wn[i * 3 + 2] = rz;
+        MeshJob job;
+        job.bind = &b;
+        job.posDirty = posDirty;
+        job.uvDirty = uvDirty;
+        job.nextPoseHash = curHash;
+        job.nextUvHash = curUvHash;
+        job.rawPts = rawPts;
+        job.nPts = nPts;
+
+        if (posDirty) {
+            job.m00 = static_cast<float>(wm[0]); job.m01 = static_cast<float>(wm[1]); job.m02 = static_cast<float>(wm[2]);
+            job.m10 = static_cast<float>(wm[4]); job.m11 = static_cast<float>(wm[5]); job.m12 = static_cast<float>(wm[6]);
+            job.m20 = static_cast<float>(wm[8]); job.m21 = static_cast<float>(wm[9]); job.m22 = static_cast<float>(wm[10]);
+            job.tx  = static_cast<float>(wm[12]); job.ty = static_cast<float>(wm[13]); job.tz = static_cast<float>(wm[14]);
+            job.isUnitRot =
+                (std::fabs(job.m00 - 1.0f) < 1e-6f && std::fabs(job.m11 - 1.0f) < 1e-6f && std::fabs(job.m22 - 1.0f) < 1e-6f &&
+                 std::fabs(job.m01) < 1e-6f && std::fabs(job.m02) < 1e-6f &&
+                 std::fabs(job.m10) < 1e-6f && std::fabs(job.m12) < 1e-6f &&
+                 std::fabs(job.m20) < 1e-6f && std::fabs(job.m21) < 1e-6f);
+            job.isIdentity = job.isUnitRot && (std::fabs(job.tx) < 1e-6f && std::fabs(job.ty) < 1e-6f && std::fabs(job.tz) < 1e-6f);
+            if (!job.isUnitRot) {
+                // Fast orthonormal rotation check (skips inverse().transpose() AND per-normal sqrt on rigid/orthonormal transforms!)
+                const float r0sq = job.m00 * job.m00 + job.m01 * job.m01 + job.m02 * job.m02;
+                const float r1sq = job.m10 * job.m10 + job.m11 * job.m11 + job.m12 * job.m12;
+                const float r2sq = job.m20 * job.m20 + job.m21 * job.m21 + job.m22 * job.m22;
+                const float d01  = job.m00 * job.m10 + job.m01 * job.m11 + job.m02 * job.m12;
+                const float d02  = job.m00 * job.m20 + job.m01 * job.m21 + job.m02 * job.m22;
+                const float d12  = job.m10 * job.m20 + job.m11 * job.m21 + job.m12 * job.m22;
+                job.isOrthonormal =
+                    (std::fabs(r0sq - 1.0f) < 1e-4f && std::fabs(r1sq - 1.0f) < 1e-4f && std::fabs(r2sq - 1.0f) < 1e-4f &&
+                     std::fabs(d01) < 1e-4f && std::fabs(d02) < 1e-4f && std::fabs(d12) < 1e-4f);
+                if (job.isOrthonormal) {
+                    job.n00 = job.m00; job.n01 = job.m01; job.n02 = job.m02;
+                    job.n10 = job.m10; job.n11 = job.m11; job.n12 = job.m12;
+                    job.n20 = job.m20; job.n21 = job.m21; job.n22 = job.m22;
+                } else {
+                    MMatrix normalMat = worldMat.inverse().transpose();
+                    const double* nm = &normalMat.matrix[0][0];
+                    job.n00 = static_cast<float>(nm[0]); job.n01 = static_cast<float>(nm[1]); job.n02 = static_cast<float>(nm[2]);
+                    job.n10 = static_cast<float>(nm[4]); job.n11 = static_cast<float>(nm[5]); job.n12 = static_cast<float>(nm[6]);
+                    job.n20 = static_cast<float>(nm[8]); job.n21 = static_cast<float>(nm[9]); job.n22 = static_cast<float>(nm[10]);
                 }
             }
-            normSrc = wn;
+            if ((b.rawNormMode == 1u && b.rawNormCount > 0u && b.cornerRawNormIds.size() == b.vertCount) ||
+                (b.rawNormMode == 2u && b.rawNormCount > 0u && b.cornerNormIds.size() == b.vertCount)) {
+                MStatus rnSt;
+                const float* rnPtr = fnMesh.getRawNormals(&rnSt);
+                if (rnSt && rnPtr) {
+                    job.rawNormsPtr = rnPtr;
+                    job.nRawNorms = b.rawNormCount;
+                    job.useRawNormIds = (b.rawNormMode == 1u);
+                }
+            }
+            if (!job.rawNormsPtr) {
+                MFloatVectorArray objNorms;
+                if (fnMesh.getNormals(objNorms, MSpace::kObject) && objNorms.length() > 0) {
+                    job.nRawNorms = objNorms.length();
+                    job.objNormsRaw.resize(static_cast<size_t>(job.nRawNorms) * 3u);
+                    objNorms.get(reinterpret_cast<float(*)[3]>(job.objNormsRaw.data()));
+                    job.rawNormsPtr = job.objNormsRaw.data();
+                }
+            }
+            outPosChanged = true;
+        }
+        if (uvDirty) {
+            job.nUv0 = std::min(u0.length(), v0.length());
+            if (job.nUv0 > 0u) {
+                job.u0Raw.resize(job.nUv0);
+                job.v0Raw.resize(job.nUv0);
+                u0.get(job.u0Raw.data());
+                v0.get(job.v0Raw.data());
+            }
+            if (!b.cornerUv1Ids.empty()) {
+                job.nUv1 = std::min(u1.length(), v1.length());
+                if (job.nUv1 > 0u) {
+                    job.u1Raw.resize(job.nUv1);
+                    job.v1Raw.resize(job.nUv1);
+                    u1.get(job.u1Raw.data());
+                    v1.get(job.v1Raw.data());
+                }
+            }
+            outUvChanged = true;
         }
 
-        if (b.globalDynVertOffset + b.vertCount > gRtxDynVerts.size()) return -1;
-        reatoon_rtx::RtxVertex* dst = gRtxDynVerts.data() + b.globalDynVertOffset;
-        const uint32_t* cvIds = b.cornerVertIds.data();
-        const int32_t* cnIds = b.cornerNormIds.data();
-        const uint32_t vCount = b.vertCount;
-        const bool fuseTrans = (isUnitRot && !isIdentity);
-        if (hasNorms && normSrc) {
-            if (fuseTrans) {
-                for (uint32_t k = 0; k < vCount; ++k) {
-                    const float* pp = posSrc + static_cast<size_t>(cvIds[k]) * 3u;
-                    dst[k].pos[0] = pp[0] + tx;
-                    dst[k].pos[1] = pp[1] + ty;
-                    dst[k].pos[2] = pp[2] + tz;
-                    const int32_t nid = cnIds[k];
-                    if (nid >= 0 && static_cast<uint32_t>(nid) < nRawNorms) {
-                        const float* nn = normSrc + static_cast<size_t>(nid) * 3u;
-                        dst[k].nx = nn[0];
-                        dst[k].ny = nn[1];
-                        dst[k].nz = nn[2];
-                    }
-                }
-            } else {
-                for (uint32_t k = 0; k < vCount; ++k) {
-                    const float* pp = posSrc + static_cast<size_t>(cvIds[k]) * 3u;
-                    dst[k].pos[0] = pp[0];
-                    dst[k].pos[1] = pp[1];
-                    dst[k].pos[2] = pp[2];
-                    const int32_t nid = cnIds[k];
-                    if (nid >= 0 && static_cast<uint32_t>(nid) < nRawNorms) {
-                        const float* nn = normSrc + static_cast<size_t>(nid) * 3u;
-                        dst[k].nx = nn[0];
-                        dst[k].ny = nn[1];
-                        dst[k].nz = nn[2];
-                    }
-                }
-            }
-        } else {
-            if (fuseTrans) {
-                for (uint32_t k = 0; k < vCount; ++k) {
-                    const float* pp = posSrc + static_cast<size_t>(cvIds[k]) * 3u;
-                    dst[k].pos[0] = pp[0] + tx;
-                    dst[k].pos[1] = pp[1] + ty;
-                    dst[k].pos[2] = pp[2] + tz;
-                }
-            } else {
-                for (uint32_t k = 0; k < vCount; ++k) {
-                    const float* pp = posSrc + static_cast<size_t>(cvIds[k]) * 3u;
-                    dst[k].pos[0] = pp[0];
-                    dst[k].pos[1] = pp[1];
-                    dst[k].pos[2] = pp[2];
-                }
-            }
-        }
-        b.lastPoseHash = curHash;
         dirtyMin = std::min(dirtyMin, b.globalDynVertOffset);
-        dirtyMax = std::max(dirtyMax, b.globalDynVertOffset + vCount);
-        outAnyChanged = true;
+        dirtyMax = std::max(dirtyMax, b.globalDynVertOffset + b.vertCount);
+        jobs.push_back(std::move(job));
     }
-    if (outAnyChanged && dirtyMin < dirtyMax) {
+
+    if (jobs.empty()) return 0;
+
+    auto processJobRange = [&](const MeshJob& job, uint32_t kStart, uint32_t kEnd) {
+        const RtxDynMeshBinding& b = *job.bind;
+        reatoon_rtx::RtxVertex* dst = verts.data() + b.globalDynVertOffset;
+        if (job.posDirty) {
+            const uint32_t* cvIds = b.cornerVertIds.data();
+            const int32_t* cnIds = job.useRawNormIds ? b.cornerRawNormIds.data() : b.cornerNormIds.data();
+            const float* rawPts = job.rawPts;
+            const float* rawNorms = job.rawNormsPtr;
+            const uint32_t nRawNorms = job.nRawNorms;
+            const bool hasNorms = (nRawNorms > 0u && rawNorms != nullptr);
+            if (job.isIdentity) {
+                if (hasNorms) {
+                    for (uint32_t k = kStart; k < kEnd; ++k) {
+                        const float* pp = rawPts + static_cast<size_t>(cvIds[k]) * 3u;
+                        dst[k].pos[0] = pp[0]; dst[k].pos[1] = pp[1]; dst[k].pos[2] = pp[2];
+                        const int32_t nid = cnIds[k];
+                        if (nid >= 0 && static_cast<uint32_t>(nid) < nRawNorms) {
+                            const float* nv = rawNorms + static_cast<size_t>(nid) * 3u;
+                            dst[k].nx = nv[0]; dst[k].ny = nv[1]; dst[k].nz = nv[2];
+                        }
+                    }
+                } else {
+                    for (uint32_t k = kStart; k < kEnd; ++k) {
+                        const float* pp = rawPts + static_cast<size_t>(cvIds[k]) * 3u;
+                        dst[k].pos[0] = pp[0]; dst[k].pos[1] = pp[1]; dst[k].pos[2] = pp[2];
+                    }
+                }
+            } else if (job.isUnitRot) {
+                const float tx = job.tx, ty = job.ty, tz = job.tz;
+                if (hasNorms) {
+                    for (uint32_t k = kStart; k < kEnd; ++k) {
+                        const float* pp = rawPts + static_cast<size_t>(cvIds[k]) * 3u;
+                        dst[k].pos[0] = pp[0] + tx; dst[k].pos[1] = pp[1] + ty; dst[k].pos[2] = pp[2] + tz;
+                        const int32_t nid = cnIds[k];
+                        if (nid >= 0 && static_cast<uint32_t>(nid) < nRawNorms) {
+                            const float* nv = rawNorms + static_cast<size_t>(nid) * 3u;
+                            dst[k].nx = nv[0]; dst[k].ny = nv[1]; dst[k].nz = nv[2];
+                        }
+                    }
+                } else {
+                    for (uint32_t k = kStart; k < kEnd; ++k) {
+                        const float* pp = rawPts + static_cast<size_t>(cvIds[k]) * 3u;
+                        dst[k].pos[0] = pp[0] + tx; dst[k].pos[1] = pp[1] + ty; dst[k].pos[2] = pp[2] + tz;
+                    }
+                }
+            } else {
+                const float m00 = job.m00, m01 = job.m01, m02 = job.m02;
+                const float m10 = job.m10, m11 = job.m11, m12 = job.m12;
+                const float m20 = job.m20, m21 = job.m21, m22 = job.m22;
+                const float tx = job.tx, ty = job.ty, tz = job.tz;
+                if (hasNorms && job.isOrthonormal) {
+                    for (uint32_t k = kStart; k < kEnd; ++k) {
+                        const float* pp = rawPts + static_cast<size_t>(cvIds[k]) * 3u;
+                        const float x = pp[0], y = pp[1], z = pp[2];
+                        dst[k].pos[0] = x * m00 + y * m10 + z * m20 + tx;
+                        dst[k].pos[1] = x * m01 + y * m11 + z * m21 + ty;
+                        dst[k].pos[2] = x * m02 + y * m12 + z * m22 + tz;
+                        const int32_t nid = cnIds[k];
+                        if (nid >= 0 && static_cast<uint32_t>(nid) < nRawNorms) {
+                            const float* nv = rawNorms + static_cast<size_t>(nid) * 3u;
+                            dst[k].nx = nv[0] * m00 + nv[1] * m10 + nv[2] * m20;
+                            dst[k].ny = nv[0] * m01 + nv[1] * m11 + nv[2] * m21;
+                            dst[k].nz = nv[0] * m02 + nv[1] * m12 + nv[2] * m22;
+                        }
+                    }
+                } else if (hasNorms) {
+                    const float n00 = job.n00, n01 = job.n01, n02 = job.n02;
+                    const float n10 = job.n10, n11 = job.n11, n12 = job.n12;
+                    const float n20 = job.n20, n21 = job.n21, n22 = job.n22;
+                    for (uint32_t k = kStart; k < kEnd; ++k) {
+                        const float* pp = rawPts + static_cast<size_t>(cvIds[k]) * 3u;
+                        const float x = pp[0], y = pp[1], z = pp[2];
+                        dst[k].pos[0] = x * m00 + y * m10 + z * m20 + tx;
+                        dst[k].pos[1] = x * m01 + y * m11 + z * m21 + ty;
+                        dst[k].pos[2] = x * m02 + y * m12 + z * m22 + tz;
+                        const int32_t nid = cnIds[k];
+                        if (nid >= 0 && static_cast<uint32_t>(nid) < nRawNorms) {
+                            const float* nv = rawNorms + static_cast<size_t>(nid) * 3u;
+                            float rx = nv[0] * n00 + nv[1] * n10 + nv[2] * n20;
+                            float ry = nv[0] * n01 + nv[1] * n11 + nv[2] * n21;
+                            float rz = nv[0] * n02 + nv[1] * n12 + nv[2] * n22;
+                            float lenSq = rx * rx + ry * ry + rz * rz;
+                            if (lenSq > 1e-16f) {
+                                float inv = 1.0f / std::sqrt(lenSq);
+                                rx *= inv; ry *= inv; rz *= inv;
+                            } else {
+                                rx = 0.0f; ry = 1.0f; rz = 0.0f;
+                            }
+                            dst[k].nx = rx; dst[k].ny = ry; dst[k].nz = rz;
+                        }
+                    }
+                } else {
+                    for (uint32_t k = kStart; k < kEnd; ++k) {
+                        const float* pp = rawPts + static_cast<size_t>(cvIds[k]) * 3u;
+                        const float x = pp[0], y = pp[1], z = pp[2];
+                        dst[k].pos[0] = x * m00 + y * m10 + z * m20 + tx;
+                        dst[k].pos[1] = x * m01 + y * m11 + z * m21 + ty;
+                        dst[k].pos[2] = x * m02 + y * m12 + z * m22 + tz;
+                    }
+                }
+            }
+        }
+        if (job.uvDirty && !b.cornerUvIds.empty()) {
+            const int32_t* cu0 = b.cornerUvIds.data();
+            const float* u0p = job.u0Raw.data();
+            const float* v0p = job.v0Raw.data();
+            const uint32_t nUv0 = job.nUv0;
+            const bool hasUv1 = (!b.cornerUv1Ids.empty() && job.nUv1 > 0u);
+            const int32_t* cu1 = hasUv1 ? b.cornerUv1Ids.data() : nullptr;
+            const float* u1p = hasUv1 ? job.u1Raw.data() : nullptr;
+            const float* v1p = hasUv1 ? job.v1Raw.data() : nullptr;
+            const uint32_t nUv1 = job.nUv1;
+            for (uint32_t k = kStart; k < kEnd; ++k) {
+                const int32_t uid = cu0[k];
+                float u = 0.0f, v = 0.0f;
+                if (uid >= 0 && static_cast<uint32_t>(uid) < nUv0) {
+                    u = u0p[uid];
+                    v = v0p[uid];
+                }
+                dst[k].uv[0] = u;
+                dst[k].uv[1] = v;
+                if (hasUv1) {
+                    const int32_t uid1 = cu1[k];
+                    if (uid1 >= 0 && static_cast<uint32_t>(uid1) < nUv1) {
+                        dst[k].uv1[0] = u1p[uid1];
+                        dst[k].uv1[1] = v1p[uid1];
+                    } else {
+                        dst[k].uv1[0] = u;
+                        dst[k].uv1[1] = v;
+                    }
+                } else {
+                    dst[k].uv1[0] = u;
+                    dst[k].uv1[1] = v;
+                }
+            }
+        }
+    };
+
+    // Phase B (Worker Pool): build fine-grained vertex chunks across all changed meshes (~4K verts/chunk)
+    struct WorkChunk {
+        uint32_t jobIdx;
+        uint32_t kStart;
+        uint32_t kEnd;
+    };
+    std::vector<WorkChunk> chunks;
+    chunks.reserve(jobs.size() * 4u);
+    constexpr uint32_t kChunkVerts = 4096u;
+    for (uint32_t ji = 0; ji < static_cast<uint32_t>(jobs.size()); ++ji) {
+        const uint32_t vc = jobs[ji].bind->vertCount;
+        for (uint32_t s = 0; s < vc; s += kChunkVerts) {
+            chunks.push_back({ ji, s, std::min(s + kChunkVerts, vc) });
+        }
+    }
+    if (chunks.size() > 1u) {
+        gWorkerPool.parallelFor(static_cast<uint32_t>(chunks.size()), [&](uint32_t ci) {
+            const auto& c = chunks[ci];
+            processJobRange(jobs[c.jobIdx], c.kStart, c.kEnd);
+        });
+    } else if (!chunks.empty()) {
+        const auto& c = chunks[0];
+        processJobRange(jobs[c.jobIdx], c.kStart, c.kEnd);
+    }
+
+    for (auto& job : jobs) {
+        if (job.posDirty) job.bind->lastPoseHash = job.nextPoseHash;
+        if (job.uvDirty) job.bind->lastUvHash = job.nextUvHash;
+    }
+    if (dirtyMin < dirtyMax) {
         outDirtyStart = dirtyMin;
         outDirtyCount = dirtyMax - dirtyMin;
     }
-    return outAnyChanged ? 1 : 0;
+    return 1;
 }
 
 // Convert Maya row-vector MMatrix (translation in row 3) to DXR 1.1 column-vector 3x4 Transform (translation in col 3)
@@ -5014,14 +5526,13 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
     };
 
     auto tVisStart = std::chrono::steady_clock::now();
-    const bool fastMotionVisThrottle =
-        (gRtxConsecDeformFrames >= 2u) &&
+    const bool cleanThrottleEligible =
         gRtxUploadedHasAnyMesh &&
         (gRtxUploadedRev == gBucketRevision) &&
         (gRtxUploadedProxyRev == gRtxProxyRevision) &&
         (gRtxUploadedGeomGen == gSceneGeomGeneration) &&
-        !hasIsoFilter &&
-        ((gFrameCounter & 3u) != 0u);
+        !hasIsoFilter;
+    const bool fastMotionVisThrottle = cleanThrottleEligible && ((gFrameCounter & 7u) != 0u);
 
     uint64_t visHash = gRtxUploadedVisHash;
     if (!fastMotionVisThrottle) {
@@ -5063,10 +5574,16 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
             }
         }
     } else {
-        // Still verify dynamic meshes are visible on throttled drag/deform frames (<0.01ms)
+        // Still verify dynamic & overlay-dynamic meshes are visible on throttled frames (<0.01ms)
         for (const auto& b : gRtxDynBindings) {
             if (!b.dagPath.isValid() || !b.dagPath.isVisible()) {
                 visHash ^= 0xdeadbeefULL;
+                break;
+            }
+        }
+        for (const auto& b : gRtxOverlayDynBindings) {
+            if (!b.dagPath.isValid() || !b.dagPath.isVisible()) {
+                visHash ^= 0xfeedfaceULL;
                 break;
             }
         }
@@ -5080,7 +5597,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                           || (gRtxUploadedVisHash != visHash)
                           || (gRtxUploadedProxyRev != gRtxProxyRevision);
 
-    // FAST PATH 0 (<1ms): Material-only update (zero mesh extraction, zero BLAS/TLAS rebuild!)
+    // FAST PATH 0 (<0.1ms CPU, zero GPU stall): Material-only update (zero mesh extraction, zero BLAS/TLAS rebuild!)
     if (!fullRebuildNeeded && gRtxUploadedHasAnyMesh && gRtxUploadedMatRev != gMaterialRevision) {
         auto tMatStart = std::chrono::steady_clock::now();
         std::vector<reatoon_rtx::RtxMaterial> mats;
@@ -5101,27 +5618,9 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         fullRebuildNeeded = true;
     }
 
-    // Check if any overlay mesh moved -> trigger lightweight overlay update (not full base rebuild!)
-    bool overlayPoseMoved = false;
-    if (!fullRebuildNeeded && gRtxUploadedHasAnyMesh && !gRtxOverlayPoseHashes.empty()) {
-        for (const auto& kv : gRtxOverlayPoseHashes) {
-            auto itM = gActiveMeshMap.find(kv.first);
-            if (itM == gActiveMeshMap.end()) { overlayPoseMoved = true; break; }
-            uint32_t np = 0, nf = 0;
-            if (computeMeshPoseHash(itM->second.dagPath, np, nf) != kv.second) {
-                overlayPoseMoved = true;
-                break;
-            }
-        }
-        if (overlayPoseMoved) fullRebuildNeeded = true;
-    }
-
-    // Smart static pose/deformation check:
-    // - Selected static meshes (object or component mode): full-vertex 64-bit hash EVERY frame (instant edit promotion!)
-    // - Unselected static meshes: O(1) worldMatrix + numVerts + numPolys + boundingBox EVERY frame + 1/8th rotating slice full-vertex check
-    auto tStaticStart = std::chrono::steady_clock::now();
-    if (!fullRebuildNeeded && gRtxUploadedHasAnyMesh && !gRtxStaticPoseHashes.empty()) {
-        std::unordered_set<unsigned long long> selectedStaticKeys;
+    // Collect currently selected mesh DAG keys once (reused for static UV patching, dynamic UV checks, and FAST PATH 1B!)
+    std::unordered_set<unsigned long long> selectedStaticKeys;
+    {
         MSelectionList curSel;
         if (MGlobal::getActiveSelectionList(curSel) && curSel.length() > 0) {
             for (unsigned si = 0; si < curSel.length(); ++si) {
@@ -5142,6 +5641,29 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 }
             }
         }
+    }
+
+    // Check if any non-bound overlay mesh moved -> trigger lightweight overlay update (not full base rebuild!)
+    bool overlayPoseMoved = false;
+    if (!fullRebuildNeeded && gRtxUploadedHasAnyMesh && !gRtxOverlayPoseHashes.empty()) {
+        for (const auto& kv : gRtxOverlayPoseHashes) {
+            auto itM = gActiveMeshMap.find(kv.first);
+            if (itM == gActiveMeshMap.end()) { overlayPoseMoved = true; break; }
+            uint32_t np = 0, nf = 0;
+            if (computeMeshPoseHash(itM->second.dagPath, np, nf) != kv.second) {
+                overlayPoseMoved = true;
+                break;
+            }
+        }
+        if (overlayPoseMoved) fullRebuildNeeded = true;
+    }
+
+    // Smart static pose/UV check:
+    // - Selected static meshes: full-vertex hash + live in-place UV patch EVERY frame (zero BLAS refit on UV edit!)
+    // - Edited static meshes promote to gRtxOverlayDynKeys so existing rigged characters' dynBlas is NEVER rebuilt!
+    // - Unselected static meshes: rotating quick-hash slice (1/4th on throttled frames) + 1/16th full-hash slice
+    auto tStaticStart = std::chrono::steady_clock::now();
+    if (!fullRebuildNeeded && gRtxUploadedHasAnyMesh && !gRtxStaticPoseHashes.empty()) {
         bool promotedStatic = false;
         unsigned sliceIdx = 0u;
         const unsigned frameMod16 = gFrameCounter & 15u;
@@ -5164,8 +5686,73 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 uint32_t np = 0, nf = 0;
                 uint64_t ch = computeMeshPoseHash(kv.second.dagPath, np, nf);
                 if (ch != itH->second) {
-                    gRtxDynamicMeshKeys.insert(kv.first);
+                    if (gRtxHasBaseLayout && gRtxBaseStaticMeshes.count(kv.first) > 0) {
+                        gRtxOverlayDynKeys.insert(kv.first);
+                    } else {
+                        gRtxDynamicMeshKeys.insert(kv.first);
+                    }
                     promotedStatic = true;
+                } else if (isSel) {
+                    // Live zero-BLAS-refit UV-only patch directly into static GPU VB!
+                    auto itRec = gRtxBaseStaticMeshes.find(kv.first);
+                    auto itCache = gRtxMeshGeomCache.find(kv.first);
+                    if (itRec != gRtxBaseStaticMeshes.end() && itCache != gRtxMeshGeomCache.end() &&
+                        !itCache->second.cornerUvIds.empty() &&
+                        itCache->second.vertices.size() == itRec->second.vertCount &&
+                        itCache->second.cornerUvIds.size() == itRec->second.vertCount) {
+                        MStatus uSt;
+                        MFnMesh fnM(kv.second.dagPath, &uSt);
+                        if (uSt) {
+                            MFloatArray u0, v0, u1, v1;
+                            uint64_t curUvHash = computeMeshUvHash(fnM, itCache->second.uvSet0, itCache->second.uvSet1, &u0, &v0, &u1, &v1);
+                            if (curUvHash != itRec->second.uvHash) {
+                                const uint32_t nUv0 = std::min(u0.length(), v0.length());
+                                std::vector<float> u0Raw(nUv0), v0Raw(nUv0);
+                                if (nUv0 > 0u) { u0.get(u0Raw.data()); v0.get(v0Raw.data()); }
+                                const bool hasUv1 = (!itCache->second.cornerUv1Ids.empty() && u1.length() > 0 && v1.length() > 0);
+                                const uint32_t nUv1 = hasUv1 ? std::min(u1.length(), v1.length()) : 0u;
+                                std::vector<float> u1Raw(nUv1), v1Raw(nUv1);
+                                if (nUv1 > 0u) { u1.get(u1Raw.data()); v1.get(v1Raw.data()); }
+                                auto* dstV = itCache->second.vertices.data();
+                                const int32_t* cu0 = itCache->second.cornerUvIds.data();
+                                const int32_t* cu1 = hasUv1 ? itCache->second.cornerUv1Ids.data() : nullptr;
+                                const uint32_t vc = itRec->second.vertCount;
+                                auto patchRange = [&](uint32_t s, uint32_t e) {
+                                    for (uint32_t k = s; k < e; ++k) {
+                                        int32_t uid = cu0[k];
+                                        float uu = 0.0f, vv = 0.0f;
+                                        if (uid >= 0 && static_cast<uint32_t>(uid) < nUv0) {
+                                            uu = u0Raw[uid]; vv = v0Raw[uid];
+                                        }
+                                        dstV[k].uv[0] = uu; dstV[k].uv[1] = vv;
+                                        if (hasUv1) {
+                                            int32_t uid1 = cu1[k];
+                                            if (uid1 >= 0 && static_cast<uint32_t>(uid1) < nUv1) {
+                                                dstV[k].uv1[0] = u1Raw[uid1]; dstV[k].uv1[1] = v1Raw[uid1];
+                                            } else {
+                                                dstV[k].uv1[0] = uu; dstV[k].uv1[1] = vv;
+                                            }
+                                        } else {
+                                            dstV[k].uv1[0] = uu; dstV[k].uv1[1] = vv;
+                                        }
+                                    }
+                                };
+                                if (vc >= 8192u) {
+                                    const uint32_t nChunks = (vc + 4095u) / 4096u;
+                                    gWorkerPool.parallelFor(nChunks, [&](uint32_t ci) {
+                                        patchRange(ci * 4096u, std::min((ci + 1u) * 4096u, vc));
+                                    });
+                                } else {
+                                    patchRange(0u, vc);
+                                }
+                                if (gRtxEngine.updateStaticVerticesRange(itRec->second.globalVertStart, dstV, vc)) {
+                                    itRec->second.uvHash = curUvHash;
+                                    itCache->second.uvHash = curUvHash;
+                                    gRtxDeformedThisFrame = true;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -5205,19 +5792,31 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
     auto tStaticEnd = std::chrono::steady_clock::now();
     gFrameProf.staticHashMs = std::chrono::duration<double, std::milli>(tStaticEnd - tStaticStart).count();
 
-    // FAST PATH (<0.5ms CPU + zero-stall fused GPU BLAS Refit in renderFrame):
+    // FAST PATH (<0.5ms CPU + zero-stall fused GPU BLAS Refit / zero-BLAS UV patch in renderFrame):
     if (!fullRebuildNeeded && gRtxUploadedHasAnyMesh) {
-        bool anyDynChanged = false;
+        bool dynPosChanged = false, dynUvChanged = false;
         uint32_t dirtyStart = 0u, dirtyCount = 0u;
+        bool ovPosChanged = false, ovUvChanged = false;
+        uint32_t ovStart = 0u, ovCount = 0u;
         auto tRefitStart = std::chrono::steady_clock::now();
-        int dynRes = updateDynamicMeshVerticesCpu(anyDynChanged, dirtyStart, dirtyCount);
+        int dynRes = updateMeshBindingsCpu(gRtxDynBindings, gRtxDynVerts, selectedStaticKeys, false, dynPosChanged, dynUvChanged, dirtyStart, dirtyCount);
+        int ovRes = (dynRes >= 0)
+            ? updateMeshBindingsCpu(gRtxOverlayDynBindings, gRtxOverlayDynVerts, selectedStaticKeys, true, ovPosChanged, ovUvChanged, ovStart, ovCount)
+            : 0;
         auto tDynCpuEnd = std::chrono::steady_clock::now();
         gFrameProf.dynCpuMs = std::chrono::duration<double, std::milli>(tDynCpuEnd - tRefitStart).count();
-        if (dynRes < 0) {
+        if (dynRes < 0 || ovRes < 0) {
             fullRebuildNeeded = true;
         } else {
-            if (dynRes == 1 && anyDynChanged) {
-                if (gRtxEngine.updateDynamicVertices(gRtxDynVerts.data(), static_cast<uint32_t>(gRtxDynVerts.size()), dirtyStart, dirtyCount)) {
+            if (dynRes == 1 && (dynPosChanged || dynUvChanged)) {
+                if (gRtxEngine.updateDynamicVertices(gRtxDynVerts.data(), static_cast<uint32_t>(gRtxDynVerts.size()), dirtyStart, dirtyCount, !dynPosChanged)) {
+                    gRtxDeformedThisFrame = true;
+                } else {
+                    fullRebuildNeeded = true;
+                }
+            }
+            if (!fullRebuildNeeded && ovRes == 1 && (ovPosChanged || ovUvChanged)) {
+                if (gRtxEngine.updateOverlayVertices(gRtxOverlayDynVerts.data(), static_cast<uint32_t>(gRtxOverlayDynVerts.size()), ovStart, ovCount, !ovPosChanged)) {
                     gRtxDeformedThisFrame = true;
                 } else {
                     fullRebuildNeeded = true;
@@ -5247,6 +5846,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                     std::ostringstream oss;
                     oss << "FAST_UPDATE total=" << ms(tRefitStart, tRefitEnd)
                         << "ms dynVerts=" << dirtyCount << "/" << gRtxDynVerts.size()
+                        << " ovVerts=" << ovCount << "/" << gRtxOverlayDynVerts.size()
                         << " proxies=" << gRtxLiveProxies.size()
                         << " instancers=" << gRtxLiveInstancers.size();
                     gRtxPerfLog = oss.str();
@@ -5318,16 +5918,19 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
             std::unordered_set<unsigned long long> retiredStaticKeys;
             bool needDynRebuild = false;
 
-            // Inspect every base static mesh: keep unchanged ones, patch shader-only changes,
+            // Inspect every base static mesh: keep unchanged ones (O(1) quickHash!), patch shader-only changes,
             // and NaN-retire any promoted, edited, deleted, or visibility/class-changed static mesh!
             for (const auto& bkv : gRtxBaseStaticMeshes) {
                 const auto& rec = bkv.second;
-                auto retireThis = [&](bool promoteToDyn) {
+                auto retireThis = [&](int promoteMode) {
+                    // promoteMode: 0=none, 1=overlayDyn (fast! keeps existing dynBlas untouched!), 2=dyn
                     if (rec.vertCount > 0u) {
                         retiredStaticVertRanges.push_back({ rec.globalVertStart, rec.vertCount });
                     }
                     retiredStaticKeys.insert(rec.key);
-                    if (promoteToDyn) {
+                    if (promoteMode == 1) {
+                        gRtxOverlayDynKeys.insert(rec.key);
+                    } else if (promoteMode == 2) {
                         gRtxDynamicMeshKeys.insert(rec.key);
                         needDynRebuild = true;
                     }
@@ -5335,11 +5938,15 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
 
                 auto itM = gActiveMeshMap.find(rec.key);
                 if (itM == gActiveMeshMap.end()) {
-                    retireThis(false);
+                    retireThis(0);
+                    continue;
+                }
+                if (gRtxOverlayDynKeys.count(rec.key) > 0) {
+                    retireThis(1);
                     continue;
                 }
                 if (gRtxDynamicMeshKeys.count(rec.key) > 0) {
-                    retireThis(true);
+                    retireThis(2);
                     continue;
                 }
                 auto& entry = itM->second;
@@ -5347,29 +5954,39 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 readVisFlagsCached(entry, v, pv, cs);
                 uint8_t vb = static_cast<uint8_t>((v ? 1u : 0u) | (pv ? 2u : 0u) | (cs ? 4u : 0u));
                 if (vb != rec.visBits) {
-                    retireThis(false);
+                    retireThis(0);
                     continue;
                 }
-                uint32_t curNPts = 0, curNPolys = 0;
-                uint64_t curPHash = computeMeshPoseHash(entry.dagPath, curNPts, curNPolys);
-                if (curPHash != rec.poseHash) {
-                    retireThis(true);
-                    continue;
+                // Fast O(1) quick-hash skip for unselected unchanged static meshes (avoids hashing 100+ static meshes!)
+                bool needPoseCheck = (selectedStaticKeys.count(rec.key) > 0);
+                if (!needPoseCheck) {
+                    auto itQ = gRtxStaticQuickHashes.find(rec.key);
+                    if (itQ == gRtxStaticQuickHashes.end() || computeMeshQuickHash(entry.dagPath) != itQ->second) {
+                        needPoseCheck = true;
+                    }
+                }
+                if (needPoseCheck) {
+                    uint32_t curNPts = 0, curNPolys = 0;
+                    uint64_t curPHash = computeMeshPoseHash(entry.dagPath, curNPts, curNPolys);
+                    if (curPHash != rec.poseHash) {
+                        retireThis(1);
+                        continue;
+                    }
                 }
                 if (rec.isPartial) {
                     if (entry.fullBucket >= 0 || entry.partialBuckets.empty() || entry.fullBucket != rec.fullBucket) {
-                        retireThis(false);
+                        retireThis(0);
                         continue;
                     }
                 } else {
                     if (entry.fullBucket < 0 || !entry.partialBuckets.empty()) {
-                        retireThis(false);
+                        retireThis(0);
                         continue;
                     }
                     if (entry.fullBucket != rec.fullBucket) {
                         bool nowNonOpaque = isBucketNonOpaque(entry.fullBucket);
                         if (nowNonOpaque != !rec.opaque) {
-                            retireThis(false);
+                            retireThis(0);
                             continue;
                         }
                         reatoon_rtx::RtxTriMatPatch patch;
@@ -5381,7 +5998,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 }
             }
 
-            // Check whether existing dynamic meshes changed visibility, bucket, topology, or pose
+            // Check whether existing dynamic meshes changed visibility or topology (NOT pose-only — pose refits live!)
             if (!needDynRebuild) {
                 for (unsigned long long dk : gRtxBaseDynKeys) {
                     auto itM = gActiveMeshMap.find(dk);
@@ -5394,9 +6011,10 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
             if (!needDynRebuild) {
                 for (const auto& b : gRtxDynBindings) {
                     if (!b.dagPath.isValid()) { needDynRebuild = true; break; }
-                    uint32_t np = 0, nf = 0;
-                    uint64_t ch = computeMeshPoseHash(b.dagPath, np, nf);
-                    if (np != b.numPts || nf != b.numPolys || ch != b.lastPoseHash) {
+                    MStatus dst;
+                    MFnMesh fnD(b.dagPath, &dst);
+                    if (!dst || static_cast<uint32_t>(std::max(fnD.numVertices(&dst), 0)) != b.numPts ||
+                        static_cast<uint32_t>(std::max(fnD.numPolygons(&dst), 0)) != b.numPolys) {
                         needDynRebuild = true;
                         break;
                     }
@@ -5412,8 +6030,8 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 }
             }
 
-            // FAST PATH 1A: Pure Overlay + triMat patch (no static retirement, no dynamic BLAS rebuild)
-            if (!needDynRebuild && retiredStaticKeys.empty()) {
+            // FAST PATH 1A: Pure Overlay + triMat patch (no static retirement, no dynamic BLAS rebuild, no overlay-dyn bindings)
+            if (!needDynRebuild && retiredStaticKeys.empty() && gRtxOverlayDynKeys.empty()) {
                 reatoon_rtx::RtxGeometryGroup ovBoth, ovShadow, ovPrimary;
                 std::unordered_map<unsigned long long, uint64_t> nextOverlayPoses;
                 for (const auto& kv : gActiveMeshMap) {
@@ -5451,6 +6069,8 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                         gRtxBaseStaticMeshes[pb.first].fullBucket = pb.second;
                     }
                     gRtxOverlayPoseHashes = std::move(nextOverlayPoses);
+                    gRtxOverlayDynBindings.clear();
+                    gRtxOverlayDynVerts.clear();
                     auto tOvUpload = std::chrono::steady_clock::now();
                     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
                     size_t ovTris = ovBoth.opaqueTriMats.size() + ovBoth.nonOpaqueTriMats.size()
@@ -5473,11 +6093,14 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                     return true;
                 }
             } else {
-                // FAST PATH 1B (DYN_OVERLAY): NaN-retire any promoted/deleted static meshes + rebuild ONLY Dynamic & Overlay BLASes!
+                // FAST PATH 1B (DYN_OVERLAY): NaN-retire any promoted/deleted static meshes + rebuild ONLY changed BLASes!
+                // When !needDynRebuild, reuseExistingDyn=true keeps all rigged characters' dynBlas untouched (~75% faster!).
+                const bool reuseExistingDyn = !needDynRebuild;
                 reatoon_rtx::RtxGeometryGroup dynBoth, dynShadow, dynPrimary;
                 reatoon_rtx::RtxGeometryGroup ovBoth, ovShadow, ovPrimary;
                 std::vector<RtxDynMeshBinding> nextDynBindings;
                 std::unordered_set<unsigned long long> nextBaseDynKeys;
+                std::vector<RtxDynMeshBinding> nextOvDynBindings;
                 std::unordered_map<unsigned long long, uint64_t> nextOverlayPoses;
 
                 auto computeEntryMatSig = [&](const MeshMaterialLookup& ent, const std::vector<reatoon_rtx::RtxMaterial>& mList) -> uint64_t {
@@ -5525,36 +6148,69 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                     outBind.localVertOffset = vBase;
                     outBind.vertCount = static_cast<uint32_t>(c.vertices.size());
                     outBind.lastPoseHash = c.poseHash;
+                    outBind.lastUvHash = c.uvHash;
+                    outBind.rawNormMode = c.rawNormMode;
+                    outBind.rawNormCount = c.rawNormCount;
+                    outBind.uvSet0 = c.uvSet0;
+                    outBind.uvSet1 = c.uvSet1;
                     outBind.cornerVertIds = c.cornerVertIds;
                     outBind.cornerNormIds = c.cornerNormIds;
+                    outBind.cornerRawNormIds = c.cornerRawNormIds;
+                    outBind.cornerUvIds = c.cornerUvIds;
+                    outBind.cornerUv1Ids = c.cornerUv1Ids;
                     return true;
                 };
 
-                // Sync latest deformed vertices from gRtxDynVerts into gRtxDynGeomCache on-demand (zero per-frame drag cost!)
-                for (const auto& prevB : gRtxDynBindings) {
+                // Sync latest deformed vertices into gRtxDynGeomCache on-demand (zero per-frame drag cost!)
+                if (!reuseExistingDyn) {
+                    for (const auto& prevB : gRtxDynBindings) {
+                        auto itDC = gRtxDynGeomCache.find(prevB.key);
+                        if (itDC != gRtxDynGeomCache.end() &&
+                            (itDC->second.poseHash != prevB.lastPoseHash || itDC->second.uvHash != prevB.lastUvHash) &&
+                            itDC->second.vertices.size() == prevB.vertCount &&
+                            prevB.globalDynVertOffset + prevB.vertCount <= gRtxDynVerts.size()) {
+                            itDC->second.poseHash = prevB.lastPoseHash;
+                            itDC->second.uvHash = prevB.lastUvHash;
+                            std::memcpy(itDC->second.vertices.data(), gRtxDynVerts.data() + prevB.globalDynVertOffset,
+                                        static_cast<size_t>(prevB.vertCount) * sizeof(reatoon_rtx::RtxVertex));
+                        }
+                    }
+                }
+                for (const auto& prevB : gRtxOverlayDynBindings) {
                     auto itDC = gRtxDynGeomCache.find(prevB.key);
                     if (itDC != gRtxDynGeomCache.end() &&
-                        itDC->second.poseHash != prevB.lastPoseHash &&
+                        (itDC->second.poseHash != prevB.lastPoseHash || itDC->second.uvHash != prevB.lastUvHash) &&
                         itDC->second.vertices.size() == prevB.vertCount &&
-                        prevB.globalDynVertOffset + prevB.vertCount <= gRtxDynVerts.size()) {
+                        prevB.globalDynVertOffset + prevB.vertCount <= gRtxOverlayDynVerts.size()) {
                         itDC->second.poseHash = prevB.lastPoseHash;
-                        std::memcpy(itDC->second.vertices.data(), gRtxDynVerts.data() + prevB.globalDynVertOffset,
+                        itDC->second.uvHash = prevB.lastUvHash;
+                        std::memcpy(itDC->second.vertices.data(), gRtxOverlayDynVerts.data() + prevB.globalDynVertOffset,
                                     static_cast<size_t>(prevB.vertCount) * sizeof(reatoon_rtx::RtxVertex));
                     }
                 }
+
                 for (auto& kv : gActiveMeshMap) {
                     const bool isStillBaseStatic = (gRtxBaseStaticMeshes.count(kv.first) > 0) && (retiredStaticKeys.count(kv.first) == 0);
                     if (isStillBaseStatic) continue;
+
+                    const bool isBaseDyn = (gRtxBaseDynKeys.count(kv.first) > 0);
+                    if (reuseExistingDyn && isBaseDyn) continue;
 
                     auto& entry = kv.second;
                     bool v = false, pv = false, cs = false;
                     readVisFlagsCached(entry, v, pv, cs);
                     if (!v || (!pv && !cs)) continue;
 
-                    bool isDyn = (gRtxDynamicMeshKeys.count(kv.first) > 0);
-                    if (!isDyn && isMeshAutoDeforming(entry.dagPath)) {
-                        gRtxDynamicMeshKeys.insert(kv.first);
-                        isDyn = true;
+                    bool isOvDyn = (gRtxOverlayDynKeys.count(kv.first) > 0);
+                    bool isDyn = (!isOvDyn) && (gRtxDynamicMeshKeys.count(kv.first) > 0);
+                    if (!isOvDyn && !isDyn && isMeshAutoDeforming(entry.dagPath)) {
+                        if (reuseExistingDyn) {
+                            gRtxOverlayDynKeys.insert(kv.first);
+                            isOvDyn = true;
+                        } else {
+                            gRtxDynamicMeshKeys.insert(kv.first);
+                            isDyn = true;
+                        }
                     }
 
                     uint32_t gSlot = 0u;
@@ -5566,14 +6222,18 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
 
                     uint32_t np = 0, nf = 0;
                     uint64_t pHash = computeMeshPoseHash(entry.dagPath, np, nf);
-                    if (isDyn) {
+                    if (isDyn || isOvDyn) {
                         uint64_t matSig = computeEntryMatSig(entry, mats);
                         RtxDynMeshBinding bind;
                         auto itDC = gRtxDynGeomCache.find(kv.first);
                         if (itDC != gRtxDynGeomCache.end() && itDC->second.poseHash == pHash && itDC->second.matSig == matSig) {
                             if (appendCachedDyn(itDC->second, entry.dagPath, kv.first, gSlot, *dstGrp, bind)) {
-                                nextBaseDynKeys.insert(kv.first);
-                                if (bind.vertCount > 0) nextDynBindings.push_back(std::move(bind));
+                                if (isDyn) {
+                                    nextBaseDynKeys.insert(kv.first);
+                                    if (bind.vertCount > 0) nextDynBindings.push_back(std::move(bind));
+                                } else {
+                                    if (bind.vertCount > 0) nextOvDynBindings.push_back(std::move(bind));
+                                }
                             }
                         } else {
                             reatoon_rtx::RtxGeometryGroup tmpGrp;
@@ -5590,9 +6250,14 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                                     &tmpBind)) {
                                 RtxCachedDynGeom& dstC = gRtxDynGeomCache[kv.first];
                                 dstC.poseHash = pHash;
+                                dstC.uvHash = tmpBind.lastUvHash;
                                 dstC.matSig = matSig;
                                 dstC.numPts = tmpBind.numPts;
                                 dstC.numPolys = tmpBind.numPolys;
+                                dstC.rawNormMode = tmpBind.rawNormMode;
+                                dstC.rawNormCount = tmpBind.rawNormCount;
+                                dstC.uvSet0 = tmpBind.uvSet0;
+                                dstC.uvSet1 = tmpBind.uvSet1;
                                 dstC.vertices = std::move(tmpGrp.vertices);
                                 dstC.opaqueIndices = std::move(tmpGrp.opaqueIndices);
                                 dstC.opaqueTriMats = std::move(tmpGrp.opaqueTriMats);
@@ -5600,9 +6265,16 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                                 dstC.nonOpaqueTriMats = std::move(tmpGrp.nonOpaqueTriMats);
                                 dstC.cornerVertIds = std::move(tmpBind.cornerVertIds);
                                 dstC.cornerNormIds = std::move(tmpBind.cornerNormIds);
+                                dstC.cornerRawNormIds = std::move(tmpBind.cornerRawNormIds);
+                                dstC.cornerUvIds = std::move(tmpBind.cornerUvIds);
+                                dstC.cornerUv1Ids = std::move(tmpBind.cornerUv1Ids);
                                 if (appendCachedDyn(dstC, entry.dagPath, kv.first, gSlot, *dstGrp, bind)) {
-                                    nextBaseDynKeys.insert(kv.first);
-                                    if (bind.vertCount > 0) nextDynBindings.push_back(std::move(bind));
+                                    if (isDyn) {
+                                        nextBaseDynKeys.insert(kv.first);
+                                        if (bind.vertCount > 0) nextDynBindings.push_back(std::move(bind));
+                                    } else {
+                                        if (bind.vertCount > 0) nextOvDynBindings.push_back(std::move(bind));
+                                    }
                                 }
                             }
                         }
@@ -5630,7 +6302,8 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                         dynBoth, dynShadow, dynPrimary,
                         ovBoth, ovShadow, ovPrimary,
                         retiredStaticVertRanges,
-                        mats, texs, triMatPatches, liveInsts)) {
+                        mats, texs, triMatPatches, liveInsts,
+                        reuseExistingDyn)) {
                     for (unsigned long long rk : retiredStaticKeys) {
                         gRtxBaseStaticMeshes.erase(rk);
                         gRtxStaticPoseHashes.erase(rk);
@@ -5640,23 +6313,40 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                         auto itS = gRtxBaseStaticMeshes.find(pb.first);
                         if (itS != gRtxBaseStaticMeshes.end()) itS->second.fullBucket = pb.second;
                     }
-                    // Rebuild contiguous CPU mirror of dynamic vertices matching RtxEngine::updateDynamicAndOverlay order!
-                    uint32_t dynSlotOff[3] = {
-                        0u,
-                        static_cast<uint32_t>(dynBoth.vertices.size()),
-                        static_cast<uint32_t>(dynBoth.vertices.size() + dynShadow.vertices.size())
-                    };
-                    std::vector<reatoon_rtx::RtxVertex> nextDynVerts;
-                    nextDynVerts.reserve(dynBoth.vertices.size() + dynShadow.vertices.size() + dynPrimary.vertices.size());
-                    nextDynVerts.insert(nextDynVerts.end(), dynBoth.vertices.begin(), dynBoth.vertices.end());
-                    nextDynVerts.insert(nextDynVerts.end(), dynShadow.vertices.begin(), dynShadow.vertices.end());
-                    nextDynVerts.insert(nextDynVerts.end(), dynPrimary.vertices.begin(), dynPrimary.vertices.end());
-                    for (auto& b : nextDynBindings) {
-                        b.globalDynVertOffset = dynSlotOff[std::min(b.groupSlot, 2u)] + b.localVertOffset;
+                    if (!reuseExistingDyn) {
+                        uint32_t dynSlotOff[3] = {
+                            0u,
+                            static_cast<uint32_t>(dynBoth.vertices.size()),
+                            static_cast<uint32_t>(dynBoth.vertices.size() + dynShadow.vertices.size())
+                        };
+                        std::vector<reatoon_rtx::RtxVertex> nextDynVerts;
+                        nextDynVerts.reserve(dynBoth.vertices.size() + dynShadow.vertices.size() + dynPrimary.vertices.size());
+                        nextDynVerts.insert(nextDynVerts.end(), dynBoth.vertices.begin(), dynBoth.vertices.end());
+                        nextDynVerts.insert(nextDynVerts.end(), dynShadow.vertices.begin(), dynShadow.vertices.end());
+                        nextDynVerts.insert(nextDynVerts.end(), dynPrimary.vertices.begin(), dynPrimary.vertices.end());
+                        for (auto& b : nextDynBindings) {
+                            b.globalDynVertOffset = dynSlotOff[std::min(b.groupSlot, 2u)] + b.localVertOffset;
+                        }
+                        gRtxDynBindings = std::move(nextDynBindings);
+                        gRtxDynVerts = std::move(nextDynVerts);
+                        gRtxBaseDynKeys = std::move(nextBaseDynKeys);
                     }
-                    gRtxDynBindings = std::move(nextDynBindings);
-                    gRtxDynVerts = std::move(nextDynVerts);
-                    gRtxBaseDynKeys = std::move(nextBaseDynKeys);
+                    // Rebuild contiguous CPU mirror of overlay-dynamic vertices matching RtxEngine overlay order!
+                    uint32_t ovSlotOff[3] = {
+                        0u,
+                        static_cast<uint32_t>(ovBoth.vertices.size()),
+                        static_cast<uint32_t>(ovBoth.vertices.size() + ovShadow.vertices.size())
+                    };
+                    std::vector<reatoon_rtx::RtxVertex> nextOvVerts;
+                    nextOvVerts.reserve(ovBoth.vertices.size() + ovShadow.vertices.size() + ovPrimary.vertices.size());
+                    nextOvVerts.insert(nextOvVerts.end(), ovBoth.vertices.begin(), ovBoth.vertices.end());
+                    nextOvVerts.insert(nextOvVerts.end(), ovShadow.vertices.begin(), ovShadow.vertices.end());
+                    nextOvVerts.insert(nextOvVerts.end(), ovPrimary.vertices.begin(), ovPrimary.vertices.end());
+                    for (auto& b : nextOvDynBindings) {
+                        b.globalDynVertOffset = ovSlotOff[std::min(b.groupSlot, 2u)] + b.localVertOffset;
+                    }
+                    gRtxOverlayDynBindings = std::move(nextOvDynBindings);
+                    gRtxOverlayDynVerts = std::move(nextOvVerts);
                     gRtxOverlayPoseHashes = std::move(nextOverlayPoses);
 
                     auto tDynUpload = std::chrono::steady_clock::now();
@@ -5664,11 +6354,15 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                     size_t dynTris = dynBoth.opaqueTriMats.size() + dynBoth.nonOpaqueTriMats.size()
                                    + dynShadow.opaqueTriMats.size() + dynShadow.nonOpaqueTriMats.size()
                                    + dynPrimary.opaqueTriMats.size() + dynPrimary.nonOpaqueTriMats.size();
+                    size_t ovTris = ovBoth.opaqueTriMats.size() + ovBoth.nonOpaqueTriMats.size()
+                                  + ovShadow.opaqueTriMats.size() + ovShadow.nonOpaqueTriMats.size()
+                                  + ovPrimary.opaqueTriMats.size() + ovPrimary.nonOpaqueTriMats.size();
                     std::ostringstream oss;
-                    oss << "DYN_OVERLAY extract=" << static_cast<int>(ms(tSky, tDynExtract))
+                    oss << (reuseExistingDyn ? "OV_DYN_FAST extract=" : "DYN_OVERLAY extract=")
+                        << static_cast<int>(ms(tSky, tDynExtract))
                         << "ms gpuUpload+BVH=" << static_cast<int>(ms(tDynExtract, tDynUpload))
-                        << "ms dynMeshes=" << gRtxDynBindings.size()
-                        << " dynTris=" << dynTris
+                        << "ms dynTris=" << dynTris
+                        << " ovTris=" << ovTris
                         << " retiredStatic=" << retiredStaticKeys.size();
                     gRtxPerfLog = oss.str();
                     gRtxUploadedRev = gBucketRevision;
@@ -5709,6 +6403,12 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
     gRtxStaticQuickHashes.clear();
     gRtxDynBindings.clear();
     gRtxDynVerts.clear();
+    gRtxOverlayDynBindings.clear();
+    gRtxOverlayDynVerts.clear();
+    for (unsigned long long ok : gRtxOverlayDynKeys) {
+        gRtxDynamicMeshKeys.insert(ok);
+    }
+    gRtxOverlayDynKeys.clear();
     gRtxBaseStaticMeshes.clear();
     gRtxBaseDynKeys.clear();
     gRtxOverlayPoseHashes.clear();
@@ -5785,8 +6485,16 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 outBind.localVertOffset = vBase;
                 outBind.vertCount = static_cast<uint32_t>(c.vertices.size());
                 outBind.lastPoseHash = c.poseHash;
+                outBind.lastUvHash = c.uvHash;
+                outBind.rawNormMode = c.rawNormMode;
+                outBind.rawNormCount = c.rawNormCount;
+                outBind.uvSet0 = c.uvSet0;
+                outBind.uvSet1 = c.uvSet1;
                 outBind.cornerVertIds = c.cornerVertIds;
                 outBind.cornerNormIds = c.cornerNormIds;
+                outBind.cornerRawNormIds = c.cornerRawNormIds;
+                outBind.cornerUvIds = c.cornerUvIds;
+                outBind.cornerUv1Ids = c.cornerUv1Ids;
                 return true;
             };
             RtxDynMeshBinding bind;
@@ -5812,9 +6520,14 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                         &tmpBind)) {
                     RtxCachedDynGeom& dstC = gRtxDynGeomCache[kv.first];
                     dstC.poseHash = pHash;
+                    dstC.uvHash = tmpBind.lastUvHash;
                     dstC.matSig = matSig;
                     dstC.numPts = tmpBind.numPts;
                     dstC.numPolys = tmpBind.numPolys;
+                    dstC.rawNormMode = tmpBind.rawNormMode;
+                    dstC.rawNormCount = tmpBind.rawNormCount;
+                    dstC.uvSet0 = tmpBind.uvSet0;
+                    dstC.uvSet1 = tmpBind.uvSet1;
                     dstC.vertices = std::move(tmpGrp.vertices);
                     dstC.opaqueIndices = std::move(tmpGrp.opaqueIndices);
                     dstC.opaqueTriMats = std::move(tmpGrp.opaqueTriMats);
@@ -5822,6 +6535,9 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                     dstC.nonOpaqueTriMats = std::move(tmpGrp.nonOpaqueTriMats);
                     dstC.cornerVertIds = std::move(tmpBind.cornerVertIds);
                     dstC.cornerNormIds = std::move(tmpBind.cornerNormIds);
+                    dstC.cornerRawNormIds = std::move(tmpBind.cornerRawNormIds);
+                    dstC.cornerUvIds = std::move(tmpBind.cornerUvIds);
+                    dstC.cornerUv1Ids = std::move(tmpBind.cornerUv1Ids);
                     if (appendDynC(dstC, bind)) {
                         ++visibleArnoldMeshes;
                         gRtxBaseDynKeys.insert(kv.first);
@@ -5867,6 +6583,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 rec.localVertStart = vBase;
                 rec.vertCount = static_cast<uint32_t>(c.vertices.size());
                 rec.poseHash = pHash;
+                rec.uvHash = c.uvHash;
                 bool rv = false, rpv = false, rcs = false;
                 readVisFlags(entry.dagPath, rv, rpv, rcs);
                 rec.visBits = static_cast<uint8_t>((rv ? 1u : 0u) | (rpv ? 2u : 0u) | (rcs ? 4u : 0u));
@@ -5883,20 +6600,27 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 }
             } else {
                 reatoon_rtx::RtxGeometryGroup tmpGrp;
+                RtxDynMeshBinding uvBind;
                 if (extractMeshToRtxGroup(
                         entry.dagPath,
                         entry.fullBucket,
                         entry.partialBuckets.empty() ? nullptr : &entry.partialBuckets,
                         upload.materials,
-                        tmpGrp)) {
+                        tmpGrp,
+                        &uvBind)) {
                     RtxCachedMeshGeom& dst = gRtxMeshGeomCache[kv.first];
                     dst.poseHash = pHash;
+                    dst.uvHash = uvBind.lastUvHash;
                     dst.matSig = matSig;
+                    dst.uvSet0 = std::move(uvBind.uvSet0);
+                    dst.uvSet1 = std::move(uvBind.uvSet1);
                     dst.vertices = std::move(tmpGrp.vertices);
                     dst.opaqueIndices = std::move(tmpGrp.opaqueIndices);
                     dst.opaqueTriMats = std::move(tmpGrp.opaqueTriMats);
                     dst.nonOpaqueIndices = std::move(tmpGrp.nonOpaqueIndices);
                     dst.nonOpaqueTriMats = std::move(tmpGrp.nonOpaqueTriMats);
+                    dst.cornerUvIds = std::move(uvBind.cornerUvIds);
+                    dst.cornerUv1Ids = std::move(uvBind.cornerUv1Ids);
                     if (appendCached(dst)) {
                         ++visibleArnoldMeshes;
                         gRtxStaticPoseHashes[kv.first] = pHash;
@@ -7286,6 +8010,23 @@ public:
         }
 
         gInInteractionThisFrame = inInteraction;
+        gWireOnShadedThisFrame = ((dispStyle & MFrameContext::kWireFrame) != 0);
+        gHasSelectedMeshComponents = false;
+        MSelectionList compSelMeshes;
+        {
+            MSelectionList selCheck;
+            if (MGlobal::getActiveSelectionList(selCheck) && selCheck.length() > 0) {
+                for (unsigned si = 0; si < selCheck.length(); ++si) {
+                    MDagPath sp;
+                    MObject comp;
+                    if (selCheck.getDagPath(si, sp, comp) && !comp.isNull()) {
+                        gHasSelectedMeshComponents = true;
+                        compSelMeshes.add(sp, MObject::kNullObj, true);
+                    }
+                }
+            }
+        }
+        gUseOverlayObjectSet = false;
         if (inSelection) {
             applyBackgroundClear(stdScene);
             ops.push_back(&stdScene);
@@ -7470,7 +8211,42 @@ public:
 
             if (gRtxActiveThisFrame && volFogActive) ops.push_back(&rtxVolFog);
             if (gAlphaMode) ops.push_back(&alphaDepth);
-            if (gRtxActiveThisFrame) ops.push_back(&rtxSelectionWire);
+            if (gRtxActiveThisFrame) {
+                ops.push_back(&rtxSelectionWire);
+                // Restrict OverlayPass to non-mesh UI items (+ component-selected meshes) so VP2 skips
+                // traversing 100s of meshes and re-evaluating dirty VP2 shader swatches/ramps!
+                if (!gWireOnShadedThisFrame && gRtxSelectionHighlight) {
+                    if (gOverlayCacheRev != gBucketRevision ||
+                        gOverlayCacheGeomGen != gSceneGeomGeneration ||
+                        (gFrameCounter - gOverlayCacheFrame) >= 30u) {
+                        gOverlayNonMeshCache.clear();
+                        MStatus oSt;
+                        MItDag itO(MItDag::kDepthFirst, MFn::kInvalid, &oSt);
+                        for (; oSt && !itO.isDone(); itO.next()) {
+                            MObject obj = itO.currentItem();
+                            if (obj.hasFn(MFn::kMesh) || obj.hasFn(MFn::kTransform) || obj.hasFn(MFn::kWorld)) continue;
+                            if (obj.hasFn(MFn::kLight) || obj.hasFn(MFn::kCamera) || obj.hasFn(MFn::kJoint) ||
+                                obj.hasFn(MFn::kLocator) || obj.hasFn(MFn::kNurbsCurve) || obj.hasFn(MFn::kPluginLocatorNode)) {
+                                MDagPath dp;
+                                if (itO.getPath(dp) && dp.isValid()) {
+                                    gOverlayNonMeshCache.add(dp, MObject::kNullObj, true);
+                                }
+                            }
+                        }
+                        gOverlayCacheRev = gBucketRevision;
+                        gOverlayCacheGeomGen = gSceneGeomGeneration;
+                        gOverlayCacheFrame = gFrameCounter;
+                    }
+                    gOverlayFrameSet = gOverlayNonMeshCache;
+                    if (gHasSelectedMeshComponents) {
+                        for (unsigned ci = 0; ci < compSelMeshes.length(); ++ci) {
+                            MDagPath cp;
+                            if (compSelMeshes.getDagPath(ci, cp)) gOverlayFrameSet.add(cp, MObject::kNullObj, true);
+                        }
+                    }
+                    gUseOverlayObjectSet = true;
+                }
+            }
             ops.push_back(&overlay);
             ops.push_back(&hud);
             ops.push_back(&present);
@@ -7703,6 +8479,7 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gRtxConsecDeformFrames = 0u;
     gRtxLastFrameHalfRes = false;
     gRtxDynamicMeshKeys.clear();
+    gRtxOverlayDynKeys.clear();
     gRtxStaticPoseHashes.clear();
     gRtxStaticQuickHashes.clear();
     gRtxMeshGeomCache.clear();
@@ -7715,6 +8492,8 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gCachedInstRev = ~0u;
     gRtxDynBindings.clear();
     gRtxDynVerts.clear();
+    gRtxOverlayDynBindings.clear();
+    gRtxOverlayDynVerts.clear();
     gRtxPendingProxyAssets.clear();
     gRtxActiveProxyAssets.clear();
     gRtxPendingProxyNodes.clear();
@@ -7735,6 +8514,12 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gNonToonObjects.clear();
     gQuadDrawBgObjects.clear();
     gQuadDrawActiveObjects.clear();
+    gOverlayNonMeshCache.clear();
+    gOverlayFrameSet.clear();
+    gUseOverlayObjectSet = false;
+    gOverlayCacheRev = ~0u;
+    gOverlayCacheGeomGen = ~0u;
+    gOverlayCacheFrame = ~0u;
     gHasQuadDrawBg = false;
     gHasQuadDrawActive = false;
     gHasOpaqueToon = false;
@@ -9155,6 +9940,12 @@ MStatus uninitializePlugin(MObject) {
     gShadowCasterObjects.clear();
     gQuadDrawBgObjects.clear();
     gQuadDrawActiveObjects.clear();
+    gOverlayNonMeshCache.clear();
+    gOverlayFrameSet.clear();
+    gUseOverlayObjectSet = false;
+    gOverlayCacheRev = ~0u;
+    gOverlayCacheGeomGen = ~0u;
+    gOverlayCacheFrame = ~0u;
     gHasQuadDrawBg = false;
     gHasQuadDrawActive = false;
     gHasOpaqueToon = false;
@@ -9166,6 +9957,7 @@ MStatus uninitializePlugin(MObject) {
     releaseTextures();
     releaseRtxGlResources();
     waitRtxPreinit();
+    gWorkerPool.shutdown();
     gRtxEngine.shutdown();
 
     if (gOpaqueBlend) { MStateManager::releaseBlendState(gOpaqueBlend); gOpaqueBlend = nullptr; }
