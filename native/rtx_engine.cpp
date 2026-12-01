@@ -17,11 +17,15 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <immintrin.h>
+#include <intrin.h>
 #include <sstream>
+#include <thread>
 #include <type_traits>
 
 using Microsoft::WRL::ComPtr;
@@ -162,6 +166,32 @@ inline uint16_t floatToHalfRtx(float f) {
     }
     if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+inline bool hasF16cRtx() {
+    static const bool supported = []() {
+        int regs[4] = {};
+        __cpuid(regs, 1);
+        return (regs[2] & (1 << 29)) != 0; // CPUID.01H:ECX.F16C[bit 29]
+    }();
+    return supported;
+}
+
+inline void convertFloatRowToHalfRtx(const float* src, uint16_t* dst, size_t count) {
+    size_t k = 0;
+    if (hasF16cRtx()) {
+        const __m128 vMin = _mm_set1_ps(-65000.0f);
+        const __m128 vMax = _mm_set1_ps(65000.0f);
+        for (; k + 4 <= count; k += 4) {
+            __m128 v = _mm_loadu_ps(src + k);
+            v = _mm_min_ps(_mm_max_ps(v, vMin), vMax);
+            __m128i h = _mm_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + k), h);
+        }
+    }
+    for (; k < count; ++k) {
+        dst[k] = floatToHalfRtx(src[k]);
+    }
 }
 
 bool readBinaryFile(const std::string& path, std::vector<uint8_t>& out) {
@@ -1120,8 +1150,10 @@ struct RtxEngine::Impl {
     std::vector<uint16_t> hostAlbedoRgba16f;
     std::vector<float> hostNormDepthRgba32f;
 
-    // Hybrid AI Denoiser (Intel OIDN 2.x CUDA/CPU)
+    // Hybrid AI Denoiser (Intel OIDN 2.x CUDA/CPU — lazily initialized only if OIDN mode is actually used!)
     OidnBackend oidn;
+    std::string cachedShaderDir;
+    bool oidnInitTried = false;
     bool oidnAuxDirty = true;
     uint32_t nextCpuOidnTarget = 16u;
 
@@ -1220,13 +1252,11 @@ struct RtxEngine::Impl {
         if (FAILED(stagingKeep->Map(0, &range, reinterpret_cast<void**>(&mapped)))) return false;
         if (isFloat && useHalfFloat) {
             const float* srcF = reinterpret_cast<const float*>(srcData);
+            const size_t count = static_cast<size_t>(w) * 4u;
             for (int y = 0; y < h; ++y) {
                 uint16_t* dstRow = reinterpret_cast<uint16_t*>(mapped + static_cast<size_t>(y) * dstPitch);
-                const float* srcRow = srcF + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
-                const size_t count = static_cast<size_t>(w) * 4u;
-                for (size_t k = 0; k < count; ++k) {
-                    dstRow[k] = floatToHalfRtx(srcRow[k]);
-                }
+                const float* srcRow = srcF + static_cast<size_t>(y) * count;
+                convertFloatRowToHalfRtx(srcRow, dstRow, count);
             }
         } else {
             const uint8_t* srcBytes = reinterpret_cast<const uint8_t*>(srcData);
@@ -1637,10 +1667,11 @@ struct RtxEngine::Impl {
             writeTexture2DSrv(kDescBindlessBase + i, dummyTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
         }
 
-        // Optional: initialize Intel OIDN 2.x (CUDA GPU or CPU) for Hybrid AI Denoising (falls back cleanly to GPU A-Trous if absent)
-        oidn.init(shaderDir);
+        // Defer Intel OIDN initialization until Hybrid OIDN mode is actually needed (saves 1-3s on DLSS-RR startup!)
+        cachedShaderDir = shaderDir;
+        oidnInitTried = false;
 
-        // Optional: initialize NVIDIA DLSS 4.5+ Super Resolution (2nd-Gen Transformer Presets K/L/M)
+        // Optional: initialize NVIDIA DLSS 4.5+ Super Resolution & Ray Reconstruction (2nd-Gen Transformer)
         dlss.init(device.Get(), shaderDir);
 
         available = true;
@@ -1876,7 +1907,92 @@ struct RtxEngine::Impl {
             matTextures.resize(numTex);
             matTexRevs.resize(numTex);
         }
-        uint32_t batchCount = 0;
+        struct PendingTexCopy {
+            uint32_t slot = 0;
+            int w = 0, h = 0;
+            bool isFloat = false;
+            const void* src = nullptr;
+            uint32_t srcPitch = 0;
+            uint32_t dstPitch = 0;
+            DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+            uint8_t* mapped = nullptr;
+            ComPtr<ID3D12Resource> tex;
+            ComPtr<ID3D12Resource> staging;
+            uint64_t revision = 0;
+        };
+        std::vector<PendingTexCopy> batchCopies;
+        batchCopies.reserve(32);
+
+        auto flushTexBatch = [&]() {
+            if (batchCopies.empty()) return;
+            const size_t n = batchCopies.size();
+            const unsigned numThreads = std::min<unsigned>(
+                static_cast<unsigned>(n),
+                std::min<unsigned>(8u, std::max<unsigned>(1u, std::thread::hardware_concurrency())));
+            auto fillOne = [&](size_t idx) {
+                const auto& jc = batchCopies[idx];
+                if (jc.isFloat) {
+                    const float* srcF = reinterpret_cast<const float*>(jc.src);
+                    const size_t count = static_cast<size_t>(jc.w) * 4u;
+                    for (int y = 0; y < jc.h; ++y) {
+                        uint16_t* dstRow = reinterpret_cast<uint16_t*>(jc.mapped + static_cast<size_t>(y) * jc.dstPitch);
+                        convertFloatRowToHalfRtx(srcF + static_cast<size_t>(y) * count, dstRow, count);
+                    }
+                } else {
+                    const uint8_t* srcB = reinterpret_cast<const uint8_t*>(jc.src);
+                    for (int y = 0; y < jc.h; ++y) {
+                        std::memcpy(jc.mapped + static_cast<size_t>(y) * jc.dstPitch, srcB + static_cast<size_t>(y) * jc.srcPitch, jc.srcPitch);
+                    }
+                }
+            };
+            if (numThreads > 1u) {
+                std::atomic<size_t> nextIdx{ 0 };
+                std::vector<std::thread> workers;
+                workers.reserve(numThreads);
+                for (unsigned t = 0; t < numThreads; ++t) {
+                    workers.emplace_back([&]() {
+                        while (true) {
+                            size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= n) break;
+                            fillOne(idx);
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+            } else {
+                for (size_t idx = 0; idx < n; ++idx) fillOne(idx);
+            }
+            std::vector<D3D12_RESOURCE_BARRIER> bars;
+            bars.reserve(n);
+            for (auto& jc : batchCopies) {
+                jc.staging->Unmap(0, nullptr);
+                D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
+                dstLoc.pResource = jc.tex.Get();
+                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dstLoc.SubresourceIndex = 0;
+                D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
+                srcLoc.pResource = jc.staging.Get();
+                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                srcLoc.PlacedFootprint.Offset = 0;
+                srcLoc.PlacedFootprint.Footprint.Format = jc.fmt;
+                srcLoc.PlacedFootprint.Footprint.Width = static_cast<UINT>(jc.w);
+                srcLoc.PlacedFootprint.Footprint.Height = static_cast<UINT>(jc.h);
+                srcLoc.PlacedFootprint.Footprint.Depth = 1;
+                srcLoc.PlacedFootprint.Footprint.RowPitch = jc.dstPitch;
+                cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+                bars.push_back(makeTransition(jc.tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                matTextures[jc.slot] = jc.tex;
+                matTexRevs[jc.slot] = jc.revision;
+                writeTexture2DSrv(kDescBindlessBase + jc.slot, matTextures[jc.slot].Get(), jc.fmt);
+                keepAlive.push_back(jc.staging);
+            }
+            if (!bars.empty()) {
+                cmdList->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
+            }
+            batchCopies.clear();
+        };
+
+        auto hpTexDef = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
         for (uint32_t i = 0; i < numTex; ++i) {
             const auto& tu = scene.textures[i];
             if (tu.revision != 0ull && matTexRevs[i] == tu.revision && matTextures[i]) {
@@ -1884,14 +2000,36 @@ struct RtxEngine::Impl {
             }
             const void* src = tu.isFloat ? static_cast<const void*>(tu.rgba32f) : static_cast<const void*>(tu.rgba8);
             if (tu.width > 0 && tu.height > 0 && src) {
-                ComPtr<ID3D12Resource> st;
                 matTextures[i].Reset();
-                if (createTexture2DFromData(tu.width, tu.height, tu.isFloat, src, matTextures[i], st, true)) {
-                    keepAlive.push_back(st);
-                    matTexRevs[i] = tu.revision;
-                    writeTexture2DSrv(kDescBindlessBase + i, matTextures[i].Get(),
-                        tu.isFloat ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM);
-                    if (++batchCount >= 8u) {
+                PendingTexCopy jc;
+                jc.slot = i;
+                jc.w = tu.width;
+                jc.h = tu.height;
+                jc.isFloat = tu.isFloat;
+                jc.src = src;
+                jc.fmt = tu.isFloat ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+                uint32_t bpp = tu.isFloat ? 8u : 4u;
+                jc.srcPitch = static_cast<uint32_t>(jc.w) * bpp;
+                jc.dstPitch = static_cast<uint32_t>(alignUp(jc.srcPitch, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+                jc.revision = tu.revision;
+
+                D3D12_RESOURCE_DESC td = {};
+                td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                td.Width = static_cast<UINT64>(std::max(jc.w, 1));
+                td.Height = static_cast<UINT>(std::max(jc.h, 1));
+                td.DepthOrArraySize = 1;
+                td.MipLevels = 1;
+                td.Format = jc.fmt;
+                td.SampleDesc.Count = 1;
+                td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                size_t totalBytes = static_cast<size_t>(jc.dstPitch) * static_cast<size_t>(jc.h);
+                D3D12_RANGE range = { 0, 0 };
+                if (SUCCEEDED(device->CreateCommittedResource(&hpTexDef, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&jc.tex))) &&
+                    createUploadBuffer(nullptr, totalBytes, jc.staging) &&
+                    SUCCEEDED(jc.staging->Map(0, &range, reinterpret_cast<void**>(&jc.mapped)))) {
+                    batchCopies.push_back(std::move(jc));
+                    if (batchCopies.size() >= 32u) {
+                        flushTexBatch();
                         cmdList->Close();
                         ID3D12CommandList* batchLists[] = { cmdList.Get() };
                         queue->ExecuteCommandLists(1, batchLists);
@@ -1899,7 +2037,6 @@ struct RtxEngine::Impl {
                         keepAlive.clear();
                         cmdAlloc->Reset();
                         cmdList->Reset(cmdAlloc.Get(), nullptr);
-                        batchCount = 0;
                     }
                 } else {
                     matTexRevs[i] = 0ull;
@@ -1911,6 +2048,7 @@ struct RtxEngine::Impl {
                 writeTexture2DSrv(kDescBindlessBase + i, dummyTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
             }
         }
+        flushTexBatch();
 
         // Build one BLAS per SubGeom: Static -> PREFER_FAST_TRACE; Dynamic -> ALLOW_UPDATE | PREFER_FAST_BUILD
         std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
@@ -2477,16 +2615,22 @@ struct RtxEngine::Impl {
         //   effMode 2: Hybrid (fast GPU A-Trous while dragging or < 16 spp; Intel OIDN AI on settled >= 16 spp!)
         //   effMode 3: NVIDIA DLSS 4.5+ Ray Reconstruction (unified GPU AI denoise + upscale; no A-Trous, no OIDN!)
         bool useOidn = false;
-        if (!useDlssRr && effMode == 2u && oidn.available && !params.inInteraction && newSampleCount >= 16u) {
-            if (oidn.deviceType != OidnBackend::kDevCpu) {
-                // CUDA / HIP / SYCL GPU OIDN (~3-18 ms): run on every idle frame >= 16 spp
-                useOidn = true;
-            } else {
-                // CPU OIDN: run at doubling milestones (16, 32, 64, 128, 256, 512) or final target / batch
-                if (newSampleCount >= nextCpuOidnTarget || newSampleCount >= params.targetSamples || spp >= 16u) {
+        if (!useDlssRr && effMode == 2u && !params.inInteraction && newSampleCount >= 16u) {
+            if (!oidnInitTried) {
+                oidnInitTried = true;
+                oidn.init(cachedShaderDir);
+            }
+            if (oidn.available) {
+                if (oidn.deviceType != OidnBackend::kDevCpu) {
+                    // CUDA / HIP / SYCL GPU OIDN (~3-18 ms): run on every idle frame >= 16 spp
                     useOidn = true;
-                    while (nextCpuOidnTarget <= newSampleCount) {
-                        nextCpuOidnTarget *= 2u;
+                } else {
+                    // CPU OIDN: run at doubling milestones (16, 32, 64, 128, 256, 512) or final target / batch
+                    if (newSampleCount >= nextCpuOidnTarget || newSampleCount >= params.targetSamples || spp >= 16u) {
+                        useOidn = true;
+                        while (nextCpuOidnTarget <= newSampleCount) {
+                            nextCpuOidnTarget *= 2u;
+                        }
                     }
                 }
             }

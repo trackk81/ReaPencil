@@ -560,6 +560,19 @@ static std::unordered_map<unsigned long long, uint64_t> gRtxStaticPoseHashes;
 static std::vector<RtxDynMeshBinding> gRtxDynBindings;
 static std::vector<reatoon_rtx::RtxVertex> gRtxDynVerts;
 
+// Per-mesh static RTX geometry cache: avoids re-extracting 100s of unchanged meshes via MFnMesh
+// whenever a single object is added, duplicated, deleted, or toggled in visibility!
+struct RtxCachedMeshGeom {
+    uint64_t poseHash = 0;
+    uint64_t matSig = 0;
+    std::vector<reatoon_rtx::RtxVertex> vertices;
+    std::vector<uint32_t> opaqueIndices;
+    std::vector<uint32_t> opaqueTriMats;
+    std::vector<uint32_t> nonOpaqueIndices;
+    std::vector<uint32_t> nonOpaqueTriMats;
+};
+static std::unordered_map<unsigned long long, RtxCachedMeshGeom> gRtxMeshGeomCache;
+
 // Real-Time Proxy (aiStandIn / gpuCache / USD) & MASH Instancer (MFnInstancer) Hardware DXR 1.1 Instancing State
 struct RtxProxyAssetData {
     std::string key;
@@ -3856,15 +3869,81 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 if (bind.vertCount > 0) gRtxDynBindings.push_back(std::move(bind));
             }
         } else {
-            if (extractMeshToRtxGroup(
-                    entry.dagPath,
-                    entry.fullBucket,
-                    entry.partialBuckets.empty() ? nullptr : &entry.partialBuckets,
-                    upload.materials,
-                    *grp)) {
-                ++visibleArnoldMeshes;
-                gRtxStaticPoseHashes[kv.first] = pHash;
+            auto matNonOpaqueBit = [&](int bIdx) -> uint64_t {
+                if (bIdx < 0 || static_cast<size_t>(bIdx) >= upload.materials.size()) return 0ull;
+                const auto& m = upload.materials[bIdx];
+                return ((m.opacity < 0.995f) || (m.opacityTexIdx >= 0)) ? 1ull : 0ull;
+            };
+            uint64_t matSig = rtxHashMix64(
+                static_cast<uint64_t>(static_cast<uint32_t>(entry.fullBucket + 1)),
+                matNonOpaqueBit(entry.fullBucket)
+            );
+            if (entry.fullBucket < 0) {
+                for (const auto& pb : entry.partialBuckets) {
+                    matSig = rtxHashMix64(matSig, static_cast<uint64_t>(pb.bucketIdx + 1) ^ (matNonOpaqueBit(pb.bucketIdx) << 32) ^ (static_cast<uint64_t>(pb.faces.size()) << 16));
+                    uint64_t fXor = 0ull;
+                    for (int f : pb.faces) {
+                        fXor ^= rtxHashMix64(static_cast<uint64_t>(f), 0x9e3779b97f4a7c15ULL);
+                    }
+                    matSig = rtxHashMix64(matSig, fXor);
+                }
             }
+            auto appendCached = [&](const RtxCachedMeshGeom& c) {
+                if (c.vertices.empty()) return false;
+                const uint32_t vBase = static_cast<uint32_t>(grp->vertices.size());
+                grp->vertices.insert(grp->vertices.end(), c.vertices.begin(), c.vertices.end());
+                if (!c.opaqueIndices.empty()) {
+                    const size_t dstOff = grp->opaqueIndices.size();
+                    grp->opaqueIndices.resize(dstOff + c.opaqueIndices.size());
+                    for (size_t ii = 0; ii < c.opaqueIndices.size(); ++ii) {
+                        grp->opaqueIndices[dstOff + ii] = vBase + c.opaqueIndices[ii];
+                    }
+                    grp->opaqueTriMats.insert(grp->opaqueTriMats.end(), c.opaqueTriMats.begin(), c.opaqueTriMats.end());
+                }
+                if (!c.nonOpaqueIndices.empty()) {
+                    const size_t dstOff = grp->nonOpaqueIndices.size();
+                    grp->nonOpaqueIndices.resize(dstOff + c.nonOpaqueIndices.size());
+                    for (size_t ii = 0; ii < c.nonOpaqueIndices.size(); ++ii) {
+                        grp->nonOpaqueIndices[dstOff + ii] = vBase + c.nonOpaqueIndices[ii];
+                    }
+                    grp->nonOpaqueTriMats.insert(grp->nonOpaqueTriMats.end(), c.nonOpaqueTriMats.begin(), c.nonOpaqueTriMats.end());
+                }
+                return true;
+            };
+            auto itC = gRtxMeshGeomCache.find(kv.first);
+            if (itC != gRtxMeshGeomCache.end() && itC->second.poseHash == pHash && itC->second.matSig == matSig) {
+                if (appendCached(itC->second)) {
+                    ++visibleArnoldMeshes;
+                    gRtxStaticPoseHashes[kv.first] = pHash;
+                }
+            } else {
+                reatoon_rtx::RtxGeometryGroup tmpGrp;
+                if (extractMeshToRtxGroup(
+                        entry.dagPath,
+                        entry.fullBucket,
+                        entry.partialBuckets.empty() ? nullptr : &entry.partialBuckets,
+                        upload.materials,
+                        tmpGrp)) {
+                    RtxCachedMeshGeom& dst = gRtxMeshGeomCache[kv.first];
+                    dst.poseHash = pHash;
+                    dst.matSig = matSig;
+                    dst.vertices = std::move(tmpGrp.vertices);
+                    dst.opaqueIndices = std::move(tmpGrp.opaqueIndices);
+                    dst.opaqueTriMats = std::move(tmpGrp.opaqueTriMats);
+                    dst.nonOpaqueIndices = std::move(tmpGrp.nonOpaqueIndices);
+                    dst.nonOpaqueTriMats = std::move(tmpGrp.nonOpaqueTriMats);
+                    if (appendCached(dst)) {
+                        ++visibleArnoldMeshes;
+                        gRtxStaticPoseHashes[kv.first] = pHash;
+                    }
+                }
+            }
+        }
+    }
+    if (gRtxMeshGeomCache.size() > gActiveMeshMap.size() + 64) {
+        for (auto it = gRtxMeshGeomCache.begin(); it != gRtxMeshGeomCache.end(); ) {
+            if (gActiveMeshMap.find(it->first) == gActiveMeshMap.end()) it = gRtxMeshGeomCache.erase(it);
+            else ++it;
         }
     }
 
@@ -5307,6 +5386,7 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gRtxLastFrameHalfRes = false;
     gRtxDynamicMeshKeys.clear();
     gRtxStaticPoseHashes.clear();
+    gRtxMeshGeomCache.clear();
     gRtxDynBindings.clear();
     gRtxDynVerts.clear();
     gRtxPendingProxyAssets.clear();
@@ -6042,6 +6122,308 @@ extern "C" __declspec(dllexport) int rp_toon_verify_shader(const char* path) {
     mgr->releaseShader(shdInst);
     gLastError.clear();
     return 1;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_resample_place2d(
+    const float* src, int srcW, int srcH,
+    float* dst, int outW, int outH,
+    float ru, float rv, float ou, float ov,
+    float rotDeg, float rotFDeg, int wu, int wv) {
+    if (!src || !dst || srcW <= 0 || srcH <= 0 || outW <= 0 || outH <= 0) return;
+    const float invW = 1.0f / static_cast<float>(outW);
+    const float invH = 1.0f / static_cast<float>(outH);
+    const float scaleX = static_cast<float>(srcW - 1);
+    const float scaleY = static_cast<float>(srcH - 1);
+    auto wrapClamp = [](float t, int wrap) -> float {
+        if (wrap) {
+            float r = t - std::floor(t);
+            if (r >= 1.0f || r < 0.0f) r = 0.0f;
+            return r;
+        }
+        return t < 0.0f ? 0.0f : (t > 0.999999f ? 0.999999f : t);
+    };
+
+    if (std::fabs(rotDeg) <= 1e-5f && std::fabs(rotFDeg) <= 1e-5f) {
+        // Fast separable 1D path: zero trig, precompute X indices once (4 KB fits in L1!)
+        std::vector<int> x0Arr(static_cast<size_t>(outW));
+        std::vector<int> x1Arr(static_cast<size_t>(outW));
+        std::vector<float> wxArr(static_cast<size_t>(outW));
+        for (int x = 0; x < outW; ++x) {
+            float u = wrapClamp(((static_cast<float>(x) + 0.5f) * invW) * ru + ou, wu);
+            float fx = u * scaleX;
+            int x0 = static_cast<int>(std::floor(fx));
+            if (x0 < 0) x0 = 0;
+            else if (x0 >= srcW) x0 = srcW - 1;
+            x0Arr[x] = x0;
+            x1Arr[x] = wu ? ((x0 + 1) % srcW) : std::min(x0 + 1, srcW - 1);
+            wxArr[x] = fx - static_cast<float>(x0);
+        }
+        for (int y = 0; y < outH; ++y) {
+            float v = wrapClamp(((static_cast<float>(y) + 0.5f) * invH) * rv + ov, wv);
+            float fy = v * scaleY;
+            int y0 = static_cast<int>(std::floor(fy));
+            if (y0 < 0) y0 = 0;
+            else if (y0 >= srcH) y0 = srcH - 1;
+            int y1 = wv ? ((y0 + 1) % srcH) : std::min(y0 + 1, srcH - 1);
+            float wy = fy - static_cast<float>(y0);
+            float iwy = 1.0f - wy;
+            const float* row0 = src + static_cast<size_t>(y0) * static_cast<size_t>(srcW) * 4u;
+            const float* row1 = src + static_cast<size_t>(y1) * static_cast<size_t>(srcW) * 4u;
+            float* outRow = dst + static_cast<size_t>(y) * static_cast<size_t>(outW) * 4u;
+            for (int x = 0; x < outW; ++x) {
+                const float* c00 = row0 + static_cast<size_t>(x0Arr[x]) * 4u;
+                const float* c10 = row0 + static_cast<size_t>(x1Arr[x]) * 4u;
+                const float* c01 = row1 + static_cast<size_t>(x0Arr[x]) * 4u;
+                const float* c11 = row1 + static_cast<size_t>(x1Arr[x]) * 4u;
+                float wx = wxArr[x];
+                float iwx = 1.0f - wx;
+                float w00 = iwx * iwy;
+                float w10 = wx * iwy;
+                float w01 = iwx * wy;
+                float w11 = wx * wy;
+                float* d = outRow + static_cast<size_t>(x) * 4u;
+                d[0] = c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11;
+                d[1] = c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11;
+                d[2] = c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11;
+                d[3] = c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11;
+            }
+        }
+        return;
+    }
+
+    const bool hasRotF = std::fabs(rotFDeg) > 1e-5f;
+    const bool hasRot = std::fabs(rotDeg) > 1e-5f;
+    const float kDeg2Rad = 3.14159265358979323846f / 180.0f;
+    const float cf = hasRotF ? std::cos(-rotFDeg * kDeg2Rad) : 1.0f;
+    const float sf = hasRotF ? std::sin(-rotFDeg * kDeg2Rad) : 0.0f;
+    const float ca = hasRot ? std::cos(-rotDeg * kDeg2Rad) : 1.0f;
+    const float sa = hasRot ? std::sin(-rotDeg * kDeg2Rad) : 0.0f;
+    const size_t rowStride = static_cast<size_t>(srcW) * 4u;
+
+    for (int y = 0; y < outH; ++y) {
+        float vBase = (static_cast<float>(y) + 0.5f) * invH;
+        float* outRow = dst + static_cast<size_t>(y) * static_cast<size_t>(outW) * 4u;
+        for (int x = 0; x < outW; ++x) {
+            float u = (static_cast<float>(x) + 0.5f) * invW;
+            float v = vBase;
+            if (hasRotF) {
+                float du = u - 0.5f, dv = v - 0.5f;
+                u = du * cf - dv * sf + 0.5f;
+                v = du * sf + dv * cf + 0.5f;
+            }
+            u = u * ru + ou;
+            v = v * rv + ov;
+            if (hasRot) {
+                float du = u - 0.5f, dv = v - 0.5f;
+                u = du * ca - dv * sa + 0.5f;
+                v = du * sa + dv * ca + 0.5f;
+            }
+            u = wrapClamp(u, wu);
+            v = wrapClamp(v, wv);
+            float fx = u * scaleX;
+            float fy = v * scaleY;
+            int x0 = static_cast<int>(std::floor(fx));
+            int y0 = static_cast<int>(std::floor(fy));
+            if (x0 < 0) x0 = 0; else if (x0 >= srcW) x0 = srcW - 1;
+            if (y0 < 0) y0 = 0; else if (y0 >= srcH) y0 = srcH - 1;
+            int x1 = wu ? ((x0 + 1) % srcW) : std::min(x0 + 1, srcW - 1);
+            int y1 = wv ? ((y0 + 1) % srcH) : std::min(y0 + 1, srcH - 1);
+            float wx = fx - static_cast<float>(x0);
+            float wy = fy - static_cast<float>(y0);
+            float iwx = 1.0f - wx, iwy = 1.0f - wy;
+            float w00 = iwx * iwy, w10 = wx * iwy, w01 = iwx * wy, w11 = wx * wy;
+            const float* row0 = src + static_cast<size_t>(y0) * rowStride;
+            const float* row1 = src + static_cast<size_t>(y1) * rowStride;
+            const float* c00 = row0 + static_cast<size_t>(x0) * 4u;
+            const float* c10 = row0 + static_cast<size_t>(x1) * 4u;
+            const float* c01 = row1 + static_cast<size_t>(x0) * 4u;
+            const float* c11 = row1 + static_cast<size_t>(x1) * 4u;
+            float* d = outRow + static_cast<size_t>(x) * 4u;
+            d[0] = c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11;
+            d[1] = c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11;
+            d[2] = c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11;
+            d[3] = c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11;
+        }
+    }
+}
+
+extern "C" __declspec(dllexport) void rp_toon_blend_layer(
+    float* outRgba, int w, int h,
+    const float* topRgba, int topW, int topH,
+    float topR, float topG, float topB,
+    const float* alphaArr, int alphaW, int alphaH, int alphaStride,
+    float alphaScalar, int mode, int firstLayer) {
+    if (!outRgba || w <= 0 || h <= 0) return;
+    std::vector<int> txMap, tyMap, axMap, ayMap;
+    const bool resizeTop = (topRgba != nullptr && (topW != w || topH != h));
+    const bool resizeAlpha = (alphaArr != nullptr && (alphaW != w || alphaH != h));
+    if (resizeTop) {
+        txMap.resize(static_cast<size_t>(w));
+        tyMap.resize(static_cast<size_t>(h));
+        for (int x = 0; x < w; ++x) txMap[x] = (w > 1) ? static_cast<int>(static_cast<double>(x) * (topW - 1) / (w - 1)) : 0;
+        for (int y = 0; y < h; ++y) tyMap[y] = (h > 1) ? static_cast<int>(static_cast<double>(y) * (topH - 1) / (h - 1)) : 0;
+    }
+    if (resizeAlpha) {
+        axMap.resize(static_cast<size_t>(w));
+        ayMap.resize(static_cast<size_t>(h));
+        for (int x = 0; x < w; ++x) axMap[x] = (w > 1) ? static_cast<int>(static_cast<double>(x) * (alphaW - 1) / (w - 1)) : 0;
+        for (int y = 0; y < h; ++y) ayMap[y] = (h > 1) ? static_cast<int>(static_cast<double>(y) * (alphaH - 1) / (h - 1)) : 0;
+    }
+    const int aOff = (alphaStride == 4) ? 3 : 0;
+    for (int y = 0; y < h; ++y) {
+        float* oRow = outRgba + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+        const float* tRow = topRgba ? (topRgba + static_cast<size_t>(resizeTop ? tyMap[y] : y) * static_cast<size_t>(topW) * 4u) : nullptr;
+        const float* aRow = alphaArr ? (alphaArr + static_cast<size_t>(resizeAlpha ? ayMap[y] : y) * static_cast<size_t>(alphaW) * static_cast<size_t>(alphaStride)) : nullptr;
+        for (int x = 0; x < w; ++x) {
+            float tr = topR, tg = topG, tb = topB;
+            if (tRow) {
+                const float* tp = tRow + static_cast<size_t>(resizeTop ? txMap[x] : x) * 4u;
+                tr = tp[0]; tg = tp[1]; tb = tp[2];
+            }
+            float a = aRow ? aRow[static_cast<size_t>(resizeAlpha ? axMap[x] : x) * static_cast<size_t>(alphaStride) + aOff] : alphaScalar;
+            float* d = oRow + static_cast<size_t>(x) * 4u;
+            if (mode == 0) {
+                d[0] = tr; d[1] = tg; d[2] = tb;
+                continue;
+            }
+            if (firstLayer) {
+                if (mode == 5 || mode == 6) {
+                    d[0] = 0.0f; d[1] = 0.0f; d[2] = 0.0f;
+                } else if (mode == 9) {
+                    d[0] = std::min(0.0f, tr) * a;
+                    d[1] = std::min(0.0f, tg) * a;
+                    d[2] = std::min(0.0f, tb) * a;
+                } else {
+                    d[0] = tr * a; d[1] = tg * a; d[2] = tb * a;
+                }
+                continue;
+            }
+            float br = d[0], bg = d[1], bb = d[2];
+            float ia = 1.0f - a;
+            switch (mode) {
+                case 4: // Add
+                    d[0] = br + tr * a;
+                    d[1] = bg + tg * a;
+                    d[2] = bb + tb * a;
+                    break;
+                case 5: // Subtract
+                    d[0] = std::max(br - tr * a, 0.0f);
+                    d[1] = std::max(bg - tg * a, 0.0f);
+                    d[2] = std::max(bb - tb * a, 0.0f);
+                    break;
+                case 6: // Multiply
+                    d[0] = br * (tr * a + ia);
+                    d[1] = bg * (tg * a + ia);
+                    d[2] = bb * (tb * a + ia);
+                    break;
+                case 7: // Difference
+                    d[0] = std::fabs(br - tr) * a + br * ia;
+                    d[1] = std::fabs(bg - tg) * a + bg * ia;
+                    d[2] = std::fabs(bb - tb) * a + bb * ia;
+                    break;
+                case 8: // Lighten
+                    d[0] = std::max(br, tr) * a + br * ia;
+                    d[1] = std::max(bg, tg) * a + bg * ia;
+                    d[2] = std::max(bb, tb) * a + bb * ia;
+                    break;
+                case 9: // Darken
+                    d[0] = std::min(br, tr) * a + br * ia;
+                    d[1] = std::min(bg, tg) * a + bg * ia;
+                    d[2] = std::min(bb, tb) * a + bb * ia;
+                    break;
+                case 10: // Saturate
+                    d[0] = br * (1.0f + tr * a);
+                    d[1] = bg * (1.0f + tg * a);
+                    d[2] = bb * (1.0f + tb * a);
+                    break;
+                case 11: // Desaturate
+                    d[0] = br * std::max(1.0f - tr * a, 0.0f);
+                    d[1] = bg * std::max(1.0f - tg * a, 0.0f);
+                    d[2] = bb * std::max(1.0f - tb * a, 0.0f);
+                    break;
+                case 12: // Illuminate
+                    d[0] = br * (2.0f * tr * a + ia);
+                    d[1] = bg * (2.0f * tg * a + ia);
+                    d[2] = bb * (2.0f * tb * a + ia);
+                    break;
+                default: // Over (mode 1 and fallback)
+                    d[0] = tr * a + br * ia;
+                    d[1] = tg * a + bg * ia;
+                    d[2] = tb * a + bb * ia;
+                    break;
+            }
+        }
+    }
+}
+
+extern "C" __declspec(dllexport) void rp_toon_remap_hsv_rgba(
+    const float* srcRgba, float* dstRgba, int numPixels,
+    float imin, float imax, float omin, float omax,
+    const float* hLut512, const float* sLut512, const float* vLut512) {
+    if (!srcRgba || !dstRgba || numPixels <= 0) return;
+    const float invSpan = 1.0f / std::max(imax - imin, 1e-6f);
+    const float outSpan = omax - omin;
+    auto lutLookup = [](const float* lut, float t) -> float {
+        int idx = static_cast<int>(t * 511.0f);
+        if (idx < 0) idx = 0; else if (idx > 511) idx = 511;
+        return lut[idx];
+    };
+    if (!hLut512 && !sLut512) {
+        for (int i = 0; i < numPixels; ++i) {
+            const float* s = srcRgba + static_cast<size_t>(i) * 4u;
+            float* d = dstRgba + static_cast<size_t>(i) * 4u;
+            float r = s[0], g = s[1], b = s[2];
+            float v = std::max(r, std::max(g, b));
+            float vn = (v - imin) * invSpan;
+            if (vn < 0.0f) vn = 0.0f; else if (vn > 1.0f) vn = 1.0f;
+            float vm = vLut512 ? lutLookup(vLut512, vn) : vn;
+            float vNew = omin + vm * outSpan;
+            float sc = (v > 1e-7f) ? (vNew / v) : 0.0f;
+            d[0] = r * sc;
+            d[1] = g * sc;
+            d[2] = b * sc;
+            d[3] = s[3];
+        }
+        return;
+    }
+    for (int i = 0; i < numPixels; ++i) {
+        const float* sp = srcRgba + static_cast<size_t>(i) * 4u;
+        float* dp = dstRgba + static_cast<size_t>(i) * 4u;
+        float r = sp[0], g = sp[1], b = sp[2];
+        float mx = std::max(r, std::max(g, b));
+        float mn = std::min(r, std::min(g, b));
+        float df = mx - mn;
+        float h = 0.0f;
+        if (df > 1e-7f) {
+            if (mx == r) h = std::fmod((g - b) / df, 6.0f) / 6.0f;
+            else if (mx == g) h = ((b - r) / df + 2.0f) / 6.0f;
+            else h = ((r - g) / df + 4.0f) / 6.0f;
+            if (h < 0.0f) h += 1.0f;
+        }
+        float sat = (mx > 1e-7f) ? (df / mx) : 0.0f;
+        float v = mx;
+        float vn = (v - imin) * invSpan;
+        if (vn < 0.0f) vn = 0.0f; else if (vn > 1.0f) vn = 1.0f;
+        if (hLut512) h = lutLookup(hLut512, h);
+        if (sLut512) sat = lutLookup(sLut512, sat);
+        float vm = vLut512 ? lutLookup(vLut512, vn) : vn;
+        v = omin + vm * outSpan;
+        float h6 = (h - std::floor(h)) * 6.0f;
+        int hi = static_cast<int>(h6) % 6;
+        float f = h6 - std::floor(h6);
+        float p = v * (1.0f - sat);
+        float q = v * (1.0f - f * sat);
+        float t = v * (1.0f - (1.0f - f) * sat);
+        switch (hi) {
+            case 0: dp[0] = v; dp[1] = t; dp[2] = p; break;
+            case 1: dp[0] = q; dp[1] = v; dp[2] = p; break;
+            case 2: dp[0] = p; dp[1] = v; dp[2] = t; break;
+            case 3: dp[0] = p; dp[1] = q; dp[2] = v; break;
+            case 4: dp[0] = t; dp[1] = p; dp[2] = v; break;
+            default: dp[0] = v; dp[1] = p; dp[2] = q; break;
+        }
+        dp[3] = sp[3];
+    }
 }
 
 MStatus initializePlugin(MObject object) {
