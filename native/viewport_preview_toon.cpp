@@ -10,13 +10,17 @@
 #include <windows.h>
 #include <GL/gl.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <immintrin.h>
+#include <intrin.h>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -29,6 +33,7 @@
 #include <maya/MDagPath.h>
 #include <maya/MDagPathArray.h>
 #include <maya/MDrawContext.h>
+#include <maya/MEventMessage.h>
 #include <maya/MFnAreaLight.h>
 #include <maya/MFnCamera.h>
 #include <maya/MFnDagNode.h>
@@ -164,8 +169,8 @@ struct MaterialParams {
 struct TextureSlot {
     std::vector<float> rgba;
     std::vector<uint8_t> r8;
-    std::vector<float> rtxRgba;      // retained linear float32 RGBA copy for DXR upload
-    std::vector<uint8_t> rtxRgba8;   // retained 8-bit RGBA copy for R8 masks
+    std::vector<uint16_t> rtxRgba16f; // retained linear FP16 RGBA copy for DXR/VP2 upload (2x smaller, 4x less copy!)
+    std::vector<uint8_t> rtxRgba8;    // retained 8-bit RGBA copy for R8 masks
     bool isMaskR8 = false;
     unsigned width = 0;
     unsigned height = 0;
@@ -173,6 +178,47 @@ struct TextureSlot {
     unsigned uploaded = ~0u;
     MTexture* texture = nullptr;
 };
+
+static inline bool hasF16cVp() {
+    static const bool supported = []() {
+        int regs[4] = {};
+        __cpuid(regs, 1);
+        return (regs[2] & (1 << 29)) != 0;
+    }();
+    return supported;
+}
+
+static inline uint16_t floatToHalfScalarVp(float f) {
+    if (f > 65000.0f) f = 65000.0f;
+    else if (f < -65000.0f) f = -65000.0f;
+    uint32_t x;
+    std::memcpy(&x, &f, sizeof(x));
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x00800000u;
+        return static_cast<uint16_t>(sign | (mant >> static_cast<uint32_t>(14 - exp)));
+    }
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+static inline void convertFloatToHalfVp(const float* src, uint16_t* dst, size_t count) {
+    size_t k = 0;
+    if (hasF16cVp()) {
+        const __m128 vMin = _mm_set1_ps(-65000.0f);
+        const __m128 vMax = _mm_set1_ps(65000.0f);
+        for (; k + 4 <= count; k += 4) {
+            __m128 v = _mm_loadu_ps(src + k);
+            v = _mm_min_ps(_mm_max_ps(v, vMin), vMax);
+            __m128i h = _mm_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + k), h);
+        }
+    }
+    for (; k < count; ++k) dst[k] = floatToHalfScalarVp(src[k]);
+}
 
 static unsigned long long dagPathKey(const MDagPath& path) {
     return (static_cast<unsigned long long>(MObjectHandle(path.node()).hashCode()) << 32) | path.instanceNumber();
@@ -501,6 +547,19 @@ static bool gHasNonToonObjects = false;
 static MShaderInstance* gToonShader = nullptr;
 // Dedicated shader (no preDraw callback) for per-face multi-shader meshes
 static MShaderInstance* gMultiFaceShader = nullptr;
+// Comfortable dark-gray clay shader for background/live objects during Quad Draw
+static MShaderInstance* gQuadDrawClayShader = nullptr;
+// Maya stock default-material shader when "Use Default Material" is active
+static MShaderInstance* gDefaultMatShader = nullptr;
+static MSelectionList gQuadDrawBgObjects;
+static MSelectionList gQuadDrawActiveObjects;
+static bool gHasQuadDrawBg = false;
+static bool gHasQuadDrawActive = false;
+static bool gQuadDrawActive = false;
+static bool gQuadDrawCheckedOnce = false;
+static int gQuadDrawOverrideMode = -1;   // -1=auto (ToolChanged), 0=force off, 1=force on
+static int gDefaultMatOverrideMode = -1; // -1=auto (kDefaultMaterial), 0=force off, 1=force on
+static MCallbackId gToolChangedCbId = 0;
 static std::unordered_map<unsigned long long, std::unique_ptr<MultiShaderGpuMesh>> gMultiShaderMeshes;
 static int gLastBoundBucket = -2;
 static unsigned gLastFrameLightBound = ~0u;
@@ -650,6 +709,62 @@ struct RtxSelWireMeshGpu {
 };
 static std::unordered_map<unsigned long long, RtxSelWireMeshGpu> gRtxSelWireCache;
 static std::string gRtxPerfLog;
+static unsigned gMaterialRevision = 0;
+static unsigned gRtxUploadedMatRev = ~0u;
+static int gEditBucketIdx = -1;
+static std::vector<std::pair<int, bool>> gEditedBucketPrevOpaque;
+
+struct RtxBaseStaticRecord {
+    unsigned long long key = 0ull;
+    uint32_t groupSlot = 0u; // 0=both, 1=shadowOnly, 2=primaryOnly
+    bool opaque = true;
+    uint32_t localTriStart = 0u;
+    uint32_t globalFirstTri = 0u;
+    uint32_t triCount = 0u;
+    int fullBucket = -1;
+    bool isPartial = false;
+    uint64_t poseHash = 0ull;
+    uint8_t visBits = 0u;
+};
+static std::unordered_map<unsigned long long, RtxBaseStaticRecord> gRtxBaseStaticMeshes;
+static std::unordered_set<unsigned long long> gRtxBaseDynKeys;
+static bool gRtxHasBaseLayout = false;
+static unsigned gRtxBaseNonToonCount = 0u;
+static uint64_t gRtxBaseNonToonHash = 0ull;
+static std::unordered_map<unsigned long long, uint64_t> gRtxOverlayPoseHashes;
+
+static std::mutex gRtxInitMutex;
+static std::thread gRtxInitThread;
+static std::atomic<bool> gRtxInitStarted{ false };
+static std::atomic<bool> gRtxInitDone{ false };
+static std::string gRtxInitAsyncError;
+
+static void startRtxPreinitAsync(const std::string& shaderDir) {
+    if (shaderDir.empty() || gRtxInitDone.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(gRtxInitMutex);
+    if (gRtxInitStarted.load(std::memory_order_relaxed) || gRtxInitTried) return;
+    gRtxInitStarted.store(true, std::memory_order_release);
+    gRtxInitThread = std::thread([shaderDir]() {
+        bool ok = gRtxEngine.initialize(shaderDir);
+        if (!ok) {
+            gRtxInitAsyncError = gRtxEngine.lastError();
+        }
+        gRtxInitDone.store(true, std::memory_order_release);
+    });
+}
+
+static void waitRtxPreinit() {
+    std::lock_guard<std::mutex> lk(gRtxInitMutex);
+    if (gRtxInitThread.joinable()) {
+        gRtxInitThread.join();
+    }
+    if (gRtxInitStarted.load(std::memory_order_acquire)) {
+        gRtxInitTried = true;
+        if (!gRtxEngine.isAvailable() && !gRtxInitAsyncError.empty()) {
+            gLastError = "RTX init failed: " + gRtxInitAsyncError;
+        }
+    }
+}
 
 // 16-direction cached SkyDome Visibility Atlas (4x4 tiles of 512x512 in 2048x2048 R32F)
 static constexpr int kSkyVisTiles = 16;
@@ -778,6 +893,14 @@ static void releaseToonShaders() {
         shaderMgr->releaseShader(gMultiFaceShader);
     }
     gMultiFaceShader = nullptr;
+    if (gQuadDrawClayShader && shaderMgr) {
+        shaderMgr->releaseShader(gQuadDrawClayShader);
+    }
+    gQuadDrawClayShader = nullptr;
+    if (gDefaultMatShader && shaderMgr) {
+        shaderMgr->releaseShader(gDefaultMatShader);
+    }
+    gDefaultMatShader = nullptr;
     releaseMultiShaderMeshes();
     for (auto* s : gMultiShaders) {
         if (s && shaderMgr) shaderMgr->releaseShader(s);
@@ -856,39 +979,17 @@ static void uploadTextures() {
             std::vector<uint8_t>().swap(slot.r8);
         } else {
             size_t totalFloats = pixelCount * 4;
-            if (slot.rgba.size() < totalFloats) continue;
             if (generateMips) {
-                // Use 16-bit half-float for 2D textures (50% VRAM, full linear HDR range), parallelized for speed
-                std::vector<uint16_t> halfBuf(totalFloats);
-                const float* srcPtr = slot.rgba.data();
-                uint16_t* dstPtr = halfBuf.data();
-                if (totalFloats >= 524288) {
-                    unsigned nThreads = std::min<unsigned>(8, std::max<unsigned>(2, std::thread::hardware_concurrency()));
-                    size_t chunk = (totalFloats + nThreads - 1) / nThreads;
-                    std::vector<std::thread> workers;
-                    workers.reserve(nThreads - 1);
-                    for (unsigned t = 1; t < nThreads; ++t) {
-                        size_t begin = t * chunk;
-                        size_t end = std::min(totalFloats, begin + chunk);
-                        if (begin < end) {
-                            workers.emplace_back([srcPtr, dstPtr, begin, end]() {
-                                for (size_t k = begin; k < end; ++k) dstPtr[k] = floatToHalf(srcPtr[k]);
-                            });
-                        }
-                    }
-                    size_t end0 = std::min(totalFloats, chunk);
-                    for (size_t k = 0; k < end0; ++k) dstPtr[k] = floatToHalf(srcPtr[k]);
-                    for (auto& th : workers) th.join();
+                if (slot.rtxRgba16f.size() >= totalFloats) {
+                    desc.fFormat = kR16G16B16A16_FLOAT;
+                    desc.fBytesPerRow = slot.width * 8;
+                    desc.fBytesPerSlice = desc.fBytesPerRow * slot.height;
+                    slot.texture = texMgr->acquireTexture(texName.c_str(), desc, slot.rtxRgba16f.data(), true);
                 } else {
-                    for (size_t k = 0; k < totalFloats; ++k) {
-                        dstPtr[k] = floatToHalf(srcPtr[k]);
-                    }
+                    continue;
                 }
-                desc.fFormat = kR16G16B16A16_FLOAT;
-                desc.fBytesPerRow = slot.width * 8;
-                desc.fBytesPerSlice = desc.fBytesPerRow * slot.height;
-                slot.texture = texMgr->acquireTexture(texName.c_str(), desc, halfBuf.data(), true);
             } else {
+                if (slot.rgba.size() < totalFloats) continue;
                 desc.fFormat = kR32G32B32A32_FLOAT;
                 desc.fBytesPerRow = slot.width * 16;
                 desc.fBytesPerSlice = desc.fBytesPerRow * slot.height;
@@ -2306,10 +2407,23 @@ public:
 class StandardScenePass : public MSceneRender {
 public:
     bool shadedOnly = false;
-    explicit StandardScenePass(const MString& name, bool shaded = false)
-        : MSceneRender(name), shadedOnly(shaded) {}
+    bool forceDefaultMat = false;
+    unsigned int cachedDispStyle = 0;
+    explicit StandardScenePass(const MString& name, bool shaded = false, bool defaultMat = false)
+        : MSceneRender(name), shadedOnly(shaded), forceDefaultMat(defaultMat) {}
     MSceneFilterOption renderFilterOverride() override {
         return shadedOnly ? kRenderShadedItems : kRenderAllItems;
+    }
+    MDisplayMode displayModeOverride() override {
+        if (!forceDefaultMat) return kNoDisplayModeOverride;
+        unsigned int m = (cachedDispStyle & MFrameContext::kFlatShaded)
+            ? static_cast<unsigned int>(kFlatShaded)
+            : static_cast<unsigned int>(kShaded);
+        if (cachedDispStyle & MFrameContext::kWireFrame) {
+            m |= static_cast<unsigned int>(kWireFrame);
+        }
+        m |= static_cast<unsigned int>(kDefaultMaterial);
+        return static_cast<MDisplayMode>(m);
     }
     MClearOperation& clearOperation() override { return mClearOperation; }
 };
@@ -2438,6 +2552,258 @@ static bool isDagPathShadedVisible(const MDagPath& path) {
     }
     return true;
 }
+
+static bool refreshQuadDrawState() {
+    gQuadDrawCheckedOnce = true;
+    MString ctxName;
+    MStatus st = MGlobal::executeCommand("currentCtx", ctxName, false, false);
+    bool active = false;
+    if (st && ctxName.length() > 0) {
+        std::string s = ctxName.asChar();
+        for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (s.find("quaddraw") != std::string::npos || s.find("quadraw") != std::string::npos) {
+            active = true;
+        }
+    }
+    bool changed = (gQuadDrawActive != active);
+    gQuadDrawActive = active;
+    return changed;
+}
+
+static void onToolChangedCallback(void*) {
+    if (refreshQuadDrawState()) {
+        MGlobal::executeCommandOnIdle("refresh;");
+    }
+}
+
+static void quadDrawClayPreDraw(MDrawContext& context, const MRenderItemList&, MShaderInstance* shader) {
+    if (!shader) return;
+    if (gHasMainEye) {
+        shader->setParameter("eyeVector", gMainEyeVector);
+    } else {
+        MMatrix proj = context.getMatrix(MFrameContext::kProjectionMtx);
+        bool ortho = proj(3, 3) > 0.5;
+        MDoubleArray eye = context.getTuple(ortho ? MFrameContext::kViewDirection : MFrameContext::kViewPosition);
+        if (eye.length() >= 3) {
+            float ev[4] = {
+                static_cast<float>(ortho ? -eye[0] : eye[0]),
+                static_cast<float>(ortho ? -eye[1] : eye[1]),
+                static_cast<float>(ortho ? -eye[2] : eye[2]),
+                ortho ? 0.0f : 1.0f
+            };
+            shader->setParameter("eyeVector", ev);
+        }
+    }
+    shader->updateParameters(context);
+
+    auto stateMgr = context.getStateManager();
+    if (!stateMgr) return;
+    gStateStack.push_back({stateMgr->getBlendState(), stateMgr->getRasterizerState(), stateMgr->getDepthStencilState()});
+    if (!gOpaqueBlend) {
+        MBlendStateDesc bDesc;
+        bDesc.targetBlends[0].blendEnable = false;
+        gOpaqueBlend = MStateManager::acquireBlendState(bDesc);
+    }
+    if (!gToonDepth) {
+        MDepthStencilStateDesc dDesc;
+        dDesc.depthEnable = true;
+        dDesc.depthWriteEnable = true;
+        dDesc.depthFunc = MStateManager::kCompareLessEqual;
+        gToonDepth = MStateManager::acquireDepthStencilState(dDesc);
+    }
+    stateMgr->setBlendState(gOpaqueBlend);
+    stateMgr->setDepthStencilState(gToonDepth);
+}
+
+static bool ensureQuadDrawClayShader() {
+    if (gQuadDrawClayShader) return true;
+    auto renderer = MRenderer::theRenderer();
+    auto shaderMgr = renderer ? renderer->getShaderManager() : nullptr;
+    if (!shaderMgr) return false;
+    if (!gShaderPath.empty()) {
+        MString shaderMPath = utf8ToMString(gShaderPath);
+        gQuadDrawClayShader = shaderMgr->getEffectsFileShader(
+            shaderMPath, "DarkGrayClay", nullptr, 0, true, quadDrawClayPreDraw, toonPostDraw);
+        if (gQuadDrawClayShader) {
+            gQuadDrawClayShader->setIsTransparent(false);
+            return true;
+        }
+    }
+    // Fallback if OGSFX path is not yet set: dark charcoal stock Blinn shader
+    gQuadDrawClayShader = shaderMgr->getStockShader(MShaderManager::k3dBlinnShader);
+    if (gQuadDrawClayShader) {
+        const float darkGray[4] = {0.14f, 0.14f, 0.14f, 1.0f};
+        const float specCol[4] = {0.06f, 0.06f, 0.06f, 1.0f};
+        gQuadDrawClayShader->setParameter("diffuseColor", darkGray);
+        gQuadDrawClayShader->setParameter("specularColor", specCol);
+        gQuadDrawClayShader->setIsTransparent(false);
+        return true;
+    }
+    return false;
+}
+
+static bool ensureDefaultMatShader() {
+    if (gDefaultMatShader) return true;
+    auto renderer = MRenderer::theRenderer();
+    auto shaderMgr = renderer ? renderer->getShaderManager() : nullptr;
+    if (!shaderMgr) return false;
+    if (!gShaderPath.empty()) {
+        MString shaderMPath = utf8ToMString(gShaderPath);
+        gDefaultMatShader = shaderMgr->getEffectsFileShader(
+            shaderMPath, "DefaultGrayClay", nullptr, 0, true, quadDrawClayPreDraw, toonPostDraw);
+        if (gDefaultMatShader) {
+            gDefaultMatShader->setIsTransparent(false);
+            return true;
+        }
+    }
+    gDefaultMatShader = shaderMgr->getStockShader(MShaderManager::k3dBlinnShader);
+    if (gDefaultMatShader) {
+        const float gray[4] = {0.42f, 0.42f, 0.42f, 1.0f};
+        const float spec[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        gDefaultMatShader->setParameter("diffuseColor", gray);
+        gDefaultMatShader->setParameter("specularColor", spec);
+        gDefaultMatShader->setIsTransparent(false);
+    }
+    return gDefaultMatShader != nullptr;
+}
+
+static void buildQuadDrawObjectSets(const MString& panelDest) {
+    gQuadDrawBgObjects.clear();
+    gQuadDrawActiveObjects.clear();
+    gHasQuadDrawBg = false;
+    gHasQuadDrawActive = false;
+
+    std::unordered_set<unsigned long long> liveKeys;
+    MStringArray liveNames;
+    if (MGlobal::executeCommand("ls -live -long", liveNames, false, false)) {
+        for (unsigned i = 0; i < liveNames.length(); ++i) {
+            MSelectionList tmp;
+            if (!tmp.add(liveNames[i])) continue;
+            MDagPath dp;
+            if (!tmp.getDagPath(0, dp)) continue;
+            if (dp.node().hasFn(MFn::kMesh)) {
+                liveKeys.insert(dagPathKey(dp));
+            } else {
+                unsigned nShapes = 0;
+                if (dp.numberOfShapesDirectlyBelow(nShapes)) {
+                    for (unsigned s = 0; s < nShapes; ++s) {
+                        MDagPath sp = dp;
+                        if (sp.extendToShapeDirectlyBelow(s) && sp.node().hasFn(MFn::kMesh)) {
+                            liveKeys.insert(dagPathKey(sp));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std::unordered_set<unsigned long long> activeKeys;
+    MSelectionList sel;
+    MGlobal::getActiveSelectionList(sel);
+    for (unsigned i = 0; i < sel.length(); ++i) {
+        MDagPath dp;
+        if (!sel.getDagPath(i, dp)) continue;
+        if (dp.node().hasFn(MFn::kMesh)) {
+            unsigned long long k = dagPathKey(dp);
+            if (liveKeys.find(k) == liveKeys.end()) {
+                activeKeys.insert(k);
+            }
+        } else {
+            unsigned nShapes = 0;
+            if (dp.numberOfShapesDirectlyBelow(nShapes)) {
+                for (unsigned s = 0; s < nShapes; ++s) {
+                    MDagPath sp = dp;
+                    if (sp.extendToShapeDirectlyBelow(s) && sp.node().hasFn(MFn::kMesh)) {
+                        unsigned long long k = dagPathKey(sp);
+                        if (liveKeys.find(k) == liveKeys.end()) {
+                            activeKeys.insert(k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    bool hasIsoFilter = false;
+    MSelectionList isoList;
+    if (panelDest.length() > 0) {
+        M3dView view;
+        if (M3dView::getM3dViewFromModelPanel(panelDest, view) && view.viewIsFiltered()) {
+            if (view.filteredObjectList(isoList)) {
+                hasIsoFilter = true;
+            }
+        }
+    }
+
+    MItDag it(MItDag::kDepthFirst, MFn::kMesh);
+    for (; !it.isDone(); it.next()) {
+        MDagPath dp;
+        if (!it.getPath(dp) || !dp.isValid()) continue;
+        MFnDagNode fnDag(dp);
+        if (fnDag.isIntermediateObject()) continue;
+        if (!isDagPathShadedVisible(dp)) continue;
+        if (hasIsoFilter && !isPathInIsolateList(dp, isoList)) continue;
+
+        unsigned long long k = dagPathKey(dp);
+        if (activeKeys.find(k) != activeKeys.end()) {
+            gQuadDrawActiveObjects.add(dp, MObject::kNullObj, true);
+            gHasQuadDrawActive = true;
+        } else {
+            gQuadDrawBgObjects.add(dp, MObject::kNullObj, true);
+            gHasQuadDrawBg = true;
+        }
+    }
+}
+
+class QuadDrawBgPass : public MSceneRender {
+public:
+    QuadDrawBgPass() : MSceneRender("ReaPencil_quaddraw_bg") {}
+    const MCameraOverride* cameraOverride() override {
+        return gHasMainCam ? &gMainCam : nullptr;
+    }
+    MSceneFilterOption renderFilterOverride() override { return kRenderShadedItems; }
+    const MSelectionList* objectSetOverride() override { return &gQuadDrawBgObjects; }
+    MUint64 getObjectTypeExclusions() override {
+        return gHasQuadDrawBg
+            ? (kExcludeNurbsCurves | kExcludeLocators | kExcludeJoints | kExcludeCameras | kExcludeLights)
+            : kExcludeAll;
+    }
+    const MShaderInstance* shaderOverride() override { return gQuadDrawClayShader; }
+    MClearOperation& clearOperation() override { return mClearOperation; }
+};
+
+class QuadDrawActivePass : public MSceneRender {
+public:
+    QuadDrawActivePass() : MSceneRender("ReaPencil_quaddraw_active") {}
+    const MCameraOverride* cameraOverride() override {
+        return gHasMainCam ? &gMainCam : nullptr;
+    }
+    MSceneFilterOption renderFilterOverride() override { return kRenderShadedItems; }
+    const MSelectionList* objectSetOverride() override { return &gQuadDrawActiveObjects; }
+    MUint64 getObjectTypeExclusions() override {
+        return gHasQuadDrawActive
+            ? (kExcludeNurbsCurves | kExcludeLocators | kExcludeJoints | kExcludeCameras | kExcludeLights)
+            : kExcludeAll;
+    }
+    MClearOperation& clearOperation() override {
+        mClearOperation.setMask(MClearOperation::kClearNone);
+        return mClearOperation;
+    }
+};
+
+class DefaultMaterialPass : public MSceneRender {
+public:
+    DefaultMaterialPass() : MSceneRender("ReaPencil_default_mat") {}
+    const MCameraOverride* cameraOverride() override {
+        return gHasMainCam ? &gMainCam : nullptr;
+    }
+    MSceneFilterOption renderFilterOverride() override { return kRenderShadedItems; }
+    MUint64 getObjectTypeExclusions() override {
+        return kExcludeNurbsCurves | kExcludeLocators | kExcludeJoints | kExcludeCameras | kExcludeLights;
+    }
+    const MShaderInstance* shaderOverride() override { return gDefaultMatShader; }
+    MClearOperation& clearOperation() override { return mClearOperation; }
+};
 
 static bool resolveToonAttribLocations(GLuint prog, GLint& locPos, GLint& locNorm, GLint& locUv) {
     locPos = gGl.getAttribLocation(prog, "inPosition");
@@ -3344,7 +3710,7 @@ static inline uint64_t rtxHashMix64(uint64_t h, uint64_t v) {
     return h ^ v;
 }
 
-// Ultra-fast (<0.005ms) pose + deformation fingerprint: worldMatrix + 8 evenly-spaced raw vertex samples + counts
+// Exact full-mesh pose + deformation fingerprint: worldMatrix + ALL raw vertex positions + counts (~0.003ms / 10K verts)
 static uint64_t computeMeshPoseHash(const MDagPath& path, uint32_t& outNPts, uint32_t& outNPolys) {
     outNPts = 0;
     outNPolys = 0;
@@ -3368,17 +3734,20 @@ static uint64_t computeMeshPoseHash(const MDagPath& path, uint32_t& outNPts, uin
     }
     const float* rawPts = fnMesh.getRawPoints(&st);
     if (st && rawPts && outNPts > 0) {
-        const uint32_t samples = std::min<uint32_t>(outNPts, 8u);
-        for (uint32_t s = 0; s < samples; ++s) {
-            uint32_t idx = (samples <= 1u) ? 0u : static_cast<uint32_t>((static_cast<uint64_t>(s) * (outNPts - 1u)) / (samples - 1u));
-            for (int c = 0; c < 3; ++c) {
-                float f = rawPts[static_cast<size_t>(idx) * 3u + c];
-                if (f == 0.0f) f = 0.0f;
-                uint32_t bits = 0;
-                std::memcpy(&bits, &f, 4);
-                h = rtxHashMix64(h, (static_cast<uint64_t>(bits) << 8) ^ static_cast<uint64_t>(s * 3 + c));
-            }
+        const size_t nFloats = static_cast<size_t>(outNPts) * 3u;
+        const size_t n64 = nFloats / 2u;
+        const uint64_t* p64 = reinterpret_cast<const uint64_t*>(rawPts);
+        uint64_t vh = h;
+        for (size_t i = 0; i < n64; ++i) {
+            uint64_t w = p64[i];
+            vh ^= w + 0x9e3779b97f4a7c15ULL + (vh << 6) + (vh >> 2);
         }
+        if (nFloats & 1u) {
+            uint32_t tail = 0;
+            std::memcpy(&tail, rawPts + (nFloats - 1u), 4);
+            vh ^= static_cast<uint64_t>(tail) + 0x9e3779b97f4a7c15ULL + (vh << 6) + (vh >> 2);
+        }
+        h = vh;
     }
     return h;
 }
@@ -3561,8 +3930,86 @@ static void collectLiveInstances(
     }
 }
 
+static void buildRtxMaterialsAndTextures(
+    std::vector<reatoon_rtx::RtxMaterial>& outMaterials,
+    std::vector<reatoon_rtx::RtxTextureUpload>& outTextures
+) {
+    outMaterials.clear();
+    outMaterials.reserve(gActiveBuckets.size() + 32);
+    for (size_t i = 0; i < gActiveBuckets.size(); ++i) {
+        const auto& p = gActiveBuckets[i]->params;
+        reatoon_rtx::RtxMaterial m = {};
+        m.baseColor[0] = p.baseColor[0]; m.baseColor[1] = p.baseColor[1]; m.baseColor[2] = p.baseColor[2];
+        m.baseWeight = p.baseWeight;
+        m.specColor[0] = p.specColor[0]; m.specColor[1] = p.specColor[1]; m.specColor[2] = p.specColor[2];
+        m.specWeight = p.specWeight;
+        m.specRoughness = p.specRoughness;
+        m.specIOR = (p.pbrSpecIOR > 1.0f) ? p.pbrSpecIOR : 1.5f;
+        m.metalness = p.pbrMetalness;
+        m.diffRoughness = p.pbrDiffuseRoughness;
+        m.coatColor[0] = p.pbrCoatColor[0]; m.coatColor[1] = p.pbrCoatColor[1]; m.coatColor[2] = p.pbrCoatColor[2];
+        m.coatWeight = p.pbrCoatWeight;
+        m.coatRoughness = p.pbrCoatRoughness;
+        m.coatIOR = (p.pbrCoatIOR > 1.0f) ? p.pbrCoatIOR : 1.5f;
+        m.sssWeight = p.pbrSubsurface;
+        m.transmission = p.pbrTransmission;
+        m.sssColor[0] = p.shadowColor[0]; m.sssColor[1] = p.shadowColor[1]; m.sssColor[2] = p.shadowColor[2];
+        m.opacity = p.pbrScalarOpacity;
+        m.emissionColor[0] = p.emissionColor[0]; m.emissionColor[1] = p.emissionColor[1]; m.emissionColor[2] = p.emissionColor[2];
+        m.emissionWeight = p.emissionWeight;
+        m.baseTexIdx = p.baseTexId;
+        m.pbrTexIdx = (p.toonMode == 2) ? p.pbrMapsTexId : -1;
+        m.opacityTexIdx = p.opacityTexId;
+        m.normalTexIdx = p.normalTexId;
+        m.emissionTexIdx = p.highlightTexId;
+        m.flags = (p.pbrAlphaCutout ? 1u : 0u) | (p.toonMode == 2 ? 2u : 0u) | (p.normalTexId >= 0 ? 4u : 0u)
+                | (p.rtxBaseUvSet != 0 ? 16u : 0u) | (p.rtxDetailUvSet != 0 ? 32u : 0u)
+                | (p.pbrThinWalled ? 64u : 0u);
+        if (p.baseWeight <= 1e-4f && p.specWeight <= 1e-4f && p.pbrMetalness <= 1e-4f && p.pbrTransmission <= 1e-4f && p.pbrSubsurface <= 1e-4f && p.emissionWeight > 0.0f) {
+            m.flags |= 8u;
+        }
+        m.normalStrength = p.normalStrength;
+        m.detailTexIdx = p.rtxDetailTexId;
+        m.detailBlendMode = static_cast<uint32_t>(std::max(p.rtxDetailBlendMode, 0));
+        m.detailAlpha = p.rtxDetailAlpha;
+        m.transExtraRough = p.pbrTransExtraRough;
+        m.transDepth = p.pbrTransDepth;
+        m.transColor[0] = p.pbrTransColor[0]; m.transColor[1] = p.pbrTransColor[1]; m.transColor[2] = p.pbrTransColor[2];
+        m.transScatterAniso = p.pbrTransScatterAniso;
+        m.transScatter[0] = p.pbrTransScatter[0]; m.transScatter[1] = p.pbrTransScatter[1]; m.transScatter[2] = p.pbrTransScatter[2];
+        m.sssScale = p.pbrSssScale;
+        m.sssRadius[0] = p.pbrSssRadius[0]; m.sssRadius[1] = p.pbrSssRadius[1]; m.sssRadius[2] = p.pbrSssRadius[2];
+        m.sssAniso = p.pbrSssAniso;
+        m.sssTexIdx = (p.toonMode == 2) ? p.shadowTexId : -1;
+        m.transTexIdx = (p.toonMode == 2) ? p.pbrTransTexId : -1;
+        m.sssType = static_cast<uint32_t>(std::max(p.pbrSssType, 0));
+        m.pad2 = 0.0f;
+        outMaterials.push_back(m);
+    }
+
+    outTextures.assign(gTextures.size(), reatoon_rtx::RtxTextureUpload{});
+    for (size_t i = 0; i < gTextures.size(); ++i) {
+        const auto& slot = gTextures[i];
+        auto& tu = outTextures[i];
+        tu.width = static_cast<int>(slot.width);
+        tu.height = static_cast<int>(slot.height);
+        tu.revision = (static_cast<uint64_t>(slot.revision) << 32)
+                    ^ (static_cast<uint64_t>(slot.width) << 16)
+                    ^ static_cast<uint64_t>(slot.height)
+                    ^ (slot.isMaskR8 ? 0x1000000000000000ULL : 0x2000000000000000ULL);
+        if (!slot.rtxRgba16f.empty()) {
+            tu.isFloat = true;
+            tu.rgba16f = slot.rtxRgba16f.data();
+        } else if (!slot.rtxRgba8.empty()) {
+            tu.isFloat = false;
+            tu.rgba8 = slot.rtxRgba8.data();
+        }
+    }
+}
+
 static bool syncRtxSceneFromMaya(const MString& destination) {
     auto tStart = std::chrono::steady_clock::now();
+    waitRtxPreinit();
     if (!gRtxInitTried) {
         gRtxInitTried = true;
         std::string shaderDir = gShaderPath;
@@ -3656,6 +4103,41 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                           || (gRtxUploadedVisHash != visHash)
                           || (gRtxUploadedProxyRev != gRtxProxyRevision);
 
+    // FAST PATH 0 (<1ms): Material-only update (zero mesh extraction, zero BLAS/TLAS rebuild!)
+    if (!fullRebuildNeeded && gRtxUploadedHasAnyMesh && gRtxUploadedMatRev != gMaterialRevision) {
+        auto tMatStart = std::chrono::steady_clock::now();
+        std::vector<reatoon_rtx::RtxMaterial> mats;
+        std::vector<reatoon_rtx::RtxTextureUpload> texs;
+        buildRtxMaterialsAndTextures(mats, texs);
+        if (gRtxEngine.updateMaterials(mats, texs)) {
+            auto tMatEnd = std::chrono::steady_clock::now();
+            auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            std::ostringstream oss;
+            oss << "FAST_MAT matUpload=" << static_cast<int>(ms(tMatStart, tMatEnd))
+                << "ms mats=" << mats.size() << " tex=" << texs.size();
+            gRtxPerfLog = oss.str();
+            gRtxUploadedMatRev = gMaterialRevision;
+            gRtxDeformedThisFrame = true;
+            return true;
+        }
+        fullRebuildNeeded = true;
+    }
+
+    // Check if any overlay mesh moved -> trigger lightweight overlay update (not full base rebuild!)
+    bool overlayPoseMoved = false;
+    if (!fullRebuildNeeded && gRtxUploadedHasAnyMesh && !gRtxOverlayPoseHashes.empty()) {
+        for (const auto& kv : gRtxOverlayPoseHashes) {
+            auto itM = gActiveMeshMap.find(kv.first);
+            if (itM == gActiveMeshMap.end()) { overlayPoseMoved = true; break; }
+            uint32_t np = 0, nf = 0;
+            if (computeMeshPoseHash(itM->second.dagPath, np, nf) != kv.second) {
+                overlayPoseMoved = true;
+                break;
+            }
+        }
+        if (overlayPoseMoved) fullRebuildNeeded = true;
+    }
+
     // Check if any previously-static mesh moved or deformed -> auto-promote it into Dynamic BLAS pool!
     if (!fullRebuildNeeded && gRtxUploadedHasAnyMesh) {
         bool promotedStatic = false;
@@ -3742,79 +4224,166 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         return gRtxUploadedHasAnyMesh;
     }
 
-    reatoon_rtx::RtxSceneUpload upload;
-    upload.materials.reserve(gActiveBuckets.size() + 32);
-
-    // 1. Convert all active Arnold buckets -> RtxMaterial
-    for (size_t i = 0; i < gActiveBuckets.size(); ++i) {
-        const auto& p = gActiveBuckets[i]->params;
-        reatoon_rtx::RtxMaterial m = {};
-        m.baseColor[0] = p.baseColor[0]; m.baseColor[1] = p.baseColor[1]; m.baseColor[2] = p.baseColor[2];
-        m.baseWeight = p.baseWeight;
-        m.specColor[0] = p.specColor[0]; m.specColor[1] = p.specColor[1]; m.specColor[2] = p.specColor[2];
-        m.specWeight = p.specWeight;
-        m.specRoughness = p.specRoughness;
-        m.specIOR = (p.pbrSpecIOR > 1.0f) ? p.pbrSpecIOR : 1.5f;
-        m.metalness = p.pbrMetalness;
-        m.diffRoughness = p.pbrDiffuseRoughness;
-        m.coatColor[0] = p.pbrCoatColor[0]; m.coatColor[1] = p.pbrCoatColor[1]; m.coatColor[2] = p.pbrCoatColor[2];
-        m.coatWeight = p.pbrCoatWeight;
-        m.coatRoughness = p.pbrCoatRoughness;
-        m.coatIOR = (p.pbrCoatIOR > 1.0f) ? p.pbrCoatIOR : 1.5f;
-        m.sssWeight = p.pbrSubsurface;
-        m.transmission = p.pbrTransmission;
-        m.sssColor[0] = p.shadowColor[0]; m.sssColor[1] = p.shadowColor[1]; m.sssColor[2] = p.shadowColor[2];
-        m.opacity = p.pbrScalarOpacity;
-        m.emissionColor[0] = p.emissionColor[0]; m.emissionColor[1] = p.emissionColor[1]; m.emissionColor[2] = p.emissionColor[2];
-        m.emissionWeight = p.emissionWeight;
-        m.baseTexIdx = p.baseTexId;
-        m.pbrTexIdx = (p.toonMode == 2) ? p.pbrMapsTexId : -1;
-        m.opacityTexIdx = p.opacityTexId;
-        m.normalTexIdx = p.normalTexId;
-        m.emissionTexIdx = p.highlightTexId;
-        m.flags = (p.pbrAlphaCutout ? 1u : 0u) | (p.toonMode == 2 ? 2u : 0u) | (p.normalTexId >= 0 ? 4u : 0u)
-                | (p.rtxBaseUvSet != 0 ? 16u : 0u) | (p.rtxDetailUvSet != 0 ? 32u : 0u)
-                | (p.pbrThinWalled ? 64u : 0u);
-        if (p.baseWeight <= 1e-4f && p.specWeight <= 1e-4f && p.pbrMetalness <= 1e-4f && p.pbrTransmission <= 1e-4f && p.pbrSubsurface <= 1e-4f && p.emissionWeight > 0.0f) {
-            m.flags |= 8u;
+    auto computeNonToonHash = [&]() -> uint64_t {
+        uint64_t h = 0x517cc1b727220a95ULL;
+        if (!gHasNonToonObjects) return h;
+        for (unsigned i = 0; i < gNonToonObjects.length(); ++i) {
+            MDagPath dp;
+            if (!gNonToonObjects.getDagPath(i, dp) || !dp.isValid()) continue;
+            bool v = false, pv = false, cs = false;
+            readVisFlags(dp, v, pv, cs);
+            uint64_t bits = (v ? 1ULL : 0ULL) | (pv ? 2ULL : 0ULL) | (cs ? 4ULL : 0ULL);
+            h = hashMix(h, (dagPathKey(dp) * 1099511628211ULL) ^ ((bits + 8ULL) * 0x94d049bb133111ebULL));
         }
-        m.normalStrength = p.normalStrength;
-        m.detailTexIdx = p.rtxDetailTexId;
-        m.detailBlendMode = static_cast<uint32_t>(std::max(p.rtxDetailBlendMode, 0));
-        m.detailAlpha = p.rtxDetailAlpha;
-        m.transExtraRough = p.pbrTransExtraRough;
-        m.transDepth = p.pbrTransDepth;
-        m.transColor[0] = p.pbrTransColor[0]; m.transColor[1] = p.pbrTransColor[1]; m.transColor[2] = p.pbrTransColor[2];
-        m.transScatterAniso = p.pbrTransScatterAniso;
-        m.transScatter[0] = p.pbrTransScatter[0]; m.transScatter[1] = p.pbrTransScatter[1]; m.transScatter[2] = p.pbrTransScatter[2];
-        m.sssScale = p.pbrSssScale;
-        m.sssRadius[0] = p.pbrSssRadius[0]; m.sssRadius[1] = p.pbrSssRadius[1]; m.sssRadius[2] = p.pbrSssRadius[2];
-        m.sssAniso = p.pbrSssAniso;
-        m.sssTexIdx = (p.toonMode == 2) ? p.shadowTexId : -1;
-        m.transTexIdx = (p.toonMode == 2) ? p.pbrTransTexId : -1;
-        m.sssType = static_cast<uint32_t>(std::max(p.pbrSssType, 0));
-        m.pad2 = 0.0f;
-        upload.materials.push_back(m);
+        return h;
+    };
+    const uint64_t curNonToonHash = computeNonToonHash();
+
+    // FAST PATH 1 (~1-3ms): Incremental Overlay BLAS + Base triMat Patch!
+    // Handles mesh add, overlay move/delete, and whole-mesh shader re-assignment without rebuilding the base static BLAS!
+    if (gRtxUploadedHasAnyMesh && gRtxHasBaseLayout && !gRtxBaseStaticMeshes.empty()
+        && gRtxUploadedProxyRev == gRtxProxyRevision) {
+        const unsigned curNonToonCount = gHasNonToonObjects ? gNonToonObjects.length() : 0u;
+        bool canUseOverlay = (curNonToonCount == gRtxBaseNonToonCount) && (curNonToonHash == gRtxBaseNonToonHash);
+        if (canUseOverlay) {
+            std::vector<reatoon_rtx::RtxMaterial> mats;
+            std::vector<reatoon_rtx::RtxTextureUpload> texs;
+            buildRtxMaterialsAndTextures(mats, texs);
+
+            auto isBucketNonOpaque = [&](int bIdx) -> bool {
+                if (bIdx < 0 || static_cast<size_t>(bIdx) >= mats.size()) return false;
+                const auto& m = mats[bIdx];
+                return (m.opacity < 0.995f) || (m.opacityTexIdx >= 0);
+            };
+
+            std::vector<reatoon_rtx::RtxTriMatPatch> triMatPatches;
+            std::vector<std::pair<unsigned long long, int>> patchedBuckets;
+            // Verify every base static mesh still exists with unchanged visibility, pose, and compatible material class
+            for (const auto& bkv : gRtxBaseStaticMeshes) {
+                const auto& rec = bkv.second;
+                auto itM = gActiveMeshMap.find(rec.key);
+                if (itM == gActiveMeshMap.end() || gRtxDynamicMeshKeys.count(rec.key) > 0) {
+                    canUseOverlay = false; break;
+                }
+                const auto& entry = itM->second;
+                bool v = false, pv = false, cs = false;
+                readVisFlags(entry.dagPath, v, pv, cs);
+                uint8_t vb = static_cast<uint8_t>((v ? 1u : 0u) | (pv ? 2u : 0u) | (cs ? 4u : 0u));
+                if (vb != rec.visBits) { canUseOverlay = false; break; }
+                uint32_t curNPts = 0, curNPolys = 0;
+                uint64_t curPHash = computeMeshPoseHash(entry.dagPath, curNPts, curNPolys);
+                if (curPHash != rec.poseHash) {
+                    // Mesh was moved, deformed, or topologically edited (extrude/bevel/etc.)!
+                    // Promote to dynamic pool so subsequent drags use ~0.5ms GPU BLAS refit,
+                    // and fall back to full rebuild so new geometry/topology is uploaded immediately.
+                    gRtxDynamicMeshKeys.insert(rec.key);
+                    canUseOverlay = false;
+                    break;
+                }
+                if (rec.isPartial) {
+                    if (entry.fullBucket >= 0 || entry.partialBuckets.empty()) { canUseOverlay = false; break; }
+                    // Partial base mesh: verify unchanged pose; if buckets changed, fall back to full rebuild
+                    if (entry.fullBucket != rec.fullBucket) { canUseOverlay = false; break; }
+                } else {
+                    if (entry.fullBucket < 0 || !entry.partialBuckets.empty()) { canUseOverlay = false; break; }
+                    if (entry.fullBucket != rec.fullBucket) {
+                        bool nowNonOpaque = isBucketNonOpaque(entry.fullBucket);
+                        if (nowNonOpaque != !rec.opaque) { canUseOverlay = false; break; }
+                        reatoon_rtx::RtxTriMatPatch patch;
+                        patch.firstTri = rec.globalFirstTri;
+                        patch.triMats.assign(rec.triCount, static_cast<uint32_t>(entry.fullBucket));
+                        triMatPatches.push_back(std::move(patch));
+                        patchedBuckets.emplace_back(rec.key, entry.fullBucket);
+                    }
+                }
+            }
+            // Verify base dynamic meshes are still present, visible, and topologically unchanged
+            if (canUseOverlay) {
+                for (unsigned long long dk : gRtxBaseDynKeys) {
+                    auto itM = gActiveMeshMap.find(dk);
+                    if (itM == gActiveMeshMap.end()) { canUseOverlay = false; break; }
+                    if (!isDagPathShadedVisible(itM->second.dagPath)) { canUseOverlay = false; break; }
+                }
+                if (canUseOverlay) {
+                    for (const auto& b : gRtxDynBindings) {
+                        if (!b.dagPath.isValid()) { canUseOverlay = false; break; }
+                        uint32_t np = 0, nf = 0;
+                        uint64_t ch = computeMeshPoseHash(b.dagPath, np, nf);
+                        if (np != b.numPts || nf != b.numPolys || ch != b.lastPoseHash) {
+                            canUseOverlay = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (canUseOverlay) {
+                reatoon_rtx::RtxGeometryGroup ovBoth, ovShadow, ovPrimary;
+                std::unordered_map<unsigned long long, uint64_t> nextOverlayPoses;
+                for (const auto& kv : gActiveMeshMap) {
+                    if (gRtxBaseStaticMeshes.count(kv.first) > 0 || gRtxBaseDynKeys.count(kv.first) > 0) continue;
+                    const auto& entry = kv.second;
+                    bool v = false, pv = false, cs = false;
+                    readVisFlags(entry.dagPath, v, pv, cs);
+                    if (!v) continue;
+                    reatoon_rtx::RtxGeometryGroup* dstGrp = nullptr;
+                    if (pv && cs) dstGrp = &ovBoth;
+                    else if (!pv && cs) dstGrp = &ovShadow;
+                    else if (pv && !cs) dstGrp = &ovPrimary;
+                    if (!dstGrp) continue;
+                    uint32_t np = 0, nf = 0;
+                    uint64_t pHash = computeMeshPoseHash(entry.dagPath, np, nf);
+                    if (extractMeshToRtxGroup(
+                            entry.dagPath,
+                            entry.fullBucket,
+                            entry.partialBuckets.empty() ? nullptr : &entry.partialBuckets,
+                            mats,
+                            *dstGrp)) {
+                        nextOverlayPoses[kv.first] = pHash;
+                    }
+                }
+                std::vector<reatoon_rtx::RtxInstanceDesc> liveInsts;
+                uint64_t curInstHash = 0ull;
+                bool unknownProto = false;
+                collectLiveInstances(liveInsts, curInstHash, unknownProto);
+                auto tOvExtract = std::chrono::steady_clock::now();
+                if (!unknownProto && gRtxEngine.updateOverlay(ovBoth, ovShadow, ovPrimary, mats, texs, triMatPatches, liveInsts)) {
+                    for (const auto& pb : patchedBuckets) {
+                        gRtxBaseStaticMeshes[pb.first].fullBucket = pb.second;
+                    }
+                    gRtxOverlayPoseHashes = std::move(nextOverlayPoses);
+                    auto tOvUpload = std::chrono::steady_clock::now();
+                    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+                    size_t ovTris = ovBoth.opaqueTriMats.size() + ovBoth.nonOpaqueTriMats.size()
+                                  + ovShadow.opaqueTriMats.size() + ovShadow.nonOpaqueTriMats.size()
+                                  + ovPrimary.opaqueTriMats.size() + ovPrimary.nonOpaqueTriMats.size();
+                    std::ostringstream oss;
+                    oss << "OVERLAY extract=" << static_cast<int>(ms(tSky, tOvExtract))
+                        << "ms gpuUpload+BVH=" << static_cast<int>(ms(tOvExtract, tOvUpload))
+                        << "ms ovMeshes=" << gRtxOverlayPoseHashes.size()
+                        << " ovTris=" << ovTris
+                        << " patches=" << triMatPatches.size();
+                    gRtxPerfLog = oss.str();
+                    gRtxUploadedRev = gBucketRevision;
+                    gRtxUploadedGeomGen = gSceneGeomGeneration;
+                    gRtxUploadedVisHash = visHash;
+                    gRtxUploadedMatRev = gMaterialRevision;
+                    gRtxUploadedInstHash = curInstHash;
+                    gRtxDeformedThisFrame = true;
+                    return true;
+                }
+            }
+        }
     }
 
-    // 2. Pack retained textures WITH persistent revision keys (unchanged textures skip GPU upload -> 0ms!)
-    upload.textures.resize(gTextures.size());
-    for (size_t i = 0; i < gTextures.size(); ++i) {
-        const auto& slot = gTextures[i];
-        auto& tu = upload.textures[i];
-        tu.width = static_cast<int>(slot.width);
-        tu.height = static_cast<int>(slot.height);
-        tu.revision = (static_cast<uint64_t>(slot.revision) << 32)
-                    ^ (static_cast<uint64_t>(slot.width) << 16)
-                    ^ static_cast<uint64_t>(slot.height)
-                    ^ (slot.isMaskR8 ? 0x1000000000000000ULL : 0x2000000000000000ULL);
-        if (!slot.rtxRgba.empty()) {
-            tu.isFloat = true;
-            tu.rgba32f = slot.rtxRgba.data();
-        } else if (!slot.rtxRgba8.empty()) {
-            tu.isFloat = false;
-            tu.rgba8 = slot.rtxRgba8.data();
-        }
+    reatoon_rtx::RtxSceneUpload upload;
+    buildRtxMaterialsAndTextures(upload.materials, upload.textures);
+    // Pre-reserve static buffers to avoid repeated std::vector reallocations on large scenes
+    if (gActiveMeshMap.size() > 32) {
+        size_t estTris = gActiveMeshMap.size() * 1400u;
+        upload.groupBoth.vertices.reserve(std::min<size_t>(estTris * 2u, 4000000u));
+        upload.groupBoth.opaqueIndices.reserve(std::min<size_t>(estTris * 3u, 6000000u));
+        upload.groupBoth.opaqueTriMats.reserve(std::min<size_t>(estTris, 2000000u));
     }
 
     auto pickGroupSlot = [&](const MDagPath& path, bool isDyn, uint32_t& outSlot) -> reatoon_rtx::RtxGeometryGroup* {
@@ -3831,6 +4400,10 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
     gRtxStaticPoseHashes.clear();
     gRtxDynBindings.clear();
     gRtxDynVerts.clear();
+    gRtxBaseStaticMeshes.clear();
+    gRtxBaseDynKeys.clear();
+    gRtxOverlayPoseHashes.clear();
+    gRtxHasBaseLayout = false;
 
     // 3. Extract all visible & isolated Arnold-shaded meshes (auto-splitting Static vs Dynamic/Deforming!)
     std::unordered_set<unsigned long long> visited;
@@ -3866,6 +4439,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                     *grp,
                     &bind)) {
                 ++visibleArnoldMeshes;
+                gRtxBaseDynKeys.insert(kv.first);
                 if (bind.vertCount > 0) gRtxDynBindings.push_back(std::move(bind));
             }
         } else {
@@ -3891,6 +4465,8 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
             auto appendCached = [&](const RtxCachedMeshGeom& c) {
                 if (c.vertices.empty()) return false;
                 const uint32_t vBase = static_cast<uint32_t>(grp->vertices.size());
+                const uint32_t localOpStart = static_cast<uint32_t>(grp->opaqueTriMats.size());
+                const uint32_t localNonOpStart = static_cast<uint32_t>(grp->nonOpaqueTriMats.size());
                 grp->vertices.insert(grp->vertices.end(), c.vertices.begin(), c.vertices.end());
                 if (!c.opaqueIndices.empty()) {
                     const size_t dstOff = grp->opaqueIndices.size();
@@ -3908,6 +4484,19 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                     }
                     grp->nonOpaqueTriMats.insert(grp->nonOpaqueTriMats.end(), c.nonOpaqueTriMats.begin(), c.nonOpaqueTriMats.end());
                 }
+                RtxBaseStaticRecord rec;
+                rec.key = kv.first;
+                rec.groupSlot = gSlot;
+                rec.fullBucket = entry.fullBucket;
+                rec.isPartial = (entry.fullBucket < 0) || (!c.opaqueTriMats.empty() && !c.nonOpaqueTriMats.empty());
+                rec.opaque = !c.opaqueTriMats.empty();
+                rec.localTriStart = rec.opaque ? localOpStart : localNonOpStart;
+                rec.triCount = static_cast<uint32_t>(rec.opaque ? c.opaqueTriMats.size() : c.nonOpaqueTriMats.size());
+                rec.poseHash = pHash;
+                bool rv = false, rpv = false, rcs = false;
+                readVisFlags(entry.dagPath, rv, rpv, rcs);
+                rec.visBits = static_cast<uint8_t>((rv ? 1u : 0u) | (rpv ? 2u : 0u) | (rcs ? 4u : 0u));
+                gRtxBaseStaticMeshes[kv.first] = rec;
                 return true;
             };
             auto itC = gRtxMeshGeomCache.find(kv.first);
@@ -4379,19 +4968,38 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         b.globalDynVertOffset = dynSlotOff[std::min(b.groupSlot, 2u)] + b.localVertOffset;
     }
 
+    // Compute exact global triMatBuf offset for every base static mesh (matches RtxEngine::uploadScene packing order!)
+    {
+        uint32_t slotBaseTri[3][2] = {};
+        uint32_t curTri = 0u;
+        slotBaseTri[0][0] = curTri; curTri += static_cast<uint32_t>(upload.groupBoth.opaqueTriMats.size());
+        slotBaseTri[0][1] = curTri; curTri += static_cast<uint32_t>(upload.groupBoth.nonOpaqueTriMats.size());
+        slotBaseTri[1][0] = curTri; curTri += static_cast<uint32_t>(upload.groupShadowOnly.opaqueTriMats.size());
+        slotBaseTri[1][1] = curTri; curTri += static_cast<uint32_t>(upload.groupShadowOnly.nonOpaqueTriMats.size());
+        slotBaseTri[2][0] = curTri; curTri += static_cast<uint32_t>(upload.groupPrimaryOnly.opaqueTriMats.size());
+        slotBaseTri[2][1] = curTri; curTri += static_cast<uint32_t>(upload.groupPrimaryOnly.nonOpaqueTriMats.size());
+        for (auto& kv : gRtxBaseStaticMeshes) {
+            auto& rec = kv.second;
+            rec.globalFirstTri = slotBaseTri[std::min(rec.groupSlot, 2u)][rec.opaque ? 0 : 1] + rec.localTriStart;
+        }
+    }
+
     auto tExtract = std::chrono::steady_clock::now();
     if (visibleArnoldMeshes == 0) {
         // All Arnold meshes hidden by Display Layer / Isolate Select / Ctrl+H -> disable RTX cleanly for this view
         gRtxUploadedRev = gBucketRevision;
         gRtxUploadedGeomGen = gSceneGeomGeneration;
         gRtxUploadedVisHash = visHash;
+        gRtxUploadedMatRev = gMaterialRevision;
         gRtxUploadedHasAnyMesh = false;
+        gRtxHasBaseLayout = false;
         gRtxEngine.resetAccumulation();
         return false;
     }
     if (!gRtxEngine.uploadScene(upload)) {
         gLastError = "RTX uploadScene failed: " + gRtxEngine.lastError();
         gRtxUploadedHasAnyMesh = false;
+        gRtxHasBaseLayout = false;
         return false;
     }
     auto tUpload = std::chrono::steady_clock::now();
@@ -4418,6 +5026,10 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
     gRtxUploadedVisHash = visHash;
     gRtxUploadedProxyRev = gRtxProxyRevision;
     gRtxUploadedInstHash = curInstHash;
+    gRtxUploadedMatRev = gMaterialRevision;
+    gRtxBaseNonToonCount = gHasNonToonObjects ? gNonToonObjects.length() : 0u;
+    gRtxBaseNonToonHash = curNonToonHash;
+    gRtxHasBaseLayout = true;
     gRtxUploadedHasAnyMesh = true;
     return true;
 }
@@ -4968,8 +5580,12 @@ class PreviewToonOverride : public MRenderOverride {
         SkyVisDepthPass(8),  SkyVisDepthPass(9),  SkyVisDepthPass(10), SkyVisDepthPass(11),
         SkyVisDepthPass(12), SkyVisDepthPass(13), SkyVisDepthPass(14), SkyVisDepthPass(15)
     };
-    StandardScenePass stdScene{"ReaPencil_scene", false};
-    StandardScenePass alphaSurface{"ReaPencil_alpha_surface", true};
+    StandardScenePass stdScene{"ReaPencil_scene", false, false};
+    StandardScenePass stdDefaultMatScene{"ReaPencil_scene_default_mat", false, true};
+    StandardScenePass alphaSurface{"ReaPencil_alpha_surface", true, false};
+    QuadDrawBgPass quadDrawBg;
+    QuadDrawActivePass quadDrawActive;
+    DefaultMaterialPass defaultMatPass;
     BaseNonToonPass toonBase;
     RtxCompositePass rtxComposite;
     ToonSinglePass toonSingle;
@@ -5042,9 +5658,14 @@ public:
         gSkyVisReadyThisFrame = false;
         gHasMainCam = false;
         gHasMainEye = false;
+        if (gQuadDrawOverrideMode < 0) {
+            refreshQuadDrawState();
+        }
+        unsigned int dispStyle = 0;
         bool inInteraction = false;
         bool inSelection = false;
         if (auto ctx = getFrameContext()) {
+            dispStyle = ctx->getDisplayStyle();
             inInteraction = ctx->inUserInteraction();
             inSelection = (ctx->getSelectionInfo() != nullptr);
             MDagPath camPath = ctx->getCurrentCameraPath();
@@ -5088,6 +5709,61 @@ public:
             return MS::kSuccess;
         }
 
+        MString panelDest = destination;
+        if (auto ctx = getFrameContext()) {
+            MString d;
+            if (ctx->renderingDestination(d) == MFrameContext::k3dViewport && d.length() > 0) {
+                panelDest = d;
+            }
+        }
+
+        bool wireframeOnly = ((dispStyle & MFrameContext::kWireFrame) != 0) &&
+            ((dispStyle & (MFrameContext::kGouraudShaded | MFrameContext::kFlatShaded)) == 0);
+        if (wireframeOnly) {
+            gRtxActiveThisFrame = false;
+            applyBackgroundClear(stdScene);
+            ops.push_back(&stdScene);
+            ops.push_back(&hud);
+            ops.push_back(&present);
+            return MS::kSuccess;
+        }
+
+        bool quadDrawNow = (gQuadDrawOverrideMode >= 0) ? (gQuadDrawOverrideMode != 0) : gQuadDrawActive;
+        if (quadDrawNow) {
+            // Single native VP2 MSceneRender with kDefaultMaterial:
+            // - Renders all live/background meshes (aiToon, aiStandardSurface, layeredTexture lambert)
+            //   in Maya's native default gray (zero glare, zero modelingToolkit shaderOverride conflict!)
+            // - Preserves image planes, active Quad Draw blue mesh, black wireframe, and green/yellow dots!
+            gRtxActiveThisFrame = false;
+            stdDefaultMatScene.cachedDispStyle = dispStyle;
+            applyBackgroundClear(stdDefaultMatScene);
+            ops.push_back(&stdDefaultMatScene);
+            ops.push_back(&hud);
+            ops.push_back(&present);
+            return MS::kSuccess;
+        }
+
+        bool useDefaultMat = false;
+        if (gDefaultMatOverrideMode >= 0) {
+            useDefaultMat = (gDefaultMatOverrideMode != 0);
+        } else {
+            M3dView view;
+            if (panelDest.length() > 0 && M3dView::getM3dViewFromModelPanel(panelDest, view)) {
+                useDefaultMat = view.usingDefaultMaterial();
+            } else {
+                useDefaultMat = ((dispStyle & MFrameContext::kDefaultMaterial) != 0);
+            }
+        }
+        if (useDefaultMat) {
+            gRtxActiveThisFrame = false;
+            stdDefaultMatScene.cachedDispStyle = dispStyle;
+            applyBackgroundClear(stdDefaultMatScene);
+            ops.push_back(&stdDefaultMatScene);
+            ops.push_back(&hud);
+            ops.push_back(&present);
+            return MS::kSuccess;
+        }
+
         bool hasProxyOrInstancer = !gRtxActiveProxyNodes.empty() || hasAnyVisibleInstancer();
         bool useToon = gToonEnabled && !gShaderPath.empty() && !gPendingBuckets.empty();
         if (useToon) {
@@ -5095,14 +5771,6 @@ public:
             useToon = syncBucketsToGpu() && !gActiveBuckets.empty();
             if (useToon && (gHasPbrBuckets || hasProxyOrInstancer)) {
                 updatePbrLightsAndSky();
-            }
-        }
-
-        MString panelDest = destination;
-        if (auto ctx = getFrameContext()) {
-            MString d;
-            if (ctx->renderingDestination(d) == MFrameContext::k3dViewport && d.length() > 0) {
-                panelDest = d;
             }
         }
 
@@ -5301,6 +5969,19 @@ extern "C" __declspec(dllexport) void rp_toon_set_alpha_mode(int enabled) {
     gAlphaMode = (enabled != 0);
 }
 
+extern "C" __declspec(dllexport) void rp_toon_set_quad_draw_override(int mode) {
+    gQuadDrawOverrideMode = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
+extern "C" __declspec(dllexport) int rp_toon_get_quad_draw_active() {
+    if (gQuadDrawOverrideMode < 0) refreshQuadDrawState();
+    return ((gQuadDrawOverrideMode >= 0) ? (gQuadDrawOverrideMode != 0) : gQuadDrawActive) ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_default_mat_override(int mode) {
+    gDefaultMatOverrideMode = (mode < 0) ? -1 : (mode ? 1 : 0);
+}
+
 extern "C" __declspec(dllexport) unsigned rp_toon_frames() {
     return gFrameCounter;
 }
@@ -5343,8 +6024,15 @@ extern "C" __declspec(dllexport) void rp_toon_set_texture(unsigned id, const flo
     slot.width = w;
     slot.height = h;
     slot.revision = rev;
-    slot.rgba.assign(rgba, rgba + static_cast<size_t>(w) * h * 4);
-    slot.rtxRgba = slot.rgba;
+    const size_t totalFloats = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    slot.rtxRgba16f.resize(totalFloats);
+    convertFloatToHalfVp(rgba, slot.rtxRgba16f.data(), totalFloats);
+    // Keep float32 copy ONLY for 1D ramps (h == 1, tiny 4 KB); 2D textures use rtxRgba16f for BOTH DXR and VP2!
+    if (h <= 1) {
+        slot.rgba.assign(rgba, rgba + totalFloats);
+    } else {
+        std::vector<float>().swap(slot.rgba);
+    }
     std::vector<uint8_t>().swap(slot.rtxRgba8);
 }
 
@@ -5355,7 +6043,7 @@ extern "C" __declspec(dllexport) void rp_toon_set_texture_r8(unsigned id, const 
     if (slot.isMaskR8 && slot.revision == rev && slot.width == w && slot.height == h && slot.uploaded == rev) return;
     slot.isMaskR8 = true;
     std::vector<float>().swap(slot.rgba);
-    std::vector<float>().swap(slot.rtxRgba);
+    std::vector<uint16_t>().swap(slot.rtxRgba16f);
     slot.width = w;
     slot.height = h;
     slot.revision = rev;
@@ -5372,6 +6060,7 @@ extern "C" __declspec(dllexport) void rp_toon_set_texture_r8(unsigned id, const 
 }
 
 extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
+    waitRtxPreinit();
     releaseToonShaders();
     releaseShadowResources();
     releaseTextures();
@@ -5381,7 +6070,16 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gRtxUploadedVisHash = 0ull;
     gRtxUploadedProxyRev = ~0u;
     gRtxUploadedInstHash = 0ull;
+    gRtxUploadedMatRev = ~0u;
     gRtxUploadedHasAnyMesh = false;
+    gRtxHasBaseLayout = false;
+    gRtxBaseStaticMeshes.clear();
+    gRtxBaseDynKeys.clear();
+    gRtxOverlayPoseHashes.clear();
+    gRtxBaseNonToonCount = 0u;
+    gRtxBaseNonToonHash = 0ull;
+    gEditBucketIdx = -1;
+    gEditedBucketPrevOpaque.clear();
     gRtxDeformedThisFrame = false;
     gRtxLastFrameHalfRes = false;
     gRtxDynamicMeshKeys.clear();
@@ -5407,6 +6105,10 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gShadowCasterObjects.clear();
     gPendingToonObjects.clear();
     gNonToonObjects.clear();
+    gQuadDrawBgObjects.clear();
+    gQuadDrawActiveObjects.clear();
+    gHasQuadDrawBg = false;
+    gHasQuadDrawActive = false;
     gHasOpaqueToon = false;
     gHasTransparentToon = false;
     gHasMultiShaderOpaque = false;
@@ -5420,7 +6122,66 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gPythonNeedsSetup = true;
 }
 
+static ToonBucket* getEditableBucket() {
+    if (gEditBucketIdx >= 0 && static_cast<size_t>(gEditBucketIdx) < gPendingBuckets.size()) {
+        return gPendingBuckets[static_cast<size_t>(gEditBucketIdx)].get();
+    }
+    return gPendingBuckets.empty() ? nullptr : gPendingBuckets.back().get();
+}
+
+static bool isMaterialParamsNonOpaque(const MaterialParams& p) {
+    return (p.pbrScalarOpacity < 0.995f) || (p.opacityTexId >= 0);
+}
+
+extern "C" __declspec(dllexport) void rp_toon_preinit_rtx_async(const char* shaderDir) {
+    if (!gRtxEnabled) return;
+    std::string dir = shaderDir ? shaderDir : "";
+    if (dir.empty() && !gShaderPath.empty()) {
+        dir = gShaderPath;
+        size_t pos = dir.find_last_of("\\/");
+        if (pos != std::string::npos) dir = dir.substr(0, pos);
+    }
+    if (!dir.empty()) {
+        startRtxPreinitAsync(dir);
+    }
+}
+
+extern "C" __declspec(dllexport) int rp_toon_begin_material_update(int bucketIdx) {
+    if (bucketIdx < 0 || static_cast<size_t>(bucketIdx) >= gPendingBuckets.size() || !gPendingBuckets[bucketIdx]) {
+        gEditBucketIdx = -1;
+        return 0;
+    }
+    bool prevNonOpaque = isMaterialParamsNonOpaque(gPendingBuckets[bucketIdx]->params);
+    gEditedBucketPrevOpaque.emplace_back(bucketIdx, prevNonOpaque);
+    gEditBucketIdx = bucketIdx;
+    return 1;
+}
+
+extern "C" __declspec(dllexport) int rp_toon_end_materials_only() {
+    gEditBucketIdx = -1;
+    bool opacityChanged = false;
+    for (const auto& item : gEditedBucketPrevOpaque) {
+        int idx = item.first;
+        bool prevNonOpaque = item.second;
+        if (idx < 0 || static_cast<size_t>(idx) >= gPendingBuckets.size() || !gPendingBuckets[idx]) continue;
+        bool nowNonOpaque = isMaterialParamsNonOpaque(gPendingBuckets[idx]->params);
+        if (nowNonOpaque != prevNonOpaque) opacityChanged = true;
+        if (static_cast<size_t>(idx) < gActiveBuckets.size() && gActiveBuckets[idx]) {
+            gActiveBuckets[idx]->params = gPendingBuckets[idx]->params;
+        }
+    }
+    gEditedBucketPrevOpaque.clear();
+    if (opacityChanged || gActiveBuckets.size() != gPendingBuckets.size()) {
+        ++gBucketRevision;
+        return 0;
+    }
+    ++gMaterialRevision;
+    return 1;
+}
+
 extern "C" __declspec(dllexport) void rp_toon_begin() {
+    gEditBucketIdx = -1;
+    gEditedBucketPrevOpaque.clear();
     gPendingBuckets.clear();
     gPendingMeshMap.clear();
     gPendingToonObjects.clear();
@@ -5454,11 +6215,20 @@ extern "C" __declspec(dllexport) int rp_toon_add_bucket(
     float emissionWeight, const float* emissionColor, int clampOutput,
     int baseTexId, int shadowTexId, int baseRampTexId, int specRampTexId,
     const char* newlineTargets) {
-    if (!newlineTargets || !newlineTargets[0]) return 0;
+    const bool inPlaceEdit = (gEditBucketIdx >= 0 && static_cast<size_t>(gEditBucketIdx) < gPendingBuckets.size() && gPendingBuckets[gEditBucketIdx]);
+    if (!inPlaceEdit && (!newlineTargets || !newlineTargets[0])) return 0;
 
-    int bucketIdx = static_cast<int>(gPendingBuckets.size());
-    auto bucket = std::make_unique<ToonBucket>();
-    bucket->name = name ? name : "";
+    int bucketIdx = inPlaceEdit ? gEditBucketIdx : static_cast<int>(gPendingBuckets.size());
+    std::unique_ptr<ToonBucket> newBucket;
+    ToonBucket* bucket = nullptr;
+    if (inPlaceEdit) {
+        bucket = gPendingBuckets[gEditBucketIdx].get();
+        bucket->params = MaterialParams{};
+    } else {
+        newBucket = std::make_unique<ToonBucket>();
+        bucket = newBucket.get();
+        bucket->name = name ? name : "";
+    }
     auto& p = bucket->params;
     p.toonMode = toonMode;
     p.baseWeight = baseWeight;
@@ -5487,6 +6257,10 @@ extern "C" __declspec(dllexport) int rp_toon_add_bucket(
     p.shadowTexId = shadowTexId;
     p.baseRampTexId = baseRampTexId;
     p.specRampTexId = specRampTexId;
+
+    if (inPlaceEdit) {
+        return 1;
+    }
 
     MSelectionList rawSel;
     std::istringstream stream(newlineTargets);
@@ -5535,7 +6309,7 @@ extern "C" __declspec(dllexport) int rp_toon_add_bucket(
     }
 
     if (bucket->selection.length() == 0) return 0;
-    gPendingBuckets.push_back(std::move(bucket));
+    gPendingBuckets.push_back(std::move(newBucket));
     return 1;
 }
 
@@ -5544,8 +6318,9 @@ extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_extra(
     int highlightFacingTexId,
     int highlightSource
 ) {
-    if (gPendingBuckets.empty() || !gPendingBuckets.back()) return;
-    auto& p = gPendingBuckets.back()->params;
+    auto* tb = getEditableBucket();
+    if (!tb) return;
+    auto& p = tb->params;
     p.shadowFacingTexId = shadowFacingTexId;
     p.highlightFacingTexId = highlightFacingTexId;
     p.highlightSource = highlightSource;
@@ -5559,8 +6334,9 @@ extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_v2(
     int projTarget,
     const double* projMatrix16
 ) {
-    if (gPendingBuckets.empty() || !gPendingBuckets.back()) return;
-    auto& p = gPendingBuckets.back()->params;
+    auto* tb = getEditableBucket();
+    if (!tb) return;
+    auto& p = tb->params;
     p.highlightTexId = highlightTexId;
     p.opacityTexId = opacityTexId;
     p.opacitySource = opacitySource;
@@ -5584,8 +6360,9 @@ extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_spec_aniso(
     float specAnisotropy,
     float specRotation
 ) {
-    if (gPendingBuckets.empty() || !gPendingBuckets.back()) return;
-    auto& p = gPendingBuckets.back()->params;
+    auto* tb = getEditableBucket();
+    if (!tb) return;
+    auto& p = tb->params;
     p.specAnisotropy = specAnisotropy;
     p.specRotation = specRotation;
 }
@@ -5608,8 +6385,9 @@ extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_pbr(
     float normalStrength,
     int pbrMapsTexId
 ) {
-    if (gPendingBuckets.empty() || !gPendingBuckets.back()) return;
-    auto& p = gPendingBuckets.back()->params;
+    auto* tb = getEditableBucket();
+    if (!tb) return;
+    auto& p = tb->params;
     p.pbrDiffuseRoughness = diffuseRoughness;
     p.pbrMetalness = metalness;
     p.pbrSpecIOR = specIOR;
@@ -5639,8 +6417,9 @@ extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_rtx_detail(
     int detailBlendMode,
     float detailAlpha
 ) {
-    if (gPendingBuckets.empty()) return;
-    auto& p = gPendingBuckets.back()->params;
+    auto* tb = getEditableBucket();
+    if (!tb) return;
+    auto& p = tb->params;
     p.rtxBaseUvSet = baseUvSet;
     p.rtxDetailTexId = detailTexId;
     p.rtxDetailUvSet = detailUvSet;
@@ -5662,8 +6441,9 @@ extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_pbr_trans_sss(
     int sssType,
     int thinWalled
 ) {
-    if (gPendingBuckets.empty() || !gPendingBuckets.back()) return;
-    auto& p = gPendingBuckets.back()->params;
+    auto* tb = getEditableBucket();
+    if (!tb) return;
+    auto& p = tb->params;
     p.pbrTransmission = std::clamp(transmission, 0.0f, 1.0f);
     if (transColor) { p.pbrTransColor[0] = transColor[0]; p.pbrTransColor[1] = transColor[1]; p.pbrTransColor[2] = transColor[2]; }
     p.pbrTransDepth = std::max(0.0f, transDepth);
@@ -5899,13 +6679,17 @@ extern "C" __declspec(dllexport) void rp_toon_rtx_proxy_add_node(
 }
 
 extern "C" __declspec(dllexport) void rp_toon_rtx_proxy_end() {
+    const bool bothEmpty = gRtxActiveProxyAssets.empty() && gRtxPendingProxyAssets.empty()
+                        && gRtxActiveProxyNodes.empty() && gRtxPendingProxyNodes.empty();
     gRtxActiveProxyAssets = std::move(gRtxPendingProxyAssets);
     gRtxActiveProxyNodes = std::move(gRtxPendingProxyNodes);
     gRtxProxyNodeByDagKey.clear();
     for (size_t i = 0; i < gRtxActiveProxyNodes.size(); ++i) {
         gRtxProxyNodeByDagKey[gRtxActiveProxyNodes[i].dagKey] = i;
     }
-    ++gRtxProxyRevision;
+    if (!bothEmpty) {
+        ++gRtxProxyRevision;
+    }
 }
 
 extern "C" __declspec(dllexport) const char* rp_toon_rtx_oidn_info() {
@@ -6120,6 +6904,24 @@ extern "C" __declspec(dllexport) int rp_toon_verify_shader(const char* path) {
         return -3;
     }
     mgr->releaseShader(shdInst);
+
+    MShaderInstance* clayInst = mgr->getEffectsFileShader(mpath, "DarkGrayClay", nullptr, 0, false);
+    if (!clayInst) {
+        MString err = MShaderManager::getLastError();
+        MString src = MShaderManager::getLastErrorSource(true, true, 2);
+        gLastError = std::string("DarkGrayClay: ") + err.asChar() + "\n" + src.asChar();
+        return -4;
+    }
+    mgr->releaseShader(clayInst);
+
+    MShaderInstance* defInst = mgr->getEffectsFileShader(mpath, "DefaultGrayClay", nullptr, 0, false);
+    if (!defInst) {
+        MString err = MShaderManager::getLastError();
+        MString src = MShaderManager::getLastErrorSource(true, true, 2);
+        gLastError = std::string("DefaultGrayClay: ") + err.asChar() + "\n" + src.asChar();
+        return -5;
+    }
+    mgr->releaseShader(defInst);
     gLastError.clear();
     return 1;
 }
@@ -6257,6 +7059,136 @@ extern "C" __declspec(dllexport) void rp_toon_blend_layer(
     std::vector<int> txMap, tyMap, axMap, ayMap;
     const bool resizeTop = (topRgba != nullptr && (topW != w || topH != h));
     const bool resizeAlpha = (alphaArr != nullptr && (alphaW != w || alphaH != h));
+    const int aOff = (alphaStride == 4) ? 3 : 0;
+
+    // Fast branch-hoisted path for same-resolution layers (covers 98%+ of Maya layeredTexture layers!)
+    if (!resizeTop && !resizeAlpha) {
+        const size_t nPx = static_cast<size_t>(w) * static_cast<size_t>(h);
+        if (firstLayer) {
+            if (mode == 0) {
+                if (topRgba) {
+                    for (size_t i = 0; i < nPx; ++i) {
+                        const float* tp = topRgba + i * 4u;
+                        float* d = outRgba + i * 4u;
+                        d[0] = tp[0]; d[1] = tp[1]; d[2] = tp[2]; d[3] = 1.0f;
+                    }
+                } else {
+                    for (size_t i = 0; i < nPx; ++i) {
+                        float* d = outRgba + i * 4u;
+                        d[0] = topR; d[1] = topG; d[2] = topB; d[3] = 1.0f;
+                    }
+                }
+                return;
+            }
+            if (mode == 5 || mode == 6) {
+                for (size_t i = 0; i < nPx; ++i) {
+                    float* d = outRgba + i * 4u;
+                    d[0] = 0.0f; d[1] = 0.0f; d[2] = 0.0f; d[3] = 1.0f;
+                }
+                return;
+            }
+            if (mode != 9) {
+                if (topRgba && !alphaArr && std::fabs(alphaScalar - 1.0f) <= 1e-6f) {
+                    for (size_t i = 0; i < nPx; ++i) {
+                        const float* tp = topRgba + i * 4u;
+                        float* d = outRgba + i * 4u;
+                        d[0] = tp[0]; d[1] = tp[1]; d[2] = tp[2]; d[3] = 1.0f;
+                    }
+                    return;
+                }
+                for (size_t i = 0; i < nPx; ++i) {
+                    float tr = topRgba ? topRgba[i * 4u + 0u] : topR;
+                    float tg = topRgba ? topRgba[i * 4u + 1u] : topG;
+                    float tb = topRgba ? topRgba[i * 4u + 2u] : topB;
+                    float a = alphaArr ? alphaArr[i * static_cast<size_t>(alphaStride) + aOff] : alphaScalar;
+                    float* d = outRgba + i * 4u;
+                    d[0] = tr * a; d[1] = tg * a; d[2] = tb * a; d[3] = 1.0f;
+                }
+                return;
+            }
+        } else if (mode == 1) { // Over
+            if (topRgba && alphaArr) {
+                for (size_t i = 0; i < nPx; ++i) {
+                    float a = alphaArr[i * static_cast<size_t>(alphaStride) + aOff];
+                    float ia = 1.0f - a;
+                    const float* tp = topRgba + i * 4u;
+                    float* d = outRgba + i * 4u;
+                    d[0] = tp[0] * a + d[0] * ia;
+                    d[1] = tp[1] * a + d[1] * ia;
+                    d[2] = tp[2] * a + d[2] * ia;
+                }
+                return;
+            }
+            if (!topRgba && alphaArr) {
+                for (size_t i = 0; i < nPx; ++i) {
+                    float a = alphaArr[i * static_cast<size_t>(alphaStride) + aOff];
+                    float ia = 1.0f - a;
+                    float* d = outRgba + i * 4u;
+                    d[0] = topR * a + d[0] * ia;
+                    d[1] = topG * a + d[1] * ia;
+                    d[2] = topB * a + d[2] * ia;
+                }
+                return;
+            }
+            if (topRgba && !alphaArr) {
+                float a = alphaScalar, ia = 1.0f - a;
+                for (size_t i = 0; i < nPx; ++i) {
+                    const float* tp = topRgba + i * 4u;
+                    float* d = outRgba + i * 4u;
+                    d[0] = tp[0] * a + d[0] * ia;
+                    d[1] = tp[1] * a + d[1] * ia;
+                    d[2] = tp[2] * a + d[2] * ia;
+                }
+                return;
+            }
+        } else if (mode == 6) { // Multiply
+            if (topRgba && alphaArr) {
+                for (size_t i = 0; i < nPx; ++i) {
+                    float a = alphaArr[i * static_cast<size_t>(alphaStride) + aOff];
+                    float ia = 1.0f - a;
+                    const float* tp = topRgba + i * 4u;
+                    float* d = outRgba + i * 4u;
+                    d[0] *= (tp[0] * a + ia);
+                    d[1] *= (tp[1] * a + ia);
+                    d[2] *= (tp[2] * a + ia);
+                }
+                return;
+            }
+            if (!topRgba && alphaArr) {
+                for (size_t i = 0; i < nPx; ++i) {
+                    float a = alphaArr[i * static_cast<size_t>(alphaStride) + aOff];
+                    float ia = 1.0f - a;
+                    float* d = outRgba + i * 4u;
+                    d[0] *= (topR * a + ia);
+                    d[1] *= (topG * a + ia);
+                    d[2] *= (topB * a + ia);
+                }
+                return;
+            }
+            if (topRgba && !alphaArr) {
+                float a = alphaScalar, ia = 1.0f - a;
+                for (size_t i = 0; i < nPx; ++i) {
+                    const float* tp = topRgba + i * 4u;
+                    float* d = outRgba + i * 4u;
+                    d[0] *= (tp[0] * a + ia);
+                    d[1] *= (tp[1] * a + ia);
+                    d[2] *= (tp[2] * a + ia);
+                }
+                return;
+            }
+        } else if (mode == 4) { // Add
+            for (size_t i = 0; i < nPx; ++i) {
+                float tr = topRgba ? topRgba[i * 4u + 0u] : topR;
+                float tg = topRgba ? topRgba[i * 4u + 1u] : topG;
+                float tb = topRgba ? topRgba[i * 4u + 2u] : topB;
+                float a = alphaArr ? alphaArr[i * static_cast<size_t>(alphaStride) + aOff] : alphaScalar;
+                float* d = outRgba + i * 4u;
+                d[0] += tr * a; d[1] += tg * a; d[2] += tb * a;
+            }
+            return;
+        }
+    }
+
     if (resizeTop) {
         txMap.resize(static_cast<size_t>(w));
         tyMap.resize(static_cast<size_t>(h));
@@ -6269,7 +7201,6 @@ extern "C" __declspec(dllexport) void rp_toon_blend_layer(
         for (int x = 0; x < w; ++x) axMap[x] = (w > 1) ? static_cast<int>(static_cast<double>(x) * (alphaW - 1) / (w - 1)) : 0;
         for (int y = 0; y < h; ++y) ayMap[y] = (h > 1) ? static_cast<int>(static_cast<double>(y) * (alphaH - 1) / (h - 1)) : 0;
     }
-    const int aOff = (alphaStride == 4) ? 3 : 0;
     for (int y = 0; y < h; ++y) {
         float* oRow = outRgba + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
         const float* tRow = topRgba ? (topRgba + static_cast<size_t>(resizeTop ? tyMap[y] : y) * static_cast<size_t>(topW) * 4u) : nullptr;
@@ -6284,9 +7215,11 @@ extern "C" __declspec(dllexport) void rp_toon_blend_layer(
             float* d = oRow + static_cast<size_t>(x) * 4u;
             if (mode == 0) {
                 d[0] = tr; d[1] = tg; d[2] = tb;
+                if (firstLayer) d[3] = 1.0f;
                 continue;
             }
             if (firstLayer) {
+                d[3] = 1.0f;
                 if (mode == 5 || mode == 6) {
                     d[0] = 0.0f; d[1] = 0.0f; d[2] = 0.0f;
                 } else if (mode == 9) {
@@ -6426,6 +7359,94 @@ extern "C" __declspec(dllexport) void rp_toon_remap_hsv_rgba(
     }
 }
 
+extern "C" __declspec(dllexport) void rp_toon_remap_value_rgba(
+    const float* srcRgba, float* dstRgba, int numPixels,
+    int chMode, int alphaIsLum, float ag, float ao,
+    float imin, float imax, float omin, float omax,
+    const float* vLut512) {
+    // chMode: 0=R, 1=G, 2=B, 3=Alpha(file), 4=Alpha(non-file luma)
+    if (!srcRgba || !dstRgba || numPixels <= 0) return;
+    const float invSpan = 1.0f / std::max(imax - imin, 1e-6f);
+    const float outSpan = omax - omin;
+    const bool hasGain = std::fabs(ag - 1.0f) > 1e-5f;
+    const bool hasOff = std::fabs(ao) > 1e-5f;
+    for (int i = 0; i < numPixels; ++i) {
+        const float* s = srcRgba + static_cast<size_t>(i) * 4u;
+        float ch = 0.0f;
+        if (chMode == 3) {
+            ch = alphaIsLum ? (0.2126f * s[0] + 0.7152f * s[1] + 0.0722f * s[2]) : s[3];
+            if (hasGain) ch *= ag;
+            if (hasOff) ch += ao;
+            if (ch < 0.0f) ch = 0.0f; else if (ch > 1.0f) ch = 1.0f;
+        } else if (chMode == 4) {
+            ch = 0.2126f * s[0] + 0.7152f * s[1] + 0.0722f * s[2];
+            if (ch < 0.0f) ch = 0.0f; else if (ch > 1.0f) ch = 1.0f;
+        } else if (chMode == 1) {
+            ch = s[1];
+        } else if (chMode == 2) {
+            ch = s[2];
+        } else {
+            ch = s[0];
+        }
+        float t = (ch - imin) * invSpan;
+        if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+        float cv = t;
+        if (vLut512) {
+            int idx = static_cast<int>(t * 511.0f);
+            if (idx < 0) idx = 0; else if (idx > 511) idx = 511;
+            cv = vLut512[idx];
+        }
+        float ov = omin + cv * outSpan;
+        float oa = ov < 0.0f ? 0.0f : (ov > 1.0f ? 1.0f : ov);
+        float* d = dstRgba + static_cast<size_t>(i) * 4u;
+        d[0] = ov;
+        d[1] = ov;
+        d[2] = ov;
+        d[3] = oa;
+    }
+}
+
+extern "C" __declspec(dllexport) void rp_toon_decode_u8_rgba(
+    const uint8_t* srcTopDown, int w, int h, int rowStrideBytes,
+    float* dstBottomUpF32, int isSrgb, int toAcescg) {
+    if (!srcTopDown || !dstBottomUpF32 || w <= 0 || h <= 0) return;
+    static float srgbLut[256];
+    static float linLut[256];
+    static bool lutInit = []() {
+        for (int i = 0; i < 256; ++i) {
+            float x = static_cast<float>(i) / 255.0f;
+            linLut[i] = x;
+            srgbLut[i] = (x <= 0.04045f) ? (x / 12.92f) : std::pow((x + 0.055f) / 1.055f, 2.4f);
+        }
+        return true;
+    }();
+    (void)lutInit;
+    const float* lut = isSrgb ? srgbLut : linLut;
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* sRow = srcTopDown + static_cast<size_t>(h - 1 - y) * static_cast<size_t>(rowStrideBytes);
+        float* dRow = dstBottomUpF32 + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+        if (isSrgb && toAcescg) {
+            for (int x = 0; x < w; ++x) {
+                float r = lut[sRow[x * 4 + 0]];
+                float g = lut[sRow[x * 4 + 1]];
+                float b = lut[sRow[x * 4 + 2]];
+                float a = linLut[sRow[x * 4 + 3]];
+                dRow[x * 4 + 0] = 0.6130974024f * r + 0.3395231462f * g + 0.0473794514f * b;
+                dRow[x * 4 + 1] = 0.0701937225f * r + 0.9163538791f * g + 0.0134523985f * b;
+                dRow[x * 4 + 2] = 0.0206155929f * r + 0.1095697729f * g + 0.8698146342f * b;
+                dRow[x * 4 + 3] = a;
+            }
+        } else {
+            for (int x = 0; x < w; ++x) {
+                dRow[x * 4 + 0] = lut[sRow[x * 4 + 0]];
+                dRow[x * 4 + 1] = lut[sRow[x * 4 + 1]];
+                dRow[x * 4 + 2] = lut[sRow[x * 4 + 2]];
+                dRow[x * 4 + 3] = linLut[sRow[x * 4 + 3]];
+            }
+        }
+    }
+}
+
 MStatus initializePlugin(MObject object) {
     MFnPlugin plugin(object, "ReaPencil independent project", "0.8.82", "Any");
     auto renderer = MRenderer::theRenderer();
@@ -6439,10 +7460,25 @@ MStatus initializePlugin(MObject object) {
             return status;
         }
     }
+    if (!gToolChangedCbId) {
+        MStatus cbSt;
+        gToolChangedCbId = MEventMessage::addEventCallback("PostToolChanged", onToolChangedCallback, nullptr, &cbSt);
+        if (!cbSt) gToolChangedCbId = 0;
+    }
+    gQuadDrawCheckedOnce = false;
     return MS::kSuccess;
 }
 
 MStatus uninitializePlugin(MObject) {
+    if (gToolChangedCbId) {
+        MMessage::removeCallback(gToolChangedCbId);
+        gToolChangedCbId = 0;
+    }
+    gQuadDrawActive = false;
+    gQuadDrawCheckedOnce = false;
+    gQuadDrawOverrideMode = -1;
+    gDefaultMatOverrideMode = -1;
+
     auto renderer = MRenderer::theRenderer();
     if (renderer && gOverride) {
         renderer->deregisterOverride(gOverride);
@@ -6459,6 +7495,10 @@ MStatus uninitializePlugin(MObject) {
     gActiveOpaqueToonObjects.clear();
     gActiveTransparentToonObjects.clear();
     gShadowCasterObjects.clear();
+    gQuadDrawBgObjects.clear();
+    gQuadDrawActiveObjects.clear();
+    gHasQuadDrawBg = false;
+    gHasQuadDrawActive = false;
     gHasOpaqueToon = false;
     gHasTransparentToon = false;
     gPendingToonObjects.clear();
@@ -6467,6 +7507,7 @@ MStatus uninitializePlugin(MObject) {
     releaseShadowResources();
     releaseTextures();
     releaseRtxGlResources();
+    waitRtxPreinit();
     gRtxEngine.shutdown();
 
     if (gOpaqueBlend) { MStateManager::releaseBlendState(gOpaqueBlend); gOpaqueBlend = nullptr; }

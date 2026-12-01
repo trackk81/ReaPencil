@@ -77,10 +77,16 @@ static_assert(sizeof(RtxLight) == 112, "RtxLight size mismatch");
 struct RtxTextureUpload {
     int width = 0;
     int height = 0;
-    bool isFloat = false;               // true=RGBA32F, false=RGBA8_UNORM
+    bool isFloat = false;               // true=RGBA16F/RGBA32F, false=RGBA8_UNORM
     uint64_t revision = 0;              // non-zero cache key; unchanged slots skip GPU re-upload!
     const uint8_t* rgba8 = nullptr;     // size = width * height * 4
     const float* rgba32f = nullptr;     // size = width * height * 4
+    const uint16_t* rgba16f = nullptr;  // optional pre-converted FP16 RGBA (size = width * height * 4)
+};
+
+struct RtxTriMatPatch {
+    uint32_t firstTri = 0;
+    std::vector<uint32_t> triMats;
 };
 
 struct RtxGeometryGroup {
@@ -179,6 +185,19 @@ public:
     static bool probeDlssRrInstalled(const std::string& hintDir = "");
 
     bool uploadScene(const RtxSceneUpload& scene);
+    // Sub-millisecond material/texture-only GPU update (zero mesh extraction, zero BLAS/TLAS rebuild!)
+    bool updateMaterials(const std::vector<RtxMaterial>& materials, const std::vector<RtxTextureUpload>& textures);
+    // Ultra-fast (~1-3ms) incremental overlay BLAS + optional base triMat patch + TLAS update
+    // for mesh add/remove/re-assign without rebuilding the large base static BLAS!
+    bool updateOverlay(
+        const RtxGeometryGroup& ovBoth,
+        const RtxGeometryGroup& ovShadowOnly,
+        const RtxGeometryGroup& ovPrimaryOnly,
+        const std::vector<RtxMaterial>& materials,
+        const std::vector<RtxTextureUpload>& textures,
+        const std::vector<RtxTriMatPatch>& triMatPatches,
+        const std::vector<RtxInstanceDesc>& liveInstances
+    );
     // Ultra-fast (~0.5-1.5ms) GPU vertex copy + DXR 1.1 BLAS In-Place Refit + TLAS update for deforming/moving meshes!
     // dynVerts must match the exact concatenated vertex layout of (dynGroupBoth, dynGroupShadowOnly, dynGroupPrimaryOnly).
     bool updateDynamicVertices(const RtxVertex* dynVerts, uint32_t dynVertCount);

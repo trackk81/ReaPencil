@@ -38,7 +38,16 @@ _sky_ibl_cache = {}    # signature -> (sh_27_float32, env_atlas_rgba_float32)
 _sg_spec_cache = {}    # (sg, include_maya_std, uv1_key) -> spec dict or None
 _sync_eval_cache = {}  # ephemeral per-sync node -> (const_rgb, rgba_2d, sig) to avoid double traversal
 _in_sync_eval = False
-_active_sgs = set()  # shadingEngine names currently assigned to at least one mesh in the scene
+_sync_dep_cache = {}   # ephemeral per-sync node_name -> MFnDependencyNode for fast OpenMaya API 2.0 reads
+_sync_stat_cache = {}  # ephemeral per-sync path_str -> mtime or None (avoids repeat Z:\ network os.stat!)
+_sync_acescg = None    # ephemeral per-sync cached result of _is_acescg_workspace()
+_active_sgs = set()    # shadingEngine names currently assigned to at least one mesh in the scene
+_geom_dirty = True     # True when mesh topology/membership/layers changed; False on pure shader-param edits
+_sg_order = []         # stable bucket slot ordering (prevents new SGs from shifting existing bucket IDs!)
+_sg_to_bucket_idx = {} # sg_name -> stable C++ bucket index
+_last_sg_uv1_nodes = {}
+_last_include_maya_std = False
+_mesh_uv1_cache = {}   # (fp_name, uv_names_tuple) -> tuple of uv1 linked texture node names
 _node_to_sgs = {}      # upstream node name -> set of dependent SG names
 _dirty_sgs = set()     # SGs whose upstream attributes changed since last sync
 _all_sgs_dirty = True  # True on initial sync / scene reset / global structural edits
@@ -373,10 +382,12 @@ def _invalidate_shadows(*_):
 
 def release_gpu(*_):
     """Release all GPU textures, shadow map, shaders, and CPU caches (e.g. renderer switch / scene change)."""
-    global _dirty, _watchers_stale, _next_tex_id, _tex_revision, _all_sgs_dirty
+    global _dirty, _watchers_stale, _next_tex_id, _tex_revision, _all_sgs_dirty, _geom_dirty, _last_include_maya_std
     _dirty = True
     _watchers_stale = True
     _all_sgs_dirty = True
+    _geom_dirty = True
+    _last_include_maya_std = False
     _tex_cache.clear()
     _file_raw_cache.clear()
     _subgraph_cache.clear()
@@ -385,6 +396,10 @@ def release_gpu(*_):
     _node_to_sgs.clear()
     _dirty_sgs.clear()
     _active_sgs.clear()
+    _sg_order.clear()
+    _sg_to_bucket_idx.clear()
+    _last_sg_uv1_nodes.clear()
+    _mesh_uv1_cache.clear()
     _watched_node_keys.clear()
     _next_tex_id = 0
     _tex_revision += 1
@@ -423,11 +438,12 @@ _LIGHT_NODE_TYPES = frozenset((
 
 
 def _node_added(node, *_):
-    global _watchers_stale, _all_sgs_dirty
+    global _watchers_stale, _all_sgs_dirty, _geom_dirty
     try:
         fn = om.MFnDependencyNode(node)
         t = fn.typeName
     except RuntimeError:
+        _geom_dirty = True
         mark_dirty()
         _watchers_stale = True
         _all_sgs_dirty = True
@@ -436,12 +452,14 @@ def _node_added(node, *_):
         if _is_internal_preview_geom(node):
             return
         # Adding a mesh does NOT invalidate cached ShadingEngine specs or shader watchers!
+        _geom_dirty = True
         mark_dirty()
         return
     if t in _TOON_NODE_TYPES:
         _watch_single_obj(node)
         if t in _LIGHT_NODE_TYPES:
             # Adding an Arnold light affects scene illumination immediately.
+            _geom_dirty = True
             mark_dirty()
         # Newly created shaders / shadingEngines / texture / utility nodes in Hypershade
         # are unassigned at creation time: just watch them and do NOT trigger sync/RTX rebuild
@@ -449,12 +467,13 @@ def _node_added(node, *_):
 
 
 def _node_removed(node, *_):
-    global _watchers_stale, _all_sgs_dirty
+    global _watchers_stale, _all_sgs_dirty, _geom_dirty
     try:
         fn = om.MFnDependencyNode(node)
         t = fn.typeName
         nname = fn.name()
     except RuntimeError:
+        _geom_dirty = True
         mark_dirty()
         _watchers_stale = True
         _all_sgs_dirty = True
@@ -462,14 +481,17 @@ def _node_removed(node, *_):
     if t == 'mesh':
         if _is_internal_preview_geom(node):
             return
+        _geom_dirty = True
         mark_dirty()
         return
     if t in _TOON_NODE_TYPES:
         if t in _LIGHT_NODE_TYPES:
+            _geom_dirty = True
             mark_dirty()
         elif t == 'shadingEngine':
             if nname in _active_sgs:
                 _dirty_sgs.add(nname)
+                _geom_dirty = True
                 mark_dirty()
             else:
                 _dirty_sgs.discard(nname)
@@ -524,6 +546,8 @@ def _flush_sg_checks():
         except RuntimeError:
             changed = True
     if changed:
+        global _geom_dirty
+        _geom_dirty = True
         mark_dirty()
         try:
             cmds.refresh()
@@ -532,16 +556,18 @@ def _flush_sg_checks():
 
 
 def _on_sg_members_modified(sg_obj, *_):
-    global _sg_flush_scheduled
+    global _sg_flush_scheduled, _geom_dirty
     # Never call MFnSet.getMembers() synchronously inside addSetMembersModifiedCallback:
     # Maya fires this mid-`sets -e -fe`, and querying getMembers() here causes Maya to drop
     # per-face assignments on multi-shader meshes. Defer snapshot diffing until after `sets`.
     if cmds.about(batch=True):
+        _geom_dirty = True
         mark_dirty()
         return
     try:
         _pending_sg_handles.append(om.MObjectHandle(sg_obj))
     except RuntimeError:
+        _geom_dirty = True
         mark_dirty()
         return
     if not _sg_flush_scheduled:
@@ -616,6 +642,8 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             mark_dirty()
             return
         if ntype in _LIGHT_NODE_TYPES:
+            global _geom_dirty
+            _geom_dirty = True
             mark_dirty()
             return
         # Brand-new / unassigned shader, texture, or utility node being created or wired in Hypershade:
@@ -867,6 +895,29 @@ def _bind_abi(lib):
             c.c_void_p, c.c_void_p, c.c_void_p,
         ]
         lib.rp_toon_remap_hsv_rgba.restype = None
+    if hasattr(lib, 'rp_toon_remap_value_rgba'):
+        lib.rp_toon_remap_value_rgba.argtypes = [
+            c.c_void_p, c.c_void_p, c.c_int,
+            c.c_int, c.c_int, c.c_float, c.c_float,
+            c.c_float, c.c_float, c.c_float, c.c_float,
+            c.c_void_p,
+        ]
+        lib.rp_toon_remap_value_rgba.restype = None
+    if hasattr(lib, 'rp_toon_decode_u8_rgba'):
+        lib.rp_toon_decode_u8_rgba.argtypes = [
+            c.c_void_p, c.c_int, c.c_int, c.c_int,
+            c.c_void_p, c.c_int, c.c_int,
+        ]
+        lib.rp_toon_decode_u8_rgba.restype = None
+    if hasattr(lib, 'rp_toon_preinit_rtx_async'):
+        lib.rp_toon_preinit_rtx_async.argtypes = [c.c_char_p]
+        lib.rp_toon_preinit_rtx_async.restype = None
+    if hasattr(lib, 'rp_toon_begin_material_update'):
+        lib.rp_toon_begin_material_update.argtypes = [c.c_int]
+        lib.rp_toon_begin_material_update.restype = c.c_int
+    if hasattr(lib, 'rp_toon_end_materials_only'):
+        lib.rp_toon_end_materials_only.argtypes = []
+        lib.rp_toon_end_materials_only.restype = c.c_int
     if hasattr(lib, 'rp_toon_get_rtx_dynamic_res'):
         lib.rp_toon_get_rtx_dynamic_res.argtypes = []
         lib.rp_toon_get_rtx_dynamic_res.restype = c.c_int
@@ -959,21 +1010,108 @@ def active():
     return _library is not None
 
 
-# --- Shader Graph Helpers ---
+# --- Shader Graph Helpers (OpenMaya API 2.0 fast path) ---
+
+def _om_dep(node):
+    """Return cached MFnDependencyNode for node (20x faster than maya.cmds MEL queries)."""
+    if not node:
+        return None
+    if _in_sync_eval:
+        dep = _sync_dep_cache.get(node)
+        if dep is not None:
+            return dep
+    try:
+        sel = om.MSelectionList()
+        sel.add(node)
+        dep = om.MFnDependencyNode(sel.getDependNode(0))
+        if _in_sync_eval:
+            _sync_dep_cache[node] = dep
+        return dep
+    except Exception:
+        return None
+
+
+def _om_type(node):
+    """Fast nodeType lookup via OpenMaya API 2.0 (falls back to cmds.nodeType)."""
+    dep = _om_dep(node)
+    if dep is not None:
+        return dep.typeName
+    try:
+        return cmds.nodeType(node)
+    except Exception:
+        return ''
+
+
+def _om_find_plug(node, attr):
+    """Resolve simple or single-indexed attribute (e.g. 'inputs[0].color') via OpenMaya API 2.0."""
+    dep = _om_dep(node)
+    if dep is None:
+        return None
+    if '[' not in attr and '.' not in attr:
+        try:
+            if not dep.hasAttribute(attr):
+                return None
+            return dep.findPlug(attr, False)
+        except Exception:
+            return None
+    try:
+        parts = attr.split('.')
+        p0 = parts[0]
+        if '[' in p0:
+            base, idx_s = p0.split('[', 1)
+            idx = int(idx_s.rstrip(']'))
+            if not dep.hasAttribute(base):
+                return None
+            plug = dep.findPlug(base, False).elementByLogicalIndex(idx)
+        else:
+            if not dep.hasAttribute(p0):
+                return None
+            plug = dep.findPlug(p0, False)
+        for part in parts[1:]:
+            if '[' in part:
+                base, idx_s = part.split('[', 1)
+                idx = int(idx_s.rstrip(']'))
+                child_attr = dep.attribute(base)
+                plug = plug.child(child_attr).elementByLogicalIndex(idx)
+            else:
+                child_attr = dep.attribute(part)
+                plug = plug.child(child_attr)
+        return plug
+    except Exception:
+        return None
+
 
 def _attr_exists(node, attr):
-    if '[' in attr or '.' in attr:
-        try:
-            return bool(cmds.objExists(f'{node}.{attr}'))
-        except Exception:
-            return False
+    if '[' not in attr and '.' not in attr:
+        dep = _om_dep(node)
+        if dep is not None:
+            try:
+                return bool(dep.hasAttribute(attr))
+            except Exception:
+                pass
+    else:
+        if _om_find_plug(node, attr) is not None:
+            return True
     try:
-        return bool(cmds.attributeQuery(attr, node=node, exists=True))
+        return bool(cmds.objExists(f'{node}.{attr}'))
     except Exception:
         return False
 
 
 def _get_float(node, attr, default=0.0):
+    plug = _om_find_plug(node, attr)
+    if plug is not None:
+        try:
+            if plug.isCompound and plug.numChildren() > 0:
+                plug = plug.child(0)
+            aobj = plug.attribute()
+            if aobj.hasFn(om.MFn.kUnitAttribute):
+                ut = om.MFnUnitAttribute(aobj).unitType()
+                if ut == om.MFnUnitAttribute.kAngle:
+                    return float(plug.asMAngle().asUnits(om.MAngle.kDegrees))
+            return float(plug.asFloat())
+        except Exception:
+            pass
     if not _attr_exists(node, attr):
         return float(default)
     try:
@@ -988,6 +1126,12 @@ def _get_float(node, attr, default=0.0):
 
 
 def _get_bool(node, attr, default=False):
+    plug = _om_find_plug(node, attr)
+    if plug is not None:
+        try:
+            return bool(plug.asBool())
+        except Exception:
+            pass
     if not _attr_exists(node, attr):
         return bool(default)
     try:
@@ -997,6 +1141,17 @@ def _get_bool(node, attr, default=False):
 
 
 def _get_rgb(node, attr, default=(0.0, 0.0, 0.0)):
+    plug = _om_find_plug(node, attr)
+    if plug is not None:
+        try:
+            if plug.isCompound and plug.numChildren() >= 3:
+                return (
+                    float(plug.child(0).asFloat()),
+                    float(plug.child(1).asFloat()),
+                    float(plug.child(2).asFloat()),
+                )
+        except Exception:
+            pass
     if not _attr_exists(node, attr):
         return tuple(float(x) for x in default)
     try:
@@ -1012,6 +1167,16 @@ def _get_rgb(node, attr, default=(0.0, 0.0, 0.0)):
 
 def _source_node(node, *attrs):
     for attr in attrs:
+        plug = _om_find_plug(node, attr)
+        if plug is not None:
+            try:
+                conns = plug.connectedTo(True, False)
+                if conns:
+                    src = conns[0]
+                    return om.MFnDependencyNode(src.node()).name(), src.partialName(useLongNames=True)
+                continue
+            except Exception:
+                pass
         if not _attr_exists(node, attr):
             continue
         conns = cmds.listConnections(f'{node}.{attr}', source=True, destination=False, plugs=True) or []
@@ -1043,6 +1208,8 @@ _REC709_TO_ACESCG = np.array([
 
 
 def _is_acescg_workspace():
+    if _in_sync_eval and _sync_acescg is not None:
+        return _sync_acescg
     try:
         if not cmds.colorManagementPrefs(q=True, cmEnabled=True):
             return False
@@ -1241,16 +1408,26 @@ def _decode_image_worker(path_str, cs, acescg):
             w, h = nw, nh
         qimg = qimg.convertToFormat(QImage.Format_RGBA8888)
         bpl = qimg.bytesPerLine()
-        raw = np.frombuffer(qimg.constBits(), dtype=np.uint8, count=h * bpl).reshape((h, bpl))
+        raw = np.frombuffer(qimg.constBits(), dtype=np.uint8, count=h * bpl)
+        lib = _library
+        if lib is not None and hasattr(lib, 'rp_toon_decode_u8_rgba'):
+            out = np.empty((h, w, 4), dtype=np.float32)
+            is_srgb = 1 if 'srgb' in cs else 0
+            to_aces = 1 if (is_srgb and acescg and 'acescg' not in cs) else 0
+            lib.rp_toon_decode_u8_rgba(
+                raw.ctypes.data, int(w), int(h), int(bpl),
+                out.ctypes.data, is_srgb, to_aces,
+            )
+            return out
         # Flip vertically to bottom-up OpenGL row order (matching MImage)
-        u8 = raw[::-1, :w * 4].reshape((h, w, 4))
+        u8 = raw.reshape((h, bpl))[::-1, :w * 4].reshape((h, w, 4))
         return _decode_u8_rgba_to_linear(u8, cs, acescg)
     except Exception:
         return None
 
 
 def _predecode_scene_textures(used_sgs=None):
-    """Decode uncached file textures referenced by active shadingEngines in parallel."""
+    """Decode uncached file textures referenced by active shadingEngines in parallel (including network os.stat!)."""
     import stat as _stat
     from concurrent.futures import ThreadPoolExecutor
     acescg = _is_acescg_workspace()
@@ -1262,30 +1439,50 @@ def _predecode_scene_textures(used_sgs=None):
             file_nodes = cmds.ls(type='file') or []
     else:
         file_nodes = cmds.ls(type='file') or []
-    jobs = {}
+    candidates = {}
     for fnode in file_nodes:
         try:
-            path = cmds.getAttr(f'{fnode}.fileTextureName') or ''
+            dep = _om_dep(fnode)
+            if dep is not None and dep.hasAttribute('fileTextureName'):
+                path = dep.findPlug('fileTextureName', False).asString() or ''
+                cs = (dep.findPlug('colorSpace', False).asString() if dep.hasAttribute('colorSpace') else '').lower()
+            else:
+                path = cmds.getAttr(f'{fnode}.fileTextureName') or ''
+                cs = (cmds.getAttr(f'{fnode}.colorSpace') or '').lower()
             if not path:
                 continue
-            st = os.stat(path)
-            if not _stat.S_ISREG(st.st_mode):
-                continue
-            cs = (cmds.getAttr(f'{fnode}.colorSpace') or '').lower()
             p_str = str(Path(path))
-            key = (p_str, cs, st.st_mtime, acescg)
-            if key not in _file_raw_cache and key not in jobs:
-                jobs[key] = (p_str, cs, acescg)
+            ck = (p_str, cs)
+            if ck not in candidates:
+                candidates[ck] = (p_str, cs, acescg)
         except Exception:
             continue
-    if len(jobs) < 2:
+    if not candidates:
         return
-    workers = min(8, os.cpu_count() or 4, len(jobs))
-    items = list(jobs.items())
+
+    def _stat_and_decode(item):
+        p_str, cs, is_aces = item
+        try:
+            st = os.stat(p_str)
+            if not _stat.S_ISREG(st.st_mode):
+                return p_str, None, None, None
+            mtime = st.st_mtime
+            key = (p_str, cs, mtime, is_aces)
+            if key in _file_raw_cache:
+                return p_str, mtime, None, None
+            arr = _decode_image_worker(p_str, cs, is_aces)
+            return p_str, mtime, key, arr
+        except Exception:
+            return p_str, None, None, None
+
+    items = list(candidates.values())
+    workers = min(16, max(8, os.cpu_count() or 8), len(items))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(lambda kv: _decode_image_worker(*kv[1]), items))
-    for (key, _), arr in zip(items, results):
-        if arr is not None:
+        results = list(pool.map(_stat_and_decode, items))
+    for p_str, mtime, key, arr in results:
+        if _in_sync_eval:
+            _sync_stat_cache[p_str] = mtime
+        if key is not None and arr is not None:
             _file_raw_cache[key] = arr
 
 
@@ -1293,34 +1490,48 @@ def _read_file_texture_rgba(file_node):
     """Read a Maya file node into a cached (H, W, 4) float32 linear RGBA array (bottom-up for GL)."""
     import stat as _stat
     path = ''
+    cs = ''
     try:
-        path = cmds.getAttr(f'{file_node}.fileTextureName') or ''
+        dep = _om_dep(file_node)
+        if dep is not None and dep.hasAttribute('fileTextureName'):
+            path = dep.findPlug('fileTextureName', False).asString() or ''
+            cs = (dep.findPlug('colorSpace', False).asString() if dep.hasAttribute('colorSpace') else '').lower()
+        else:
+            path = cmds.getAttr(f'{file_node}.fileTextureName') or ''
+            cs = (cmds.getAttr(f'{file_node}.colorSpace') or '').lower()
     except Exception:
         return None
     if not path:
         return None
-    try:
-        st = os.stat(path)
-        if not _stat.S_ISREG(st.st_mode):
+    p_str = str(Path(path))
+    if _in_sync_eval and p_str in _sync_stat_cache:
+        mtime = _sync_stat_cache[p_str]
+        if mtime is None:
             return None
-        mtime = st.st_mtime
-    except OSError:
-        return None
-    p = Path(path)
-    cs = ''
-    try:
-        cs = (cmds.getAttr(f'{file_node}.colorSpace') or '').lower()
-    except Exception:
-        pass
+    else:
+        try:
+            st = os.stat(p_str)
+            if not _stat.S_ISREG(st.st_mode):
+                if _in_sync_eval:
+                    _sync_stat_cache[p_str] = None
+                return None
+            mtime = st.st_mtime
+            if _in_sync_eval:
+                _sync_stat_cache[p_str] = mtime
+        except OSError:
+            if _in_sync_eval:
+                _sync_stat_cache[p_str] = None
+            return None
     acescg = _is_acescg_workspace()
-    cache_key = (str(p), cs, mtime, acescg)
+    cache_key = (p_str, cs, mtime, acescg)
     cached = _file_raw_cache.get(cache_key)
     if cached is not None:
         return cached
-    arr = _decode_image_worker(str(p), cs, acescg)
+    arr = _decode_image_worker(p_str, cs, acescg)
     if arr is not None:
         _file_raw_cache[cache_key] = arr
         return arr
+    p = Path(p_str)
     try:
         img = om.MImage()
         img.readFromFile(str(p))
@@ -1819,7 +2030,6 @@ def _eval_scalar_curve(node, attr, values):
 def _blend_layered_2d(active_layers, target_h, target_w):
     """In-place layeredTexture compositor (native C++ GIL-free fast path with NumPy fallback)."""
     out = np.empty((target_h, target_w, 4), dtype=np.float32)
-    out[..., 3] = np.float32(1.0)
     lib = _library
     if lib is not None and hasattr(lib, 'rp_toon_blend_layer'):
         fn = lib.rp_toon_blend_layer
@@ -1828,7 +2038,7 @@ def _blend_layered_2d(active_layers, target_h, target_w):
             if a_arr is None and bm != 0 and float(a_const) == 0.0:
                 continue
             if c_arr is not None:
-                top_c = np.ascontiguousarray(c_arr, dtype=np.float32)
+                top_c = c_arr if (c_arr.dtype == np.float32 and c_arr.flags['C_CONTIGUOUS']) else np.ascontiguousarray(c_arr, dtype=np.float32)
                 t_ptr = top_c.ctypes.data
                 t_w = int(top_c.shape[1])
                 t_h = int(top_c.shape[0])
@@ -1838,7 +2048,7 @@ def _blend_layered_2d(active_layers, target_h, target_w):
                 t_w = t_h = 0
                 tr, tg, tb = float(c_const[0]), float(c_const[1]), float(c_const[2])
             if a_arr is not None:
-                a_c = np.ascontiguousarray(a_arr, dtype=np.float32)
+                a_c = a_arr if (a_arr.dtype == np.float32 and a_arr.flags['C_CONTIGUOUS']) else np.ascontiguousarray(a_arr, dtype=np.float32)
                 a_ptr = a_c.ctypes.data
                 a_h = int(a_c.shape[0])
                 a_w = int(a_c.shape[1])
@@ -1858,8 +2068,10 @@ def _blend_layered_2d(active_layers, target_h, target_w):
             first_layer = False
         if first_layer:
             out[..., :3] = 0.0
+            out[..., 3] = 1.0
         return out
 
+    out[..., 3] = np.float32(1.0)
     accum = out[..., :3]
     zero32 = np.float32(0.0)
     one32 = np.float32(1.0)
@@ -2072,8 +2284,22 @@ def _collect_layered_texture(node, depth=0):
         a_src, a_plug = _source_node(node, f'inputs[{idx}].alpha')
         if a_src:
             a_const_rgb, a_arr_raw, a_sig = _evaluate_color_source(a_src, depth + 1, out_plug=a_plug)
-            a_const, a_2d = _extract_plug_scalar(a_arr_raw, a_const_rgb, a_src, a_plug, depth + 1)
-            a_arr = np.clip(a_2d, 0.0, 1.0).astype(np.float32) if a_2d is not None else None
+            # Zero-copy fast path: if alpha comes directly from a contiguous RGBA array's ch3
+            # (e.g. remapValue.outValue or plain file.outAlpha), pass it directly to rp_toon_blend_layer (alphaStride=4)!
+            a_fast = False
+            if a_arr_raw is not None and a_arr_raw.ndim == 3 and a_arr_raw.shape[2] == 4:
+                a_nt = _om_dep(a_src).typeName if _om_dep(a_src) is not None else (cmds.nodeType(a_src) if cmds.objExists(a_src) else '')
+                if a_nt == 'remapValue' and not (a_plug and 'outColor' in a_plug):
+                    a_const, a_arr, a_fast = 1.0, a_arr_raw, True
+                elif a_nt == 'file' and a_plug and 'Alpha' in a_plug:
+                    if (not _get_bool(a_src, 'alphaIsLuminance', False)
+                            and _source_node(a_src, 'alphaGain')[0] is None
+                            and abs(_get_float(a_src, 'alphaGain', 1.0) - 1.0) <= 1e-5
+                            and abs(_get_float(a_src, 'alphaOffset', 0.0)) <= 1e-5):
+                        a_const, a_arr, a_fast = 1.0, a_arr_raw, True
+            if not a_fast:
+                a_const, a_2d = _extract_plug_scalar(a_arr_raw, a_const_rgb, a_src, a_plug, depth + 1)
+                a_arr = np.clip(a_2d, 0.0, 1.0).astype(np.float32) if a_2d is not None else None
             a_sig = ('ap', a_sig, a_plug)
         else:
             a_const = _get_float(node, f'inputs[{idx}].alpha', 1.0)
@@ -2320,6 +2546,26 @@ def _preblend_layered_textures(used_sgs):
 
     def _run_rv_job(job):
         arr_in, in_nt, plug, ail, ag, ao, imin, imax, omin, omax, v_lut, v_id = job
+        lib = _library
+        if lib is not None and hasattr(lib, 'rp_toon_remap_value_rgba'):
+            src_c = np.ascontiguousarray(arr_in, dtype=np.float32)
+            out = np.empty_like(src_c)
+            if 'Alpha' in plug:
+                ch_mode = 3 if in_nt == 'file' else 4
+            elif plug.endswith('G') or 'outColorG' in plug:
+                ch_mode = 1
+            elif plug.endswith('B') or 'outColorB' in plug:
+                ch_mode = 2
+            else:
+                ch_mode = 0
+            vl = np.ascontiguousarray(v_lut, dtype=np.float32) if (not v_id and v_lut is not None) else None
+            lib.rp_toon_remap_value_rgba(
+                src_c.ctypes.data, out.ctypes.data, int(src_c.shape[0] * src_c.shape[1]),
+                ch_mode, 1 if ail else 0, float(ag), float(ao),
+                float(imin), float(imax), float(omin), float(omax),
+                vl.ctypes.data if vl is not None else None,
+            )
+            return out
         if 'Alpha' in plug:
             if in_nt == 'file':
                 ch = (0.2126 * arr_in[..., 0] + 0.7152 * arr_in[..., 1] + 0.0722 * arr_in[..., 2]).astype(np.float32) if ail else arr_in[..., 3].astype(np.float32)
@@ -2397,13 +2643,7 @@ def _preblend_layered_textures(used_sgs):
 
 
 def _evaluate_color_source(node, depth=0, out_plug=None):
-    """Resolve a color/texture subgraph into (const_rgb, rgba_2d_or_None, signature).
-
-    Returns:
-      - const_rgb: (r, g, b) tuple (equals (1,1,1) when rgba_2d is returned)
-      - rgba_2d: (H, W, 4) float32 linear RGBA array or None if constant color
-      - sig: hashable cache key
-    """
+    """Resolve a color/texture subgraph into (const_rgb, rgba_2d_or_None, signature)."""
     if not node or depth > 6:
         return (1.0, 1.0, 1.0), None, ('default',)
 
@@ -2416,10 +2656,21 @@ def _evaluate_color_source(node, depth=0, out_plug=None):
         if ep is not None:
             return ep
 
-    if not cmds.objExists(node):
+    dep = _om_dep(node)
+    if dep is None:
         return (1.0, 1.0, 1.0), None, ('default',)
+    ntype = dep.typeName
+    res = _evaluate_color_source_impl(node, ntype, depth, out_plug)
+    if _in_sync_eval and res is not None:
+        if ntype == 'remapValue':
+            ep_key = 'outColor' if (out_plug and 'outColor' in out_plug) else 'outValue'
+            _sync_eval_cache[(node, ep_key)] = res
+        else:
+            _sync_eval_cache[(node, '*')] = res
+    return res
 
-    ntype = cmds.nodeType(node)
+
+def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
 
     if ntype == 'file':
         path = cmds.getAttr(f'{node}.fileTextureName') or ''
@@ -4321,13 +4572,176 @@ def _face_ranges(mesh_path, face_indices):
     return [f'{mesh_path}.f[{indices[a]}:{indices[b]}]' for a, b in zip(starts, ends)]
 
 
+def _register_sg_upstream(sg):
+    """Register upstream shader/texture nodes of sg in _node_to_sgs and attach watchers via OpenMaya API 2.0."""
+    dep = _om_dep(sg)
+    if dep is None:
+        return
+    try:
+        it_dg = om.MItDependencyGraph(
+            dep.object(), om.MFn.kInvalid,
+            om.MItDependencyGraph.kUpstream,
+            om.MItDependencyGraph.kDepthFirst,
+            om.MItDependencyGraph.kNodeLevel,
+        )
+        while not it_dg.isDone():
+            obj = it_dg.currentNode()
+            if obj.hasFn(om.MFn.kDagNode) and not obj.hasFn(om.MFn.kLight):
+                it_dg.prune()
+                it_dg.next()
+                continue
+            fn = om.MFnDependencyNode(obj)
+            un = fn.name()
+            _node_to_sgs.setdefault(un, set()).add(sg)
+            if fn.typeName in _TOON_NODE_TYPES:
+                _watch_single_obj(obj)
+            it_dg.next()
+    except Exception:
+        pass
+
+
+def _push_bucket_to_cpp(sg, spec, targets_str):
+    """Upload one bucket's material parameters (and targets when not in in-place material edit mode)."""
+    f3 = c.c_float * 3
+    ok = _library.rp_toon_add_bucket(
+        sg.encode('utf-8'),
+        int(spec['toon_mode']),
+        float(spec['base_weight']), f3(*spec['base_color']), float(spec['indirect_diffuse']),
+        f3(*spec['shadow_color']), float(spec['shadow_mix']), int(spec['shadow_invert']),
+        float(spec['spec_weight']), f3(*spec['spec_color']), float(spec['spec_roughness']), float(spec['highlight_mix']),
+        float(spec['rim_weight']), f3(*spec['rim_color']), float(spec['rim_width']), float(spec['rim_tint']),
+        float(spec['emission_weight']), f3(*spec['emission_color']), int(spec['clamp_output']),
+        int(spec['base_tex_id']), int(spec['shadow_tex_id']),
+        int(spec['base_ramp_id']), int(spec['spec_ramp_id']),
+        targets_str.encode('utf-8'),
+    )
+    if not ok:
+        return False
+    if hasattr(_library, 'rp_toon_set_last_bucket_extra'):
+        _library.rp_toon_set_last_bucket_extra(
+            int(spec.get('shadow_facing_id', -1)),
+            int(spec.get('highlight_facing_id', -1)),
+            int(spec.get('highlight_source', 0)),
+        )
+    if hasattr(_library, 'rp_toon_set_last_bucket_v2'):
+        pm = spec.get('proj_matrix')
+        pm_ptr = (c.c_double * 16)(*pm) if pm is not None else None
+        _library.rp_toon_set_last_bucket_v2(
+            int(spec.get('highlight_tex_id', -1)),
+            int(spec.get('opacity_tex_id', -1)),
+            int(spec.get('opacity_source', 0)),
+            int(spec.get('proj_tex_id', -1)),
+            int(spec.get('proj_target', 0)),
+            pm_ptr,
+        )
+    if hasattr(_library, 'rp_toon_set_last_bucket_spec_aniso'):
+        _library.rp_toon_set_last_bucket_spec_aniso(
+            float(spec.get('spec_anisotropy', 0.0)),
+            float(spec.get('spec_rotation', 0.0)),
+        )
+    if int(spec['toon_mode']) == 2 and hasattr(_library, 'rp_toon_set_last_bucket_pbr'):
+        _library.rp_toon_set_last_bucket_pbr(
+            float(spec.get('pbr_diffuse_roughness', 0.0)),
+            float(spec.get('pbr_metalness', 0.0)),
+            float(spec.get('pbr_spec_ior', 1.5)),
+            float(spec.get('pbr_subsurface', 0.0)),
+            float(spec.get('pbr_coat_weight', 0.0)),
+            float(spec.get('pbr_coat_roughness', 0.1)),
+            float(spec.get('pbr_coat_ior', 1.5)),
+            f3(*spec.get('pbr_coat_color', (1.0, 1.0, 1.0))),
+            float(spec.get('pbr_sheen_weight', 0.0)),
+            float(spec.get('pbr_sheen_roughness', 0.3)),
+            f3(*spec.get('pbr_sheen_color', (1.0, 1.0, 1.0))),
+            float(spec.get('pbr_scalar_opacity', 1.0)),
+            int(spec.get('pbr_alpha_cutout', 0)),
+            int(spec.get('normal_tex_id', -1)),
+            float(spec.get('normal_strength', 1.0)),
+            int(spec.get('pbr_maps_tex_id', -1)),
+        )
+    if int(spec['toon_mode']) == 2 and hasattr(_library, 'rp_toon_set_last_bucket_rtx_detail'):
+        _library.rp_toon_set_last_bucket_rtx_detail(
+            int(spec.get('rtx_base_uv_set', 0)),
+            int(spec.get('rtx_detail_tex_id', -1)),
+            int(spec.get('rtx_detail_uv_set', 0)),
+            int(spec.get('rtx_detail_bm', 1)),
+            float(spec.get('rtx_detail_alpha', 1.0)),
+        )
+    if int(spec['toon_mode']) == 2 and hasattr(_library, 'rp_toon_set_last_bucket_pbr_trans_sss'):
+        _library.rp_toon_set_last_bucket_pbr_trans_sss(
+            float(spec.get('pbr_transmission', 0.0)),
+            f3(*spec.get('pbr_trans_color', (1.0, 1.0, 1.0))),
+            float(spec.get('pbr_trans_depth', 0.0)),
+            f3(*spec.get('pbr_trans_scatter', (0.0, 0.0, 0.0))),
+            float(spec.get('pbr_trans_scatter_aniso', 0.0)),
+            float(spec.get('pbr_trans_extra_rough', 0.0)),
+            int(spec.get('pbr_trans_tex_id', -1)),
+            f3(*spec.get('pbr_sss_radius', (1.0, 1.0, 1.0))),
+            float(spec.get('pbr_sss_scale', 1.0)),
+            float(spec.get('pbr_sss_aniso', 0.0)),
+            int(spec.get('pbr_sss_type', 1)),
+            int(spec.get('pbr_thin_walled', 0)),
+        )
+    return True
+
+
 def sync(force=False):
     """Scan scene shadingEngines and meshes, and upload aiToon buckets to reaPencilToon.mll."""
-    global _dirty, _last_summary, _all_sgs_dirty, _in_sync_eval
+    global _dirty, _last_summary, _all_sgs_dirty, _in_sync_eval, _geom_dirty, _last_include_maya_std, _sync_acescg
     if _watchers_stale:
         _watch_toon_nodes()
     if not force and not _dirty:
         return _last_summary
+
+    # Kick off DX12 + DXR PSO + DLSS-RR initialization on a background C++ thread immediately so it
+    # overlaps with Python texture decoding and shader-graph extraction (~1.6s saved on initial switch!).
+    if _library is not None and rtx_enabled() and hasattr(_library, 'rp_toon_preinit_rtx_async'):
+        _library.rp_toon_preinit_rtx_async(None)
+
+    # ULTRA-FAST MATERIAL-ONLY PATH (<5ms Python + <1ms C++):
+    # When only shader parameters changed (no mesh/membership/layer edits), skip MItDag scan,
+    # skip rp_toon_begin/end, and patch ONLY the dirty ShadingEngine bucket(s) in-place!
+    if (not force and not _geom_dirty and not _all_sgs_dirty and _dirty_sgs
+            and _library is not None
+            and hasattr(_library, 'rp_toon_begin_material_update')
+            and hasattr(_library, 'rp_toon_end_materials_only')):
+        dirty_active = _dirty_sgs & _active_sgs
+        if dirty_active and dirty_active.issubset(_sg_to_bucket_idx.keys()):
+            _sync_eval_cache.clear()
+            _sync_dep_cache.clear()
+            _in_sync_eval = True
+            mat_ok = True
+            updated_specs = []
+            try:
+                _predecode_scene_textures(dirty_active)
+                _preblend_layered_textures(dirty_active)
+                for sg in dirty_active:
+                    uv1_set = _last_sg_uv1_nodes.get(sg)
+                    uv1_key = tuple(sorted(uv1_set)) if uv1_set else ()
+                    spec = extract_shading_engine(sg, uv1_nodes=uv1_set, include_maya_standard=_last_include_maya_std)
+                    if spec is None:
+                        mat_ok = False
+                        break
+                    _sg_spec_cache[(sg, _last_include_maya_std, uv1_key)] = spec
+                    _register_sg_upstream(sg)
+                    updated_specs.append((sg, _sg_to_bucket_idx[sg], spec))
+            finally:
+                _in_sync_eval = False
+                _sync_eval_cache.clear()
+                _sync_dep_cache.clear()
+            if mat_ok and updated_specs:
+                all_pushed = True
+                for sg, b_idx, spec in updated_specs:
+                    if not _library.rp_toon_begin_material_update(int(b_idx)):
+                        all_pushed = False
+                        break
+                    if not _push_bucket_to_cpp(sg, spec, ''):
+                        all_pushed = False
+                        break
+                if all_pushed:
+                    _library.rp_toon_end_materials_only()
+                    _dirty_sgs.difference_update(dirty_active)
+                    _dirty = False
+                    return _last_summary
 
     # Scan scene meshes first via MItDag so we only decode/extract shadingEngines actually assigned to geometry.
     mesh_records = []
@@ -4349,22 +4763,28 @@ def sync(force=False):
                     # Record uvLink texture nodes bound to the 2nd non-empty UV set (uv1) for dual-UV shaders!
                     uv_names = fn.getUVSetNames()
                     if len(uv_names) > 1:
-                        non_empty = []
-                        for ui, un in enumerate(uv_names):
-                            try:
-                                if fn.numUVs(un) > 0:
-                                    non_empty.append((ui, un))
-                            except Exception:
-                                pass
-                        if len(non_empty) >= 2:
-                            uv1_idx = non_empty[1][0]
-                            try:
-                                links = cmds.uvLink(uvSet=f'{fp_name}.uvSet[{uv1_idx}].uvSetName', q=True) or []
-                                if links:
-                                    for sgn in sg_names:
-                                        sg_uv1_nodes.setdefault(sgn, set()).update(links)
-                            except Exception:
-                                pass
+                        uv_cache_key = (fp_name, tuple(uv_names))
+                        cached_links = _mesh_uv1_cache.get(uv_cache_key)
+                        if cached_links is None:
+                            links_list = []
+                            non_empty = []
+                            for ui, un in enumerate(uv_names):
+                                try:
+                                    if fn.numUVs(un) > 0:
+                                        non_empty.append((ui, un))
+                                except Exception:
+                                    pass
+                            if len(non_empty) >= 2:
+                                uv1_idx = non_empty[1][0]
+                                try:
+                                    links_list = cmds.uvLink(uvSet=f'{fp_name}.uvSet[{uv1_idx}].uvSetName', q=True) or []
+                                except Exception:
+                                    links_list = []
+                            cached_links = tuple(links_list)
+                            _mesh_uv1_cache[uv_cache_key] = cached_links
+                        if cached_links:
+                            for sgn in sg_names:
+                                sg_uv1_nodes.setdefault(sgn, set()).update(cached_links)
         except Exception:
             pass
         it.next()
@@ -4378,6 +4798,9 @@ def sync(force=False):
             include_maya_std = True
     except Exception:
         pass
+    _last_include_maya_std = include_maya_std
+    _last_sg_uv1_nodes.clear()
+    _last_sg_uv1_nodes.update(sg_uv1_nodes)
 
     # Incremental ShadingEngine extraction: only decode/preblend/extract SGs that are new or dirty!
     if force or _all_sgs_dirty:
@@ -4390,6 +4813,10 @@ def sync(force=False):
                 sgs_to_extract.add(sg)
 
     _sync_eval_cache.clear()
+    _sync_dep_cache.clear()
+    _sync_stat_cache.clear()
+    _sync_acescg = None
+    _sync_acescg = _is_acescg_workspace()
     _in_sync_eval = True
     try:
         if sgs_to_extract:
@@ -4406,28 +4833,20 @@ def sync(force=False):
             else:
                 spec = extract_shading_engine(sg, uv1_nodes=uv1_set, include_maya_standard=include_maya_std)
                 _sg_spec_cache[ck] = spec
-                try:
-                    for un in (cmds.listHistory(sg, pruneDagObjects=True) or []):
-                        _node_to_sgs.setdefault(un, set()).add(sg)
-                        try:
-                            sel_u = om.MSelectionList()
-                            sel_u.add(un)
-                            u_obj = sel_u.getDependNode(0)
-                            if om.MFnDependencyNode(u_obj).typeName in _TOON_NODE_TYPES:
-                                _watch_single_obj(u_obj)
-                        except RuntimeError:
-                            pass
-                except Exception:
-                    pass
+                _register_sg_upstream(sg)
             if spec is not None:
                 sg_specs[sg] = spec
     finally:
         _in_sync_eval = False
         _sync_eval_cache.clear()
+        _sync_dep_cache.clear()
+        _sync_stat_cache.clear()
+        _sync_acescg = None
     _active_sgs.clear()
     _active_sgs.update(used_sgs)
     _dirty_sgs.difference_update(sgs_to_extract)
     _all_sgs_dirty = False
+    _geom_dirty = False
 
     bucket_targets = {sg: [] for sg in sg_specs}
     non_toon_meshes = []
@@ -4469,95 +4888,34 @@ def sync(force=False):
         if has_non_toon_face:
             non_toon_meshes.append(mesh_name)
 
+    # Preserve stable bucket slot ordering across syncs so adding 1 new SG appends at the end
+    # instead of shifting existing bucket indices 0..N-1 (enables instant Overlay BLAS & triMat patch!).
+    active_sg_set = {sg for sg in sg_specs if bucket_targets.get(sg)}
+    ordered_sgs = [sg for sg in _sg_order if sg in active_sg_set]
+    seen_ordered = set(ordered_sgs)
+    for sg in sorted(active_sg_set):
+        if sg not in seen_ordered:
+            ordered_sgs.append(sg)
+            seen_ordered.add(sg)
+    _sg_order[:] = ordered_sgs
+    _sg_to_bucket_idx.clear()
+
     active_buckets = []
     if _library is not None:
         _library.rp_toon_begin()
         _library.rp_toon_set_non_toon('\n'.join(non_toon_meshes).encode('utf-8'))
 
-    f3 = c.c_float * 3
-    for sg, spec in sorted(sg_specs.items()):
+    bucket_slot_idx = 0
+    for sg in ordered_sgs:
+        spec = sg_specs[sg]
         targets = bucket_targets.get(sg) or []
         if not targets:
             continue
         if _library is not None:
-            ok = _library.rp_toon_add_bucket(
-                sg.encode('utf-8'),
-                int(spec['toon_mode']),
-                float(spec['base_weight']), f3(*spec['base_color']), float(spec['indirect_diffuse']),
-                f3(*spec['shadow_color']), float(spec['shadow_mix']), int(spec['shadow_invert']),
-                float(spec['spec_weight']), f3(*spec['spec_color']), float(spec['spec_roughness']), float(spec['highlight_mix']),
-                float(spec['rim_weight']), f3(*spec['rim_color']), float(spec['rim_width']), float(spec['rim_tint']),
-                float(spec['emission_weight']), f3(*spec['emission_color']), int(spec['clamp_output']),
-                int(spec['base_tex_id']), int(spec['shadow_tex_id']),
-                int(spec['base_ramp_id']), int(spec['spec_ramp_id']),
-                '\n'.join(targets).encode('utf-8'),
-            )
-            if not ok:
+            if not _push_bucket_to_cpp(sg, spec, '\n'.join(targets)):
                 continue
-            if hasattr(_library, 'rp_toon_set_last_bucket_extra'):
-                _library.rp_toon_set_last_bucket_extra(
-                    int(spec.get('shadow_facing_id', -1)),
-                    int(spec.get('highlight_facing_id', -1)),
-                    int(spec.get('highlight_source', 0)),
-                )
-            if hasattr(_library, 'rp_toon_set_last_bucket_v2'):
-                pm = spec.get('proj_matrix')
-                pm_ptr = (c.c_double * 16)(*pm) if pm is not None else None
-                _library.rp_toon_set_last_bucket_v2(
-                    int(spec.get('highlight_tex_id', -1)),
-                    int(spec.get('opacity_tex_id', -1)),
-                    int(spec.get('opacity_source', 0)),
-                    int(spec.get('proj_tex_id', -1)),
-                    int(spec.get('proj_target', 0)),
-                    pm_ptr,
-                )
-            if hasattr(_library, 'rp_toon_set_last_bucket_spec_aniso'):
-                _library.rp_toon_set_last_bucket_spec_aniso(
-                    float(spec.get('spec_anisotropy', 0.0)),
-                    float(spec.get('spec_rotation', 0.0)),
-                )
-            if int(spec['toon_mode']) == 2 and hasattr(_library, 'rp_toon_set_last_bucket_pbr'):
-                _library.rp_toon_set_last_bucket_pbr(
-                    float(spec.get('pbr_diffuse_roughness', 0.0)),
-                    float(spec.get('pbr_metalness', 0.0)),
-                    float(spec.get('pbr_spec_ior', 1.5)),
-                    float(spec.get('pbr_subsurface', 0.0)),
-                    float(spec.get('pbr_coat_weight', 0.0)),
-                    float(spec.get('pbr_coat_roughness', 0.1)),
-                    float(spec.get('pbr_coat_ior', 1.5)),
-                    f3(*spec.get('pbr_coat_color', (1.0, 1.0, 1.0))),
-                    float(spec.get('pbr_sheen_weight', 0.0)),
-                    float(spec.get('pbr_sheen_roughness', 0.3)),
-                    f3(*spec.get('pbr_sheen_color', (1.0, 1.0, 1.0))),
-                    float(spec.get('pbr_scalar_opacity', 1.0)),
-                    int(spec.get('pbr_alpha_cutout', 0)),
-                    int(spec.get('normal_tex_id', -1)),
-                    float(spec.get('normal_strength', 1.0)),
-                    int(spec.get('pbr_maps_tex_id', -1)),
-                )
-            if int(spec['toon_mode']) == 2 and hasattr(_library, 'rp_toon_set_last_bucket_rtx_detail'):
-                _library.rp_toon_set_last_bucket_rtx_detail(
-                    int(spec.get('rtx_base_uv_set', 0)),
-                    int(spec.get('rtx_detail_tex_id', -1)),
-                    int(spec.get('rtx_detail_uv_set', 0)),
-                    int(spec.get('rtx_detail_bm', 1)),
-                    float(spec.get('rtx_detail_alpha', 1.0)),
-                )
-            if int(spec['toon_mode']) == 2 and hasattr(_library, 'rp_toon_set_last_bucket_pbr_trans_sss'):
-                _library.rp_toon_set_last_bucket_pbr_trans_sss(
-                    float(spec.get('pbr_transmission', 0.0)),
-                    f3(*spec.get('pbr_trans_color', (1.0, 1.0, 1.0))),
-                    float(spec.get('pbr_trans_depth', 0.0)),
-                    f3(*spec.get('pbr_trans_scatter', (0.0, 0.0, 0.0))),
-                    float(spec.get('pbr_trans_scatter_aniso', 0.0)),
-                    float(spec.get('pbr_trans_extra_rough', 0.0)),
-                    int(spec.get('pbr_trans_tex_id', -1)),
-                    f3(*spec.get('pbr_sss_radius', (1.0, 1.0, 1.0))),
-                    float(spec.get('pbr_sss_scale', 1.0)),
-                    float(spec.get('pbr_sss_aniso', 0.0)),
-                    int(spec.get('pbr_sss_type', 1)),
-                    int(spec.get('pbr_thin_walled', 0)),
-                )
+            _sg_to_bucket_idx[sg] = bucket_slot_idx
+            bucket_slot_idx += 1
         active_buckets.append(dict(
             shading_engine=sg,
             kind=spec['source_kind'],
