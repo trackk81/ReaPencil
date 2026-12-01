@@ -48,9 +48,10 @@ _IGNORED_ATTRS = frozenset((
 _TOON_NODE_TYPES = (
     'aiToon', 'aiStandardSurface', 'aiLayerRgba', 'aiLayerShader', 'aiMatte', 'aiRampRgb',
     'aiSkyDomeLight',
+    'lambert', 'blinn', 'phong', 'phongE', 'standardSurface', 'surfaceShader',
     'aiStandIn', 'gpuCache', 'mayaUsdProxyShape', 'instancer',
-    'aiColorCorrect', 'aiRange', 'aiNormalMap', 'bump2d', 'luminance', 'fractal',
-    'layeredTexture', 'remapHsv', 'remapColor', 'reverse', 'ramp', 'file',
+    'aiColorCorrect', 'aiRange', 'aiNormalMap', 'aiBump2d', 'bump2d', 'luminance', 'fractal',
+    'layeredTexture', 'remapHsv', 'remapColor', 'remapValue', 'reverse', 'ramp', 'file',
     'place2dTexture', 'projection', 'place3dTexture', 'samplerInfo', 'shadingEngine',
 )
 
@@ -60,6 +61,7 @@ RTX_DENOISE_OPTION = 'reaPencilPreviewRtxDenoise'
 RTX_DENOISE_MODE_OPTION = 'reaPencilPreviewRtxDenoiseMode'  # 0=Off, 1=GPU A-Trous, 2=Hybrid (GPU + AI OIDN)
 RTX_DLSS_MODE_OPTION = 'reaPencilPreviewRtxDlssMode'        # 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)
 RTX_DYNAMIC_RES_OPTION = 'reaPencilPreviewRtxDynamicRes'    # True = 50% res during camera drag / live deformation
+RTX_SEL_HIGHLIGHT_OPTION = 'reaPencilPreviewRtxSelHighlight'  # True = high-contrast halo + neon selection wireframe in RTX viewport
 RTX_SAMPLES_OPTION = 'reaPencilPreviewRtxSamples'
 _rtx_refine_pending = False
 
@@ -174,6 +176,16 @@ def set_rtx_dynamic_res_enabled(value):
         _library.rp_toon_set_rtx_dynamic_res(int(bool(value)))
 
 
+def rtx_selection_highlight_enabled():
+    return bool(cmds.optionVar(q=RTX_SEL_HIGHLIGHT_OPTION)) if cmds.optionVar(exists=RTX_SEL_HIGHLIGHT_OPTION) else True
+
+
+def set_rtx_selection_highlight_enabled(value):
+    cmds.optionVar(intValue=(RTX_SEL_HIGHLIGHT_OPTION, int(bool(value))))
+    if _library is not None and hasattr(_library, 'rp_toon_set_rtx_selection_highlight'):
+        _library.rp_toon_set_rtx_selection_highlight(int(bool(value)))
+
+
 def _apply_rtx_options():
     if _library is None:
         return
@@ -190,6 +202,8 @@ def _apply_rtx_options():
         _library.rp_toon_set_rtx_dlss_mode(int(rtx_dlss_mode()))
     if hasattr(_library, 'rp_toon_set_rtx_dynamic_res'):
         _library.rp_toon_set_rtx_dynamic_res(int(rtx_dynamic_res_enabled()))
+    if hasattr(_library, 'rp_toon_set_rtx_selection_highlight'):
+        _library.rp_toon_set_rtx_selection_highlight(int(rtx_selection_highlight_enabled()))
 
 
 def set_rtx_enabled(value):
@@ -632,6 +646,13 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_set_last_bucket_rtx_detail'):
         lib.rp_toon_set_last_bucket_rtx_detail.argtypes = [c.c_int, c.c_int, c.c_int, c.c_int, c.c_float]
         lib.rp_toon_set_last_bucket_rtx_detail.restype = None
+    if hasattr(lib, 'rp_toon_set_last_bucket_pbr_trans_sss'):
+        lib.rp_toon_set_last_bucket_pbr_trans_sss.argtypes = [
+            c.c_float, c.POINTER(c.c_float), c.c_float, c.POINTER(c.c_float),
+            c.c_float, c.c_float, c.c_int,
+            c.POINTER(c.c_float), c.c_float, c.c_float, c.c_int, c.c_int,
+        ]
+        lib.rp_toon_set_last_bucket_pbr_trans_sss.restype = None
     if hasattr(lib, 'rp_toon_set_sky_ibl'):
         lib.rp_toon_set_sky_ibl.argtypes = [c.c_int, c.c_int, c.c_float, c.POINTER(c.c_float)]
         lib.rp_toon_set_sky_ibl.restype = None
@@ -644,6 +665,12 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_get_rtx_enabled'):
         lib.rp_toon_get_rtx_enabled.argtypes = []
         lib.rp_toon_get_rtx_enabled.restype = c.c_int
+    if hasattr(lib, 'rp_toon_set_rtx_selection_highlight'):
+        lib.rp_toon_set_rtx_selection_highlight.argtypes = [c.c_int]
+        lib.rp_toon_set_rtx_selection_highlight.restype = None
+    if hasattr(lib, 'rp_toon_get_rtx_selection_highlight'):
+        lib.rp_toon_get_rtx_selection_highlight.argtypes = []
+        lib.rp_toon_get_rtx_selection_highlight.restype = c.c_int
     if hasattr(lib, 'rp_toon_set_rtx_sky_env'):
         lib.rp_toon_set_rtx_sky_env.argtypes = [c.c_int, c.c_int, c.c_void_p]
         lib.rp_toon_set_rtx_sky_env.restype = None
@@ -1188,24 +1215,30 @@ def _read_file_texture_rgba(file_node):
 
 
 def _get_place2d_params(node):
-    """Read connected place2dTexture transform parameters (repeatUV, offsetUV, rotateUV, wrapUV)."""
+    """Read connected place2dTexture transform parameters (repeatUV, offsetUV, rotateUV, rotateFrame, wrapUV)."""
     p2d, _ = _source_node(node, 'uvCoord')
     if not p2d or not cmds.objExists(p2d) or cmds.nodeType(p2d) != 'place2dTexture':
-        return (1.0, 1.0, 0.0, 0.0, 0.0, True, True)
+        return (1.0, 1.0, 0.0, 0.0, 0.0, 0.0, True, True)
     ru = _get_float(p2d, 'repeatU', 1.0)
     rv = _get_float(p2d, 'repeatV', 1.0)
     ou = _get_float(p2d, 'offsetU', 0.0)
     ov = _get_float(p2d, 'offsetV', 0.0)
     rot = _get_float(p2d, 'rotateUV', 0.0)
+    rot_f = _get_float(p2d, 'rotateFrame', 0.0)
     wu = _get_bool(p2d, 'wrapU', True)
     wv = _get_bool(p2d, 'wrapV', True)
-    return (ru, rv, ou, ov, rot, wu, wv)
+    return (ru, rv, ou, ov, rot, rot_f, wu, wv)
 
 
 def _apply_place2d_sample(arr, params, out_w=None, out_h=None):
     """Resample an (H, W, 4) bottom-up RGBA texture through Maya place2dTexture repeat/offset/rotate."""
-    ru, rv, ou, ov, rot, wu, wv = params
-    if (abs(ru - 1.0) < 1e-5 and abs(rv - 1.0) < 1e-5 and abs(ou) < 1e-5 and abs(ov) < 1e-5 and abs(rot) < 1e-5):
+    if len(params) == 8:
+        ru, rv, ou, ov, rot, rot_f, wu, wv = params
+    else:
+        ru, rv, ou, ov, rot, wu, wv = params
+        rot_f = 0.0
+    if (abs(ru - 1.0) < 1e-5 and abs(rv - 1.0) < 1e-5 and abs(ou) < 1e-5 and abs(ov) < 1e-5
+            and abs(rot) < 1e-5 and abs(rot_f) < 1e-5):
         if out_w is None or (arr.shape[1] == out_w and arr.shape[0] == out_h):
             return arr
     src_h, src_w = arr.shape[0], arr.shape[1]
@@ -1217,6 +1250,14 @@ def _apply_place2d_sample(arr, params, out_w=None, out_h=None):
     u = np.linspace(0.0, 1.0, w, endpoint=False, dtype=np.float32) + 0.5 / w
     v = np.linspace(0.0, 1.0, h, endpoint=False, dtype=np.float32) + 0.5 / h
     uu, vv = np.meshgrid(u, v)
+
+    # Maya place2dTexture order: 1) rotateFrame around (0.5, 0.5), 2) repeatUV + offsetUV, 3) rotateUV
+    if abs(rot_f) > 1e-5:
+        rad_f = -math.radians(rot_f)
+        cf, sf = math.cos(rad_f), math.sin(rad_f)
+        du, dv = uu - 0.5, vv - 0.5
+        uu = du * cf - dv * sf + 0.5
+        vv = du * sf + dv * cf + 0.5
 
     uu = uu * ru + ou
     vv = vv * rv + ov
@@ -1400,7 +1441,7 @@ def _extract_projection_2d(proj_node):
     img_src, _ = _source_node(proj_node, 'image')
     if img_src and cmds.objExists(img_src) and cmds.nodeType(img_src) == 'ramp':
         # Bake raw ramp WITHOUT place2dTexture, and fold place2dTexture into projMatrix
-        ru, rv, ou, ov, rot, wu, wv = _get_place2d_params(img_src)
+        ru, rv, ou, ov, rot, rot_f, wu, wv = _get_place2d_params(img_src)
         # Step 1: scale & offset (row-vector)
         m_so = np.array([
             [ru,  0.0, 0.0, 0.0],
@@ -1711,6 +1752,63 @@ def _blend_layered_2d(active_layers, target_h, target_w):
     return out
 
 
+def _extract_plug_scalar(arr, const_rgb, src_node, src_plug, depth=0):
+    """Extract a 2D float32 scalar map (or float scalar if arr is None) from a connected plug."""
+    plug = src_plug or ''
+    nt = cmds.nodeType(src_node) if (src_node and cmds.objExists(src_node)) else ''
+    use_alpha = ('Alpha' in plug)
+    if arr is None:
+        if plug.endswith('G') or 'outColorG' in plug:
+            val = float(const_rgb[1])
+        elif plug.endswith('B') or 'outColorB' in plug:
+            val = float(const_rgb[2])
+        elif use_alpha and nt == 'file':
+            val = float(0.2126 * const_rgb[0] + 0.7152 * const_rgb[1] + 0.0722 * const_rgb[2])
+        else:
+            val = float(const_rgb[0])
+        if use_alpha and nt == 'file':
+            ag = _get_float(src_node, 'alphaGain', 1.0)
+            ao = _get_float(src_node, 'alphaOffset', 0.0)
+            val = val * ag + ao
+        return val, None
+
+    if use_alpha:
+        if nt == 'file':
+            if _get_bool(src_node, 'alphaIsLuminance', False):
+                ch = (0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]).astype(np.float32)
+            else:
+                ch = arr[..., 3].astype(np.float32)
+            ag_src, ag_plug = _source_node(src_node, 'alphaGain')
+            if ag_src and depth < 5:
+                ag_c, ag_arr, _ = _evaluate_color_source(ag_src, depth + 1, out_plug=ag_plug)
+                ag_s, ag_2d = _extract_plug_scalar(ag_arr, ag_c, ag_src, ag_plug, depth + 1)
+                if ag_2d is not None:
+                    if ag_2d.shape != ch.shape:
+                        yi = np.linspace(0, ag_2d.shape[0] - 1, ch.shape[0]).astype(np.int32)
+                        xi = np.linspace(0, ag_2d.shape[1] - 1, ch.shape[1]).astype(np.int32)
+                        ag_2d = ag_2d[np.ix_(yi, xi)]
+                    ch = ch * ag_2d
+                else:
+                    ch = ch * np.float32(ag_s)
+            else:
+                ag = _get_float(src_node, 'alphaGain', 1.0)
+                if abs(ag - 1.0) > 1e-5:
+                    ch = ch * np.float32(ag)
+            ao = _get_float(src_node, 'alphaOffset', 0.0)
+            if abs(ao) > 1e-5:
+                ch = ch + np.float32(ao)
+            return 1.0, np.clip(ch, 0.0, 1.0).astype(np.float32)
+        if nt in ('ramp', 'remapHsv', 'remapValue', 'luminance', 'fractal', 'layeredTexture'):
+            ch = (0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]).astype(np.float32)
+            return 1.0, np.clip(ch, 0.0, 1.0).astype(np.float32)
+        return 1.0, np.clip(arr[..., 3], 0.0, 1.0).astype(np.float32)
+    if plug.endswith('G') or 'outColorG' in plug:
+        return 1.0, arr[..., 1].astype(np.float32)
+    if plug.endswith('B') or 'outColorB' in plug:
+        return 1.0, arr[..., 2].astype(np.float32)
+    return 1.0, arr[..., 0].astype(np.float32)
+
+
 def _collect_layered_texture(node, depth=0):
     """Read Maya attributes of a layeredTexture on the main thread."""
     indices = cmds.getAttr(f'{node}.inputs', multiIndices=True) or []
@@ -1724,20 +1822,26 @@ def _collect_layered_texture(node, depth=0):
             continue
         bm = int(_get_float(node, f'inputs[{idx}].blendMode', 1.0))
 
-        c_src, _ = _source_node(node, f'inputs[{idx}].color')
+        c_src, c_plug = _source_node(node, f'inputs[{idx}].color')
         if c_src:
-            c_const, c_arr, c_sig = _evaluate_color_source(c_src, depth + 1)
+            c_const, c_arr, c_sig = _evaluate_color_source(c_src, depth + 1, out_plug=c_plug)
         else:
             c_const = _get_rgb(node, f'inputs[{idx}].color', (0.0, 0.0, 0.0))
             c_arr, c_sig = None, ('c', tuple(round(x, 5) for x in c_const))
 
         a_src, a_plug = _source_node(node, f'inputs[{idx}].alpha')
         if a_src:
-            a_const_rgb, a_arr, a_sig = _evaluate_color_source(a_src, depth + 1)
-            a_const = a_const_rgb[0]
-            if a_arr is not None and a_plug and ('outValue' in a_plug or 'outColorR' in a_plug):
-                a_arr = a_arr.copy()
-                a_arr[..., 3] = a_arr[..., 0]
+            a_const_rgb, a_arr_raw, a_sig = _evaluate_color_source(a_src, depth + 1, out_plug=a_plug)
+            a_const, a_2d = _extract_plug_scalar(a_arr_raw, a_const_rgb, a_src, a_plug, depth + 1)
+            if a_2d is not None:
+                a_arr = np.empty((a_2d.shape[0], a_2d.shape[1], 4), dtype=np.float32)
+                a_arr[..., 0] = a_2d
+                a_arr[..., 1] = a_2d
+                a_arr[..., 2] = a_2d
+                a_arr[..., 3] = np.clip(a_2d, 0.0, 1.0)
+            else:
+                a_arr = None
+            a_sig = ('ap', a_sig, a_plug)
         else:
             a_const = _get_float(node, f'inputs[{idx}].alpha', 1.0)
             a_arr, a_sig = None, ('a', round(a_const, 5))
@@ -1793,7 +1897,7 @@ def _preblend_layered_textures(used_sgs):
         _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out)
 
 
-def _evaluate_color_source(node, depth=0):
+def _evaluate_color_source(node, depth=0, out_plug=None):
     """Resolve a color/texture subgraph into (const_rgb, rgba_2d_or_None, signature).
 
     Returns:
@@ -1853,7 +1957,7 @@ def _evaluate_color_source(node, depth=0):
             return mid_col, None, ('ramp_facing_front', node, tuple(round(x, 4) for x in mid_col))
         arr = _eval_2d_maya_ramp(node, DEFAULT_TEX_RES, DEFAULT_TEX_RES)
         indices = cmds.getAttr(f'{node}.colorEntryList', multiIndices=True) or []
-        sig = ('ramp2d', node, int(_get_float(node, 'type', 0)), tuple(
+        sig = ('ramp2d', node, int(_get_float(node, 'type', 0)), _get_place2d_params(node), tuple(
             (_get_float(node, f'colorEntryList[{i}].position'), _get_rgb(node, f'colorEntryList[{i}].color'))
             for i in indices
         ))
@@ -1988,6 +2092,90 @@ def _evaluate_color_source(node, depth=0):
         _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
         return (1.0, 1.0, 1.0), out_arr, sig
 
+    if ntype == 'remapValue':
+        in_src, in_plug = _source_node(node, 'inputValue')
+        if in_src:
+            c_in, arr_in, sig_in = _evaluate_color_source(in_src, depth + 1, out_plug=in_plug)
+            s_in, ch_2d = _extract_plug_scalar(arr_in, c_in, in_src, in_plug, depth + 1)
+            sig_in = (sig_in, in_plug)
+        else:
+            s_in = _get_float(node, 'inputValue', 0.0)
+            ch_2d = None
+            sig_in = ('const', round(s_in, 5))
+
+        imin = _get_float(node, 'inputMin', 0.0)
+        imax = _get_float(node, 'inputMax', 1.0)
+        omin = _get_float(node, 'outputMin', 0.0)
+        omax = _get_float(node, 'outputMax', 1.0)
+        want_color = bool(out_plug and 'outColor' in out_plug)
+        if want_color:
+            c_idx = cmds.getAttr(f'{node}.color', multiIndices=True) or []
+            c_entries = [
+                (
+                    _get_float(node, f'color[{i}].color_Position', 0.0),
+                    _get_rgb(node, f'color[{i}].color_Color', (0.0, 0.0, 0.0)),
+                    int(_get_float(node, f'color[{i}].color_Interp', 1.0)),
+                )
+                for i in c_idx
+            ]
+            sig = ('remapValue_col', sig_in, round(imin, 4), round(imax, 4),
+                   tuple((round(p, 4), tuple(round(x, 4) for x in cc), it) for p, cc, it in sorted(c_entries)))
+            cached = _subgraph_cache.get(sig)
+            if cached is not None:
+                return cached[0], cached[1], sig
+            lut = _eval_1d_ramp_entries(c_entries, 512) if c_entries else None
+            if ch_2d is None:
+                t = max(0.0, min(1.0, (s_in - imin) / max(imax - imin, 1e-6)))
+                if lut is not None:
+                    cc = lut[int(round(t * 511.0))]
+                    res = (float(cc[0]), float(cc[1]), float(cc[2]))
+                else:
+                    res = (t, t, t)
+                _subgraph_cache[sig] = (res, None)
+                return res, None, sig
+            t = np.clip((ch_2d - imin) / max(imax - imin, 1e-6), 0.0, 1.0)
+            out_arr = np.ones((ch_2d.shape[0], ch_2d.shape[1], 4), dtype=np.float32)
+            if lut is not None:
+                idx_f = np.clip(t * 511.0, 0.0, 511.0).astype(np.int32)
+                out_arr[..., :3] = lut[idx_f]
+            else:
+                out_arr[..., 0] = t
+                out_arr[..., 1] = t
+                out_arr[..., 2] = t
+            _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
+            return (1.0, 1.0, 1.0), out_arr, sig
+
+        v_idx = cmds.getAttr(f'{node}.value', multiIndices=True) or []
+        v_sig = tuple(
+            (
+                round(_get_float(node, f'value[{i}].value_Position', 0.0), 4),
+                round(_get_float(node, f'value[{i}].value_FloatValue', 0.0), 4),
+                int(_get_float(node, f'value[{i}].value_Interp', 1.0)),
+            )
+            for i in v_idx
+        )
+        sig = ('remapValue', sig_in, round(imin, 4), round(imax, 4), round(omin, 4), round(omax, 4), v_sig)
+        cached = _subgraph_cache.get(sig)
+        if cached is not None:
+            return cached[0], cached[1], sig
+        if ch_2d is None:
+            t = np.array([max(0.0, min(1.0, (s_in - imin) / max(imax - imin, 1e-6)))], dtype=np.float32)
+            cv = _eval_scalar_curve(node, 'value', t)[0] if v_idx else t[0]
+            ov = float(omin + cv * (omax - omin))
+            res = (ov, ov, ov)
+            _subgraph_cache[sig] = (res, None)
+            return res, None, sig
+        t = np.clip((ch_2d - imin) / max(imax - imin, 1e-6), 0.0, 1.0)
+        cv = _eval_scalar_curve(node, 'value', t) if v_idx else t
+        ov = (omin + cv * (omax - omin)).astype(np.float32)
+        out_arr = np.empty((ch_2d.shape[0], ch_2d.shape[1], 4), dtype=np.float32)
+        out_arr[..., 0] = ov
+        out_arr[..., 1] = ov
+        out_arr[..., 2] = ov
+        out_arr[..., 3] = np.clip(ov, 0.0, 1.0)
+        _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
+        return (1.0, 1.0, 1.0), out_arr, sig
+
     if ntype == 'remapHsv':
         src_n, _ = _source_node(node, 'color')
         if src_n:
@@ -2062,10 +2250,10 @@ def _evaluate_color_source(node, depth=0):
 
 
 def _resolve_color_and_tex(node, attr, default=(0.8, 0.8, 0.8)):
-    src, _ = _source_node(node, attr)
+    src, src_plug = _source_node(node, attr)
     if not src:
         return _get_rgb(node, attr, default), -1
-    const_rgb, arr_2d, sig = _evaluate_color_source(src)
+    const_rgb, arr_2d, sig = _evaluate_color_source(src, out_plug=src_plug)
     if arr_2d is not None:
         tex_id = _upload_texture_array(arr_2d, ('tex2d', sig))
         return (1.0, 1.0, 1.0), tex_id
@@ -3047,18 +3235,20 @@ def _extract_normal_map(shader):
             if arr is not None:
                 tid = _upload_texture_array(arr, ('normal_map', sig))
                 return tid, strength
-    elif nt == 'bump2d':
-        depth = _get_float(nc_src, 'bumpDepth', 1.0)
-        interp = int(_get_float(nc_src, 'bumpInterp', 0.0))
-        bv_src, _ = _source_node(nc_src, 'bumpValue')
+    elif nt in ('bump2d', 'aiBump2d'):
+        depth = _get_float(nc_src, 'bumpHeight' if nt == 'aiBump2d' else 'bumpDepth', 1.0)
+        interp = 0 if nt == 'aiBump2d' else int(_get_float(nc_src, 'bumpInterp', 0.0))
+        bv_src, bv_plug = _source_node(nc_src, 'bumpMap' if nt == 'aiBump2d' else 'bumpValue')
         if bv_src:
-            _, arr, sig = _evaluate_color_source(bv_src)
+            b_c, arr, sig = _evaluate_color_source(bv_src, out_plug=bv_plug)
             if arr is not None:
                 if interp == 1:  # Tangent Space Normals
                     tid = _upload_texture_array(arr, ('normal_bump_ts', sig))
                     return tid, depth
                 # Height map -> Sobel tangent-space normal map
-                hmap = arr[..., 0].astype(np.float32)
+                _, hmap = _extract_plug_scalar(arr, b_c, bv_src, bv_plug)
+                if hmap is None:
+                    hmap = arr[..., 0].astype(np.float32)
                 gx = np.roll(hmap, -1, axis=1) - np.roll(hmap, 1, axis=1)
                 gy = np.roll(hmap, -1, axis=0) - np.roll(hmap, 1, axis=0)
                 scale = float(depth) * 2.5
@@ -3070,7 +3260,7 @@ def _extract_normal_map(shader):
                 nmap[..., 0] = (nx * inv_len) * 0.5 + 0.5
                 nmap[..., 1] = (ny * inv_len) * 0.5 + 0.5
                 nmap[..., 2] = (nz * inv_len) * 0.5 + 0.5
-                tid = _upload_texture_array(nmap, ('bump2normal', sig, round(depth, 4)))
+                tid = _upload_texture_array(nmap, ('bump2normal', sig, bv_plug, round(depth, 4)))
                 return tid, 1.0
     return -1, 1.0
 
@@ -3094,14 +3284,14 @@ def _subgraph_uses_uv1(node, uv1_nodes, depth=0):
     return False
 
 
-def _resolve_base_color_dual_uv(shader, uv1_nodes=None):
-    """Resolve shader.baseColor with full dual-UV (uv0/uv1) support for multi-UV layeredTextures.
+def _resolve_base_color_dual_uv(shader, uv1_nodes=None, attr='baseColor'):
+    """Resolve shader color attr with full dual-UV (uv0/uv1) support for multi-UV layeredTextures.
 
     Returns (base_col, base_tex_id, base_uv_set, detail_tex_id, detail_uv_set, detail_bm, detail_alpha).
     """
-    src, _ = _source_node(shader, 'baseColor')
+    src, src_plug = _source_node(shader, attr)
     if not src:
-        return _get_rgb(shader, 'baseColor', (0.8, 0.8, 0.8)), -1, 0, -1, 0, 1, 1.0
+        return _get_rgb(shader, attr, (0.8, 0.8, 0.8)), -1, 0, -1, 0, 1, 1.0
 
     if uv1_nodes and cmds.objExists(src):
         if cmds.nodeType(src) == 'layeredTexture':
@@ -3185,14 +3375,14 @@ def _resolve_base_color_dual_uv(shader, uv1_nodes=None):
                 return (1.0, 1.0, 1.0), _upload_texture_array(arr_2d, ('tex2d', sig)), 1, -1, 0, 1, 1.0
             return c_rgb, -1, 0, -1, 0, 1, 1.0
 
-    base_col, base_tex = _resolve_color_and_tex(shader, 'baseColor', (0.8, 0.8, 0.8))
+    base_col, base_tex = _resolve_color_and_tex(shader, attr, (0.8, 0.8, 0.8))
     return base_col, base_tex, 0, -1, 0, 1, 1.0
 
 
 def _extract_standard_surface(shader, uv1_nodes=None):
     """Extract Arnold aiStandardSurface into a real-time PBR bucket (toon_mode=2)."""
     base_weight = _get_float(shader, 'base', 1.0)
-    base_col, base_tex, base_uv_set, detail_tex, detail_uv_set, detail_bm, detail_alpha = _resolve_base_color_dual_uv(shader, uv1_nodes)
+    base_col, base_tex, base_uv_set, detail_tex, detail_uv_set, detail_bm, detail_alpha = _resolve_base_color_dual_uv(shader, uv1_nodes, attr='baseColor')
     diff_rough = _get_float(shader, 'diffuseRoughness', 0.0)
 
     met_val = _get_float(shader, 'metalness', 0.0)
@@ -3204,43 +3394,57 @@ def _extract_standard_surface(shader, uv1_nodes=None):
     spec_rot = _get_float(shader, 'specularRotation', 0.0)
 
     # Optional scalar maps for metalness / specularRoughness / specular -> pack into 1 RGBA pbrMapsTex
-    met_src, _ = _source_node(shader, 'metalness')
-    rough_src, _ = _source_node(shader, 'specularRoughness')
-    spec_src, _ = _source_node(shader, 'specular')
+    met_src, met_plug = _source_node(shader, 'metalness')
+    rough_src, rough_plug = _source_node(shader, 'specularRoughness')
+    spec_src, spec_plug = _source_node(shader, 'specular')
     pbr_maps_tex = -1
     if met_src or rough_src or spec_src:
-        m_c, m_a, m_s = _evaluate_color_source(met_src) if met_src else ((1.0, 1.0, 1.0), None, ('c',))
-        r_c, r_a, r_s = _evaluate_color_source(rough_src) if rough_src else ((1.0, 1.0, 1.0), None, ('c',))
-        s_c, s_a, s_s = _evaluate_color_source(spec_src) if spec_src else ((1.0, 1.0, 1.0), None, ('c',))
+        m_c, m_a, m_s = _evaluate_color_source(met_src, out_plug=met_plug) if met_src else ((1.0, 1.0, 1.0), None, ('c',))
+        r_c, r_a, r_s = _evaluate_color_source(rough_src, out_plug=rough_plug) if rough_src else ((1.0, 1.0, 1.0), None, ('c',))
+        s_c, s_a, s_s = _evaluate_color_source(spec_src, out_plug=spec_plug) if spec_src else ((1.0, 1.0, 1.0), None, ('c',))
+        m_s_val, m_2d = _extract_plug_scalar(m_a, m_c, met_src, met_plug) if met_src else (1.0, None)
+        r_s_val, r_2d = _extract_plug_scalar(r_a, r_c, rough_src, rough_plug) if rough_src else (1.0, None)
+        s_s_val, s_2d = _extract_plug_scalar(s_a, s_c, spec_src, spec_plug) if spec_src else (1.0, None)
         if met_src:
-            met_val = 1.0 if m_a is not None else float(m_c[0])
+            met_val = 1.0 if m_2d is not None else float(m_s_val)
         if rough_src:
-            spec_rough = 1.0 if r_a is not None else float(r_c[0])
+            spec_rough = 1.0 if r_2d is not None else float(r_s_val)
         if spec_src:
-            spec_weight = 1.0 if s_a is not None else float(s_c[0])
-        arrays = [a for a in (m_a, r_a, s_a) if a is not None]
+            spec_weight = 1.0 if s_2d is not None else float(s_s_val)
+        arrays = [a for a in (m_2d, r_2d, s_2d) if a is not None]
         if arrays:
             th = max(a.shape[0] for a in arrays)
             tw = max(a.shape[1] for a in arrays)
             packed = np.ones((th, tw, 4), dtype=np.float32)
-            def _fit_ch(arr):
-                ch = arr[..., 0]
+            def _fit_ch(ch):
                 if ch.shape[0] != th or ch.shape[1] != tw:
                     yi = np.linspace(0, ch.shape[0] - 1, th).astype(np.int32)
                     xi = np.linspace(0, ch.shape[1] - 1, tw).astype(np.int32)
                     ch = ch[np.ix_(yi, xi)]
                 return ch
-            if m_a is not None:
-                packed[..., 0] = _fit_ch(m_a)
-            if r_a is not None:
-                packed[..., 1] = _fit_ch(r_a)
-            if s_a is not None:
-                packed[..., 2] = _fit_ch(s_a)
-            pbr_maps_tex = _upload_texture_array(packed, ('pbr_maps', m_s, r_s, s_s))
+            if m_2d is not None:
+                packed[..., 0] = _fit_ch(m_2d)
+            if r_2d is not None:
+                packed[..., 1] = _fit_ch(r_2d)
+            if s_2d is not None:
+                packed[..., 2] = _fit_ch(s_2d)
+            pbr_maps_tex = _upload_texture_array(packed, ('pbr_maps', m_s, met_plug, r_s, rough_plug, s_s, spec_plug))
 
-    # Subsurface -> reuse shadowColor / shadowTexture slots
-    sss_weight = _get_float(shader, 'subsurface', 0.0)
+    # Transmission & Subsurface Scattering (exact Arnold aiStandardSurface parameters)
+    trans_weight = max(0.0, min(1.0, _get_float(shader, 'transmission', 0.0)))
+    trans_col, trans_tex = _resolve_color_and_tex(shader, 'transmissionColor', (1.0, 1.0, 1.0)) if trans_weight > 0.0 else ((1.0, 1.0, 1.0), -1)
+    trans_depth = max(0.0, _get_float(shader, 'transmissionDepth', 0.0))
+    trans_scatter = _get_rgb(shader, 'transmissionScatter', (0.0, 0.0, 0.0))
+    trans_scatter_aniso = max(-0.95, min(0.95, _get_float(shader, 'transmissionScatterAnisotropy', 0.0)))
+    trans_extra_rough = max(0.0, min(1.0, _get_float(shader, 'transmissionExtraRoughness', 0.0)))
+    thin_walled = 1 if _get_bool(shader, 'thinWalled', False) else 0
+
+    sss_weight = max(0.0, min(1.0, _get_float(shader, 'subsurface', 0.0)))
     sss_col, sss_tex = _resolve_color_and_tex(shader, 'subsurfaceColor', (1.0, 1.0, 1.0)) if sss_weight > 0.0 else ((1.0, 1.0, 1.0), -1)
+    sss_radius = _get_rgb(shader, 'subsurfaceRadius', (1.0, 1.0, 1.0))
+    sss_scale = max(0.0, _get_float(shader, 'subsurfaceScale', 1.0))
+    sss_aniso = max(-0.95, min(0.95, _get_float(shader, 'subsurfaceAnisotropy', 0.0)))
+    sss_type = int(_get_float(shader, 'subsurfaceType', 1.0))
 
     # Clearcoat & Sheen
     coat_weight = _get_float(shader, 'coat', 0.0)
@@ -3311,6 +3515,18 @@ def _extract_standard_surface(shader, uv1_nodes=None):
         pbr_metalness=met_val,
         pbr_spec_ior=spec_ior,
         pbr_subsurface=sss_weight,
+        pbr_transmission=trans_weight,
+        pbr_trans_color=trans_col,
+        pbr_trans_depth=trans_depth,
+        pbr_trans_scatter=trans_scatter,
+        pbr_trans_scatter_aniso=trans_scatter_aniso,
+        pbr_trans_extra_rough=trans_extra_rough,
+        pbr_trans_tex_id=trans_tex,
+        pbr_sss_radius=sss_radius,
+        pbr_sss_scale=sss_scale,
+        pbr_sss_aniso=sss_aniso,
+        pbr_sss_type=sss_type,
+        pbr_thin_walled=thin_walled,
         pbr_coat_weight=coat_weight,
         pbr_coat_roughness=coat_rough,
         pbr_coat_ior=coat_ior,
@@ -3333,12 +3549,226 @@ def _extract_standard_surface(shader, uv1_nodes=None):
     )
 
 
-def extract_shading_engine(sg, uv1_nodes=None):
+def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
+    """Extract Maya lambert/blinn/phong/phongE/surfaceShader into a real-time PBR/RTX bucket (toon_mode=2)."""
+    if ntype == 'standardSurface':
+        return _extract_standard_surface(shader, uv1_nodes=uv1_nodes)
+
+    if ntype == 'surfaceShader':
+        emis_col, emis_tex = _resolve_color_and_tex(shader, 'outColor', (0.0, 0.0, 0.0))
+        op_tex_id = -1
+        op_source = 0
+        alpha_cutout = 0
+        scalar_opacity = 1.0
+        t_src, t_plug = _source_node(shader, 'outTransparency')
+        if t_src and cmds.objExists(t_src):
+            t_const, t_arr, t_sig = _evaluate_color_source(t_src, out_plug=t_plug)
+            if t_arr is not None:
+                mask = np.clip(1.0 - (t_arr[..., 0] + t_arr[..., 1] + t_arr[..., 2]) / 3.0, 0.0, 1.0).astype(np.float32)
+                mid_frac = float(np.mean((mask > 0.12) & (mask < 0.88)))
+                alpha_cutout = 1 if mid_frac < 0.25 else 0
+                op_tex_id = _upload_mask_r8_array(mask, ('maya_ss_op_r8', t_sig, t_plug))
+                op_source = 1
+            else:
+                scalar_opacity = float(max(0.0, min(1.0, 1.0 - sum(t_const) / 3.0)))
+        else:
+            t_rgb = _get_rgb(shader, 'outTransparency', (0.0, 0.0, 0.0))
+            scalar_opacity = float(max(0.0, min(1.0, 1.0 - sum(t_rgb) / 3.0)))
+        return dict(
+            toon_mode=2,
+            base_weight=0.0,
+            base_color=(0.0, 0.0, 0.0),
+            indirect_diffuse=0.0,
+            shadow_color=(0.0, 0.0, 0.0),
+            shadow_mix=0.0,
+            shadow_invert=0,
+            spec_weight=0.0,
+            spec_color=(0.0, 0.0, 0.0),
+            spec_roughness=1.0,
+            spec_anisotropy=0.0,
+            spec_rotation=0.0,
+            highlight_mix=0.0,
+            rim_weight=0.0,
+            rim_color=(1.0, 1.0, 1.0),
+            rim_width=0.2,
+            rim_tint=0.0,
+            emission_weight=1.0,
+            emission_color=emis_col,
+            clamp_output=0,
+            base_tex_id=-1,
+            shadow_tex_id=-1,
+            base_ramp_id=-1,
+            spec_ramp_id=-1,
+            highlight_tex_id=emis_tex,
+            opacity_tex_id=op_tex_id,
+            opacity_source=op_source,
+            pbr_diffuse_roughness=0.0,
+            pbr_metalness=0.0,
+            pbr_spec_ior=1.5,
+            pbr_subsurface=0.0,
+            pbr_transmission=0.0,
+            pbr_trans_color=(1.0, 1.0, 1.0),
+            pbr_trans_depth=0.0,
+            pbr_trans_scatter=(0.0, 0.0, 0.0),
+            pbr_trans_scatter_aniso=0.0,
+            pbr_trans_extra_rough=0.0,
+            pbr_trans_tex_id=-1,
+            pbr_sss_radius=(1.0, 1.0, 1.0),
+            pbr_sss_scale=1.0,
+            pbr_sss_aniso=0.0,
+            pbr_sss_type=1,
+            pbr_thin_walled=0,
+            pbr_coat_weight=0.0,
+            pbr_coat_roughness=0.1,
+            pbr_coat_ior=1.5,
+            pbr_coat_color=(1.0, 1.0, 1.0),
+            pbr_sheen_weight=0.0,
+            pbr_sheen_roughness=0.3,
+            pbr_sheen_color=(1.0, 1.0, 1.0),
+            pbr_scalar_opacity=scalar_opacity,
+            pbr_alpha_cutout=alpha_cutout,
+            normal_tex_id=-1,
+            normal_strength=1.0,
+            pbr_maps_tex_id=-1,
+            rtx_base_uv_set=0,
+            rtx_detail_tex_id=-1,
+            rtx_detail_uv_set=0,
+            rtx_detail_bm=1,
+            rtx_detail_alpha=1.0,
+            source_kind='surfaceShader',
+            source_node=shader,
+        )
+
+    base_weight = max(0.0, _get_float(shader, 'diffuse', 0.8))
+    base_col, base_tex, base_uv_set, detail_tex, detail_uv_set, detail_bm, detail_alpha = _resolve_base_color_dual_uv(
+        shader, uv1_nodes, attr='color'
+    )
+
+    spec_weight = 0.0
+    spec_col = (0.0, 0.0, 0.0)
+    spec_rough = 1.0
+    if ntype in ('blinn', 'phong', 'phongE'):
+        sc_src, _ = _source_node(shader, 'specularColor')
+        if sc_src:
+            sc_rgb, _, _ = _evaluate_color_source(sc_src)
+            spec_col = sc_rgb
+        else:
+            spec_col = _get_rgb(shader, 'specularColor', (0.5, 0.5, 0.5))
+        if max(spec_col) > 1e-4:
+            spec_weight = 1.0
+            if ntype == 'blinn':
+                spec_rough = max(0.05, min(1.0, _get_float(shader, 'eccentricity', 0.3)))
+            elif ntype == 'phong':
+                cp = max(1.0, _get_float(shader, 'cosinePower', 20.0))
+                spec_rough = max(0.05, min(1.0, math.sqrt(2.0 / (cp + 2.0))))
+            else:
+                spec_rough = max(0.05, min(1.0, _get_float(shader, 'roughness', 0.5)))
+
+    emis_weight = 0.0
+    emis_col = (0.0, 0.0, 0.0)
+    emis_tex = -1
+    inc_src, _ = _source_node(shader, 'incandescence')
+    inc_val = _get_rgb(shader, 'incandescence', (0.0, 0.0, 0.0))
+    if inc_src or max(inc_val) > 1e-4:
+        emis_col, emis_tex = _resolve_color_and_tex(shader, 'incandescence', (0.0, 0.0, 0.0))
+        emis_weight = 1.0
+
+    op_tex_id = -1
+    op_source = 0
+    alpha_cutout = 0
+    scalar_opacity = 1.0
+    t_src, t_plug = _source_node(shader, 'transparency')
+    if t_src and cmds.objExists(t_src):
+        t_const, t_arr, t_sig = _evaluate_color_source(t_src, out_plug=t_plug)
+        if t_arr is not None:
+            mask = np.clip(1.0 - (t_arr[..., 0] + t_arr[..., 1] + t_arr[..., 2]) / 3.0, 0.0, 1.0).astype(np.float32)
+            mid_frac = float(np.mean((mask > 0.12) & (mask < 0.88)))
+            alpha_cutout = 1 if mid_frac < 0.25 else 0
+            op_tex_id = _upload_mask_r8_array(mask, ('maya_transp_op_r8', t_sig, t_plug))
+            op_source = 1
+        else:
+            scalar_opacity = float(max(0.0, min(1.0, 1.0 - sum(t_const) / 3.0)))
+    else:
+        t_rgb = _get_rgb(shader, 'transparency', (0.0, 0.0, 0.0))
+        scalar_opacity = float(max(0.0, min(1.0, 1.0 - sum(t_rgb) / 3.0)))
+
+    normal_tex, normal_strength = _extract_normal_map(shader)
+
+    return dict(
+        toon_mode=2,
+        base_weight=base_weight,
+        base_color=base_col,
+        indirect_diffuse=0.0,
+        shadow_color=(0.0, 0.0, 0.0),
+        shadow_mix=0.0,
+        shadow_invert=0,
+        spec_weight=spec_weight,
+        spec_color=spec_col,
+        spec_roughness=spec_rough,
+        spec_anisotropy=0.0,
+        spec_rotation=0.0,
+        highlight_mix=0.0,
+        rim_weight=0.0,
+        rim_color=(1.0, 1.0, 1.0),
+        rim_width=0.2,
+        rim_tint=0.0,
+        emission_weight=emis_weight,
+        emission_color=emis_col,
+        clamp_output=0,
+        base_tex_id=base_tex,
+        shadow_tex_id=-1,
+        base_ramp_id=-1,
+        spec_ramp_id=-1,
+        highlight_tex_id=emis_tex,
+        opacity_tex_id=op_tex_id,
+        opacity_source=op_source,
+        pbr_diffuse_roughness=0.0,
+        pbr_metalness=0.0,
+        pbr_spec_ior=1.5,
+        pbr_subsurface=0.0,
+        pbr_transmission=0.0,
+        pbr_trans_color=(1.0, 1.0, 1.0),
+        pbr_trans_depth=0.0,
+        pbr_trans_scatter=(0.0, 0.0, 0.0),
+        pbr_trans_scatter_aniso=0.0,
+        pbr_trans_extra_rough=0.0,
+        pbr_trans_tex_id=-1,
+        pbr_sss_radius=(1.0, 1.0, 1.0),
+        pbr_sss_scale=1.0,
+        pbr_sss_aniso=0.0,
+        pbr_sss_type=1,
+        pbr_thin_walled=0,
+        pbr_coat_weight=0.0,
+        pbr_coat_roughness=0.1,
+        pbr_coat_ior=1.5,
+        pbr_coat_color=(1.0, 1.0, 1.0),
+        pbr_sheen_weight=0.0,
+        pbr_sheen_roughness=0.3,
+        pbr_sheen_color=(1.0, 1.0, 1.0),
+        pbr_scalar_opacity=scalar_opacity,
+        pbr_alpha_cutout=alpha_cutout,
+        normal_tex_id=normal_tex,
+        normal_strength=normal_strength,
+        pbr_maps_tex_id=-1,
+        rtx_base_uv_set=base_uv_set,
+        rtx_detail_tex_id=detail_tex,
+        rtx_detail_uv_set=detail_uv_set,
+        rtx_detail_bm=detail_bm,
+        rtx_detail_alpha=detail_alpha,
+        source_kind=ntype,
+        source_node=shader,
+    )
+
+
+def extract_shading_engine(sg, uv1_nodes=None, include_maya_standard=False):
     """Inspect a shadingEngine and return a toon/PBR Arnold material spec dict, or None if non-Arnold."""
     shader, _ = _source_node(sg, 'aiSurfaceShader', 'ai_surface_shader')
     if not shader:
         cand, _ = _source_node(sg, 'surfaceShader')
-        if cand and cmds.nodeType(cand) in ('aiToon', 'aiStandardSurface', 'aiMatte', 'aiLayerRgba', 'aiLayerShader'):
+        allowed = ('aiToon', 'aiStandardSurface', 'aiMatte', 'aiLayerRgba', 'aiLayerShader')
+        if include_maya_standard:
+            allowed = allowed + ('lambert', 'blinn', 'phong', 'phongE', 'standardSurface', 'surfaceShader')
+        if cand and cmds.nodeType(cand) in allowed:
             shader = cand
     if not shader or not cmds.objExists(shader):
         return None
@@ -3348,6 +3778,8 @@ def extract_shading_engine(sg, uv1_nodes=None):
         return _extract_direct_aitoon(shader)
     if ntype == 'aiStandardSurface':
         return _extract_standard_surface(shader, uv1_nodes=uv1_nodes)
+    if ntype in ('lambert', 'blinn', 'phong', 'phongE', 'standardSurface', 'surfaceShader'):
+        return _extract_maya_standard_shader(shader, ntype, uv1_nodes=uv1_nodes)
     if ntype == 'aiMatte':
         col_src, _ = _source_node(shader, 'color')
         if col_src and cmds.nodeType(col_src) == 'aiLayerRgba':
@@ -3421,9 +3853,19 @@ def sync(force=False):
     _predecode_scene_textures(used_sgs)
     _preblend_layered_textures(used_sgs)
 
+    # Enable Maya standard shaders (lambert/blinn/phong/surfaceShader) in the PBR/RTX path whenever
+    # the scene uses Arnold lights (aiAreaLight/aiSkyDomeLight/etc.) or aiStandardSurface/standardSurface,
+    # so indoor/mixed scenes receive full Arnold area-light GI instead of falling back to unlit VP2.
+    include_maya_std = False
+    try:
+        if cmds.ls(type=['aiAreaLight', 'aiSkyDomeLight', 'aiMeshLight', 'aiPhotometricLight', 'aiStandardSurface', 'standardSurface']):
+            include_maya_std = True
+    except Exception:
+        pass
+
     sg_specs = {}
     for sg in used_sgs:
-        spec = extract_shading_engine(sg, uv1_nodes=sg_uv1_nodes.get(sg))
+        spec = extract_shading_engine(sg, uv1_nodes=sg_uv1_nodes.get(sg), include_maya_standard=include_maya_std)
         if spec is not None:
             sg_specs[sg] = spec
 
@@ -3540,6 +3982,21 @@ def sync(force=False):
                     int(spec.get('rtx_detail_uv_set', 0)),
                     int(spec.get('rtx_detail_bm', 1)),
                     float(spec.get('rtx_detail_alpha', 1.0)),
+                )
+            if int(spec['toon_mode']) == 2 and hasattr(_library, 'rp_toon_set_last_bucket_pbr_trans_sss'):
+                _library.rp_toon_set_last_bucket_pbr_trans_sss(
+                    float(spec.get('pbr_transmission', 0.0)),
+                    f3(*spec.get('pbr_trans_color', (1.0, 1.0, 1.0))),
+                    float(spec.get('pbr_trans_depth', 0.0)),
+                    f3(*spec.get('pbr_trans_scatter', (0.0, 0.0, 0.0))),
+                    float(spec.get('pbr_trans_scatter_aniso', 0.0)),
+                    float(spec.get('pbr_trans_extra_rough', 0.0)),
+                    int(spec.get('pbr_trans_tex_id', -1)),
+                    f3(*spec.get('pbr_sss_radius', (1.0, 1.0, 1.0))),
+                    float(spec.get('pbr_sss_scale', 1.0)),
+                    float(spec.get('pbr_sss_aniso', 0.0)),
+                    int(spec.get('pbr_sss_type', 1)),
+                    int(spec.get('pbr_thin_walled', 0)),
                 )
         active_buckets.append(dict(
             shading_engine=sg,

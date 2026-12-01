@@ -38,15 +38,25 @@ struct RtxMaterial {
     int32_t opacityTexIdx;
     int32_t normalTexIdx;
     int32_t emissionTexIdx;
-    uint32_t flags;        // bit0=alphaCutout, bit1=arnoldOwned, bit2=hasNormalTex, bit3=unlitEmission, bit4=baseUsesUv1, bit5=detailUsesUv1
+    uint32_t flags;        // bit0=alphaCutout, bit1=arnoldOwned, bit2=hasNormalTex, bit3=unlitEmission, bit4=baseUsesUv1, bit5=detailUsesUv1, bit6=thinWalled
     float normalStrength;
     int32_t detailTexIdx;
     uint32_t detailBlendMode;
     float detailAlpha;
-    float pad0;
-    float pad1;
+    float transExtraRough;
+    float transDepth;
+    float transColor[3];
+    float transScatterAniso;
+    float transScatter[3];
+    float sssScale;
+    float sssRadius[3];
+    float sssAniso;
+    int32_t sssTexIdx;
+    int32_t transTexIdx;
+    uint32_t sssType;      // 0=diffusion, 1=randomwalk, 2=randomwalk_v2
+    float pad2;
 };
-static_assert(sizeof(RtxMaterial) == 160, "RtxMaterial size mismatch");
+static_assert(sizeof(RtxMaterial) == 224, "RtxMaterial size mismatch");
 
 struct RtxLight {
     float pos[3];
@@ -60,8 +70,9 @@ struct RtxLight {
     float diffScale;
     float axisV[3];
     float specScale;
+    float decay[4];        // aiLightDecay: nearStart, nearEnd, farStart, farEnd (end<=start disabled)
 };
-static_assert(sizeof(RtxLight) == 96, "RtxLight size mismatch");
+static_assert(sizeof(RtxLight) == 112, "RtxLight size mismatch");
 
 struct RtxTextureUpload {
     int width = 0;
@@ -131,6 +142,8 @@ struct RtxFrameParams {
     uint32_t maxBounces = 5;
     uint32_t maxDiffDepth = 1;
     uint32_t maxSpecDepth = 1;
+    uint32_t maxTransDepth = 8;
+    uint32_t maxVolumeDepth = 0;
     uint32_t sppThisFrame = 2;
     float indirectClamp = 12.0f;
     bool enableDenoise = true;

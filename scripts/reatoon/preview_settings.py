@@ -100,7 +100,7 @@ def set_option(name,enabled):
         viewport_alpha.OPTION,viewport_alpha_gpu.OPTION,
         toon_viewport.OPTION,toon_viewport.SHADOW_OPTION,
         toon_viewport.RTX_OPTION,toon_viewport.RTX_DENOISE_OPTION,toon_viewport.RTX_DENOISE_MODE_OPTION,
-        toon_viewport.RTX_DLSS_MODE_OPTION,toon_viewport.RTX_DYNAMIC_RES_OPTION,
+        toon_viewport.RTX_DLSS_MODE_OPTION,toon_viewport.RTX_DYNAMIC_RES_OPTION,toon_viewport.RTX_SEL_HIGHLIGHT_OPTION,
     )
     if name not in valid:raise ValueError('Unknown viewport preference')
     if name==LINES_ENABLED:
@@ -150,6 +150,10 @@ def set_option(name,enabled):
         return
     if name==toon_viewport.RTX_DYNAMIC_RES_OPTION:
         toon_viewport.set_rtx_dynamic_res_enabled(enabled)
+        cmds.refresh(force=True)
+        return
+    if name==toon_viewport.RTX_SEL_HIGHLIGHT_OPTION:
+        toon_viewport.set_rtx_selection_highlight_enabled(enabled)
         cmds.refresh(force=True)
         return
     cmds.optionVar(intValue=(name,int(bool(enabled))))
@@ -317,6 +321,13 @@ def show():
                     'DLSS 끄기 상태에서 조작·디폼 중 동적 해상도 50% (정지 시 100% 복원)'),
         value=toon_viewport.rtx_dynamic_res_enabled(),
         changeCommand=lambda v: set_option(toon_viewport.RTX_DYNAMIC_RES_OPTION, v)
+    )
+    cmds.checkBox(
+        'reaPencilPreviewRtxSelHighlightControl',
+        label=label('High-contrast selection wireframe highlight (for animation editing)',
+                    '선택 오브젝트 고대비 와이어 하이라이트 (애니메이션 편집용)'),
+        value=toon_viewport.rtx_selection_highlight_enabled(),
+        changeCommand=lambda v: set_option(toon_viewport.RTX_SEL_HIGHLIGHT_OPTION, v)
     )
     rtx_spp=cmds.optionMenuGrp('reaPencilPreviewRtxSamplesControl',label=label('RTX target samples (progressive)','RTX 목표 수렴 샘플 수'))
     for s in (64,128,256,512):cmds.menuItem(label=str(s))

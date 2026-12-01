@@ -24,7 +24,7 @@ _ARNOLD_PLUGINS_LOADED = False
 
 
 class RtxMaterialC(c.Structure):
-    """Exact 160-byte binary match for reatoon_rtx::RtxMaterial in native/rtx_engine.h."""
+    """Exact 224-byte binary match for reatoon_rtx::RtxMaterial in native/rtx_engine.h."""
     _fields_ = [
         ("baseColor", c.c_float * 3),
         ("baseWeight", c.c_float),
@@ -54,12 +54,22 @@ class RtxMaterialC(c.Structure):
         ("detailTexIdx", c.c_int32),
         ("detailBlendMode", c.c_uint32),
         ("detailAlpha", c.c_float),
-        ("pad0", c.c_float),
-        ("pad1", c.c_float),
+        ("transExtraRough", c.c_float),
+        ("transDepth", c.c_float),
+        ("transColor", c.c_float * 3),
+        ("transScatterAniso", c.c_float),
+        ("transScatter", c.c_float * 3),
+        ("sssScale", c.c_float),
+        ("sssRadius", c.c_float * 3),
+        ("sssAniso", c.c_float),
+        ("sssTexIdx", c.c_int32),
+        ("transTexIdx", c.c_int32),
+        ("sssType", c.c_uint32),
+        ("pad2", c.c_float),
     ]
 
 
-assert c.sizeof(RtxMaterialC) == 160, f"RtxMaterialC size mismatch: {c.sizeof(RtxMaterialC)}"
+assert c.sizeof(RtxMaterialC) == 224, f"RtxMaterialC size mismatch: {c.sizeof(RtxMaterialC)}"
 
 
 def clear_cache():
@@ -96,8 +106,18 @@ def _make_default_mat(arnold_owned=True):
     m.detailTexIdx = -1
     m.detailBlendMode = 1
     m.detailAlpha = 1.0
-    m.pad0 = 0.0
-    m.pad1 = 0.0
+    m.transExtraRough = 0.0
+    m.transDepth = 0.0
+    m.transColor[0] = m.transColor[1] = m.transColor[2] = 1.0
+    m.transScatterAniso = 0.0
+    m.transScatter[0] = m.transScatter[1] = m.transScatter[2] = 0.0
+    m.sssScale = 1.0
+    m.sssRadius[0] = m.sssRadius[1] = m.sssRadius[2] = 1.0
+    m.sssAniso = 0.0
+    m.sssTexIdx = -1
+    m.transTexIdx = -1
+    m.sssType = 1
+    m.pad2 = 0.0
     return m
 
 
@@ -297,6 +317,19 @@ def _extract_arnold_material(arnold, shader_node, base_dir=""):
         m.transmission = _get_flt("transmission", 0.0)
         sc2 = _get_rgb("subsurface_color", (1.0, 1.0, 1.0))
         m.sssColor[0], m.sssColor[1], m.sssColor[2] = sc2
+        sr = _get_rgb("subsurface_radius", (1.0, 1.0, 1.0))
+        m.sssRadius[0], m.sssRadius[1], m.sssRadius[2] = sr
+        m.sssScale = max(0.0, _get_flt("subsurface_scale", 1.0))
+        m.sssAniso = max(-0.95, min(0.95, _get_flt("subsurface_anisotropy", 0.0)))
+        tc = _get_rgb("transmission_color", (1.0, 1.0, 1.0))
+        m.transColor[0], m.transColor[1], m.transColor[2] = tc
+        m.transDepth = max(0.0, _get_flt("transmission_depth", 0.0))
+        ts = _get_rgb("transmission_scatter", (0.0, 0.0, 0.0))
+        m.transScatter[0], m.transScatter[1], m.transScatter[2] = ts
+        m.transScatterAniso = max(-0.95, min(0.95, _get_flt("transmission_scatter_anisotropy", 0.0)))
+        m.transExtraRough = max(0.0, min(1.0, _get_flt("transmission_extra_roughness", 0.0)))
+        if _has("thin_walled") and arnold.AiNodeGetBool(shader_node, "thin_walled"):
+            m.flags |= 64
         op = _get_rgb("opacity", (1.0, 1.0, 1.0))
         m.opacity = max(0.0, min(1.0, (op[0] + op[1] + op[2]) / 3.0))
         ec = _get_rgb("emission_color", (1.0, 1.0, 1.0))

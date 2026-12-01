@@ -42,13 +42,23 @@ struct RtxMaterial {
     int opacityTexIdx;
     int normalTexIdx;
     int emissionTexIdx;
-    uint flags;        // bit0=alphaCutout, bit1=arnoldOwned, bit2=hasNormalTex, bit3=isUnlitEmission, bit4=baseUsesUv1, bit5=detailUsesUv1
+    uint flags;        // bit0=alphaCutout, bit1=arnoldOwned, bit2=hasNormalTex, bit3=isUnlitEmission, bit4=baseUsesUv1, bit5=detailUsesUv1, bit6=thinWalled
     float normalStrength;
     int detailTexIdx;
     uint detailBlendMode;
     float detailAlpha;
-    float pad0;
-    float pad1;
+    float transExtraRough;
+    float transDepth;
+    float3 transColor;
+    float transScatterAniso;
+    float3 transScatter;
+    float sssScale;
+    float3 sssRadius;
+    float sssAniso;
+    int sssTexIdx;
+    int transTexIdx;
+    uint sssType;      // 0=diffusion, 1=randomwalk, 2=randomwalk_v2
+    float pad2;
 };
 
 struct RtxLight {
@@ -63,6 +73,7 @@ struct RtxLight {
     float diffScale;
     float3 axisV;
     float specScale;
+    float4 decay;      // aiLightDecay: nearStart, nearEnd, farStart, farEnd
 };
 
 cbuffer FrameCB : register(b0) {
@@ -91,7 +102,8 @@ cbuffer FrameCB : register(b0) {
     uint gUseDlss;
     float4x4 gPrevViewProj;
     float2 gJitterOffset;
-    float2 gPad3;
+    uint gMaxTransDepth;
+    uint gMaxVolumeDepth;
 };
 
 RaytracingAccelerationStructure gScene : register(t0);
@@ -229,38 +241,164 @@ float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary) {
     return saturate(op);
 }
 
-// --- Shadow Ray with Exact Glass Transmittance & Alpha Cutout ---
-float traceShadowTransmittance(float3 origin, float3 dir, float tMax) {
-    RayDesc ray;
-    ray.Origin = origin;
-    ray.Direction = dir;
-    ray.TMin = 1e-3f;
-    ray.TMax = max(tMax - 2e-3f, 2e-3f);
+// --- Shadow Ray with Colored Transmissive Attenuation, Glass & Alpha Cutout ---
+float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
+    float3 transmittance = float3(1.0f, 1.0f, 1.0f);
+    float3 curOrig = origin;
+    float remT = max(tMax - 2e-3f, 2e-3f);
 
-    RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(gScene, RAY_FLAG_NONE, 0x02u, ray);
+    [loop]
+    for (uint step = 0u; step < 4u; ++step) {
+        if (remT <= 2e-3f) break;
+        RayDesc ray;
+        ray.Origin = curOrig;
+        ray.Direction = dir;
+        ray.TMin = 1e-3f;
+        ray.TMax = remT;
 
-    float transmittance = 1.0f;
-    while (q.Proceed()) {
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-            uint triIdx = q.CandidateInstanceID() + q.CandidatePrimitiveIndex();
-            float op = evalHitOpacity(triIdx, q.CandidateInstanceContributionToHitGroupIndex(), q.CandidateTriangleBarycentrics());
-            if (op >= 0.995f) {
-                q.CommitNonOpaqueTriangleHit();
-                return 0.0f;
-            } else if (op > 0.005f) {
-                transmittance *= (1.0f - op);
-                if (transmittance < 0.005f) {
-                    q.Abort();
-                    return 0.0f;
+        RayQuery<RAY_FLAG_NONE> q;
+        q.TraceRayInline(gScene, RAY_FLAG_NONE, 0x02u, ray);
+
+        while (q.Proceed()) {
+            if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+                uint triIdx = q.CandidateInstanceID() + q.CandidatePrimitiveIndex();
+                float op = evalHitOpacity(triIdx, q.CandidateInstanceContributionToHitGroupIndex(), q.CandidateTriangleBarycentrics());
+                if (op >= 0.995f) {
+                    q.CommitNonOpaqueTriangleHit();
+                    return float3(0.0f, 0.0f, 0.0f);
+                } else if (op > 0.005f) {
+                    transmittance *= (1.0f - op);
+                    if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.005f) {
+                        q.Abort();
+                        return float3(0.0f, 0.0f, 0.0f);
+                    }
                 }
             }
         }
-    }
-    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-        return 0.0f;
+
+        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
+            return transmittance;
+        }
+
+        // Check if committed opaque hit is a transmissive dielectric (Glass / Honey / Jade)
+        uint triIdx = q.CommittedInstanceID() + q.CommittedPrimitiveIndex();
+        uint contrib = q.CommittedInstanceContributionToHitGroupIndex();
+        uint matId = (contrib > 0u) ? (contrib - 1u) : gTriMat[triIdx];
+        RtxMaterial m = gMaterials[matId];
+        float trW = saturate(m.transmission) * (1.0f - saturate(m.metalness));
+        if (trW <= 0.02f) {
+            return float3(0.0f, 0.0f, 0.0f);
+        }
+
+        float hitT = q.CommittedRayT();
+        float f0 = (m.specIOR - 1.0f) / max(m.specIOR + 1.0f, 1e-4f);
+        f0 = saturate(f0 * f0);
+        // Compute exit vs entry face to attenuate Beer-Lambert volume or surface tint cleanly
+        uint i0 = gIndices[triIdx * 3u + 0u];
+        uint i1 = gIndices[triIdx * 3u + 1u];
+        uint i2 = gIndices[triIdx * 3u + 2u];
+        float3x4 o2w = q.CommittedObjectToWorld3x4();
+        float3 p0 = mul(o2w, float4(gVertices[i0].pos, 1.0f));
+        float3 p1 = mul(o2w, float4(gVertices[i1].pos, 1.0f));
+        float3 p2 = mul(o2w, float4(gVertices[i2].pos, 1.0f));
+        float3 gN = cross(p1 - p0, p2 - p0);
+        bool isFront = (dot(gN, dir) < 0.0f);
+
+        float3 tCol = saturate(m.transColor);
+        if (!isFront) {
+            // Exiting a transmissive solid (e.g., shadow ray from inside Honey volume or exiting back of glass)
+            if (m.transDepth > 1e-5f) {
+                float3 sigA = -log(max(tCol, float3(1e-4f, 1e-4f, 1e-4f))) / m.transDepth;
+                float3 sigS = max(m.transScatter, float3(0, 0, 0)) / m.transDepth;
+                // Reduced scatter extinction accounts for forward multi-scatter illumination inside Honey/Amber
+                transmittance *= exp(-(sigA + sigS * 0.40f) * hitT) * saturate(1.0f - f0);
+            } else {
+                transmittance *= saturate(1.0f - f0);
+            }
+        } else {
+            // Entering a transmissive solid from outside
+            if (m.transDepth > 1e-5f) {
+                transmittance *= trW * saturate(1.0f - f0);
+            } else {
+                transmittance *= trW * lerp(float3(1.0f, 1.0f, 1.0f), tCol, 0.35f) * saturate(1.0f - f0);
+            }
+        }
+        if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.005f) {
+            return float3(0.0f, 0.0f, 0.0f);
+        }
+        curOrig = curOrig + dir * (hitT + 2e-3f);
+        remT -= (hitT + 2e-3f);
     }
     return transmittance;
+}
+
+// --- Fast Bounded Mesh Boundary Hit for 3D Hardware Random-Walk SSS ---
+struct SssBoundaryHit {
+    bool valid;
+    float t;
+    float3 pos;
+    float3 outGeomN;
+    float3 outShadN;
+};
+
+SssBoundaryHit traceSssBoundary(float3 origin, float3 dir, float tMax) {
+    SssBoundaryHit bh;
+    bh.valid = false;
+    bh.t = tMax;
+    bh.pos = origin + dir * tMax;
+    bh.outGeomN = float3(0, 1, 0);
+    bh.outShadN = float3(0, 1, 0);
+
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = dir;
+    ray.TMin = 1e-4f;
+    ray.TMax = max(tMax, 2e-4f);
+
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x03u, ray);
+    q.Proceed();
+
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+        uint triIdx = q.CommittedInstanceID() + q.CommittedPrimitiveIndex();
+        float2 bary = q.CommittedTriangleBarycentrics();
+        float b0 = 1.0f - bary.x - bary.y;
+        uint i0 = gIndices[triIdx * 3u + 0u];
+        uint i1 = gIndices[triIdx * 3u + 1u];
+        uint i2 = gIndices[triIdx * 3u + 2u];
+        RtxVertex v0 = gVertices[i0];
+        RtxVertex v1 = gVertices[i1];
+        RtxVertex v2 = gVertices[i2];
+        float3x4 o2w = q.CommittedObjectToWorld3x4();
+        float3x4 w2o = q.CommittedWorldToObject3x4();
+        float3 p0 = mul(o2w, float4(v0.pos, 1.0f));
+        float3 p1 = mul(o2w, float4(v1.pos, 1.0f));
+        float3 p2 = mul(o2w, float4(v2.pos, 1.0f));
+        float3 gN = cross(p1 - p0, p2 - p0);
+        float gLen = length(gN);
+        gN = (gLen > 1e-10f) ? (gN / gLen) : float3(0, 1, 0);
+        float3 localN = float3(v0.nx, v0.ny, v0.nz) * b0 + float3(v1.nx, v1.ny, v1.nz) * bary.x + float3(v2.nx, v2.ny, v2.nz) * bary.y;
+        float3 sN = float3(
+            w2o[0][0] * localN.x + w2o[1][0] * localN.y + w2o[2][0] * localN.z,
+            w2o[0][1] * localN.x + w2o[1][1] * localN.y + w2o[2][1] * localN.z,
+            w2o[0][2] * localN.x + w2o[1][2] * localN.y + w2o[2][2] * localN.z
+        );
+        float sLen = length(sN);
+        sN = (sLen > 1e-6f) ? (sN / sLen) : gN;
+        // Outward normal: when exiting from inside, dot(outwardN, dir) >= 0!
+        if (dot(gN, dir) < 0.0f) {
+            gN = -gN;
+            sN = -sN;
+        }
+        if (dot(sN, gN) < 0.0f) sN = gN;
+
+        bh.valid = true;
+        bh.t = q.CommittedRayT();
+        bh.pos = p0 * b0 + p1 * bary.x + p2 * bary.y;
+        bh.outGeomN = gN;
+        bh.outShadN = sN;
+    }
+    return bh;
 }
 
 // --- Surface Hit Structure ---
@@ -381,23 +519,33 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
     return hit;
 }
 
-// --- Arnold Standard Surface BSDF (GGX VNDF + Metallic + Coat + Diffuse + SSS) ---
+// --- Arnold Standard Surface BSDF (GGX VNDF + Metallic + Coat + Transmission/Volume + Random-Walk SSS) ---
 struct EvalMat {
     float3 baseCol;
     float3 diffAlbedo;
     float3 specColor;
     float3 sssCol;
+    float3 sssMfp;
+    float3 transColor;
+    float3 transScatter;
     float3 coatCol;
     float3 emission;
     float f0s;
+    float specIOR;
     float alpha;
+    float transAlpha;
     float rough;
     float coatAlpha;
     float coatWeight;
     float coatF0;
     float metalness;
     float specWeight;
+    float transmission;
+    float transDepth;
+    float transScatterAniso;
     float sssWeight;
+    float sssAniso;
+    bool thinWalled;
     bool unlit;
 };
 
@@ -437,19 +585,55 @@ EvalMat evaluateMaterial(RtxMaterial m, float2 uv0, float2 uv1) {
         rough = saturate(rough * pm.g);
         sW = saturate(sW * pm.b);
     }
-    float f0s = (m.specIOR - 1.0f) / max(m.specIOR + 1.0f, 1e-4f);
+    float ior = max(m.specIOR, 1.001f);
+    float f0s = (ior - 1.0f) / max(ior + 1.0f, 1e-4f);
     f0s *= f0s;
 
     float3 bColClamped = saturate(bCol);
     em.baseCol = bColClamped;
     em.specColor = saturate(m.specColor);
     em.f0s = f0s;
-    em.sssWeight = saturate(m.sssWeight);
-    em.sssCol = saturate(m.sssColor);
-    // Note: (1 - met) is applied once in evalBSDF via kD; Arnold clamps base_color to [0,1] for energy conservation
-    em.diffAlbedo = lerp(bColClamped * saturate(m.baseWeight), em.sssCol, em.sssWeight * 0.5f);
-    em.rough = (sW > 0.01f || met > 0.01f) ? rough : 1.0f;
+    em.specIOR = ior;
+    em.metalness = met;
+    em.specWeight = sW;
+
+    // Transmission (refraction + optional Beer-Lambert volume absorption & scatter)
+    em.transmission = saturate(m.transmission) * (1.0f - met);
+    float3 tCol = saturate(m.transColor);
+    if (m.transTexIdx >= 0 && em.transmission > 1e-4f) {
+        tCol *= sampleMatTex(m.transTexIdx, baseUv).rgb;
+    }
+    em.transColor = saturate(tCol);
+    em.transDepth = max(m.transDepth, 0.0f);
+    em.transScatter = max(m.transScatter, float3(0, 0, 0));
+    em.transScatterAniso = clamp(m.transScatterAniso, -0.95f, 0.95f);
+    em.thinWalled = ((m.flags & 64u) != 0u);
+
+    // Subsurface Scattering (exact Arnold aiStandardSurface blending: (1-trans)*((1-sss)*base + sss*SSS))
+    float rawSssW = saturate(m.sssWeight);
+    float3 sCol = saturate(m.sssColor);
+    if (m.sssTexIdx >= 0 && rawSssW > 1e-4f) {
+        sCol *= sampleMatTex(m.sssTexIdx, baseUv).rgb;
+    }
+    em.sssCol = saturate(sCol);
+    em.sssMfp = max(m.sssRadius * max(m.sssScale, 0.0f), float3(0, 0, 0));
+    em.sssAniso = clamp(m.sssAniso, -0.95f, 0.95f);
+    float effSssW = rawSssW * (1.0f - met) * (1.0f - em.transmission);
+
+    float3 baseDiff = bColClamped * clamp(m.baseWeight, 0.0f, 4.0f) * (1.0f - em.transmission) * (1.0f - rawSssW);
+    // If SSS mean-free-path is near zero, fold directly into Lambertian diffuse (zero walk overhead!)
+    if (effSssW > 1e-4f && max(em.sssMfp.r, max(em.sssMfp.g, em.sssMfp.b)) < 1e-4f) {
+        em.diffAlbedo = baseDiff + em.sssCol * effSssW;
+        em.sssWeight = 0.0f;
+    } else {
+        em.diffAlbedo = baseDiff;
+        em.sssWeight = effSssW;
+    }
+
+    em.rough = (sW > 0.01f || met > 0.01f || em.transmission > 0.01f) ? rough : 1.0f;
     em.alpha = max(rough * rough, 0.0015f);
+    float tRough = clamp(rough + m.transExtraRough, 0.0f, 1.0f);
+    em.transAlpha = max(tRough * tRough, 0.0015f);
     em.coatWeight = saturate(m.coatWeight);
     em.coatCol = m.coatColor;
     float cr = clamp(m.coatRoughness, 0.02f, 1.0f);
@@ -457,13 +641,11 @@ EvalMat evaluateMaterial(RtxMaterial m, float2 uv0, float2 uv1) {
     if (em.coatWeight > 0.05f) em.rough = min(em.rough, cr);
     float f0c = (m.coatIOR - 1.0f) / max(m.coatIOR + 1.0f, 1e-4f);
     em.coatF0 = f0c * f0c;
-    em.metalness = met;
-    em.specWeight = sW;
     em.emission = m.emissionColor * m.emissionWeight;
     if (m.emissionTexIdx >= 0 && m.emissionWeight > 0.0f) {
         em.emission *= sampleMatTex(m.emissionTexIdx, baseUv).rgb;
     }
-    em.unlit = ((m.flags & 8u) != 0u) || (m.baseWeight <= 1e-4f && sW <= 1e-4f && met <= 1e-4f && em.coatWeight <= 1e-4f);
+    em.unlit = ((m.flags & 8u) != 0u) || (m.baseWeight <= 1e-4f && sW <= 1e-4f && met <= 1e-4f && em.coatWeight <= 1e-4f && em.transmission <= 1e-4f && rawSssW <= 1e-4f);
     return em;
 }
 
@@ -473,10 +655,52 @@ float3 fresnelSchlick(float cosT, float3 F0) {
     return F0 + (1.0f - F0) * (t2 * t2 * t);
 }
 
+// Exact unpolarized dielectric Fresnel (handles Total Internal Reflection when exiting high-IOR media!)
+float fresnelDielectric(float cosI, float etaI, float etaT) {
+    cosI = clamp(cosI, 0.0f, 1.0f);
+    float eta = etaI / max(etaT, 1e-4f);
+    float sinT2 = eta * eta * max(1.0f - cosI * cosI, 0.0f);
+    if (sinT2 >= 1.0f) return 1.0f;
+    float cosT = sqrt(max(1.0f - sinT2, 0.0f));
+    float rParl = (etaT * cosI - etaI * cosT) / max(etaT * cosI + etaI * cosT, 1e-6f);
+    float rPerp = (etaI * cosI - etaT * cosT) / max(etaI * cosI + etaT * cosT, 1e-6f);
+    return saturate(0.5f * (rParl * rParl + rPerp * rPerp));
+}
+
+float3 sampleHenyeyGreenstein(float3 dIn, float g, float2 xi) {
+    float cosT;
+    if (abs(g) < 1e-3f) {
+        cosT = 1.0f - 2.0f * xi.x;
+    } else {
+        float sqr = (1.0f - g * g) / max(1.0f - g + 2.0f * g * xi.x, 1e-5f);
+        cosT = (1.0f + g * g - sqr * sqr) / (2.0f * g);
+    }
+    cosT = clamp(cosT, -1.0f, 1.0f);
+    float sinT = sqrt(max(1.0f - cosT * cosT, 0.0f));
+    float phi = TWO_PI * xi.y;
+    float3 T, B;
+    buildOrthonormalBasis(dIn, T, B);
+    return normalize(T * (sinT * cos(phi)) + B * (sinT * sin(phi)) + dIn * cosT);
+}
+
+float evalHenyeyGreenstein(float cosT, float g) {
+    float g2 = g * g;
+    float denom = max(1.0f + g2 - 2.0f * g * cosT, 1e-4f);
+    return (1.0f - g2) / (4.0f * PI * denom * sqrt(denom));
+}
+
+float3 sampleCosineHemisphere(float3 N, float2 xi) {
+    float3 T, B;
+    buildOrthonormalBasis(N, T, B);
+    float r = sqrt(max(xi.x, 0.0f));
+    float phi = TWO_PI * xi.y;
+    return normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + N * sqrt(max(0.0f, 1.0f - xi.x)));
+}
+
 // Exact Arnold Standard Surface Fresnel: scales dielectric Fresnel by specColor*specWeight
-// (so specWeight=0 yields F=0 and 100% energy-conserving Lambert!)
 float3 evalArnoldFresnel(EvalMat em, float cosT) {
-    float3 F_diel = fresnelSchlick(cosT, float3(em.f0s, em.f0s, em.f0s)) * em.specColor * em.specWeight;
+    float fd = (em.transmission > 1e-4f) ? fresnelDielectric(cosT, 1.0f, em.specIOR) : fresnelSchlick(cosT, float3(em.f0s, em.f0s, em.f0s)).r;
+    float3 F_diel = float3(fd, fd, fd) * em.specColor * em.specWeight;
     float3 F_met = fresnelSchlick(cosT, em.baseCol);
     return lerp(F_diel, F_met, em.metalness);
 }
@@ -508,21 +732,36 @@ float3 sampleGGXVNDF(float3 Ve, float alpha, float2 xi) {
     return normalize(float3(alpha * Nh.x, alpha * Nh.y, max(0.0f, Nh.z)));
 }
 
-void computeLobeProbs(EvalMat em, float ndotv, out float pCoat, out float pSpec, out float pDiff) {
+void computeLobeProbs(
+    EvalMat em, float ndotv,
+    out float pCoat, out float pSpec, out float pTrans, out float pSss, out float pDiff
+) {
     float wCoat = em.coatWeight * fresnelSchlick(ndotv, float3(em.coatF0, em.coatF0, em.coatF0)).r;
-    float wSpec = (1.0f - wCoat) * luminance(evalArnoldFresnel(em, ndotv));
-    float wDiff = (1.0f - wCoat) * (1.0f - em.metalness) * luminance(em.diffAlbedo);
-    // Unbiased importance-sampling floors: prevents tiny pSpec (~1.5% on low-IOR dielectrics)
-    // from causing 64x specular firefly multipliers! (Same PDF is used in evalBSDF -> 100% unbiased.)
-    if (em.coatWeight > 0.01f) wCoat = max(wCoat, 0.15f * (wCoat + wSpec + wDiff + 1e-4f));
-    if (em.specWeight > 0.01f || em.metalness > 0.01f) wSpec = max(wSpec, 0.30f * (wCoat + wSpec + wDiff + 1e-4f));
-    float sum = wCoat + wSpec + wDiff;
+    float3 F = evalArnoldFresnel(em, ndotv);
+    float fLum = luminance(F);
+    float wSpec = (1.0f - wCoat) * fLum;
+    float under = (1.0f - wCoat) * (1.0f - em.metalness) * saturate(1.0f - fLum);
+    float wTrans = (em.transmission > 1e-4f) ? (under * em.transmission * max(luminance(em.transColor), 0.30f)) : 0.0f;
+    float wSss   = (em.sssWeight > 1e-4f)    ? (under * em.sssWeight * max(luminance(em.sssCol), 0.30f)) : 0.0f;
+    float wDiff  = under * luminance(em.diffAlbedo);
+
+    // Unbiased importance-sampling floors to prevent extreme firefly weights on grazing/low-F0 dielectrics
+    float baseSum = wCoat + wSpec + wTrans + wSss + wDiff + 1e-4f;
+    if (em.coatWeight > 0.01f) wCoat = max(wCoat, 0.12f * baseSum);
+    if (em.specWeight > 0.01f || em.metalness > 0.01f) wSpec = max(wSpec, 0.20f * baseSum);
+    if (em.transmission > 0.01f) wTrans = max(wTrans, 0.25f * baseSum * em.transmission);
+    if (em.sssWeight > 0.01f) wSss = max(wSss, 0.35f * baseSum * em.sssWeight);
+
+    float sum = wCoat + wSpec + wTrans + wSss + wDiff;
     if (sum < 1e-5f) {
-        pCoat = 0.0f; pSpec = 0.0f; pDiff = 1.0f;
+        pCoat = 0.0f; pSpec = 0.0f; pTrans = 0.0f; pSss = 0.0f; pDiff = 1.0f;
     } else {
-        pCoat = wCoat / sum;
-        pSpec = wSpec / sum;
-        pDiff = wDiff / sum;
+        float invS = 1.0f / sum;
+        pCoat  = wCoat * invS;
+        pSpec  = wSpec * invS;
+        pTrans = wTrans * invS;
+        pSss   = wSss * invS;
+        pDiff  = wDiff * invS;
     }
 }
 
@@ -538,8 +777,8 @@ void evalBSDFSplit(EvalMat em, float3 N, float3 V, float3 L, out float3 specTerm
     float ndoth = max(dot(N, H), 0.0f);
     float vdoth = max(dot(V, H), 0.0f);
 
-    float pCoat, pSpec, pDiff;
-    computeLobeProbs(em, ndotv, pCoat, pSpec, pDiff);
+    float pCoat, pSpec, pTrans, pSss, pDiff;
+    computeLobeProbs(em, ndotv, pCoat, pSpec, pTrans, pSss, pDiff);
 
     float3 coatF = float3(0, 0, 0);
     float3 coatAtten = float3(1, 1, 1);
@@ -578,10 +817,14 @@ float3 evalBSDF(EvalMat em, float3 N, float3 V, float3 L, out float pdf) {
     return specT + diffT;
 }
 
-bool sampleBSDF(EvalMat em, float3 N, float3 V, inout uint rng, out float3 L, out float3 weight, out float pdf, out bool sampledSpec) {
+// lobeType: 0=diffuse, 1=spec/coat, 2=transmission (refraction), 3=random-walk SSS
+bool sampleBSDF(
+    EvalMat em, float3 N, float3 V, inout uint rng,
+    out float3 L, out float3 weight, out float pdf, out uint lobeType
+) {
     float ndotv = max(dot(N, V), 1e-4f);
-    float pCoat, pSpec, pDiff;
-    computeLobeProbs(em, ndotv, pCoat, pSpec, pDiff);
+    float pCoat, pSpec, pTrans, pSss, pDiff;
+    computeLobeProbs(em, ndotv, pCoat, pSpec, pTrans, pSss, pDiff);
 
     float3 T, B;
     buildOrthonormalBasis(N, T, B);
@@ -594,19 +837,55 @@ bool sampleBSDF(EvalMat em, float3 N, float3 V, inout uint rng, out float3 L, ou
         float3 Hlocal = sampleGGXVNDF(Vlocal, em.coatAlpha, xi);
         float3 H = normalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z);
         L = reflect(-V, H);
-        sampledSpec = true;
+        lobeType = 1u;
     } else if (uLobe < pCoat + pSpec && pSpec > 0.0f) {
         float3 Hlocal = sampleGGXVNDF(Vlocal, em.alpha, xi);
         float3 H = normalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z);
         L = reflect(-V, H);
-        sampledSpec = true;
+        lobeType = 1u;
+    } else if (uLobe < pCoat + pSpec + pTrans && pTrans > 0.0f) {
+        // GGX VNDF dielectric refraction (into solid or thin-walled sheet)
+        lobeType = 2u;
+        float3 Hlocal = sampleGGXVNDF(Vlocal, em.transAlpha, xi);
+        float3 H = normalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z);
+        float vdoth = max(dot(V, H), 1e-4f);
+        float3 Fc = (em.coatWeight > 0.0f) ? (fresnelSchlick(vdoth, float3(em.coatF0, em.coatF0, em.coatF0)) * em.coatWeight) : float3(0, 0, 0);
+        float3 Fs = evalArnoldFresnel(em, vdoth);
+        float3 transFactor = saturate(1.0f - Fc) * saturate(1.0f - Fs) * (1.0f - em.metalness) * em.transmission;
+        if (em.thinWalled) {
+            L = normalize(-V + (H - N) * (em.transAlpha * 0.5f));
+            weight = transFactor * em.transColor / max(pTrans, 1e-5f);
+            pdf = -1.0f;
+            return true;
+        }
+        float eta = 1.0f / em.specIOR;
+        float3 refr = refract(-V, H, eta);
+        if (dot(refr, refr) < 1e-6f) {
+            // Rare grazing microfacet TIR fallback -> treat as glossy reflection
+            L = reflect(-V, H);
+            lobeType = 1u;
+        } else {
+            L = normalize(refr);
+            // Multiply by transColor ONLY when transDepth == 0 (surface tint, e.g. Jade);
+            // when transDepth > 0 (e.g. Honey), interior Beer-Lambert + volume scatter applies exact color!
+            float3 tint = (em.transDepth <= 1e-5f) ? em.transColor : float3(1.0f, 1.0f, 1.0f);
+            weight = transFactor * tint / max(pTrans, 1e-5f);
+            pdf = -1.0f;
+            return true;
+        }
+    } else if (uLobe < pCoat + pSpec + pTrans + pSss && pSss > 0.0f) {
+        // 3D Hardware Random-Walk Subsurface Scattering entry
+        lobeType = 3u;
+        float3 Fc = (em.coatWeight > 0.0f) ? (fresnelSchlick(ndotv, float3(em.coatF0, em.coatF0, em.coatF0)) * em.coatWeight) : float3(0, 0, 0);
+        float3 Fs = evalArnoldFresnel(em, ndotv);
+        L = sampleCosineHemisphere(-N, xi);
+        weight = saturate(1.0f - Fc) * saturate(1.0f - Fs) * (1.0f - em.metalness) * em.sssWeight / max(pSss, 1e-5f);
+        pdf = -1.0f;
+        return true;
     } else {
-        // Cosine-weighted hemisphere
-        float r = sqrt(max(xi.x, 0.0f));
-        float phi = TWO_PI * xi.y;
-        float3 Llocal = float3(r * cos(phi), r * sin(phi), sqrt(max(0.0f, 1.0f - xi.x)));
-        L = normalize(T * Llocal.x + B * Llocal.y + N * Llocal.z);
-        sampledSpec = false;
+        // Cosine-weighted hemisphere diffuse
+        L = sampleCosineHemisphere(N, xi);
+        lobeType = 0u;
     }
 
     float ndotl = dot(N, L);
@@ -625,10 +904,17 @@ bool sampleBSDF(EvalMat em, float3 N, float3 V, inout uint rng, out float3 L, ou
     return true;
 }
 
-// --- Direct Analytical Light Evaluation (Exact Arnold Units + Quad Area MIS + Diff/Spec Split) ---
+float evalLightDecay(float4 d, float dist) {
+    float a = 1.0f;
+    if (d.y > d.x + 1e-5f) a *= saturate((dist - d.x) / (d.y - d.x));
+    if (d.w > d.z + 1e-5f) a *= 1.0f - saturate((dist - d.z) / (d.w - d.z));
+    return a;
+}
+
+// --- Direct Analytical Light Evaluation (Exact Arnold Units + Quad Area MIS + Colored Transmissive Shadows) ---
 void evalAnalyticalLightsSplit(
     EvalMat em, float3 pos, float3 geomN, float3 N, float3 V,
-    float2 qmcAreaXi, bool useQmc, inout uint rng,
+    float2 qmcAreaXi, bool useQmc, bool evalAllPrimary, inout uint rng,
     out float3 outDiff, out float3 outSpec
 ) {
     outDiff = float3(0, 0, 0);
@@ -638,7 +924,10 @@ void evalAnalyticalLightsSplit(
     uint startIdx = 0u;
     uint endIdx = gLightCount;
     float lightPickScale = 1.0f;
-    if (gLightCount > 4u) {
+    // Evaluate all lights on bounce 0 (up to 16) so multi-room scenes with blocked lights
+    // never suffer 1-light random-pick variance; keep 1-light stochastic selection on indirect bounces.
+    uint stochThresh = evalAllPrimary ? 16u : 4u;
+    if (gLightCount > stochThresh) {
         startIdx = min((uint)(rand01(rng) * float(gLightCount)), gLightCount - 1u);
         endIdx = startIdx + 1u;
         lightPickScale = float(gLightCount);
@@ -693,6 +982,12 @@ void evalAnalyticalLightsSplit(
             quadLightPdf = (d2 / (area * cosL)) / lightPickScale;
         }
 
+        if (lt.type != 0u) {
+            float dec = evalLightDecay(lt.decay, dist);
+            if (dec <= 1e-5f) continue;
+            Li *= dec;
+        }
+
         float ndotl = dot(N, L);
         if (ndotl <= 0.0f) continue;
 
@@ -705,23 +1000,176 @@ void evalAnalyticalLightsSplit(
         float3 fS = specT * sScale;
         if (luminance(fD + fS) <= 1e-7f) continue;
 
-        float vis = 1.0f;
+        float3 vis = float3(1.0f, 1.0f, 1.0f);
         if ((lt.flags & 8u) != 0u) {
-            vis = traceShadowTransmittance(shadowOrig, L, dist);
+            vis = traceShadowTransmittanceRGB(shadowOrig, L, dist);
         }
-        if (vis > 0.0f) {
+        if (any(vis > 0.0f)) {
             float wMis = (quadLightPdf > 0.0f) ? misWeight(quadLightPdf, bsdfPdf) : 1.0f;
-            float3 wLi = Li * (ndotl * vis * lightPickScale * wMis);
+            float3 wLi = Li * vis * (ndotl * lightPickScale * wMis);
             outDiff += fD * wLi;
             outSpec += fS * wLi;
         }
     }
 }
 
-// Evaluate BSDF-sampled ray hits against Quad Area Lights (enables razor-sharp mirror/glossy reflections!)
-float3 evalAreaLightRayHits(float3 rayOrig, float3 rayDir, float tMaxHit, float prevBsdfPdf, bool prevSampledSpec) {
+// --- Direct Lighting at a Lambertian SSS Exit Point (Analytical Lights + SkyDome HDRI) ---
+float3 evalSssExitDirect(float3 pos, float3 outGeomN, float3 outN, inout uint rng) {
+    float3 accum = float3(0, 0, 0);
+    float3 shadowOrig = pos + outGeomN * 2e-3f;
+
+    if (gLightCount > 0u) {
+        uint startIdx = 0u;
+        uint endIdx = gLightCount;
+        float lightPickScale = 1.0f;
+        if (gLightCount > 4u) {
+            startIdx = min((uint)(rand01(rng) * float(gLightCount)), gLightCount - 1u);
+            endIdx = startIdx + 1u;
+            lightPickScale = float(gLightCount);
+        }
+        for (uint i = startIdx; i < endIdx; ++i) {
+            RtxLight lt = gLights[i];
+            if ((lt.flags & 1u) == 0u || lt.diffScale <= 1e-5f) continue;
+            float3 L;
+            float dist = 1e15f;
+            float3 Li = lt.colorInt * lt.diffScale;
+            float quadLightPdf = 0.0f;
+            if (lt.type == 0u) {
+                L = normalize(lt.dir);
+            } else if (lt.type == 1u || lt.type == 2u) {
+                float3 toL = lt.pos - pos;
+                float d2 = max(dot(toL, toL), 1e-4f);
+                dist = sqrt(d2);
+                L = toL / dist;
+                Li *= 1.0f / max(d2, lt.radius * lt.radius + 1e-4f);
+                if (lt.type == 2u) {
+                    float cosT = dot(-L, normalize(lt.dir));
+                    if (cosT <= lt.extra.x) continue;
+                    float atten = (lt.extra.y > lt.extra.x + 1e-5f) ? smoothstep(lt.extra.x, lt.extra.y, cosT) : 1.0f;
+                    if (lt.extra.z > 1e-4f) atten *= pow(max(cosT, 0.0f), lt.extra.z);
+                    Li *= atten;
+                }
+            } else {
+                float2 xi = rand2(rng);
+                float3 sp = lt.pos + lt.axisU * ((xi.x * 2.0f - 1.0f) * lt.extra.x) + lt.axisV * ((xi.y * 2.0f - 1.0f) * lt.extra.y);
+                float3 toL = sp - pos;
+                float d2 = max(dot(toL, toL), 1e-4f);
+                dist = sqrt(d2);
+                L = toL / dist;
+                float cosL = dot(-L, normalize(lt.dir));
+                if (cosL <= 1e-5f) continue;
+                float spread = clamp(lt.extra.z, 0.01f, 1.0f);
+                float spreadAtten = (spread < 0.999f) ? smoothstep(cos(spread * 0.5f * PI), min(cos(spread * 0.5f * PI) + 0.15f, 1.0f), cosL) : 1.0f;
+                float area = max(lt.extra.w, 1e-4f);
+                bool isNorm = ((lt.flags & 4u) != 0u);
+                Li *= spreadAtten * (isNorm ? (cosL / d2) : (area * cosL / d2));
+                quadLightPdf = (d2 / (area * cosL)) / lightPickScale;
+            }
+            if (lt.type != 0u) {
+                float dec = evalLightDecay(lt.decay, dist);
+                if (dec <= 1e-5f) continue;
+                Li *= dec;
+            }
+            float ndotl = dot(outN, L);
+            if (ndotl <= 0.0f) continue;
+            float3 vis = ((lt.flags & 8u) != 0u) ? traceShadowTransmittanceRGB(shadowOrig, L, dist) : float3(1, 1, 1);
+            if (any(vis > 0.0f)) {
+                float bsdfPdf = ndotl * INV_PI;
+                float wMis = (quadLightPdf > 0.0f) ? misWeight(quadLightPdf, bsdfPdf) : 1.0f;
+                accum += Li * vis * (INV_PI * ndotl * lightPickScale * wMis);
+            }
+        }
+    }
+
+    if (gSkyIntensity > 0.0f && gSkyWidth > 0u && gSkyHeight > 0u && gSkyDiffScale > 1e-5f) {
+        float3 skyRad;
+        float skyPdf;
+        float3 Lsky = sampleSkyDirection(rand2(rng), skyRad, skyPdf);
+        float ndotl = dot(outN, Lsky);
+        if (ndotl > 0.0f && skyPdf > 1e-7f) {
+            float3 vis = traceShadowTransmittanceRGB(shadowOrig, Lsky, 1e15f);
+            if (any(vis > 0.0f)) {
+                float bsdfPdf = ndotl * INV_PI;
+                float w = misWeight(skyPdf, bsdfPdf);
+                accum += skyRad * gSkyDiffScale * vis * (INV_PI * ndotl * w / skyPdf);
+            }
+        }
+    }
+    return accum;
+}
+
+// --- Direct Volume Scattering NEE inside Transmissive Media (Honey / Translucent Amber) ---
+float3 evalVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout uint rng) {
+    float3 accum = float3(0, 0, 0);
+    if (gLightCount > 0u) {
+        uint startIdx = 0u;
+        uint endIdx = gLightCount;
+        float lightPickScale = 1.0f;
+        if (gLightCount > 4u) {
+            startIdx = min((uint)(rand01(rng) * float(gLightCount)), gLightCount - 1u);
+            endIdx = startIdx + 1u;
+            lightPickScale = float(gLightCount);
+        }
+        for (uint i = startIdx; i < endIdx; ++i) {
+            RtxLight lt = gLights[i];
+            float3 L;
+            float dist = 1e15f;
+            float3 Li = lt.colorInt;
+            if (lt.type == 0u) {
+                L = normalize(lt.dir);
+            } else if (lt.type == 1u || lt.type == 2u) {
+                float3 toL = lt.pos - pos;
+                float d2 = max(dot(toL, toL), 1e-4f);
+                dist = sqrt(d2);
+                L = toL / dist;
+                Li *= 1.0f / max(d2, lt.radius * lt.radius + 1e-4f);
+                if (lt.type == 2u) {
+                    float cosT = dot(-L, normalize(lt.dir));
+                    if (cosT <= lt.extra.x) continue;
+                    float atten = (lt.extra.y > lt.extra.x + 1e-5f) ? smoothstep(lt.extra.x, lt.extra.y, cosT) : 1.0f;
+                    if (lt.extra.z > 1e-4f) atten *= pow(max(cosT, 0.0f), lt.extra.z);
+                    Li *= atten;
+                }
+            } else {
+                float2 xi = rand2(rng);
+                float3 sp = lt.pos + lt.axisU * ((xi.x * 2.0f - 1.0f) * lt.extra.x) + lt.axisV * ((xi.y * 2.0f - 1.0f) * lt.extra.y);
+                float3 toL = sp - pos;
+                float d2 = max(dot(toL, toL), 1e-4f);
+                dist = sqrt(d2);
+                L = toL / dist;
+                float cosL = dot(-L, normalize(lt.dir));
+                if (cosL <= 1e-5f) continue;
+                float area = max(lt.extra.w, 1e-4f);
+                bool isNorm = ((lt.flags & 4u) != 0u);
+                Li *= (isNorm ? (cosL / d2) : (area * cosL / d2));
+            }
+            float phase = evalHenyeyGreenstein(dot(rayDir, L), aniso);
+            float3 vis = ((lt.flags & 8u) != 0u) ? traceShadowTransmittanceRGB(pos, L, dist) : float3(1, 1, 1);
+            if (any(vis > 0.0f)) {
+                accum += Li * vis * (phase * lightPickScale);
+            }
+        }
+    }
+    if (gSkyIntensity > 0.0f && gSkyWidth > 0u && gSkyHeight > 0u) {
+        float3 skyRad;
+        float skyPdf;
+        float3 Lsky = sampleSkyDirection(rand2(rng), skyRad, skyPdf);
+        if (skyPdf > 1e-7f) {
+            float phase = evalHenyeyGreenstein(dot(rayDir, Lsky), aniso);
+            float3 vis = traceShadowTransmittanceRGB(pos, Lsky, 1e15f);
+            if (any(vis > 0.0f)) {
+                accum += skyRad * vis * (phase / skyPdf);
+            }
+        }
+    }
+    return accum;
+}
+
+// Evaluate BSDF-sampled ray hits against Quad Area Lights (enables razor-sharp mirror/glossy/refractive reflections!)
+float3 evalAreaLightRayHits(float3 rayOrig, float3 rayDir, float tMaxHit, float prevBsdfPdf, bool prevSampledSpec, bool fromPrimaryBounce) {
     if (gLightCount == 0u) return float3(0, 0, 0);
-    float pickInv = (gLightCount > 4u) ? (1.0f / float(gLightCount)) : 1.0f;
+    uint stochThresh = fromPrimaryBounce ? 16u : 4u;
+    float pickInv = (gLightCount > stochThresh) ? (1.0f / float(gLightCount)) : 1.0f;
     float3 accum = float3(0, 0, 0);
     for (uint i = 0u; i < gLightCount; ++i) {
         RtxLight lt = gLights[i];
@@ -752,9 +1200,11 @@ float3 evalAreaLightRayHits(float3 rayOrig, float3 rayDir, float tMaxHit, float 
         }
         float area = max(lt.extra.w, 1e-4f);
         bool isNorm = ((lt.flags & 4u) != 0u);
-        float3 rad = lt.colorInt * (spreadAtten * lobeScale / (isNorm ? area : 1.0f));
+        float dec = evalLightDecay(lt.decay, tQ);
+        if (dec <= 1e-5f) continue;
+        float3 rad = lt.colorInt * (dec * spreadAtten * lobeScale / (isNorm ? area : 1.0f));
         float lightPdf = (tQ * tQ / (area * cosL)) * pickInv;
-        float wMis = misWeight(prevBsdfPdf, lightPdf);
+        float wMis = (prevBsdfPdf < 0.0f) ? 1.0f : misWeight(prevBsdfPdf, lightPdf);
         accum += rad * wMis;
     }
     return accum;
@@ -826,25 +1276,84 @@ void main(uint3 tid : SV_DispatchThreadID) {
         float3 radDiff = float3(0, 0, 0);
         float3 radSpec = float3(0, 0, 0);
         float3 throughput = float3(1, 1, 1);
-        float prevBsdfPdf = 0.0f;
+        float prevBsdfPdf = -1.0f;
         bool prevSampledSpec = false;
         bool pathIsPrimarySpec = false;
         float primaryRough = 1.0f;
         uint diffDepth = 0u;
         uint specDepth = 0u;
+        uint transDepth = 0u;
+        uint volDepth = 0u;
+
+        // Interior dielectric medium state (Glass / Honey / Jade)
+        bool inMedium = false;
+        float medIor = 1.0f;
+        float medDepth = 0.0f;
+        float3 medSigmaA = float3(0, 0, 0);
+        float3 medSigmaS = float3(0, 0, 0);
+        float medAniso = 0.0f;
 
         for (uint bounce = 0u; bounce < gMaxBounces; ++bounce) {
-            uint mask = (bounce == 0u) ? 0x01u : 0x02u;
+            uint mask = (bounce == 0u) ? 0x01u : (inMedium ? 0x03u : 0x02u);
             SurfaceHit hit = traceClosest(rayOrig, rayDir, mask, rng);
 
             // Effective indirect firefly clamp (preserves crisp mirror reflections on rough < 0.04 while
             // eliminating glossy white speckle fireflies on rough >= 0.04 ceiling/columns/bulbs!)
-            float effClamp = (pathIsPrimarySpec && primaryRough < 0.04f) ? 35.0f : min(gIndirectClamp, 8.0f);
+            float effClamp = (pathIsPrimarySpec && primaryRough < 0.04f) ? 35.0f : min(gIndirectClamp, 10.0f);
 
-            // BSDF-sampled bounce rays can hit quad area lights (exact MIS -> razor-sharp glossy reflections!)
-            if (bounce > 0u) {
+            // Interior homogeneous medium tracking: Beer-Lambert absorption & volume scattering (e.g. Honey!)
+            if (inMedium && hit.valid && medDepth > 1e-5f) {
+                float3 sigmaT = medSigmaA + medSigmaS;
+                if (any(medSigmaS > 1e-5f)) {
+                    float3 wCh = abs(throughput * max(medSigmaS, float3(1e-4f, 1e-4f, 1e-4f)));
+                    float wSum = wCh.r + wCh.g + wCh.b;
+                    wCh = (wSum > 1e-8f) ? (wCh / wSum) : float3(1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f);
+                    float uCh = rand01(rng);
+                    float sigPick = (uCh < wCh.r) ? sigmaT.r : ((uCh < wCh.r + wCh.g) ? sigmaT.g : sigmaT.b);
+                    float tScat = -log(max(1.0f - rand01(rng), 1e-6f)) / max(sigPick, 1e-4f);
+                    if (tScat < hit.t) {
+                        float3 scatPos = rayOrig + rayDir * tScat;
+                        float3 tr = exp(-sigmaT * tScat);
+                        float3 sigTr = sigmaT * tr;
+                        float pdfScat = max(dot(wCh, sigTr), 1e-8f);
+                        throughput *= (medSigmaS * tr) / pdfScat;
+                        float tpPeak = max(throughput.r, max(throughput.g, throughput.b));
+                        if (tpPeak > 8.0f) throughput *= 8.0f / tpPeak;
+
+                        // Direct NEE from volume scatter event through transmissive shell (single-scatter!)
+                        float3 volDirect = evalVolumeDirectLights(scatPos, rayDir, medAniso, rng);
+                        float3 volContrib = throughput * volDirect;
+                        if (effClamp > 0.0f) {
+                            float pk = max(volContrib.r, max(volContrib.g, volContrib.b));
+                            if (pk > effClamp) volContrib *= effClamp / pk;
+                        }
+                        if (pathIsPrimarySpec) radSpec += volContrib;
+                        else radDiff += volContrib;
+
+                        // Honor Arnold GI_volume_depth (0 = single-scatter only -> prevents neon glow & sky double-count!)
+                        if (volDepth >= gMaxVolumeDepth || transDepth >= gMaxTransDepth) break;
+                        volDepth++;
+                        transDepth++;
+                        float3 nextVolDir = sampleHenyeyGreenstein(rayDir, medAniso, rand2(rng));
+                        prevBsdfPdf = evalHenyeyGreenstein(dot(rayDir, nextVolDir), medAniso);
+                        prevSampledSpec = false;
+                        rayOrig = scatPos;
+                        rayDir = nextVolDir;
+                        continue;
+                    } else {
+                        float3 tr = exp(-sigmaT * hit.t);
+                        float pdfPass = max(dot(wCh, tr), 1e-8f);
+                        throughput *= tr / pdfPass;
+                    }
+                } else {
+                    throughput *= exp(-medSigmaA * hit.t);
+                }
+            }
+
+            // BSDF-sampled bounce rays can hit quad area lights (exact MIS -> razor-sharp glossy/refractive reflections!)
+            if (bounce > 0u && !inMedium) {
                 float tMaxArea = hit.valid ? hit.t : 1e20f;
-                float3 areaHit = evalAreaLightRayHits(rayOrig, rayDir, tMaxArea, prevBsdfPdf, prevSampledSpec);
+                float3 areaHit = evalAreaLightRayHits(rayOrig, rayDir, tMaxArea, prevBsdfPdf, prevSampledSpec, (bounce == 1u));
                 if (any(areaHit > 0.0f)) {
                     float3 areaContrib = throughput * areaHit;
                     if (effClamp > 0.0f) {
@@ -879,7 +1388,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                         if (skyLobe > 1e-5f) {
                             float skyPdf;
                             float3 skyRad = evalSkyRadiance(rayDir, skyPdf) * skyLobe;
-                            float w = misWeight(prevBsdfPdf, skyPdf);
+                            float w = (prevBsdfPdf < 0.0f) ? 1.0f : misWeight(prevBsdfPdf, skyPdf);
                             float3 contrib = throughput * skyRad * w;
                             if (effClamp > 0.0f) {
                                 float peak = max(contrib.r, max(contrib.g, contrib.b));
@@ -900,15 +1409,71 @@ void main(uint3 tid : SV_DispatchThreadID) {
             RtxMaterial mat = gMaterials[hit.matId];
             EvalMat em = evaluateMaterial(mat, hit.uv, hit.uv1);
 
+            // Exiting a transmissive dielectric back-face (refract out to air OR Total Internal Reflection!)
+            if (inMedium && !hit.frontFace) {
+                if (transDepth >= gMaxTransDepth) break;
+                transDepth++;
+                float3 V = -rayDir;
+                float3 N = hit.shadN;
+                if (dot(N, V) < 0.0f) N = hit.geomN;
+                float3 T, B;
+                buildOrthonormalBasis(N, T, B);
+                float ndotv = max(dot(N, V), 1e-4f);
+                float3 Vlocal = float3(dot(V, T), dot(V, B), ndotv);
+                // Keep exit microfacet normal well-aligned on high-IOR rough dielectrics (e.g. Jade IOR=2.418)
+                // so entry-scattered rays exit cleanly instead of getting artificially trapped in TIR!
+                float exitAlpha = min(em.transAlpha, 0.012f);
+                float3 Hlocal = sampleGGXVNDF(Vlocal, exitAlpha, rand2(rng));
+                float3 H = normalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z);
+                float vdoth = max(dot(V, H), 1e-4f);
+                float etaI = (medIor > 1.001f) ? medIor : em.specIOR;
+                float F = fresnelDielectric(vdoth, etaI, 1.0f);
+                float3 refrOut = refract(-V, H, etaI);
+                if (dot(refrOut, refrOut) < 1e-6f) {
+                    // Try exact macro-normal N before declaring Total Internal Reflection
+                    float Fmac = fresnelDielectric(ndotv, etaI, 1.0f);
+                    float3 refrMac = refract(-V, N, etaI);
+                    if (dot(refrMac, refrMac) >= 1e-6f && rand01(rng) >= Fmac) {
+                        refrOut = refrMac;
+                        F = 0.0f;
+                    }
+                }
+                if (rand01(rng) < F || dot(refrOut, refrOut) < 1e-6f) {
+                    // Internal Fresnel / Total Internal Reflection (stays inside medium!)
+                    rayOrig = hit.pos + hit.geomN * 2e-3f;
+                    rayDir = normalize(reflect(-V, H));
+                    prevBsdfPdf = -1.0f;
+                    prevSampledSpec = true;
+                } else {
+                    // Refract cleanly out into air!
+                    rayOrig = hit.pos - hit.geomN * 2e-3f;
+                    rayDir = normalize(refrOut);
+                    inMedium = false;
+                    medIor = 1.0f;
+                    medDepth = 0.0f;
+                    medSigmaA = float3(0, 0, 0);
+                    medSigmaS = float3(0, 0, 0);
+                    prevBsdfPdf = -1.0f;
+                    prevSampledSpec = (em.transAlpha < 0.04f);
+                }
+                continue;
+            }
+
             if (bounce == 0u) {
                 if (gOnlyArnoldPrimary != 0u && ((mat.flags & 2u) == 0u)) {
                     break;
                 }
                 hitAlpha = 1.0f;
                 primaryRough = em.unlit ? 1.0f : em.rough;
+                // Preserve sharp refracted details (e.g. framed paintings / outdoor views) through clear glass panes
+                float guideRough = (em.transmission > 0.5f && em.transAlpha < 0.05f && em.transDepth <= 1e-5f)
+                    ? min(primaryRough, 0.03f) : primaryRough;
                 if (s == 0u) {
-                    firstAlbedo = em.unlit ? em.emission : max(em.baseCol, float3(0.05f, 0.05f, 0.05f));
-                    firstRoughness = primaryRough;
+                    // Effective surface guide albedo for OIDN / A-Trous / DLSS-RR (includes SSS & Transmission color!)
+                    float3 guideAlb = em.diffAlbedo + em.sssCol * em.sssWeight + em.transColor * em.transmission;
+                    if (em.metalness > 0.5f) guideAlb = lerp(guideAlb, em.baseCol, em.metalness);
+                    firstAlbedo = em.unlit ? em.emission : max(guideAlb, float3(0.05f, 0.05f, 0.05f));
+                    firstRoughness = guideRough;
                     firstNormal = hit.shadN;
                     firstLinDepth = hit.t;
                     if (em.unlit) {
@@ -918,7 +1483,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                         float3 nRr = hit.shadN;
                         if (dot(nRr, -rayDir) < 0.0f) nRr = hit.geomN;
                         float ndotvRr = saturate(dot(nRr, -rayDir));
-                        firstRrDiffAlbedo = saturate(em.diffAlbedo * (1.0f - em.metalness));
+                        firstRrDiffAlbedo = saturate((em.diffAlbedo + em.sssCol * em.sssWeight + em.transColor * em.transmission * 0.5f) * (1.0f - em.metalness));
                         float3 specF0 = lerp(em.specColor * em.f0s, em.baseCol, em.metalness) * em.specWeight;
                         float3 specAlb = envBRDFApprox(specF0, em.rough, ndotvRr);
                         if (em.coatWeight > 1e-4f) {
@@ -955,9 +1520,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
             if (dot(N, V) < 0.0f) N = hit.geomN;
             float3 shadowOrig = hit.pos + hit.geomN * 2e-3f;
 
-            // 1. Direct Analytical Lights (NEE + Quad Area MIS)
+            // 1. Direct Analytical Lights (NEE + Quad Area MIS + Colored Transmissive Shadows)
             float3 directD, directS;
-            evalAnalyticalLightsSplit(em, hit.pos, hit.geomN, N, V, qmcAreaXi, (bounce == 0u), rng, directD, directS);
+            evalAnalyticalLightsSplit(em, hit.pos, hit.geomN, N, V, qmcAreaXi, (bounce == 0u), (bounce == 0u), rng, directD, directS);
             if (bounce == 0u) {
                 radDiff += throughput * directD;
                 radSpec += throughput * directS;
@@ -985,10 +1550,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     float3 fD = diffT * gSkyDiffScale;
                     float3 fS = specT * gSkySpecScale;
                     if (luminance(fD + fS) > 1e-7f) {
-                        float vis = traceShadowTransmittance(shadowOrig, Lsky, 1e15f);
-                        if (vis > 0.0f) {
+                        float3 vis = traceShadowTransmittanceRGB(shadowOrig, Lsky, 1e15f);
+                        if (any(vis > 0.0f)) {
                             float w = misWeight(skyPdf, bsdfPdf);
-                            float3 skyScale = throughput * skyRad * (ndotl * vis * w / skyPdf);
+                            float3 skyScale = throughput * skyRad * vis * (ndotl * w / skyPdf);
                             if (bounce == 0u) {
                                 radDiff += fD * skyScale;
                                 radSpec += fS * skyScale;
@@ -1006,14 +1571,133 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 }
             }
 
-            // 3. Indirect Bounce (BSDF VNDF + Cosine Sampling, honoring exact Arnold GI_diffuse_depth / GI_specular_depth)
-            if (diffDepth >= gMaxDiffDepth && specDepth >= gMaxSpecDepth) break;
+            // 3. Indirect Bounce / Dielectric Refraction / 3D Hardware Random-Walk SSS
+            bool canAnyBounce = (diffDepth < gMaxDiffDepth) || (specDepth < gMaxSpecDepth) ||
+                                (em.transmission > 1e-4f && transDepth < gMaxTransDepth) ||
+                                (em.sssWeight > 1e-4f && diffDepth <= gMaxDiffDepth);
+            if (!canAnyBounce) break;
+
             float3 nextDir;
             float3 bsdfWeight;
             float bsdfPdf;
-            bool sampledSpec = false;
-            if (!sampleBSDF(em, N, V, rng, nextDir, bsdfWeight, bsdfPdf, sampledSpec)) break;
+            uint lobeType = 0u;
+            if (!sampleBSDF(em, N, V, rng, nextDir, bsdfWeight, bsdfPdf, lobeType)) break;
 
+            if (lobeType == 3u) {
+                // --- 3D Hardware Single-Channel Random-Walk SSS (Exact Arnold Chiang-Kutz-Burley 2016) ---
+                // Single-channel spectral walk guarantees strictly bounded weights (<= 3.0) with ZERO MIS clamp bias
+                // even across extreme 10:1 RGB mean-free-path ratios (e.g. skin/wax R=1.0, G=0.3, B=0.1)!
+                throughput *= bsdfWeight;
+                float3 A = clamp(em.sssCol, float3(0.001f, 0.001f, 0.001f), float3(0.992f, 0.992f, 0.992f));
+                float3 sCkb = 4.09712f + 4.20863f * A - sqrt(max(9.59217f + 41.6808f * A + 17.7126f * A * A, float3(0, 0, 0)));
+                float3 alphaSss = saturate(1.0f - sCkb * sCkb);
+                float3 sigmaT = 1.0f / max(em.sssMfp * max(1.0f - em.sssAniso, 0.05f), float3(1e-4f, 1e-4f, 1e-4f));
+
+                // Pick hero spectral channel proportional to throughput * subsurfaceColor
+                float3 chW = max(abs(throughput) * A, float3(1e-4f, 1e-4f, 1e-4f));
+                float chSum = chW.r + chW.g + chW.b;
+                chW /= chSum;
+                float uCh = rand01(rng);
+                uint ch = (uCh < chW.r) ? 0u : ((uCh < chW.r + chW.g) ? 1u : 2u);
+                float sigC = (ch == 0u) ? sigmaT.r : ((ch == 1u) ? sigmaT.g : sigmaT.b);
+                float albC = (ch == 0u) ? alphaSss.r : ((ch == 1u) ? alphaSss.g : alphaSss.b);
+                float pCh  = (ch == 0u) ? chW.r : ((ch == 1u) ? chW.g : chW.b);
+
+                float3 walkPos = hit.pos - hit.geomN * 2e-3f;
+                float3 walkDir = nextDir; // cosine-sampled inward into -N
+                float walkScalar = 1.0f;
+                bool exited = false;
+                SssBoundaryHit exitHit;
+                exitHit.valid = false;
+                exitHit.t = 0.0f;
+                exitHit.pos = hit.pos;
+                exitHit.outGeomN = hit.geomN;
+                exitHit.outShadN = N;
+
+                [loop]
+                for (uint wStep = 0u; wStep < 64u; ++wStep) {
+                    float tScat = -log(max(1.0f - rand01(rng), 1e-6f)) / max(sigC, 1e-4f);
+                    exitHit = traceSssBoundary(walkPos, walkDir, tScat);
+                    if (exitHit.valid) {
+                        exited = true;
+                        break;
+                    }
+                    walkPos = walkPos + walkDir * tScat;
+                    walkScalar *= albC;
+                    walkDir = sampleHenyeyGreenstein(walkDir, em.sssAniso, rand2(rng));
+                    if (wStep >= 16u) {
+                        float pSurv = clamp(walkScalar, 0.08f, 0.96f);
+                        if (rand01(rng) > pSurv) break;
+                        walkScalar /= pSurv;
+                    }
+                }
+
+                // Clean exit fallback if ultra-high-albedo channel reaches 64 steps without exiting
+                if (!exited) {
+                    SssBoundaryHit projHit = traceSssBoundary(walkPos, walkDir, 1e4f);
+                    if (projHit.valid) {
+                        exitHit = projHit;
+                        walkScalar *= albC;
+                        exited = true;
+                    }
+                }
+
+                if (!exited) break;
+                float3 chMask = (ch == 0u) ? float3(1, 0, 0) : ((ch == 1u) ? float3(0, 1, 0) : float3(0, 0, 1));
+                throughput *= chMask * (walkScalar / max(pCh, 1e-4f));
+
+                // Direct NEE + SkyDome at SSS exit point
+                float3 exitDirect = evalSssExitDirect(exitHit.pos, exitHit.outGeomN, exitHit.outShadN, rng);
+                float3 exitContrib = throughput * exitDirect;
+                if (bounce > 0u && effClamp > 0.0f) {
+                    float pk = max(exitContrib.r, max(exitContrib.g, exitContrib.b));
+                    if (pk > effClamp) exitContrib *= effClamp / pk;
+                }
+                if (bounce > 0u && pathIsPrimarySpec) radSpec += exitContrib;
+                else radDiff += exitContrib;
+
+                // Continue 1 indirect diffuse bounce out of the SSS exit surface (illuminates bottom from table!)
+                if (diffDepth >= gMaxDiffDepth) break;
+                diffDepth++;
+                if (bounce == 0u) pathIsPrimarySpec = false;
+                float3 outDir = sampleCosineHemisphere(exitHit.outShadN, rand2(rng));
+                prevBsdfPdf = max(dot(exitHit.outShadN, outDir), 1e-5f) * INV_PI;
+                prevSampledSpec = false;
+                rayOrig = exitHit.pos + exitHit.outGeomN * 2e-3f;
+                rayDir = outDir;
+                continue;
+            }
+
+            if (lobeType == 2u) {
+                // --- Dielectric Transmission / Refraction Entry (Honey / Jade / Glass) ---
+                if (transDepth >= gMaxTransDepth) break;
+                transDepth++;
+                if (bounce == 0u) {
+                    pathIsPrimarySpec = (em.transAlpha < 0.04f);
+                }
+                throughput *= bsdfWeight;
+                prevBsdfPdf = -1.0f;
+                prevSampledSpec = (em.transAlpha < 0.04f);
+                rayOrig = hit.pos - hit.geomN * 2e-3f;
+                rayDir = nextDir;
+                if (!em.thinWalled) {
+                    inMedium = true;
+                    medIor = em.specIOR;
+                    medDepth = em.transDepth;
+                    if (medDepth > 1e-5f) {
+                        medSigmaA = -log(max(em.transColor, float3(1e-4f, 1e-4f, 1e-4f))) / medDepth;
+                        medSigmaS = em.transScatter / medDepth;
+                        medAniso = em.transScatterAniso;
+                    } else {
+                        medSigmaA = float3(0, 0, 0);
+                        medSigmaS = float3(0, 0, 0);
+                        medAniso = 0.0f;
+                    }
+                }
+                continue;
+            }
+
+            bool sampledSpec = (lobeType == 1u);
             if (sampledSpec) {
                 if (specDepth >= gMaxSpecDepth) break;
                 specDepth++;

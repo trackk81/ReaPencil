@@ -116,7 +116,8 @@ struct alignas(256) FrameCBData {
     uint32_t useDlss;
     float prevViewProj[16];
     float jitterOffset[2];
-    float pad3[2];
+    uint32_t maxTransDepth;
+    uint32_t maxVolumeDepth;
 };
 
 inline float haltonSeq(uint32_t index, uint32_t base) {
@@ -2419,7 +2420,7 @@ struct RtxEngine::Impl {
         cb.height = height;
         cb.sampleIndex = sampleIdx;
         cb.sppThisFrame = spp;
-        cb.maxBounces = std::clamp(params.maxBounces, 1u, 10u);
+        cb.maxBounces = std::clamp(params.maxBounces, 1u, 14u);
         cb.lightCount = lCount;
         cb.skyWidth = skyWidth;
         cb.skyHeight = skyHeight;
@@ -2436,6 +2437,8 @@ struct RtxEngine::Impl {
         std::memcpy(cb.prevViewProj, hasPrevFrame ? prevFrameViewProj : params.viewProj, sizeof(cb.prevViewProj));
         cb.jitterOffset[0] = jitterX;
         cb.jitterOffset[1] = jitterY;
+        cb.maxTransDepth = std::clamp(params.maxTransDepth, 0u, 12u);
+        cb.maxVolumeDepth = std::clamp(params.maxVolumeDepth, 0u, 8u);
         std::memcpy(frameCbPtr, &cb, sizeof(cb));
 
         uint32_t newSampleCount = sampleIdx + spp;
