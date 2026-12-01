@@ -80,6 +80,13 @@ RTX_DLSS_MODE_OPTION = 'reaPencilPreviewRtxDlssMode'        # 0=Off, 1=DLAA(100%
 RTX_DYNAMIC_RES_OPTION = 'reaPencilPreviewRtxDynamicRes'    # True = 50% res during camera drag / live deformation
 RTX_SEL_HIGHLIGHT_OPTION = 'reaPencilPreviewRtxSelHighlight'  # True = high-contrast halo + neon selection wireframe in RTX viewport
 RTX_SAMPLES_OPTION = 'reaPencilPreviewRtxSamples'
+RTX_VOL_FOG_MODE_OPTION = 'reaPencilPreviewRtxVolFogMode'         # 0=Auto(Arnold), 1=On(Override), 2=Off
+RTX_VOL_FOG_DENSITY_OPTION = 'reaPencilPreviewRtxVolFogDensity'
+RTX_VOL_FOG_ANISO_OPTION = 'reaPencilPreviewRtxVolFogAniso'
+RTX_VOL_FOG_ATTEN_OPTION = 'reaPencilPreviewRtxVolFogAtten'
+RTX_VOL_FOG_COLOR_OPTION = 'reaPencilPreviewRtxVolFogColor'
+RTX_VOL_FOG_MAXDIST_OPTION = 'reaPencilPreviewRtxVolFogMaxDist'
+RTX_VOL_FOG_SAMPLES_OPTION = 'reaPencilPreviewRtxVolFogSamples'
 _rtx_refine_pending = False
 
 
@@ -203,6 +210,120 @@ def set_rtx_selection_highlight_enabled(value):
         _library.rp_toon_set_rtx_selection_highlight(int(bool(value)))
 
 
+def rtx_vol_fog_settings():
+    mode = int(cmds.optionVar(q=RTX_VOL_FOG_MODE_OPTION)) if cmds.optionVar(exists=RTX_VOL_FOG_MODE_OPTION) else 0
+    if mode not in (0, 1, 2):
+        mode = 0
+    density = float(cmds.optionVar(q=RTX_VOL_FOG_DENSITY_OPTION)) if cmds.optionVar(exists=RTX_VOL_FOG_DENSITY_OPTION) else 0.025
+    aniso = float(cmds.optionVar(q=RTX_VOL_FOG_ANISO_OPTION)) if cmds.optionVar(exists=RTX_VOL_FOG_ANISO_OPTION) else 0.60
+    atten = float(cmds.optionVar(q=RTX_VOL_FOG_ATTEN_OPTION)) if cmds.optionVar(exists=RTX_VOL_FOG_ATTEN_OPTION) else 0.005
+    max_dist = float(cmds.optionVar(q=RTX_VOL_FOG_MAXDIST_OPTION)) if cmds.optionVar(exists=RTX_VOL_FOG_MAXDIST_OPTION) else 2000.0
+    samples = int(cmds.optionVar(q=RTX_VOL_FOG_SAMPLES_OPTION)) if cmds.optionVar(exists=RTX_VOL_FOG_SAMPLES_OPTION) else 4
+    col = (1.0, 0.97, 0.92)
+    if cmds.optionVar(exists=RTX_VOL_FOG_COLOR_OPTION):
+        raw_col = cmds.optionVar(q=RTX_VOL_FOG_COLOR_OPTION)
+        if isinstance(raw_col, (list, tuple)) and len(raw_col) >= 3:
+            col = (float(raw_col[0]), float(raw_col[1]), float(raw_col[2]))
+    return {
+        'mode': mode,
+        'density': max(0.0, density),
+        'aniso': max(-0.95, min(0.95, aniso)),
+        'atten': max(0.0, atten),
+        'color': col,
+        'max_dist': max(5.0, min(10000.0, max_dist)),
+        'samples': max(1, min(12, samples)),
+    }
+
+
+def _push_rtx_vol_fog(cfg=None):
+    if _library is None or not hasattr(_library, 'rp_toon_set_rtx_vol_fog'):
+        return
+    if cfg is None:
+        cfg = rtx_vol_fog_settings()
+    col = cfg['color']
+    _library.rp_toon_set_rtx_vol_fog(
+        int(cfg['mode']),
+        float(cfg['density']),
+        float(cfg['aniso']),
+        float(cfg['atten']),
+        float(col[0]), float(col[1]), float(col[2]),
+        float(cfg['max_dist']),
+        int(cfg['samples']),
+    )
+
+
+def set_rtx_vol_fog(mode=None, density=None, aniso=None, atten=None, color=None, max_dist=None, samples=None):
+    cfg = rtx_vol_fog_settings()
+    if mode is not None:
+        cfg['mode'] = int(mode) if int(mode) in (0, 1, 2) else 0
+        cmds.optionVar(intValue=(RTX_VOL_FOG_MODE_OPTION, cfg['mode']))
+    if density is not None:
+        cfg['density'] = max(0.0, float(density))
+        cmds.optionVar(floatValue=(RTX_VOL_FOG_DENSITY_OPTION, cfg['density']))
+    if aniso is not None:
+        cfg['aniso'] = max(-0.95, min(0.95, float(aniso)))
+        cmds.optionVar(floatValue=(RTX_VOL_FOG_ANISO_OPTION, cfg['aniso']))
+    if atten is not None:
+        cfg['atten'] = max(0.0, float(atten))
+        cmds.optionVar(floatValue=(RTX_VOL_FOG_ATTEN_OPTION, cfg['atten']))
+    if color is not None and len(color) >= 3:
+        cfg['color'] = (max(0.0, float(color[0])), max(0.0, float(color[1])), max(0.0, float(color[2])))
+        cmds.optionVar(clearArray=RTX_VOL_FOG_COLOR_OPTION)
+        for ch in cfg['color']:
+            cmds.optionVar(floatValueAppend=(RTX_VOL_FOG_COLOR_OPTION, ch))
+    if max_dist is not None:
+        cfg['max_dist'] = max(5.0, min(10000.0, float(max_dist)))
+        cmds.optionVar(floatValue=(RTX_VOL_FOG_MAXDIST_OPTION, cfg['max_dist']))
+    if samples is not None:
+        cfg['samples'] = max(1, min(12, int(samples)))
+        cmds.optionVar(intValue=(RTX_VOL_FOG_SAMPLES_OPTION, cfg['samples']))
+    _push_rtx_vol_fog(cfg)
+    return cfg
+
+
+def rtx_vol_fog_status():
+    """Return live volumetric fog status: 0=Off, 1=Arnold aiAtmosphereVolume, 2=Arnold aiFog, 3=ReaPencil Override."""
+    if _library is not None and hasattr(_library, 'rp_toon_get_rtx_vol_fog_active'):
+        return int(_library.rp_toon_get_rtx_vol_fog_active())
+    return 0
+
+
+def create_arnold_atmosphere_volume():
+    """Create and connect an Arnold aiAtmosphereVolume node to defaultArnoldRenderOptions.atmosphere."""
+    try:
+        if not cmds.pluginInfo('mtoa', q=True, loaded=True):
+            cmds.loadPlugin('mtoa', quiet=True)
+    except Exception:
+        pass
+    if not cmds.objExists('defaultArnoldRenderOptions'):
+        try:
+            import mtoa.core as mtoa_core
+            mtoa_core.createOptions()
+        except Exception:
+            try:
+                cmds.createNode('aiOptions', name='defaultArnoldRenderOptions', skipSelect=True)
+            except Exception:
+                return None
+    if not cmds.objExists('defaultArnoldRenderOptions'):
+        return None
+    conns = cmds.listConnections('defaultArnoldRenderOptions.atmosphere', s=True, d=False) or []
+    if conns:
+        node = conns[0]
+    else:
+        node = cmds.shadingNode('aiAtmosphereVolume', asShader=True, name='aiAtmosphereVolume1')
+        cmds.setAttr(node + '.density', 0.025)
+        cmds.setAttr(node + '.eccentricity', 0.6)
+        cmds.setAttr(node + '.attenuation', 0.005)
+        cmds.connectAttr(node + '.message', 'defaultArnoldRenderOptions.atmosphere', force=True)
+    set_rtx_vol_fog(mode=0)
+    try:
+        cmds.select(node, replace=True)
+    except Exception:
+        pass
+    cmds.refresh(force=True)
+    return node
+
+
 def _apply_rtx_options():
     if _library is None:
         return
@@ -221,6 +342,7 @@ def _apply_rtx_options():
         _library.rp_toon_set_rtx_dynamic_res(int(rtx_dynamic_res_enabled()))
     if hasattr(_library, 'rp_toon_set_rtx_selection_highlight'):
         _library.rp_toon_set_rtx_selection_highlight(int(rtx_selection_highlight_enabled()))
+    _push_rtx_vol_fog()
 
 
 def set_rtx_enabled(value):
@@ -849,6 +971,21 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_set_rtx_dlss_mode'):
         lib.rp_toon_set_rtx_dlss_mode.argtypes = [c.c_int]
         lib.rp_toon_set_rtx_dlss_mode.restype = None
+    if hasattr(lib, 'rp_toon_set_rtx_vol_fog'):
+        lib.rp_toon_set_rtx_vol_fog.argtypes = [
+            c.c_int, c.c_float, c.c_float, c.c_float,
+            c.c_float, c.c_float, c.c_float, c.c_float, c.c_int,
+        ]
+        lib.rp_toon_set_rtx_vol_fog.restype = None
+    if hasattr(lib, 'rp_toon_get_rtx_vol_fog_active'):
+        lib.rp_toon_get_rtx_vol_fog_active.argtypes = []
+        lib.rp_toon_get_rtx_vol_fog_active.restype = c.c_int
+    if hasattr(lib, 'rp_toon_clear_light_gobos'):
+        lib.rp_toon_clear_light_gobos.argtypes = []
+        lib.rp_toon_clear_light_gobos.restype = None
+    if hasattr(lib, 'rp_toon_set_light_gobo'):
+        lib.rp_toon_set_light_gobo.argtypes = [c.c_char_p, c.c_int, c.c_float]
+        lib.rp_toon_set_light_gobo.restype = None
     if hasattr(lib, 'rp_toon_get_rtx_dlss_mode'):
         lib.rp_toon_get_rtx_dlss_mode.argtypes = []
         lib.rp_toon_get_rtx_dlss_mode.restype = c.c_int
@@ -1710,7 +1847,9 @@ def _eval_2d_maya_ramp(ramp_node, w, h):
         coord = 0.5 * (u_grid + v_grid)
     elif rtype == 3:    # Radial
         coord = (np.arctan2(v_grid - 0.5, u_grid - 0.5) / (2.0 * math.pi)) % 1.0
-    else:
+    elif rtype == 5:    # Box Ramp
+        coord = np.clip(np.maximum(np.abs(u_grid - 0.5), np.abs(v_grid - 0.5)) * 2.0, 0.0, 1.0)
+    else:               # 4=Circular Ramp (and fallback)
         coord = np.clip(np.hypot(u_grid - 0.5, v_grid - 0.5) * 2.0, 0.0, 1.0)
 
     idx_f = np.clip(coord * 511.0, 0.0, 511.0).astype(np.int32)
@@ -2653,31 +2792,35 @@ def _preblend_layered_textures(used_sgs):
             _sync_eval_cache[(node, '*')] = (cached[0], cached[1], sig)
 
 
+def _eval_cache_plug_key(ntype, out_plug):
+    if ntype == 'remapValue':
+        return 'outColor' if (out_plug and 'outColor' in out_plug) else 'outValue'
+    if ntype == 'file':
+        if out_plug and 'Transparency' in out_plug:
+            return 'outTransparency'
+        return 'outColor'
+    return '*'
+
+
 def _evaluate_color_source(node, depth=0, out_plug=None):
     """Resolve a color/texture subgraph into (const_rgb, rgba_2d_or_None, signature)."""
     if not node or depth > 6:
         return (1.0, 1.0, 1.0), None, ('default',)
 
-    if _in_sync_eval:
-        ep = _sync_eval_cache.get((node, '*'))
-        if ep is not None:
-            return ep
-        ep_key = 'outColor' if (out_plug and 'outColor' in out_plug) else 'outValue'
-        ep = _sync_eval_cache.get((node, ep_key))
-        if ep is not None:
-            return ep
-
     dep = _om_dep(node)
     if dep is None:
         return (1.0, 1.0, 1.0), None, ('default',)
     ntype = dep.typeName
+
+    if _in_sync_eval:
+        ep_key = _eval_cache_plug_key(ntype, out_plug)
+        ep = _sync_eval_cache.get((node, ep_key))
+        if ep is not None:
+            return ep
+
     res = _evaluate_color_source_impl(node, ntype, depth, out_plug)
     if _in_sync_eval and res is not None:
-        if ntype == 'remapValue':
-            ep_key = 'outColor' if (out_plug and 'outColor' in out_plug) else 'outValue'
-            _sync_eval_cache[(node, ep_key)] = res
-        else:
-            _sync_eval_cache[(node, '*')] = res
+        _sync_eval_cache[(node, _eval_cache_plug_key(ntype, out_plug))] = res
     return res
 
 
@@ -2687,15 +2830,48 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
         path = cmds.getAttr(f'{node}.fileTextureName') or ''
         cs = cmds.getAttr(f'{node}.colorSpace') or ''
         p2d = _get_place2d_params(node)
-        sig = ('file', path, cs, p2d)
-        cached = _subgraph_cache.get(sig)
-        if cached is not None:
-            return cached[0], cached[1], sig
-        arr = _read_file_texture_rgba(node)
+        want_transp = bool(out_plug and 'Transparency' in out_plug)
+        base_sig = ('file', path, cs, p2d)
+        cached_base = _subgraph_cache.get(base_sig)
+        if cached_base is not None:
+            arr = cached_base[1]
+        else:
+            arr = _read_file_texture_rgba(node)
+            if arr is not None:
+                arr = _apply_place2d_sample(arr, p2d)
+                _subgraph_cache[base_sig] = ((1.0, 1.0, 1.0), arr)
+        if want_transp:
+            if arr is None:
+                return (0.0, 0.0, 0.0), None, ('file_missing_transp',)
+            ail = _get_bool(node, 'alphaIsLuminance', False)
+            ag = _get_float(node, 'alphaGain', 1.0)
+            ao = _get_float(node, 'alphaOffset', 0.0)
+            inv = _get_bool(node, 'invert', False)
+            t_sig = ('file_outTransparency', base_sig, ail, round(ag, 4), round(ao, 4), inv)
+            cached_t = _subgraph_cache.get(t_sig)
+            if cached_t is not None:
+                return cached_t[0], cached_t[1], t_sig
+            if ail:
+                alpha = (0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]).astype(np.float32)
+            else:
+                alpha = arr[..., 3].astype(np.float32)
+            if abs(ag - 1.0) > 1e-5:
+                alpha = alpha * np.float32(ag)
+            if abs(ao) > 1e-5:
+                alpha = alpha + np.float32(ao)
+            alpha = np.clip(alpha, 0.0, 1.0)
+            if inv:
+                alpha = 1.0 - alpha
+            tr = (1.0 - alpha).astype(np.float32)
+            out_arr = np.empty_like(arr)
+            out_arr[..., 0] = tr
+            out_arr[..., 1] = tr
+            out_arr[..., 2] = tr
+            out_arr[..., 3] = alpha
+            _subgraph_cache[t_sig] = ((1.0, 1.0, 1.0), out_arr)
+            return (1.0, 1.0, 1.0), out_arr, t_sig
         if arr is not None:
-            arr = _apply_place2d_sample(arr, p2d)
-            _subgraph_cache[sig] = ((1.0, 1.0, 1.0), arr)
-            return (1.0, 1.0, 1.0), arr, sig
+            return (1.0, 1.0, 1.0), arr, base_sig
         c_def = _get_rgb(node, 'defaultColor', (0.5, 0.5, 0.5))
         return c_def, None, ('file_missing', c_def)
 
@@ -2801,6 +2977,58 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
         out_arr[..., 1] = val
         out_arr[..., 2] = val
         out_arr[..., 3] = val
+        _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
+        return (1.0, 1.0, 1.0), out_arr, sig
+
+    if ntype == 'simplexNoise':
+        amp = _get_float(node, 'amplitude', 1.0)
+        scale = max(0.05, _get_float(node, 'scale', 1.0))
+        octaves = max(1, min(6, int(round(_get_float(node, 'octaves', 3.0)))))
+        ratio = max(0.05, min(1.0, _get_float(node, 'ratio', 0.707)))
+        freq_ratio = max(0.1, _get_float(node, 'frequencyRatio', 2.0))
+        p2d = _get_place2d_params(node)
+        sig = ('simplexNoise', node, round(amp, 4), round(scale, 4), octaves, round(ratio, 4), round(freq_ratio, 4), p2d)
+        cached = _subgraph_cache.get(sig)
+        if cached is not None:
+            return cached[0], cached[1], sig
+        res = 256
+        # Deterministic seed per node name so different simplexNoise nodes have distinct patterns
+        seed = 2166136261
+        for ch in node:
+            seed = ((seed ^ ord(ch)) * 16777619) & 0xFFFFFFFF
+        rng = np.random.default_rng(seed)
+        acc = np.zeros((res, res), dtype=np.float32)
+        weight = 1.0
+        w_sum = 0.0
+        freq = max(1.0, scale)
+        f_step = freq_ratio if freq_ratio >= 1.25 else (1.0 + freq_ratio)
+        u_lin = np.linspace(0.0, 1.0, res, endpoint=False, dtype=np.float32)
+        for _ in range(octaves):
+            gsize = max(4, min(128, int(round(freq * 2.0))))
+            grid = rng.random((gsize, gsize), dtype=np.float32)
+            coords = u_lin * float(gsize)
+            i0 = np.floor(coords).astype(np.int32) % gsize
+            i1 = (i0 + 1) % gsize
+            f = coords - np.floor(coords)
+            f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0)
+            r0 = grid[i0][:, i0] * (1.0 - f)[None, :] + grid[i0][:, i1] * f[None, :]
+            r1 = grid[i1][:, i0] * (1.0 - f)[None, :] + grid[i1][:, i1] * f[None, :]
+            acc += (r0 * (1.0 - f)[:, None] + r1 * f[:, None]) * weight
+            w_sum += weight
+            weight *= ratio
+            freq *= f_step
+        n_val = acc / max(w_sum, 1e-6)
+        # Stretch contrast slightly to match Maya simplexNoise [0..1] range (mean ~0.5, spanning 0..1)
+        n_min, n_max = float(n_val.min()), float(n_val.max())
+        if n_max > n_min + 1e-5:
+            n_val = (n_val - n_min) / (n_max - n_min)
+        val = np.clip(n_val * amp, 0.0, 1.0).astype(np.float32)
+        out_arr = np.empty((res, res, 4), dtype=np.float32)
+        out_arr[..., 0] = val
+        out_arr[..., 1] = val
+        out_arr[..., 2] = val
+        out_arr[..., 3] = 1.0
+        out_arr = _apply_place2d_sample(out_arr, p2d)
         _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
         return (1.0, 1.0, 1.0), out_arr, sig
 
@@ -2954,10 +3182,41 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
         _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
         return (1.0, 1.0, 1.0), out_arr, sig
 
+    if ntype == 'reverse':
+        in_src, in_plug = _source_node(node, 'input')
+        if not in_src:
+            in_src, in_plug = _source_node(node, 'inputX')
+        if in_src:
+            c_in, arr_in, sig_in = _evaluate_color_source(in_src, depth + 1, out_plug=in_plug)
+        else:
+            c_in, arr_in, sig_in = _get_rgb(node, 'input', (0.0, 0.0, 0.0)), None, ('const',)
+        sig = ('reverse', sig_in, in_plug)
+        cached = _subgraph_cache.get(sig)
+        if cached is not None:
+            return cached[0], cached[1], sig
+        if arr_in is None:
+            res = (max(0.0, min(1.0, 1.0 - float(c_in[0]))),
+                   max(0.0, min(1.0, 1.0 - float(c_in[1]))),
+                   max(0.0, min(1.0, 1.0 - float(c_in[2]))))
+            _subgraph_cache[sig] = (res, None)
+            return res, None, sig
+        out_arr = arr_in.copy()
+        if in_plug and 'Alpha' in in_plug:
+            _, ch = _extract_plug_scalar(arr_in, c_in, in_src, in_plug, depth + 1)
+            inv_ch = np.clip(1.0 - ch, 0.0, 1.0).astype(np.float32)
+            out_arr[..., 0] = inv_ch
+            out_arr[..., 1] = inv_ch
+            out_arr[..., 2] = inv_ch
+            out_arr[..., 3] = inv_ch
+        else:
+            out_arr[..., :3] = np.clip(1.0 - arr_in[..., :3], 0.0, 1.0).astype(np.float32)
+        _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
+        return (1.0, 1.0, 1.0), out_arr, sig
+
     if ntype == 'remapHsv':
-        src_n, _ = _source_node(node, 'color')
+        src_n, src_plug = _source_node(node, 'color')
         if src_n:
-            c_in, arr_in, sig_in = _evaluate_color_source(src_n, depth + 1)
+            c_in, arr_in, sig_in = _evaluate_color_source(src_n, depth + 1, out_plug=src_plug)
         else:
             c_in, arr_in, sig_in = _get_rgb(node, 'color', (0.5, 0.5, 0.5)), None, ('const',)
 
@@ -3893,6 +4152,89 @@ def _compute_sky_ibl_from_env(env_topdown_rgb):
     return sh_coeffs.reshape(-1), atlas_rgba
 
 
+def _sync_light_gobos():
+    """Evaluate Arnold aiGobo slidemap filters attached to spotLights and upload as bindless textures."""
+    if _library is None or not hasattr(_library, 'rp_toon_clear_light_gobos'):
+        return
+    _library.rp_toon_clear_light_gobos()
+    spots = cmds.ls(type='spotLight', long=True) or []
+    for sp in spots:
+        if not cmds.attributeQuery('aiFilters', n=sp, ex=True):
+            continue
+        flts = cmds.listConnections(f'{sp}.aiFilters', s=True, d=False) or []
+        for flt in flts:
+            if not cmds.objExists(flt) or cmds.nodeType(flt) != 'aiGobo':
+                continue
+            density = max(0.0, min(1.0, _get_float(flt, 'density', 0.0)))
+            sscale = _get_float(flt, 'sscale', 1.0)
+            tscale = _get_float(flt, 'tscale', 1.0)
+            off = _get_float(flt, 'offsetX', 0.0), _get_float(flt, 'offsetY', 0.0)
+            try:
+                ov = cmds.getAttr(f'{flt}.offset')
+                if isinstance(ov, list) and ov and isinstance(ov[0], (tuple, list)) and len(ov[0]) >= 2:
+                    off = (float(ov[0][0]), float(ov[0][1]))
+            except Exception:
+                pass
+            rot_deg = 0.0
+            try:
+                rv = cmds.getAttr(f'{flt}.rotate')
+                if isinstance(rv, (int, float)):
+                    rot_deg = float(rv)
+            except Exception:
+                pass
+            src_n, src_plug = _source_node(flt, 'slidemap')
+            arr = None
+            sig = None
+            if src_n and cmds.objExists(src_n):
+                c_rgb, arr, sig = _evaluate_color_source(src_n, out_plug=src_plug)
+                if arr is None:
+                    arr = np.empty((4, 4, 4), dtype=np.float32)
+                    arr[..., 0] = c_rgb[0]
+                    arr[..., 1] = c_rgb[1]
+                    arr[..., 2] = c_rgb[2]
+                    arr[..., 3] = 1.0
+                    sig = ('gobo_const', c_rgb)
+            else:
+                c_rgb = _get_rgb(flt, 'slidemap', (1.0, 1.0, 1.0))
+                if abs(c_rgb[0] - 1.0) < 1e-4 and abs(c_rgb[1] - 1.0) < 1e-4 and abs(c_rgb[2] - 1.0) < 1e-4 and density <= 1e-4:
+                    continue
+                arr = np.empty((4, 4, 4), dtype=np.float32)
+                arr[..., 0] = c_rgb[0]
+                arr[..., 1] = c_rgb[1]
+                arr[..., 2] = c_rgb[2]
+                arr[..., 3] = 1.0
+                sig = ('gobo_const', c_rgb)
+            if arr is not None:
+                ru = 1.0 / max(abs(sscale), 1e-4)
+                rv = 1.0 / max(abs(tscale), 1e-4)
+                if abs(ru - 1.0) > 1e-4 or abs(rv - 1.0) > 1e-4 or abs(off[0]) > 1e-4 or abs(off[1]) > 1e-4 or abs(rot_deg) > 1e-4:
+                    arr = _apply_place2d_sample(arr, (ru, rv, off[0], off[1], math.radians(rot_deg), 0.0, True, True))
+                gobo_sig = ('aiGobo_slide', sig, round(ru, 4), round(rv, 4), round(off[0], 4), round(off[1], 4), round(rot_deg, 2))
+                tex_id = _upload_texture_array(arr, gobo_sig)
+                if tex_id >= 0:
+                    _library.rp_toon_set_light_gobo(sp.encode('utf-8'), int(tex_id), float(density))
+            break
+
+    # Also evaluate textured .color connections on Arnold aiAreaLight / Maya areaLight nodes
+    area_lights = cmds.ls(type=['aiAreaLight', 'areaLight'], long=True) or []
+    for al in area_lights:
+        src_n, src_plug = _source_node(al, 'color')
+        if not src_n or not cmds.objExists(src_n):
+            continue
+        c_rgb, arr, sig = _evaluate_color_source(src_n, out_plug=src_plug)
+        if arr is None:
+            arr = np.empty((4, 4, 4), dtype=np.float32)
+            arr[..., 0] = c_rgb[0]
+            arr[..., 1] = c_rgb[1]
+            arr[..., 2] = c_rgb[2]
+            arr[..., 3] = 1.0
+            sig = ('area_col_const', c_rgb)
+        area_sig = ('areaLight_color', sig)
+        tex_id = _upload_texture_array(arr, area_sig)
+        if tex_id >= 0:
+            _library.rp_toon_set_light_gobo(al.encode('utf-8'), int(tex_id), 0.0)
+
+
 def _sync_sky_dome_ibl():
     """Detect visible aiSkyDomeLight, build/cache L2 SH + 5-band GGX env atlas, upload to C++."""
     if _library is None or not hasattr(_library, 'rp_toon_set_sky_ibl'):
@@ -4247,10 +4589,14 @@ def _extract_standard_surface(shader, uv1_nodes=None):
     scalar_opacity = 1.0
     op_src, op_plug = _source_node(shader, 'opacity')
     if op_src and cmds.objExists(op_src):
-        op_const, op_arr, op_sig = _evaluate_color_source(op_src)
+        op_const, op_arr, op_sig = _evaluate_color_source(op_src, out_plug=op_plug)
         if op_arr is not None:
             use_alpha = bool(op_plug and 'Alpha' in op_plug)
-            mask = np.clip(op_arr[..., 3] if use_alpha else op_arr[..., 0], 0.0, 1.0).astype(np.float32)
+            if use_alpha:
+                _, mask = _extract_plug_scalar(op_arr, op_const, op_src, op_plug)
+                mask = np.clip(mask, 0.0, 1.0).astype(np.float32)
+            else:
+                mask = np.clip(op_arr[..., 0], 0.0, 1.0).astype(np.float32)
             # Check if mask is mostly binary cutout (foliage/decals) vs smooth semi-transparent
             mid_frac = float(np.mean((mask > 0.12) & (mask < 0.88)))
             alpha_cutout = 1 if mid_frac < 0.25 else 0
@@ -4979,6 +5325,7 @@ def sync(force=False):
         has_instancers = bool(cmds.ls(type='instancer'))
         if has_pbr or proxy_count > 0 or has_instancers:
             _sync_sky_dome_ibl()
+        _sync_light_gobos()
         _library.rp_toon_end()
         _last_cpp_sync_sig = cur_cpp_sig
 

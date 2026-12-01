@@ -350,6 +350,33 @@ def show():
     cmds.setParent('..')
     cmds.setParent('..')
 
+    # --- Category 4: Real-Time Volumetric Fog (Arnold Auto Sync) ---
+    vcfg = toon_viewport.rtx_vol_fog_settings()
+    cmds.frameLayout(
+        label=label('Volumetric Fog (Real-Time Light Shafts)','볼륨 포그 (실시간 라이트 빛줄기 · God-Ray)'),
+        collapsable=True, collapse=False, marginWidth=8, marginHeight=8
+    )
+    cmds.columnLayout(adjustableColumn=True,rowSpacing=6)
+    vf_items = (
+        (0, label('Auto (Arnold aiAtmosphereVolume / aiFog)', '자동 (Arnold aiAtmosphereVolume · aiFog 연동)')),
+        (2, label('Off (Disable Volumetric Fog)', '끄기 (볼륨 포그 비활성화)')),
+    )
+    vf_mode_ctl = cmds.optionMenuGrp('reaPencilPreviewVolFogModeControl', label=label('Volumetric fog mode', '볼륨 포그 모드'))
+    for _, item_label in vf_items:
+        cmds.menuItem(label=item_label)
+    cur_vf_idx = 2 if vcfg['mode'] == 2 else 1
+    cmds.optionMenuGrp(vf_mode_ctl, e=True, select=cur_vf_idx)
+
+    def _apply_vf_ui(*_):
+        sel_idx = int(cmds.optionMenuGrp(vf_mode_ctl, q=True, select=True)) - 1
+        mode = vf_items[sel_idx][0] if 0 <= sel_idx < len(vf_items) else 0
+        toon_viewport.set_rtx_vol_fog(mode=mode)
+        cmds.refresh(force=True)
+
+    cmds.optionMenuGrp(vf_mode_ctl, e=True, changeCommand=_apply_vf_ui)
+    cmds.setParent('..')
+    cmds.setParent('..')
+
     cmds.showWindow(WINDOW)
     return WINDOW
 

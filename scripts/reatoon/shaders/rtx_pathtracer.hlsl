@@ -65,7 +65,7 @@ struct RtxLight {
     float3 pos;
     uint type;         // 0=dir, 1=point, 2=spot, 3=quadArea
     float3 dir;        // dir: toward light; spot/quad: emit direction
-    uint flags;        // bit0=emitDiff, bit1=emitSpec, bit2=normalize, bit3=castShadows
+    uint flags;        // bit0=emitDiff, bit1=emitSpec, bit2=normalize, bit3=castShadows, bit4=castVolShadows
     float3 colorInt;   // color * intensity * 2^exposure
     float radius;      // point/spot radius or quad area
     float4 extra;      // spot:(cosOuter,cosInner,dropoff,0) quad:(halfW,halfH,spread,area)
@@ -74,6 +74,26 @@ struct RtxLight {
     float3 axisV;
     float specScale;
     float4 decay;      // aiLightDecay: nearStart, nearEnd, farStart, farEnd
+    float volumeScale; // Arnold aiVolume contribution multiplier (default 1.0)
+    float indirectScale; // Arnold aiIndirect contribution multiplier for bounce > 0 (default 1.0)
+    int goboTexIdx;    // bindless gTextures[] index for Arnold aiGobo slidemap (-1 = none)
+    float goboDensity; // Arnold aiGobo density (0 = full slidemap, 1 = black)
+    uint blockerMaskLo;
+    uint blockerMaskHi;
+    float shadowDensity;
+    uint padB1;
+};
+
+struct RtxLightBlocker {
+    float4x4 worldToLocal;
+    uint geomType;     // 0=box, 1=sphere, 2=plane, 3=cylinder
+    float density;     // >0 blocks inside/hit; <0 inverted (blocks outside/miss)
+    float ramp;
+    float roundness;
+    float widthEdge;
+    float heightEdge;
+    uint rampAxis;     // 0=X, 1=Y, 2=Z
+    uint pad;
 };
 
 cbuffer FrameCB : register(b0) {
@@ -104,6 +124,23 @@ cbuffer FrameCB : register(b0) {
     float2 gJitterOffset;
     uint gMaxTransDepth;
     uint gMaxVolumeDepth;
+    // Real-time Atmospheric Volumetric Fog (aiAtmosphereVolume / aiFog / ReaPencil Override)
+    uint gVolFogMode;          // 0=Off, 1=AtmosphereVolume, 2=HeightFog (aiFog)
+    float gVolFogDensity;      // scattering density (or aiFog distance)
+    float gVolFogAniso;        // Henyey-Greenstein eccentricity (-0.95..0.95)
+    float gVolFogAtten;        // Beer-Lambert extinction/attenuation
+    float3 gVolFogColor;       // scattering rgbDensity (or aiFog color)
+    float gVolFogMaxDist;      // max trace distance for sky rays
+    float3 gVolFogAttenColor;  // extinction rgbAttenuation
+    float gVolFogHeight;       // aiFog height falloff
+    float3 gVolFogGroundPt;    // aiFog ground point
+    float gVolFogAffectCam;    // aiAtmosphereVolume affectCamera (0..1)
+    float3 gVolFogGroundN;     // aiFog ground normal (unit)
+    uint gVolFogSamples;       // volumetric samples per light per frame
+    float gSkyVolumeScale;     // aiSkyDomeLight.aiVolume
+    uint gLightLinkObjCount;   // 0=off; >0=per-obj 256-bit light link mask count
+    uint gLightBlockerCount;   // number of active aiLightBlocker entries (0..64)
+    float gVolPad;
 };
 
 RaytracingAccelerationStructure gScene : register(t0);
@@ -115,6 +152,97 @@ StructuredBuffer<RtxLight> gLights : register(t5);
 Texture2D<float4> gSkyEnv : register(t6);
 StructuredBuffer<float> gSkyMarginalCDF : register(t7);
 StructuredBuffer<float> gSkyConditionalCDF : register(t8);
+StructuredBuffer<uint> gLightLinkMasks : register(t9);
+StructuredBuffer<RtxLightBlocker> gLightBlockers : register(t10);
+
+bool isLightLinked(uint objId, uint lightIdx) {
+    if (gLightLinkObjCount == 0u || objId >= gLightLinkObjCount) return true;
+    uint wordIdx = objId * 8u + (lightIdx >> 5u);
+    return ((gLightLinkMasks[wordIdx] & (1u << (lightIdx & 31u))) != 0u);
+}
+
+float evalSingleLightBlocker(RtxLightBlocker blk, float3 pos, float3 lightPos) {
+    float factor = 0.0f;
+    float we = blk.widthEdge;
+    float he = blk.heightEdge;
+
+    if (blk.geomType == 2u) {
+        // Plane: ray-quad intersection against local XY square [-0.5, 0.5]^2 at z=0
+        float3 p0 = mul(blk.worldToLocal, float4(pos, 1.0f)).xyz;
+        float3 p1 = mul(blk.worldToLocal, float4(lightPos, 1.0f)).xyz;
+        float dz = p1.z - p0.z;
+        if (abs(dz) > 1e-6f) {
+            float t = -p0.z / dz;
+            if (t >= -1e-4f && t <= 1.0001f) {
+                float ix = lerp(p0.x, p1.x, t);
+                float iy = lerp(p0.y, p1.y, t);
+                float ax = abs(ix) * 2.0f;
+                float ay = abs(iy) * 2.0f;
+                if (ax <= 1.001f && ay <= 1.001f) {
+                    float fx = (we > 1e-4f) ? smoothstep(1.0f, max(1.0f - we, 0.0f), ax) : 1.0f;
+                    float fy = (he > 1e-4f) ? smoothstep(1.0f, max(1.0f - he, 0.0f), ay) : 1.0f;
+                    factor = fx * fy;
+                    if (blk.ramp > 1e-4f) {
+                        float uRamp = (blk.rampAxis == 1u) ? (iy + 0.5f) : (ix + 0.5f);
+                        factor *= smoothstep(0.0f, blk.ramp, saturate(uRamp));
+                    }
+                }
+            }
+        }
+    } else {
+        // Volumetric region blockers (0=box, 1=sphere, 3=cylinder): evaluate shading point pos in local space
+        float3 p = mul(blk.worldToLocal, float4(pos, 1.0f)).xyz;
+        if (blk.geomType == 0u) {
+            float ax = abs(p.x) * 2.0f;
+            float ay = abs(p.y) * 2.0f;
+            float az = abs(p.z) * 2.0f;
+            if (ax <= 1.001f && ay <= 1.001f && az <= 1.001f) {
+                float fx = (we > 1e-4f) ? smoothstep(1.0f, max(1.0f - we, 0.0f), ax) : 1.0f;
+                float fy = (he > 1e-4f) ? smoothstep(1.0f, max(1.0f - he, 0.0f), ay) : 1.0f;
+                factor = fx * fy;
+                if (blk.ramp > 1e-4f) {
+                    float cAxis = (blk.rampAxis == 0u) ? (p.x + 0.5f) : ((blk.rampAxis == 1u) ? (p.y + 0.5f) : (p.z + 0.5f));
+                    factor *= smoothstep(0.0f, blk.ramp, saturate(cAxis));
+                }
+            }
+        } else if (blk.geomType == 1u) {
+            float r = length(p) * 2.0f;
+            if (r <= 1.001f) {
+                factor = (we > 1e-4f) ? smoothstep(1.0f, max(1.0f - we, 0.0f), r) : 1.0f;
+            }
+        } else {
+            float r = length(p.xz) * 2.0f;
+            float ay = abs(p.y) * 2.0f;
+            if (r <= 1.001f && ay <= 1.001f) {
+                float fx = (we > 1e-4f) ? smoothstep(1.0f, max(1.0f - we, 0.0f), r) : 1.0f;
+                float fy = (he > 1e-4f) ? smoothstep(1.0f, max(1.0f - he, 0.0f), ay) : 1.0f;
+                factor = fx * fy;
+            }
+        }
+    }
+
+    float d = blk.density;
+    if (d >= 0.0f) {
+        return saturate(1.0f - d * factor);
+    } else {
+        // Negative density in Arnold inverts the blocker: allows light ONLY inside/through the blocker!
+        return saturate(1.0f - (-d) * (1.0f - factor));
+    }
+}
+
+float evalLightBlockers(RtxLight lt, float3 pos, float3 lightPos) {
+    if (gLightBlockerCount == 0u || (lt.blockerMaskLo == 0u && lt.blockerMaskHi == 0u)) return 1.0f;
+    float atten = 1.0f;
+    uint n = min(gLightBlockerCount, 64u);
+    [loop]
+    for (uint b = 0u; b < n; ++b) {
+        uint bit = (b < 32u) ? ((lt.blockerMaskLo >> b) & 1u) : ((lt.blockerMaskHi >> (b - 32u)) & 1u);
+        if (bit == 0u) continue;
+        atten *= evalSingleLightBlocker(gLightBlockers[b], pos, lightPos);
+        if (atten <= 1e-5f) return 0.0f;
+    }
+    return atten;
+}
 
 // Bindless material textures (unbounded descriptor table in space1)
 Texture2D<float4> gTextures[] : register(t0, space1);
@@ -130,6 +258,7 @@ RWTexture2D<float4> gRrDiffAlbedoOut : register(u6);
 RWTexture2D<float4> gRrSpecAlbedoOut : register(u7);
 RWTexture2D<float4> gRrNormRoughOut : register(u8);
 RWTexture2D<float> gRrSpecHitDistOut : register(u9);
+RWTexture2D<float4> gAccumVolFog : register(u10);
 
 // --- Fast PCG Hash RNG ---
 uint pcgHash(uint v) {
@@ -210,8 +339,17 @@ uint binarySearchCDF(StructuredBuffer<float> buf, uint offset, uint count, float
 
 float3 sampleSkyDirection(float2 xi, out float3 skyRad, out float skyPdf) {
     uint y = binarySearchCDF(gSkyMarginalCDF, 0u, gSkyHeight, xi.y);
-    uint x = binarySearchCDF(gSkyConditionalCDF, y * gSkyWidth, gSkyWidth, xi.x);
-    float2 uv = float2((float(x) + 0.5f) / float(gSkyWidth), (float(y) + 0.5f) / float(gSkyHeight));
+    uint rowOff = y * gSkyWidth;
+    uint x = binarySearchCDF(gSkyConditionalCDF, rowOff, gSkyWidth, xi.x);
+    // Exact continuous inverse-CDF sub-texel interpolation within texel (x, y):
+    // eliminates discrete pinpoint-light shadow facets from low-res / solid-color SkyDome maps!
+    float yPrev = (y > 0u) ? gSkyMarginalCDF[y - 1u] : 0.0f;
+    float yCurr = gSkyMarginalCDF[y];
+    float subY = saturate((xi.y - yPrev) / max(yCurr - yPrev, 1e-7f));
+    float xPrev = (x > 0u) ? gSkyConditionalCDF[rowOff + x - 1u] : 0.0f;
+    float xCurr = gSkyConditionalCDF[rowOff + x];
+    float subX = saturate((xi.x - xPrev) / max(xCurr - xPrev, 1e-7f));
+    float2 uv = float2((float(x) + subX) / float(gSkyWidth), (float(y) + subY) / float(gSkyHeight));
     float sinTheta;
     float3 dWorld = skyUVToDirWorld(uv, sinTheta);
     float3 texCol = gSkyEnv.Load(int3(x, y, 0)).rgb;
@@ -227,8 +365,24 @@ float4 sampleMatTex(int texIdx, float2 uv) {
     return gTextures[NonUniformResourceIndex(texIdx)].SampleLevel(gLinearWrap, uv, 0);
 }
 
+// Arnold aiGobo projection onto SpotLight cone (dirFromLight is unit vector from light -> point)
+float3 evalSpotGobo(RtxLight lt, float3 dirFromLight) {
+    if (lt.goboTexIdx < 0) return float3(1.0f, 1.0f, 1.0f);
+    float3 lDir = normalize(lt.dir);
+    float z = dot(dirFromLight, lDir);
+    if (z <= 1e-5f) return float3(0.0f, 0.0f, 0.0f);
+    float cosOuter = lt.extra.x;
+    float tanHalf = sqrt(max(1.0f - cosOuter * cosOuter, 1e-6f)) / max(cosOuter, 1e-4f);
+    float invDen = 1.0f / max(z * tanHalf, 1e-6f);
+    float u = dot(dirFromLight, lt.axisU) * invDen * 0.5f + 0.5f;
+    float v = dot(dirFromLight, lt.axisV) * invDen * 0.5f + 0.5f;
+    if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) return float3(0.0f, 0.0f, 0.0f);
+    float3 slide = sampleMatTex(lt.goboTexIdx, float2(u, v)).rgb;
+    return max(slide, float3(0.0f, 0.0f, 0.0f)) * saturate(1.0f - lt.goboDensity);
+}
+
 float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary) {
-    uint matId = (overrideMatPlus1 > 0u) ? (overrideMatPlus1 - 1u) : gTriMat[triIdx];
+    uint matId = (overrideMatPlus1 > 0u) ? (overrideMatPlus1 - 1u) : (gTriMat[triIdx] & 0xFFFFu);
     RtxMaterial m = gMaterials[matId];
     float op = m.opacity;
     if (m.opacityTexIdx >= 0) {
@@ -283,7 +437,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
         // Check if committed opaque hit is a transmissive dielectric (Glass / Honey / Jade)
         uint triIdx = q.CommittedInstanceID() + q.CommittedPrimitiveIndex();
         uint contrib = q.CommittedInstanceContributionToHitGroupIndex();
-        uint matId = (contrib > 0u) ? (contrib - 1u) : gTriMat[triIdx];
+        uint matId = (contrib > 0u) ? (contrib - 1u) : (gTriMat[triIdx] & 0xFFFFu);
         RtxMaterial m = gMaterials[matId];
         float trW = saturate(m.transmission) * (1.0f - saturate(m.metalness));
         if (trW <= 0.02f) {
@@ -411,6 +565,7 @@ struct SurfaceHit {
     float2 uv;
     float2 uv1;
     uint matId;
+    uint objId;
     bool frontFace;
 };
 
@@ -424,6 +579,7 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
     hit.uv = float2(0, 0);
     hit.uv1 = float2(0, 0);
     hit.matId = 0u;
+    hit.objId = 0u;
     hit.frontFace = true;
 
     RayDesc ray;
@@ -486,7 +642,9 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
         hit.uv = v0.uv * b0 + v1.uv * bary.x + v2.uv * bary.y;
         hit.uv1 = v0.uv1 * b0 + v1.uv1 * bary.x + v2.uv1 * bary.y;
         uint contrib = q.CommittedInstanceContributionToHitGroupIndex();
-        hit.matId = (contrib > 0u) ? (contrib - 1u) : gTriMat[triIdx];
+        uint packedTri = gTriMat[triIdx];
+        hit.matId = (contrib > 0u) ? (contrib - 1u) : (packedTri & 0xFFFFu);
+        hit.objId = (contrib > 0u) ? 0u : (packedTri >> 16u);
         hit.frontFace = (dot(hit.geomN, dir) < 0.0f);
         if (!hit.frontFace) {
             hit.geomN = -hit.geomN;
@@ -911,9 +1069,92 @@ float evalLightDecay(float4 d, float dist) {
     return a;
 }
 
+float3 evalQuadColorTex(RtxLight lt, float su, float sv) {
+    if (lt.goboTexIdx < 0) return float3(1.0f, 1.0f, 1.0f);
+    float u = saturate(su / max(2.0f * lt.extra.x, 1e-5f) + 0.5f);
+    float v = saturate(sv / max(2.0f * lt.extra.y, 1e-5f) + 0.5f);
+    return max(sampleMatTex(lt.goboTexIdx, float2(u, v)).rgb, float3(0.0f, 0.0f, 0.0f));
+}
+
+// Urena et al. (EGSR 2013) solid-angle spherical-rectangle sampler for planar quad lights:
+// eliminates extreme 1/d^2 fireflies & bias when a large area light sits millimeters above a surface.
+struct SphQuad {
+    float3 o;
+    float3 x, y, z;
+    float z0, z0sq;
+    float x0, y0, y0sq;
+    float x1, y1, y1sq;
+    float b0, b1, b0sq, k;
+    float S;
+};
+
+SphQuad initSphQuad(float3 pos, float3 qCenter, float3 axisU, float3 axisV, float halfW, float halfH) {
+    SphQuad sq;
+    sq.o = pos;
+    sq.x = axisU;
+    sq.y = axisV;
+    sq.z = cross(sq.x, sq.y);
+    float3 s = qCenter - axisU * halfW - axisV * halfH;
+    float3 d = s - pos;
+    sq.x0 = dot(d, sq.x);
+    sq.y0 = dot(d, sq.y);
+    sq.z0 = dot(d, sq.z);
+    if (sq.z0 > 0.0f) {
+        sq.z0 = -sq.z0;
+        sq.z = -sq.z;
+    }
+    sq.z0sq = sq.z0 * sq.z0;
+    sq.x1 = sq.x0 + 2.0f * halfW;
+    sq.y1 = sq.y0 + 2.0f * halfH;
+    sq.y0sq = sq.y0 * sq.y0;
+    sq.y1sq = sq.y1 * sq.y1;
+
+    float3 v00 = float3(sq.x0, sq.y0, sq.z0);
+    float3 v01 = float3(sq.x0, sq.y1, sq.z0);
+    float3 v10 = float3(sq.x1, sq.y0, sq.z0);
+    float3 v11 = float3(sq.x1, sq.y1, sq.z0);
+
+    float3 n0 = normalize(cross(v00, v10));
+    float3 n1 = normalize(cross(v10, v11));
+    float3 n2 = normalize(cross(v11, v01));
+    float3 n3 = normalize(cross(v01, v00));
+
+    float g0 = acos(clamp(-dot(n0, n1), -1.0f, 1.0f));
+    float g1 = acos(clamp(-dot(n1, n2), -1.0f, 1.0f));
+    float g2 = acos(clamp(-dot(n2, n3), -1.0f, 1.0f));
+    float g3 = acos(clamp(-dot(n3, n0), -1.0f, 1.0f));
+
+    sq.b0 = n0.z;
+    sq.b1 = n2.z;
+    sq.b0sq = sq.b0 * sq.b0;
+    sq.k = 2.0f * PI - g2 - g3;
+    sq.S = max(g0 + g1 - sq.k, 0.0f);
+    return sq;
+}
+
+float3 sampleSphQuad(SphQuad sq, float2 xi, float halfW, float halfH, out float su, out float sv) {
+    float au = xi.x * sq.S + sq.k;
+    float sinAu = sin(au);
+    float cosAu = cos(au);
+    float fu = (cosAu * sq.b0 - sq.b1) / ((abs(sinAu) > 1e-6f) ? sinAu : ((sinAu >= 0.0f) ? 1e-6f : -1e-6f));
+    float cu = clamp(rsqrt(max(fu * fu + sq.b0sq, 1e-12f)) * ((fu > 0.0f) ? 1.0f : -1.0f), -1.0f, 1.0f);
+    float xu = -(cu * sq.z0) / max(sqrt(max(1.0f - cu * cu, 0.0f)), 1e-6f);
+    xu = clamp(xu, sq.x0, sq.x1);
+    float dVal = sqrt(xu * xu + sq.z0sq);
+    float h0 = sq.y0 / sqrt(dVal * dVal + sq.y0sq);
+    float h1 = sq.y1 / sqrt(dVal * dVal + sq.y1sq);
+    float hv = h0 + xi.y * (h1 - h0);
+    float hv2 = hv * hv;
+    float yv = (hv2 < 1.0f - 1e-7f) ? (hv * dVal * rsqrt(1.0f - hv2)) : sq.y1;
+    yv = clamp(yv, sq.y0, sq.y1);
+    su = (xu - sq.x0) - halfW;
+    sv = (yv - sq.y0) - halfH;
+    return sq.o + xu * sq.x + yv * sq.y + sq.z0 * sq.z;
+}
+
 // --- Direct Analytical Light Evaluation (Exact Arnold Units + Quad Area MIS + Colored Transmissive Shadows) ---
 void evalAnalyticalLightsSplit(
-    EvalMat em, float3 pos, float3 geomN, float3 N, float3 V,
+    EvalMat em, float3 pos, float3 geomN, float3 N, float3 V, uint objId,
     float2 qmcAreaXi, bool useQmc, bool evalAllPrimary, inout uint rng,
     out float3 outDiff, out float3 outSpec
 ) {
@@ -924,9 +1165,9 @@ void evalAnalyticalLightsSplit(
     uint startIdx = 0u;
     uint endIdx = gLightCount;
     float lightPickScale = 1.0f;
-    // Evaluate all lights on bounce 0 (up to 16) so multi-room scenes with blocked lights
+    // Evaluate all lights on bounce 0 (up to 64) so multi-light production scenes
     // never suffer 1-light random-pick variance; keep 1-light stochastic selection on indirect bounces.
-    uint stochThresh = evalAllPrimary ? 16u : 4u;
+    uint stochThresh = evalAllPrimary ? 64u : 4u;
     if (gLightCount > stochThresh) {
         startIdx = min((uint)(rand01(rng) * float(gLightCount)), gLightCount - 1u);
         endIdx = startIdx + 1u;
@@ -936,10 +1177,12 @@ void evalAnalyticalLightsSplit(
     float3 shadowOrig = pos + geomN * 2e-3f;
 
     for (uint i = startIdx; i < endIdx; ++i) {
+        if (!isLightLinked(objId, i)) continue;
         RtxLight lt = gLights[i];
+        if (!evalAllPrimary && lt.indirectScale <= 1e-5f) continue;
         float3 L;
         float dist = 1e15f;
-        float3 Li = lt.colorInt;
+        float3 Li = lt.colorInt * (evalAllPrimary ? 1.0f : lt.indirectScale);
         float quadLightPdf = 0.0f;
 
         if (lt.type == 0u) {
@@ -957,35 +1200,89 @@ void evalAnalyticalLightsSplit(
                 if (cosT <= cosOuter) continue;
                 float atten = (cosInner > cosOuter + 1e-5f) ? smoothstep(cosOuter, cosInner, cosT) : 1.0f;
                 if (lt.extra.z > 1e-4f) atten *= pow(max(cosT, 0.0f), lt.extra.z);
-                Li *= atten;
+                Li *= atten * evalSpotGobo(lt, -L);
             }
         } else {
-            float2 xi = useQmc ? frac(qmcAreaXi + float(i) * float2(0.381966f, 0.618034f)) : rand2(rng);
-            float su = (xi.x * 2.0f - 1.0f) * lt.extra.x;
-            float sv = (xi.y * 2.0f - 1.0f) * lt.extra.y;
-            float3 sp = lt.pos + lt.axisU * su + lt.axisV * sv;
-            float3 toL = sp - pos;
-            float d2 = max(dot(toL, toL), 1e-4f);
-            dist = sqrt(d2);
-            L = toL / dist;
-            float cosL = dot(-L, normalize(lt.dir));
-            if (cosL <= 1e-5f) continue;
-            float spread = clamp(lt.extra.z, 0.01f, 1.0f);
-            float spreadAtten = 1.0f;
-            if (spread < 0.999f) {
-                float minCos = cos(spread * 0.5f * PI);
-                spreadAtten = smoothstep(minCos, min(minCos + 0.15f, 1.0f), cosL);
-            }
+            float3 lDir = normalize(lt.dir);
+            float3 dPos = pos - lt.pos;
+            float h = dot(dPos, lDir);
+            if (h <= 1e-4f) continue;
+
+            float spread = clamp(lt.extra.z, 0.005f, 1.0f);
+            float invS = (1.0f / spread) - 1.0f;
+            float spreadP = invS * invS;
+            float spreadNorm = 0.5f * (spreadP + 2.0f);
             float area = max(lt.extra.w, 1e-4f);
             bool isNorm = ((lt.flags & 4u) != 0u);
-            Li *= spreadAtten * (isNorm ? (cosL / d2) : (area * cosL / d2));
-            quadLightPdf = (d2 / (area * cosL)) / lightPickScale;
+            float2 xi = useQmc ? frac(qmcAreaXi + float(i) * float2(0.381966f, 0.618034f)) : rand2(rng);
+            float su, sv;
+            float3 sp;
+
+            if (spreadP < 12.0f) {
+                SphQuad sq = initSphQuad(pos, lt.pos, lt.axisU, lt.axisV, lt.extra.x, lt.extra.y);
+                if (sq.S > 1e-4f) {
+                    sp = sampleSphQuad(sq, xi, lt.extra.x, lt.extra.y, su, sv);
+                    float3 toL = sp - pos;
+                    float d2 = max(dot(toL, toL), 1e-6f);
+                    dist = sqrt(d2);
+                    L = toL / dist;
+                    float cosL = dot(-L, lDir);
+                    if (cosL <= 1e-5f) continue;
+                    float spreadAtten = (spreadP > 1e-5f) ? (spreadNorm * pow(cosL, spreadP)) : 1.0f;
+                    Li *= evalQuadColorTex(lt, su, sv) * spreadAtten * (isNorm ? (sq.S / area) : sq.S);
+                    quadLightPdf = (1.0f / sq.S) / lightPickScale;
+                } else {
+                    su = (xi.x * 2.0f - 1.0f) * lt.extra.x;
+                    sv = (xi.y * 2.0f - 1.0f) * lt.extra.y;
+                    sp = lt.pos + lt.axisU * su + lt.axisV * sv;
+                    float3 toL = sp - pos;
+                    float d2 = max(dot(toL, toL), 1e-4f);
+                    dist = sqrt(d2);
+                    L = toL / dist;
+                    float cosL = dot(-L, lDir);
+                    if (cosL <= 1e-5f) continue;
+                    float spreadAtten = (spreadP > 1e-5f) ? (spreadNorm * pow(cosL, spreadP)) : 1.0f;
+                    Li *= evalQuadColorTex(lt, su, sv) * spreadAtten * (isNorm ? (cosL / d2) : (area * cosL / d2));
+                    quadLightPdf = (d2 / max(area * cosL, 1e-8f)) / lightPickScale;
+                }
+            } else {
+                // Tight Arnold spread (spread <= ~0.22): clip quad to cos^p >= 1e-4 cone for zero-noise sampling
+                float minCos = clamp(exp(-9.21f / spreadP), 0.01f, 0.9999f);
+                float tanHalf = sqrt(max(1.0f - minCos * minCos, 0.0f)) / minCos;
+                float R = h * tanHalf;
+                float pu = dot(dPos, lt.axisU);
+                float pv = dot(dPos, lt.axisV);
+                float uMin = max(-lt.extra.x, pu - R);
+                float uMax = min(lt.extra.x, pu + R);
+                float vMin = max(-lt.extra.y, pv - R);
+                float vMax = min(lt.extra.y, pv + R);
+                if (uMax <= uMin + 1e-6f || vMax <= vMin + 1e-6f) continue;
+                float subArea = max((uMax - uMin) * (vMax - vMin), 1e-8f);
+                su = lerp(uMin, uMax, xi.x);
+                sv = lerp(vMin, vMax, xi.y);
+                sp = lt.pos + lt.axisU * su + lt.axisV * sv;
+                float3 toL = sp - pos;
+                float d2 = max(dot(toL, toL), 1e-4f);
+                dist = sqrt(d2);
+                L = toL / dist;
+                float cosL = dot(-L, lDir);
+                if (cosL <= max(minCos, 1e-5f)) continue;
+                float spreadAtten = spreadNorm * pow(cosL, spreadP);
+                Li *= evalQuadColorTex(lt, su, sv) * spreadAtten * (subArea / area) * (isNorm ? (cosL / d2) : (area * cosL / d2));
+                quadLightPdf = (d2 / max(subArea * cosL, 1e-8f)) / lightPickScale;
+            }
         }
 
         if (lt.type != 0u) {
             float dec = evalLightDecay(lt.decay, dist);
             if (dec <= 1e-5f) continue;
             Li *= dec;
+        }
+        {
+            float3 lSamplePos = (lt.type == 0u) ? (pos + L * 1e5f) : (pos + L * dist);
+            float blkA = evalLightBlockers(lt, pos, lSamplePos);
+            if (blkA <= 1e-5f) continue;
+            Li *= blkA;
         }
 
         float ndotl = dot(N, L);
@@ -1003,6 +1300,7 @@ void evalAnalyticalLightsSplit(
         float3 vis = float3(1.0f, 1.0f, 1.0f);
         if ((lt.flags & 8u) != 0u) {
             vis = traceShadowTransmittanceRGB(shadowOrig, L, dist);
+            vis = lerp(float3(1.0f, 1.0f, 1.0f), vis, saturate(lt.shadowDensity));
         }
         if (any(vis > 0.0f)) {
             float wMis = (quadLightPdf > 0.0f) ? misWeight(quadLightPdf, bsdfPdf) : 1.0f;
@@ -1014,7 +1312,7 @@ void evalAnalyticalLightsSplit(
 }
 
 // --- Direct Lighting at a Lambertian SSS Exit Point (Analytical Lights + SkyDome HDRI) ---
-float3 evalSssExitDirect(float3 pos, float3 outGeomN, float3 outN, inout uint rng) {
+float3 evalSssExitDirect(float3 pos, float3 outGeomN, float3 outN, uint objId, inout uint rng) {
     float3 accum = float3(0, 0, 0);
     float3 shadowOrig = pos + outGeomN * 2e-3f;
 
@@ -1028,6 +1326,7 @@ float3 evalSssExitDirect(float3 pos, float3 outGeomN, float3 outN, inout uint rn
             lightPickScale = float(gLightCount);
         }
         for (uint i = startIdx; i < endIdx; ++i) {
+            if (!isLightLinked(objId, i)) continue;
             RtxLight lt = gLights[i];
             if ((lt.flags & 1u) == 0u || lt.diffScale <= 1e-5f) continue;
             float3 L;
@@ -1072,7 +1371,7 @@ float3 evalSssExitDirect(float3 pos, float3 outGeomN, float3 outN, inout uint rn
             }
             float ndotl = dot(outN, L);
             if (ndotl <= 0.0f) continue;
-            float3 vis = ((lt.flags & 8u) != 0u) ? traceShadowTransmittanceRGB(shadowOrig, L, dist) : float3(1, 1, 1);
+            float3 vis = ((lt.flags & 8u) != 0u) ? lerp(float3(1, 1, 1), traceShadowTransmittanceRGB(shadowOrig, L, dist), saturate(lt.shadowDensity)) : float3(1, 1, 1);
             if (any(vis > 0.0f)) {
                 float bsdfPdf = ndotl * INV_PI;
                 float wMis = (quadLightPdf > 0.0f) ? misWeight(quadLightPdf, bsdfPdf) : 1.0f;
@@ -1165,13 +1464,277 @@ float3 evalVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout uint
     return accum;
 }
 
+// --- Real-Time Atmospheric Volumetric Fog (Equi-Angular Spot/Point/Area + Stratified Dir + Analytic aiFog) ---
+bool clipRaySphereInterval(float3 ro, float3 rd, float3 center, float radius, inout float tMin, inout float tMax) {
+    float3 oc = ro - center;
+    float b = dot(oc, rd);
+    float c = dot(oc, oc) - radius * radius;
+    float disc = b * b - c;
+    if (disc <= 0.0f) return false;
+    float s = sqrt(disc);
+    tMin = max(tMin, -b - s);
+    tMax = min(tMax, -b + s);
+    return tMax > tMin + 1e-4f;
+}
+
+bool clipRayHalfSpace(float3 ro, float3 rd, float3 planePt, float3 planeN, inout float tMin, inout float tMax) {
+    float dn = dot(rd, planeN);
+    float vn = dot(ro - planePt, planeN);
+    if (dn > 1e-6f) {
+        tMin = max(tMin, -vn / dn);
+    } else if (dn < -1e-6f) {
+        tMax = min(tMax, -vn / dn);
+    } else if (vn < 0.0f) {
+        return false;
+    }
+    return tMax > tMin + 1e-4f;
+}
+
+// Analytic camera-ray intersection with spotlight outer cone (eliminates wasted samples outside the beam!)
+bool clipRaySpotCone(float3 ro, float3 rd, float3 apex, float3 axis, float cosOuter, inout float tMin, inout float tMax) {
+    if (!clipRayHalfSpace(ro, rd, apex, axis, tMin, tMax)) return false;
+    if (cosOuter <= 1e-4f) return true; // >= 90 deg half-angle: forward half-space only
+    float3 v = ro - apex;
+    float da = dot(rd, axis);
+    float va = dot(v, axis);
+    float c2 = cosOuter * cosOuter;
+    float q2 = da * da - c2;
+    float q1 = da * va - c2 * dot(rd, v);
+    float q0 = va * va - c2 * dot(v, v);
+    if (q2 < -1e-6f) {
+        float disc = q1 * q1 - q2 * q0;
+        if (disc <= 0.0f) return false;
+        float s = sqrt(disc);
+        float r1 = (-q1 + s) / q2; // smaller root (q2 < 0)
+        float r2 = (-q1 - s) / q2; // larger root
+        tMin = max(tMin, r1);
+        tMax = min(tMax, r2);
+        return tMax > tMin + 1e-4f;
+    } else if (q2 > 1e-6f) {
+        float disc = q1 * q1 - q2 * q0;
+        if (disc <= 0.0f) return true; // entire forward ray is inside cone
+        float s = sqrt(disc);
+        float r1 = (-q1 - s) / q2;
+        float r2 = (-q1 + s) / q2;
+        // Valid region is (-inf, r1] U [r2, +inf) intersected with forward-clipped [tMin, tMax]
+        float a0 = tMin, a1 = min(tMax, r1);
+        float b0 = max(tMin, r2), b1 = tMax;
+        bool hasA = (a1 > a0 + 1e-4f);
+        bool hasB = (b1 > b0 + 1e-4f);
+        if (hasA && !hasB) { tMin = a0; tMax = a1; return true; }
+        if (hasB && !hasA) { tMin = b0; tMax = b1; return true; }
+        if (hasA && hasB) {
+            // Keep whichever segment lies inside the forward cone (check midpoint)
+            float tmA = 0.5f * (a0 + a1);
+            float3 pA = (ro + rd * tmA) - apex;
+            if (dot(pA, axis) >= cosOuter * length(pA) - 1e-4f) { tMin = a0; tMax = a1; return true; }
+            tMin = b0; tMax = b1; return true;
+        }
+        return false;
+    } else {
+        // Linear: 2*q1*t + q0 >= 0
+        if (q1 > 1e-6f) tMin = max(tMin, -q0 / (2.0f * q1));
+        else if (q1 < -1e-6f) tMax = min(tMax, -q0 / (2.0f * q1));
+        else if (q0 < 0.0f) return false;
+        return tMax > tMin + 1e-4f;
+    }
+}
+
+float4 evalAtmosphericVolume(float3 camPos, float3 rayDir, float tGeom, bool hasGeomHit, inout uint rng) {
+    float maxD = max(gVolFogMaxDist, 1.0f);
+    // Mode 1 (aiAtmosphereVolume): unbounded (1e6) on sky rays so distant spotlights/cones outside
+    // geometry never clip in mid-air (100% Arnold parity!); Mode 2 (aiFog): bounded by maxD on sky rays.
+    float tEnd = hasGeomHit ? max(tGeom, 0.0f) : ((gVolFogMode == 1u) ? 1e6f : maxD);
+    if (tEnd <= 1e-4f || gVolFogMode == 0u) return float4(0.0f, 0.0f, 0.0f, 1.0f);
+
+    // Mode 2: Arnold aiFog (analytic exponential height / distance fog -> zero noise!)
+    if (gVolFogMode == 2u) {
+        float dens = max(gVolFogDensity, 0.0f);
+        if (dens <= 1e-7f) return float4(0.0f, 0.0f, 0.0f, 1.0f);
+        float opticalDepth = 0.0f;
+        if (gVolFogHeight > 1e-4f) {
+            float3 gN = gVolFogGroundN;
+            float h0 = dot(camPos - gVolFogGroundPt, gN);
+            float dh = dot(rayDir, gN);
+            float h1 = h0 + dh * tEnd;
+            float invH = 1.0f / gVolFogHeight;
+            if (abs(dh) < 1e-5f) {
+                opticalDepth = dens * tEnd * exp(-max(h0, 0.0f) * invH);
+            } else {
+                // Split at ground plane h = 0 if ray crosses it
+                float tZero = -h0 / dh;
+                if (tZero > 0.0f && tZero < tEnd) {
+                    if (h0 <= 0.0f) {
+                        // [0, tZero] below ground (full density), [tZero, tEnd] above ground (exp decay)
+                        opticalDepth = dens * tZero + dens * (1.0f - exp(-max(h1, 0.0f) * invH)) / (dh * invH);
+                    } else {
+                        // [0, tZero] above ground, [tZero, tEnd] below ground
+                        opticalDepth = dens * (1.0f - exp(-max(h0, 0.0f) * invH)) / (-dh * invH) + dens * (tEnd - tZero);
+                    }
+                } else if (h0 <= 0.0f && h1 <= 0.0f) {
+                    opticalDepth = dens * tEnd;
+                } else {
+                    float e0 = exp(-max(h0, 0.0f) * invH);
+                    float e1 = exp(-max(h1, 0.0f) * invH);
+                    opticalDepth = dens * (e0 - e1) / (dh * invH);
+                }
+            }
+        } else {
+            opticalDepth = dens * tEnd;
+        }
+        float tr = exp(-max(opticalDepth, 0.0f));
+        float3 inscat = max(gVolFogColor, float3(0.0f, 0.0f, 0.0f)) * (1.0f - tr);
+        return float4(inscat, tr);
+    }
+
+    // Mode 1: Arnold aiAtmosphereVolume / ReaPencil Volumetric Light Shafts
+    float affectCam = saturate(gVolFogAffectCam);
+    if (affectCam <= 1e-5f) return float4(0.0f, 0.0f, 0.0f, 1.0f);
+
+    float3 sigmaS = max(gVolFogDensity, 0.0f) * max(gVolFogColor, float3(0.0f, 0.0f, 0.0f));
+    float3 sigmaT = max(gVolFogAtten, 0.0f) * max(gVolFogAttenColor, float3(0.0f, 0.0f, 0.0f));
+    float sigmaTLum = max(luminance(sigmaT), 0.0f);
+    float3 trEndRgb = exp(-sigmaT * tEnd);
+    float trEndScalar = lerp(1.0f, saturate(luminance(trEndRgb)), affectCam);
+
+    if (!any(sigmaS > 1e-7f)) {
+        return float4(0.0f, 0.0f, 0.0f, trEndScalar);
+    }
+
+    float g = clamp(gVolFogAniso, -0.95f, 0.95f);
+    uint nVol = clamp(gVolFogSamples, 1u, 16u);
+    float invN = 1.0f / float(nVol);
+    float3 accumIn = float3(0.0f, 0.0f, 0.0f);
+
+    // Light loop: count ONLY finite lights with volumeScale > 0 so scenes with many non-volumetric lights
+    // (e.g. 36 fill lights with aiVolume=0 + 1 fog spotlight with aiVolume=1) never waste samples on aiVolume=0!
+    if (gLightCount > 0u) {
+        uint volCount = 0u;
+        for (uint vi = 0u; vi < gLightCount; ++vi) {
+            RtxLight vlt = gLights[vi];
+            if (vlt.volumeScale > 1e-5f && vlt.type != 0u) {
+                ++volCount;
+            }
+        }
+        if (volCount > 0u) {
+            bool pickOne = (volCount > 6u);
+            uint targetVol = pickOne ? min((uint)(rand01(rng) * float(volCount)), volCount - 1u) : 0u;
+            float lightPickScale = pickOne ? float(volCount) : 1.0f;
+            uint seenVol = 0u;
+            for (uint i = 0u; i < gLightCount; ++i) {
+                RtxLight lt = gLights[i];
+                if (lt.volumeScale <= 1e-5f || lt.type == 0u) continue;
+                if (pickOne && seenVol != targetVol) { ++seenVol; continue; }
+                ++seenVol;
+                bool castVolShd = ((lt.flags & 16u) != 0u);
+
+            // Local light (1=Point, 2=Spot, 3=Quad Area): tighten [t0, t1] + Equi-Angular sampling (cancels 1/r^2!)
+            {
+                float t0 = 0.0f;
+                float t1 = tEnd;
+                if (lt.decay.w > lt.decay.z + 1e-4f) {
+                    if (!clipRaySphereInterval(camPos, rayDir, lt.pos, lt.decay.w, t0, t1)) continue;
+                }
+                if (lt.type == 2u) {
+                    if (!clipRaySpotCone(camPos, rayDir, lt.pos, normalize(lt.dir), lt.extra.x, t0, t1)) continue;
+                } else if (lt.type == 3u) {
+                    if (!clipRayHalfSpace(camPos, rayDir, lt.pos, normalize(lt.dir), t0, t1)) continue;
+                }
+                if (t1 <= t0 + 1e-4f) continue;
+
+                float delta = dot(lt.pos - camPos, rayDir);
+                float3 closestPt = camPos + rayDir * delta;
+                float Dperp = max(length(closestPt - lt.pos), 1e-2f);
+                float thetaA = atan2(t0 - delta, Dperp);
+                float thetaB = atan2(t1 - delta, Dperp);
+                float dTheta = thetaB - thetaA;
+                if (abs(dTheta) < 1e-6f) continue;
+
+                float3 locSum = float3(0.0f, 0.0f, 0.0f);
+                for (uint k = 0u; k < nVol; ++k) {
+                    float u = (float(k) + rand01(rng)) * invN;
+                    float theta = lerp(thetaA, thetaB, u);
+                    float tanT = tan(theta);
+                    float t = clamp(delta + Dperp * tanT, t0, t1);
+                    float dt = t - delta;
+                    float pdfT = Dperp / max(dTheta * (Dperp * Dperp + dt * dt), 1e-8f);
+                    float3 pos = camPos + rayDir * t;
+
+                    float3 L;
+                    float dist;
+                    float3 Li = lt.colorInt * lt.volumeScale;
+                    if (lt.type == 1u || lt.type == 2u) {
+                        float3 toL = lt.pos - pos;
+                        float d2 = max(dot(toL, toL), 1e-4f);
+                        dist = sqrt(d2);
+                        L = toL / dist;
+                        float dec = evalLightDecay(lt.decay, dist);
+                        if (dec <= 1e-5f) continue;
+                        Li *= dec / max(d2, lt.radius * lt.radius + 1e-4f);
+                        if (lt.type == 2u) {
+                            float cosT = dot(-L, normalize(lt.dir));
+                            if (cosT <= lt.extra.x) continue;
+                            float atten = (lt.extra.y > lt.extra.x + 1e-5f) ? smoothstep(lt.extra.x, lt.extra.y, cosT) : 1.0f;
+                            if (lt.extra.z > 1e-4f) atten *= pow(max(cosT, 0.0f), lt.extra.z);
+                            Li *= atten * evalSpotGobo(lt, -L);
+                        }
+                    } else {
+                        float2 xi = rand2(rng);
+                        float3 sp = lt.pos
+                                  + lt.axisU * ((xi.x * 2.0f - 1.0f) * lt.extra.x)
+                                  + lt.axisV * ((xi.y * 2.0f - 1.0f) * lt.extra.y);
+                        float3 toL = sp - pos;
+                        float d2 = max(dot(toL, toL), 1e-4f);
+                        dist = sqrt(d2);
+                        L = toL / dist;
+                        float cosL = dot(-L, normalize(lt.dir));
+                        if (cosL <= 1e-5f) continue;
+                        float dec = evalLightDecay(lt.decay, dist);
+                        if (dec <= 1e-5f) continue;
+                        float spread = clamp(lt.extra.z, 0.01f, 1.0f);
+                        float spreadAtten = 1.0f;
+                        if (spread < 0.999f) {
+                            float minCos = cos(spread * 0.5f * PI);
+                            spreadAtten = smoothstep(minCos, min(minCos + 0.15f, 1.0f), cosL);
+                        }
+                        float area = max(lt.extra.w, 1e-4f);
+                        bool isNorm = ((lt.flags & 4u) != 0u);
+                        Li *= (isNorm ? (cosL / d2) : (area * cosL / d2)) * dec * spreadAtten;
+                    }
+
+                    float blkVol = evalLightBlockers(lt, pos, pos + L * dist);
+                    if (blkVol <= 1e-5f) continue;
+                    Li *= blkVol;
+                    float phase = evalHenyeyGreenstein(dot(rayDir, L), g);
+                    float3 vis = castVolShd ? lerp(float3(1.0f, 1.0f, 1.0f), traceShadowTransmittanceRGB(pos, L, dist), saturate(lt.shadowDensity)) : float3(1.0f, 1.0f, 1.0f);
+                    if (any(vis > 0.0f)) {
+                        float3 trTotal = exp(-sigmaT * (t + dist));
+                        locSum += Li * vis * trTotal * (phase / max(pdfT, 1e-7f));
+                    }
+                }
+                accumIn += sigmaS * (locSum * (invN * lightPickScale));
+            }
+            if (pickOne) break;
+        }
+        }
+    }
+
+    // Match Arnold aiAtmosphereVolume: infinite SkyDome lights do not scatter in atmospheric volume
+    accumIn *= affectCam;
+    if (any(isnan(accumIn)) || any(isinf(accumIn))) accumIn = float3(0.0f, 0.0f, 0.0f);
+    float vPeak = max(accumIn.r, max(accumIn.g, accumIn.b));
+    if (vPeak > 20.0f) accumIn *= (20.0f / vPeak);
+    return float4(max(accumIn, float3(0.0f, 0.0f, 0.0f)), trEndScalar);
+}
+
 // Evaluate BSDF-sampled ray hits against Quad Area Lights (enables razor-sharp mirror/glossy/refractive reflections!)
-float3 evalAreaLightRayHits(float3 rayOrig, float3 rayDir, float tMaxHit, float prevBsdfPdf, bool prevSampledSpec, bool fromPrimaryBounce) {
+float3 evalAreaLightRayHits(float3 rayOrig, float3 rayDir, float tMaxHit, float prevBsdfPdf, bool prevSampledSpec, bool fromPrimaryBounce, uint prevObjId) {
     if (gLightCount == 0u) return float3(0, 0, 0);
-    uint stochThresh = fromPrimaryBounce ? 16u : 4u;
+    uint stochThresh = fromPrimaryBounce ? 64u : 4u;
     float pickInv = (gLightCount > stochThresh) ? (1.0f / float(gLightCount)) : 1.0f;
     float3 accum = float3(0, 0, 0);
     for (uint i = 0u; i < gLightCount; ++i) {
+        if (!isLightLinked(prevObjId, i)) continue;
         RtxLight lt = gLights[i];
         if (lt.type != 3u) continue;
         float lobeScale = prevSampledSpec
@@ -1192,18 +1755,38 @@ float3 evalAreaLightRayHits(float3 rayOrig, float3 rayDir, float tMaxHit, float 
         if (abs(lu) > lt.extra.x || abs(lv) > lt.extra.y) continue;
 
         float cosL = -denom;
-        float spread = clamp(lt.extra.z, 0.01f, 1.0f);
-        float spreadAtten = 1.0f;
-        if (spread < 0.999f) {
-            float minCos = cos(spread * 0.5f * PI);
-            spreadAtten = smoothstep(minCos, min(minCos + 0.15f, 1.0f), cosL);
-        }
+        float spread = clamp(lt.extra.z, 0.005f, 1.0f);
+        float invS = (1.0f / spread) - 1.0f;
+        float spreadP = invS * invS;
+        float spreadNorm = 0.5f * (spreadP + 2.0f);
         float area = max(lt.extra.w, 1e-4f);
+        float subArea = area;
+        float spreadAtten = (spreadP > 1e-5f) ? (spreadNorm * pow(cosL, spreadP)) : 1.0f;
+        if (spreadP >= 12.0f) {
+            float minCos = clamp(exp(-9.21f / spreadP), 0.01f, 0.9999f);
+            if (cosL <= minCos) continue;
+            float tanHalf = sqrt(max(1.0f - minCos * minCos, 0.0f)) / minCos;
+            float3 dPos = rayOrig - lt.pos;
+            float h = max(dot(dPos, lDir), 1e-4f);
+            float R = h * tanHalf;
+            float pu = dot(dPos, lt.axisU);
+            float pv = dot(dPos, lt.axisV);
+            float uMin = max(-lt.extra.x, pu - R), uMax = min(lt.extra.x, pu + R);
+            float vMin = max(-lt.extra.y, pv - R), vMax = min(lt.extra.y, pv + R);
+            subArea = max((uMax - uMin) * (vMax - vMin), 1e-8f);
+        }
         bool isNorm = ((lt.flags & 4u) != 0u);
         float dec = evalLightDecay(lt.decay, tQ);
         if (dec <= 1e-5f) continue;
-        float3 rad = lt.colorInt * (dec * spreadAtten * lobeScale / (isNorm ? area : 1.0f));
-        float lightPdf = (tQ * tQ / (area * cosL)) * pickInv;
+        float blkRefl = evalLightBlockers(lt, rayOrig, hp);
+        if (blkRefl <= 1e-5f) continue;
+        float3 qTex = evalQuadColorTex(lt, lu, lv);
+        float3 rad = lt.colorInt * qTex * (dec * blkRefl * spreadAtten * lobeScale / (isNorm ? area : 1.0f));
+        float lightPdf = (tQ * tQ / max(subArea * cosL, 1e-8f)) * pickInv;
+        if (spreadP < 12.0f) {
+            SphQuad sq = initSphQuad(rayOrig, lt.pos, lt.axisU, lt.axisV, lt.extra.x, lt.extra.y);
+            if (sq.S > 1e-4f) lightPdf = (1.0f / sq.S) * pickInv;
+        }
         float wMis = (prevBsdfPdf < 0.0f) ? 1.0f : misWeight(prevBsdfPdf, lightPdf);
         accum += rad * wMis;
     }
@@ -1226,6 +1809,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
     float3 sumDiff = float3(0, 0, 0);
     float3 sumSpec = float3(0, 0, 0);
+    float4 sumVolFog = float4(0, 0, 0, 0);
     float3 firstAlbedo = float3(0, 0, 0);
     float3 firstRrDiffAlbedo = float3(0, 0, 0);
     float3 firstRrSpecAlbedo = float3(0, 0, 0);
@@ -1278,6 +1862,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         float3 throughput = float3(1, 1, 1);
         float prevBsdfPdf = -1.0f;
         bool prevSampledSpec = false;
+        uint prevObjId = 0u;
         bool pathIsPrimarySpec = false;
         float primaryRough = 1.0f;
         uint diffDepth = 0u;
@@ -1296,6 +1881,15 @@ void main(uint3 tid : SV_DispatchThreadID) {
         for (uint bounce = 0u; bounce < gMaxBounces; ++bounce) {
             uint mask = (bounce == 0u) ? 0x01u : (inMedium ? 0x03u : 0x02u);
             SurfaceHit hit = traceClosest(rayOrig, rayDir, mask, rng);
+
+            // Real-time Atmospheric Volumetric Fog along primary camera ray [0, hit.t] (covers Arnold + Toon + Sky!)
+            if (bounce == 0u && gVolFogMode != 0u) {
+                float tVolGeom = hit.valid ? hit.t : ((gVolFogMode == 1u) ? 1e6f : max(gVolFogMaxDist, 1.0f));
+                if (s == 0u) {
+                    firstLinDepth = tVolGeom;
+                }
+                sumVolFog += evalAtmosphericVolume(rayOrig, rayDir, tVolGeom, hit.valid, rng);
+            }
 
             // Effective indirect firefly clamp (preserves crisp mirror reflections on rough < 0.04 while
             // eliminating glossy white speckle fireflies on rough >= 0.04 ceiling/columns/bulbs!)
@@ -1353,7 +1947,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             // BSDF-sampled bounce rays can hit quad area lights (exact MIS -> razor-sharp glossy/refractive reflections!)
             if (bounce > 0u && !inMedium) {
                 float tMaxArea = hit.valid ? hit.t : 1e20f;
-                float3 areaHit = evalAreaLightRayHits(rayOrig, rayDir, tMaxArea, prevBsdfPdf, prevSampledSpec, (bounce == 1u));
+                float3 areaHit = evalAreaLightRayHits(rayOrig, rayDir, tMaxArea, prevBsdfPdf, prevSampledSpec, (bounce == 1u), prevObjId);
                 if (any(areaHit > 0.0f)) {
                     float3 areaContrib = throughput * areaHit;
                     if (effClamp > 0.0f) {
@@ -1381,7 +1975,17 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     if (bounce == 0u) {
                         if (gSkyCameraVis != 0u) {
                             float skyPdf;
-                            radDiff += throughput * evalSkyRadiance(rayDir, skyPdf);
+                            float3 skyCol = evalSkyRadiance(rayDir, skyPdf);
+                            radDiff += throughput * skyCol;
+                            hitAlpha = 1.0f;
+                            if (s == 0u) {
+                                firstNdcDepth = 0.99995f; // Far-plane sentinel (<0.99998) so visible SkyDome renders behind all VP2/Toon meshes!
+                                firstAlbedo = max(skyCol, float3(0.05f, 0.05f, 0.05f));
+                                firstRrDiffAlbedo = saturate(skyCol);
+                                firstRrSpecAlbedo = float3(0.0f, 0.0f, 0.0f);
+                                firstNormal = -rayDir;
+                                firstRoughness = 1.0f;
+                            }
                         }
                     } else {
                         float skyLobe = prevSampledSpec ? gSkySpecScale : gSkyDiffScale;
@@ -1522,7 +2126,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
             // 1. Direct Analytical Lights (NEE + Quad Area MIS + Colored Transmissive Shadows)
             float3 directD, directS;
-            evalAnalyticalLightsSplit(em, hit.pos, hit.geomN, N, V, qmcAreaXi, (bounce == 0u), (bounce == 0u), rng, directD, directS);
+            evalAnalyticalLightsSplit(em, hit.pos, hit.geomN, N, V, hit.objId, qmcAreaXi, (bounce == 0u), (bounce == 0u), rng, directD, directS);
             if (bounce == 0u) {
                 radDiff += throughput * directD;
                 radSpec += throughput * directS;
@@ -1647,7 +2251,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 throughput *= chMask * (walkScalar / max(pCh, 1e-4f));
 
                 // Direct NEE + SkyDome at SSS exit point
-                float3 exitDirect = evalSssExitDirect(exitHit.pos, exitHit.outGeomN, exitHit.outShadN, rng);
+                float3 exitDirect = evalSssExitDirect(exitHit.pos, exitHit.outGeomN, exitHit.outShadN, hit.objId, rng);
                 float3 exitContrib = throughput * exitDirect;
                 if (bounce > 0u && effClamp > 0.0f) {
                     float pk = max(exitContrib.r, max(exitContrib.g, exitContrib.b));
@@ -1713,6 +2317,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             throughput *= bsdfWeight;
             prevBsdfPdf = bsdfPdf;
             prevSampledSpec = sampledSpec;
+            prevObjId = hit.objId;
 
             // Russian Roulette after bounce 1
             if (bounce >= 1u) {
@@ -1751,6 +2356,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
         gRrSpecAlbedoOut[tid.xy] = float4(firstRrSpecAlbedo, 1.0f);
         gRrNormRoughOut[tid.xy] = float4(firstNormal, firstRoughness);
         gRrSpecHitDistOut[tid.xy] = firstSpecHitDist;
+        if (gVolFogMode != 0u) {
+            gAccumVolFog[tid.xy] = sumVolFog / float(spp);
+        }
     } else {
         float4 prevD = gAccumColor[tid.xy];
         float4 prevS = gAccumSpec[tid.xy];
@@ -1759,5 +2367,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
         gAccumColor[tid.xy] = float4(lerp(prevD.rgb, batchDiff, wNew), max(prevD.a, hitAlpha));
         gAccumSpec[tid.xy] = float4(lerp(prevS.rgb, batchSpec, wNew), max(prevS.a, hitAlpha));
         gMotionVecOut[tid.xy] = float2(0.0f, 0.0f);
+        if (gVolFogMode != 0u) {
+            float4 prevV = gAccumVolFog[tid.xy];
+            float4 batchV = sumVolFog / float(spp);
+            gAccumVolFog[tid.xy] = lerp(prevV, batchV, wNew);
+        }
     }
 }

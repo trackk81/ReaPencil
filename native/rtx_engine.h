@@ -62,7 +62,7 @@ struct RtxLight {
     float pos[3];
     uint32_t type;         // 0=dir, 1=point, 2=spot, 3=quadArea
     float dir[3];
-    uint32_t flags;        // bit0=emitDiff, bit1=emitSpec, bit2=normalize, bit3=castShadows
+    uint32_t flags;        // bit0=emitDiff, bit1=emitSpec, bit2=normalize, bit3=castShadows, bit4=castVolShadows
     float colorInt[3];
     float radius;
     float extra[4];
@@ -71,8 +71,29 @@ struct RtxLight {
     float axisV[3];
     float specScale;
     float decay[4];        // aiLightDecay: nearStart, nearEnd, farStart, farEnd (end<=start disabled)
+    float volumeScale;     // Arnold aiVolume contribution multiplier (default 1.0)
+    float indirectScale;   // Arnold aiIndirect contribution multiplier for bounce > 0 (default 1.0)
+    int32_t goboTexIdx;    // bindless gTextures[] index for Arnold aiGobo slidemap (-1 = none)
+    float goboDensity;     // Arnold aiGobo density (0 = full slidemap, 1 = black)
+    uint32_t blockerMaskLo; // bitmask of attached aiLightBlocker indices 0..31
+    uint32_t blockerMaskHi; // bitmask of attached aiLightBlocker indices 32..63
+    float shadowDensity;    // Arnold aiShadowDensity (0=no shadow, 1=full opaque shadow)
+    uint32_t padB1;
 };
-static_assert(sizeof(RtxLight) == 112, "RtxLight size mismatch");
+static_assert(sizeof(RtxLight) == 144, "RtxLight size mismatch");
+
+struct RtxLightBlocker {
+    float worldToLocal[16]; // Maya worldMatrix.inverse() (row-major in memory -> column-major mul in HLSL)
+    uint32_t geomType;      // 0=box, 1=sphere, 2=plane, 3=cylinder
+    float density;          // >0 blocks inside/hit; <0 inverted (allows light ONLY inside/hit)
+    float ramp;             // gradient ramp (0..1)
+    float roundness;        // corner roundness (0..1)
+    float widthEdge;        // X edge softness (0..1)
+    float heightEdge;       // Y edge softness (0..1)
+    uint32_t rampAxis;      // 0=X, 1=Y, 2=Z
+    uint32_t pad;
+};
+static_assert(sizeof(RtxLightBlocker) == 96, "RtxLightBlocker size mismatch");
 
 struct RtxTextureUpload {
     int width = 0;
@@ -164,6 +185,22 @@ struct RtxFrameParams {
     uint32_t targetSamples = 256;
     bool forceResetAccum = false;
     bool hasViewProjMatrices = false;
+    // Real-time Atmospheric Volumetric Fog (aiAtmosphereVolume / aiFog / ReaPencil Override)
+    uint32_t volFogMode = 0;          // 0=Off, 1=AtmosphereVolume, 2=HeightFog (aiFog)
+    float volFogDensity = 0.0f;
+    float volFogAniso = 0.0f;
+    float volFogAtten = 0.0f;
+    float volFogColor[3] = { 1.0f, 1.0f, 1.0f };
+    float volFogMaxDist = 250.0f;
+    float volFogAttenColor[3] = { 1.0f, 1.0f, 1.0f };
+    float volFogHeight = 5.0f;
+    float volFogGroundPt[3] = { 0.0f, 0.0f, 0.0f };
+    float volFogAffectCam = 1.0f;
+    float volFogGroundN[3] = { 0.0f, 1.0f, 0.0f };
+    uint32_t volFogSamples = 4;
+    float skyVolumeScale = 0.0f;
+    uint32_t lightLinkObjCount = 0;   // 0=off (all lights illuminate all objects); >0=per-obj 256-bit mask in gLightLinkMasks
+    uint32_t lightBlockerCount = 0;   // number of active aiLightBlocker entries in gLightBlockers (0..64)
 };
 
 class RtxEngine {
@@ -227,6 +264,8 @@ public:
     // Ultra-fast (~0.1ms) TLAS-only update when proxies move or MASH instancers animate (zero BLAS rebuild!)
     bool updateInstances(const std::vector<RtxInstanceDesc>& newInstances);
     bool uploadSkyEnv(int width, int height, const float* rgba32f);
+    void uploadLightLinkMasks(const uint32_t* masks, uint32_t objCount);
+    void uploadLightBlockers(const RtxLightBlocker* blockers, uint32_t count);
     void resetAccumulation();
     uint32_t sampleCount() const;
 
@@ -244,7 +283,10 @@ public:
         uint32_t& outColorH,
         const float*& outDepth32f,
         uint32_t& outDepthW,
-        uint32_t& outDepthH
+        uint32_t& outDepthH,
+        const uint16_t** outVolFogRgba16f = nullptr,
+        uint32_t* outVolW = nullptr,
+        uint32_t* outVolH = nullptr
     );
 
 private:

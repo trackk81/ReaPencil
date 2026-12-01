@@ -37,6 +37,9 @@ namespace {
 
 constexpr uint32_t kMaxBindlessTextures = 512;
 constexpr uint32_t kMaxLights = 256;
+constexpr uint32_t kMaxLightLinkObjs = 8192;
+constexpr uint32_t kLightLinkWordsPerObj = kMaxLights / 32u; // 8 uint32s = 256 bits per object
+constexpr uint32_t kMaxLightBlockers = 64;
 // Descriptor layout inside shader-visible CBV/SRV/UAV heap:
 //   [0]  SRV: TLAS (t0)
 //   [1]  SRV: gVertices (t1)
@@ -80,18 +83,26 @@ constexpr uint32_t kDescUavRrDiffAlbedo = 15;
 constexpr uint32_t kDescUavRrSpecAlbedo = 16;
 constexpr uint32_t kDescUavRrNormRough = 17;
 constexpr uint32_t kDescUavRrSpecHitDist = 18;
-constexpr uint32_t kDescSrvAccum = 19;
-constexpr uint32_t kDescSrvAlbedo = 20;
-constexpr uint32_t kDescSrvNormDepth = 21;
-constexpr uint32_t kDescSrvAccumSpec = 22;
-constexpr uint32_t kDescSrvPing = 23;
-constexpr uint32_t kDescUavPing = 24;
-constexpr uint32_t kDescSrvPong = 25;
-constexpr uint32_t kDescUavPong = 26;
-constexpr uint32_t kDescSrvSpecPing = 27;
-constexpr uint32_t kDescUavSpecPing = 28;
-constexpr uint32_t kDescSrvSpecPong = 29;
-constexpr uint32_t kDescUavSpecPong = 30;
+constexpr uint32_t kDescUavAccumVolFog = 19;
+constexpr uint32_t kDescSrvAccum = 20;
+constexpr uint32_t kDescSrvAlbedo = 21;
+constexpr uint32_t kDescSrvNormDepth = 22;
+constexpr uint32_t kDescSrvAccumSpec = 23;
+constexpr uint32_t kDescSrvPing = 24;
+constexpr uint32_t kDescUavPing = 25;
+constexpr uint32_t kDescSrvPong = 26;
+constexpr uint32_t kDescUavPong = 27;
+constexpr uint32_t kDescSrvSpecPing = 28;
+constexpr uint32_t kDescUavSpecPing = 29;
+constexpr uint32_t kDescSrvSpecPong = 30;
+constexpr uint32_t kDescUavSpecPong = 31;
+constexpr uint32_t kDescSrvAccumVolFog = 32;
+constexpr uint32_t kDescSrvVolPing = 33;
+constexpr uint32_t kDescUavVolPing = 34;
+constexpr uint32_t kDescSrvVolPong = 35;
+constexpr uint32_t kDescUavVolPong = 36;
+constexpr uint32_t kDescLightLinkMasks = 37;
+constexpr uint32_t kDescLightBlockers = 38;
 constexpr uint32_t kDescBindlessBase = 48;
 constexpr uint32_t kDescHeapSize = kDescBindlessBase + kMaxBindlessTextures;
 
@@ -123,6 +134,23 @@ struct alignas(256) FrameCBData {
     float jitterOffset[2];
     uint32_t maxTransDepth;
     uint32_t maxVolumeDepth;
+    // Real-time Atmospheric Volumetric Fog
+    uint32_t volFogMode;
+    float volFogDensity;
+    float volFogAniso;
+    float volFogAtten;
+    float volFogColor[3];
+    float volFogMaxDist;
+    float volFogAttenColor[3];
+    float volFogHeight;
+    float volFogGroundPt[3];
+    float volFogAffectCam;
+    float volFogGroundN[3];
+    uint32_t volFogSamples;
+    float skyVolumeScale;
+    uint32_t lightLinkObjCount;
+    uint32_t lightBlockerCount;
+    float volPad;
 };
 
 inline float haltonSeq(uint32_t index, uint32_t base) {
@@ -1058,6 +1086,10 @@ struct RtxEngine::Impl {
     uint8_t* denoiseCbPtr = nullptr;
     ComPtr<ID3D12Resource> lightBuf;
     uint8_t* lightBufPtr = nullptr;
+    ComPtr<ID3D12Resource> lightLinkBuf;
+    uint8_t* lightLinkBufPtr = nullptr;
+    ComPtr<ID3D12Resource> lightBlockerBuf;
+    uint8_t* lightBlockerBufPtr = nullptr;
 
     // Scene geometry & BVH (Static + Dynamic ALLOW_UPDATE BLASes)
     struct DynBlasRecord {
@@ -1150,12 +1182,17 @@ struct RtxEngine::Impl {
         ComPtr<ID3D12Resource> pongTex;          // RGBA16F
         ComPtr<ID3D12Resource> specPingTex;      // RGBA16F
         ComPtr<ID3D12Resource> specPongTex;      // RGBA16F
+        ComPtr<ID3D12Resource> accumVolTex;      // RGBA32F (rgb=volumetric inscatter, a=transmittance)
+        ComPtr<ID3D12Resource> volPingTex;       // RGBA16F
+        ComPtr<ID3D12Resource> volPongTex;       // RGBA16F
         ComPtr<ID3D12Resource> colorReadback;
         ComPtr<ID3D12Resource> depthReadback;
         ComPtr<ID3D12Resource> albedoReadback;
         ComPtr<ID3D12Resource> normDepthReadback;
+        ComPtr<ID3D12Resource> volReadback;
         uint8_t* colorReadbackPtr = nullptr;
         uint8_t* depthReadbackPtr = nullptr;
+        uint8_t* volReadbackPtr = nullptr;
         uint32_t colorRowPitch = 0;
         uint32_t depthRowPitch = 0;
         uint32_t normDepthRowPitch = 0;
@@ -1164,13 +1201,15 @@ struct RtxEngine::Impl {
             w = 0; h = 0;
             if (colorReadback && colorReadbackPtr) { D3D12_RANGE wr = { 0, 0 }; colorReadback->Unmap(0, &wr); colorReadbackPtr = nullptr; }
             if (depthReadback && depthReadbackPtr) { D3D12_RANGE wr = { 0, 0 }; depthReadback->Unmap(0, &wr); depthReadbackPtr = nullptr; }
+            if (volReadback && volReadbackPtr) { D3D12_RANGE wr = { 0, 0 }; volReadback->Unmap(0, &wr); volReadbackPtr = nullptr; }
             accumTex.Reset(); accumSpecTex.Reset(); albedoTex.Reset();
             normDepthTex.Reset(); ndcDepthTex.Reset(); motionVecTex.Reset();
             rrDiffAlbedoTex.Reset(); rrSpecAlbedoTex.Reset();
             rrNormRoughTex.Reset(); rrSpecHitDistTex.Reset();
             pingTex.Reset(); pongTex.Reset(); specPingTex.Reset(); specPongTex.Reset();
+            accumVolTex.Reset(); volPingTex.Reset(); volPongTex.Reset();
             colorReadback.Reset(); depthReadback.Reset();
-            albedoReadback.Reset(); normDepthReadback.Reset();
+            albedoReadback.Reset(); normDepthReadback.Reset(); volReadback.Reset();
             colorRowPitch = depthRowPitch = normDepthRowPitch = 0;
         }
     };
@@ -1181,6 +1220,7 @@ struct RtxEngine::Impl {
     std::vector<float> hostDepth32f;
     std::vector<uint16_t> hostAlbedoRgba16f;
     std::vector<float> hostNormDepthRgba32f;
+    std::vector<uint16_t> hostVolFogRgba16f;
 
     // Hybrid AI Denoiser (Intel OIDN 2.x CUDA/CPU — lazily initialized only if OIDN mode is actually used!)
     OidnBackend oidn;
@@ -1206,6 +1246,8 @@ struct RtxEngine::Impl {
     float lastSkyRot[16] = {};
     uint32_t lastOnlyArnold = 999u;
     std::vector<RtxLight> lastLights;
+    uint32_t lastVolFogMode = 0u;
+    float lastVolFogSig[15] = {};
 
     D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle(uint32_t idx) const {
         D3D12_CPU_DESCRIPTOR_HANDLE h = descHeap->GetCPUDescriptorHandleForHeapStart();
@@ -1358,6 +1400,7 @@ struct RtxEngine::Impl {
         writeTexture2DUav(kDescUavRrSpecAlbedo, rt.rrSpecAlbedoTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         writeTexture2DUav(kDescUavRrNormRough, rt.rrNormRoughTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         writeTexture2DUav(kDescUavRrSpecHitDist, rt.rrSpecHitDistTex.Get(), DXGI_FORMAT_R16_FLOAT);
+        writeTexture2DUav(kDescUavAccumVolFog, rt.accumVolTex.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT);
         writeTexture2DSrv(kDescSrvAccum, rt.accumTex.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT);
         writeTexture2DSrv(kDescSrvAlbedo, rt.albedoTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         writeTexture2DSrv(kDescSrvNormDepth, rt.normDepthTex.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT);
@@ -1370,6 +1413,11 @@ struct RtxEngine::Impl {
         writeTexture2DUav(kDescUavSpecPing, rt.specPingTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         writeTexture2DSrv(kDescSrvSpecPong, rt.specPongTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         writeTexture2DUav(kDescUavSpecPong, rt.specPongTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        writeTexture2DSrv(kDescSrvAccumVolFog, rt.accumVolTex.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT);
+        writeTexture2DSrv(kDescSrvVolPing, rt.volPingTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        writeTexture2DUav(kDescUavVolPing, rt.volPingTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        writeTexture2DSrv(kDescSrvVolPong, rt.volPongTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        writeTexture2DUav(kDescUavVolPong, rt.volPongTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
     }
 
     bool ensureRenderTargets(uint32_t w, uint32_t h) {
@@ -1385,6 +1433,7 @@ struct RtxEngine::Impl {
                 hostDepth32f.resize(static_cast<size_t>(w) * h);
                 hostAlbedoRgba16f.resize(static_cast<size_t>(w) * h * 4u);
                 hostNormDepthRgba32f.resize(static_cast<size_t>(w) * h * 4u);
+                hostVolFogRgba16f.resize(static_cast<size_t>(w) * h * 4u);
                 sampleIdx = 0;
                 oidnAuxDirty = true;
                 nextCpuOidnTarget = 16u;
@@ -1426,6 +1475,9 @@ struct RtxEngine::Impl {
         if (!makeRt(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.pongTex)) return false;
         if (!makeRt(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.specPingTex)) return false;
         if (!makeRt(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.specPongTex)) return false;
+        if (!makeRt(DXGI_FORMAT_R32G32B32A32_FLOAT, rt.accumVolTex)) return false;
+        if (!makeRt(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.volPingTex)) return false;
+        if (!makeRt(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.volPongTex)) return false;
 
         rt.colorRowPitch = static_cast<uint32_t>(alignUp(static_cast<uint64_t>(w) * 8u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
         rt.depthRowPitch = static_cast<uint32_t>(alignUp(static_cast<uint64_t>(w) * 4u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
@@ -1438,8 +1490,10 @@ struct RtxEngine::Impl {
         if (FAILED(device->CreateCommittedResource(&hpRb, D3D12_HEAP_FLAG_NONE, &rdDep, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rt.depthReadback)))) return false;
         if (FAILED(device->CreateCommittedResource(&hpRb, D3D12_HEAP_FLAG_NONE, &rdCol, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rt.albedoReadback)))) return false;
         if (FAILED(device->CreateCommittedResource(&hpRb, D3D12_HEAP_FLAG_NONE, &rdNd,  D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rt.normDepthReadback)))) return false;
+        if (FAILED(device->CreateCommittedResource(&hpRb, D3D12_HEAP_FLAG_NONE, &rdCol, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rt.volReadback)))) return false;
         rt.colorReadback->Map(0, nullptr, reinterpret_cast<void**>(&rt.colorReadbackPtr));
         rt.depthReadback->Map(0, nullptr, reinterpret_cast<void**>(&rt.depthReadbackPtr));
+        rt.volReadback->Map(0, nullptr, reinterpret_cast<void**>(&rt.volReadbackPtr));
 
         rt.w = w;
         rt.h = h;
@@ -1450,6 +1504,7 @@ struct RtxEngine::Impl {
         hostDepth32f.resize(static_cast<size_t>(w) * h);
         hostAlbedoRgba16f.resize(static_cast<size_t>(w) * h * 4u);
         hostNormDepthRgba32f.resize(static_cast<size_t>(w) * h * 4u);
+        hostVolFogRgba16f.resize(static_cast<size_t>(w) * h * 4u);
         sampleIdx = 0;
         oidnAuxDirty = true;
         nextCpuOidnTarget = 16u;
@@ -1555,7 +1610,7 @@ struct RtxEngine::Impl {
 
         D3D12_DESCRIPTOR_RANGE1 rUav = {};
         rUav.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-        rUav.NumDescriptors = 10; // u0..u9 (accum, albedo, normDepth, ndcDepth, accumSpec, motionVec, rrDiffAlb, rrSpecAlb, rrNormRough, rrSpecHit)
+        rUav.NumDescriptors = 11; // u0..u10 (+accumVolFog)
         rUav.BaseShaderRegister = 0;
         rUav.RegisterSpace = 0;
         rUav.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
@@ -1569,7 +1624,15 @@ struct RtxEngine::Impl {
         rBindless.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
         rBindless.OffsetInDescriptorsFromTableStart = 0;
 
-        D3D12_ROOT_PARAMETER1 ptParams[4] = {};
+        D3D12_DESCRIPTOR_RANGE1 rLightLink = {};
+        rLightLink.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        rLightLink.NumDescriptors = 2; // t9=gLightLinkMasks, t10=gLightBlockers
+        rLightLink.BaseShaderRegister = 9;
+        rLightLink.RegisterSpace = 0;
+        rLightLink.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+        rLightLink.OffsetInDescriptorsFromTableStart = 0;
+
+        D3D12_ROOT_PARAMETER1 ptParams[5] = {};
         ptParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         ptParams[0].Descriptor.ShaderRegister = 0;
         ptParams[0].Descriptor.RegisterSpace = 0;
@@ -1590,6 +1653,11 @@ struct RtxEngine::Impl {
         ptParams[3].DescriptorTable.pDescriptorRanges = &rBindless;
         ptParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
+        ptParams[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        ptParams[4].DescriptorTable.NumDescriptorRanges = 1;
+        ptParams[4].DescriptorTable.pDescriptorRanges = &rLightLink;
+        ptParams[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
         D3D12_STATIC_SAMPLER_DESC samp = {};
         samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         samp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -1602,7 +1670,7 @@ struct RtxEngine::Impl {
 
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC ptRsDesc = {};
         ptRsDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-        ptRsDesc.Desc_1_1.NumParameters = 4;
+        ptRsDesc.Desc_1_1.NumParameters = 5;
         ptRsDesc.Desc_1_1.pParameters = ptParams;
         ptRsDesc.Desc_1_1.NumStaticSamplers = 1;
         ptRsDesc.Desc_1_1.pStaticSamplers = &samp;
@@ -1671,13 +1739,23 @@ struct RtxEngine::Impl {
 
         // Persistent upload buffers for CBs & Lights (10 denoise slots: up to 4 spec + 5 diffuse passes)
         if (!createUploadBuffer(nullptr, sizeof(FrameCBData), frameCbBuf)) return false;
-        if (!createUploadBuffer(nullptr, sizeof(DenoiseCBData) * 10, denoiseCbBuf)) return false;
+        if (!createUploadBuffer(nullptr, sizeof(DenoiseCBData) * 16, denoiseCbBuf)) return false;
         if (!createUploadBuffer(nullptr, sizeof(RtxLight) * kMaxLights, lightBuf)) return false;
+        const size_t llBytes = static_cast<size_t>(kMaxLightLinkObjs) * kLightLinkWordsPerObj * sizeof(uint32_t);
+        if (!createUploadBuffer(nullptr, llBytes, lightLinkBuf)) return false;
+        const size_t blkBytes = static_cast<size_t>(kMaxLightBlockers) * sizeof(RtxLightBlocker);
+        if (!createUploadBuffer(nullptr, blkBytes, lightBlockerBuf)) return false;
         D3D12_RANGE zeroRange = { 0, 0 };
         frameCbBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&frameCbPtr));
         denoiseCbBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&denoiseCbPtr));
         lightBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&lightBufPtr));
+        lightLinkBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&lightLinkBufPtr));
+        lightBlockerBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&lightBlockerBufPtr));
+        if (lightLinkBufPtr) std::memset(lightLinkBufPtr, 0xFF, llBytes);
+        if (lightBlockerBufPtr) std::memset(lightBlockerBufPtr, 0, blkBytes);
         writeBufferSrv(kDescLights, lightBuf.Get(), kMaxLights, sizeof(RtxLight));
+        writeBufferSrv(kDescLightLinkMasks, lightLinkBuf.Get(), kMaxLightLinkObjs * kLightLinkWordsPerObj, sizeof(uint32_t));
+        writeBufferSrv(kDescLightBlockers, lightBlockerBuf.Get(), kMaxLightBlockers, sizeof(RtxLightBlocker));
 
         // Create 1x1 white dummy texture & dummy sky buffers so all descriptors are valid immediately
         cmdAlloc->Reset();
@@ -1727,6 +1805,8 @@ struct RtxEngine::Impl {
         if (frameCbBuf && frameCbPtr) { frameCbBuf->Unmap(0, nullptr); frameCbPtr = nullptr; }
         if (denoiseCbBuf && denoiseCbPtr) { denoiseCbBuf->Unmap(0, nullptr); denoiseCbPtr = nullptr; }
         if (lightBuf && lightBufPtr) { lightBuf->Unmap(0, nullptr); lightBufPtr = nullptr; }
+        if (lightLinkBuf && lightLinkBufPtr) { lightLinkBuf->Unmap(0, nullptr); lightLinkBufPtr = nullptr; }
+        if (lightBlockerBuf && lightBlockerBufPtr) { lightBlockerBuf->Unmap(0, nullptr); lightBlockerBufPtr = nullptr; }
         if (dynVbStaging && dynVbStagingPtr) { dynVbStaging->Unmap(0, nullptr); dynVbStagingPtr = nullptr; }
         if (tlasInstUpload && tlasInstUploadPtr) { tlasInstUpload->Unmap(0, nullptr); tlasInstUploadPtr = nullptr; }
         rtSlots[0].reset(); rtSlots[1].reset(); activeRtSlot = -1;
@@ -1746,7 +1826,7 @@ struct RtxEngine::Impl {
         overlayTlasInstances.clear();
         vbBuf.Reset(); ibBuf.Reset(); triMatBuf.Reset(); matBuf.Reset();
         totalVertCount = staticVertCount = dynVertCount = 0;
-        frameCbBuf.Reset(); denoiseCbBuf.Reset(); lightBuf.Reset();
+        frameCbBuf.Reset(); denoiseCbBuf.Reset(); lightBuf.Reset(); lightLinkBuf.Reset(); lightBlockerBuf.Reset();
         ptPso.Reset(); ptRootSig.Reset(); denoisePso.Reset(); denoiseRootSig.Reset();
         descHeap.Reset();
         if (fenceEvent) { CloseHandle(fenceEvent); fenceEvent = nullptr; }
@@ -3404,8 +3484,14 @@ struct RtxEngine::Impl {
         uint32_t& outColorH,
         const float*& outDepth32f,
         uint32_t& outDepthW,
-        uint32_t& outDepthH
+        uint32_t& outDepthH,
+        const uint16_t** outVolFogRgba16f,
+        uint32_t* outVolW,
+        uint32_t* outVolH
     ) {
+        if (outVolFogRgba16f) *outVolFogRgba16f = nullptr;
+        if (outVolW) *outVolW = 0u;
+        if (outVolH) *outVolH = 0u;
         if (!available || !hasScene || displayWidth == 0 || displayHeight == 0) return false;
 
         // Decide whether NVIDIA DLSS 4.5+ Ray Reconstruction (RR2) or Super Resolution (SR) is active
@@ -3476,15 +3562,29 @@ struct RtxEngine::Impl {
                 }
             }
         }
+        const float curVolSig[15] = {
+            params.volFogDensity, params.volFogAniso, params.volFogAtten,
+            params.volFogColor[0], params.volFogColor[1], params.volFogColor[2],
+            params.volFogMaxDist,
+            params.volFogAttenColor[0], params.volFogAttenColor[1], params.volFogAttenColor[2],
+            params.volFogHeight, params.volFogAffectCam,
+            params.volFogGroundPt[1], params.volFogGroundN[1], params.skyVolumeScale
+        };
         if (!changed) {
             if (std::fabs(params.skyIntensity - lastSkyInt) > 1e-4f ||
                 std::fabs(params.skyColorTint[0] - lastSkyTint[0]) > 1e-4f ||
                 std::fabs(params.skyColorTint[1] - lastSkyTint[1]) > 1e-4f ||
                 std::fabs(params.skyColorTint[2] - lastSkyTint[2]) > 1e-4f ||
                 params.onlyArnoldPrimary != lastOnlyArnold ||
+                params.volFogMode != lastVolFogMode ||
                 lights.size() != lastLights.size()) {
                 changed = true;
-            } else if (!lights.empty() && std::memcmp(lights.data(), lastLights.data(), lights.size() * sizeof(RtxLight)) != 0) {
+            } else if (params.volFogMode != 0u) {
+                for (int vi = 0; vi < 15; ++vi) {
+                    if (std::fabs(curVolSig[vi] - lastVolFogSig[vi]) > 1e-5f) { changed = true; break; }
+                }
+            }
+            if (!changed && !lights.empty() && std::memcmp(lights.data(), lastLights.data(), lights.size() * sizeof(RtxLight)) != 0) {
                 changed = true;
             }
         }
@@ -3497,6 +3597,8 @@ struct RtxEngine::Impl {
             std::memcpy(lastSkyTint, params.skyColorTint, sizeof(lastSkyTint));
             lastSkyInt = params.skyIntensity;
             lastOnlyArnold = params.onlyArnoldPrimary;
+            lastVolFogMode = params.volFogMode;
+            std::memcpy(lastVolFogSig, curVolSig, sizeof(lastVolFogSig));
             lastLights = lights;
         }
 
@@ -3550,6 +3652,24 @@ struct RtxEngine::Impl {
             ? std::clamp(params.maxTransDepth, 0u, 4u)
             : std::clamp(params.maxTransDepth, 0u, 12u);
         cb.maxVolumeDepth = std::clamp(params.maxVolumeDepth, 0u, 8u);
+        const bool volActive = (params.volFogMode != 0u);
+        cb.volFogMode = params.volFogMode;
+        cb.volFogDensity = std::max(params.volFogDensity, 0.0f);
+        cb.volFogAniso = std::clamp(params.volFogAniso, -0.95f, 0.95f);
+        cb.volFogAtten = std::max(params.volFogAtten, 0.0f);
+        std::memcpy(cb.volFogColor, params.volFogColor, sizeof(cb.volFogColor));
+        cb.volFogMaxDist = std::max(params.volFogMaxDist, 1.0f);
+        std::memcpy(cb.volFogAttenColor, params.volFogAttenColor, sizeof(cb.volFogAttenColor));
+        cb.volFogHeight = std::max(params.volFogHeight, 0.0f);
+        std::memcpy(cb.volFogGroundPt, params.volFogGroundPt, sizeof(cb.volFogGroundPt));
+        cb.volFogAffectCam = std::clamp(params.volFogAffectCam, 0.0f, 1.0f);
+        std::memcpy(cb.volFogGroundN, params.volFogGroundN, sizeof(cb.volFogGroundN));
+        cb.volFogSamples = params.inInteraction
+            ? std::clamp(params.volFogSamples, 1u, 2u)
+            : std::clamp(params.volFogSamples, 1u, 12u);
+        cb.skyVolumeScale = std::max(params.skyVolumeScale, 0.0f);
+        cb.lightLinkObjCount = std::min(params.lightLinkObjCount, kMaxLightLinkObjs);
+        cb.lightBlockerCount = std::min(params.lightBlockerCount, kMaxLightBlockers);
         std::memcpy(frameCbPtr, &cb, sizeof(cb));
 
         uint32_t newSampleCount = sampleIdx + spp;
@@ -3572,6 +3692,7 @@ struct RtxEngine::Impl {
         cmdList->SetComputeRootDescriptorTable(1, gpuHandle(kDescTlas));
         cmdList->SetComputeRootDescriptorTable(2, gpuHandle(kDescUavAccum));
         cmdList->SetComputeRootDescriptorTable(3, gpuHandle(kDescBindlessBase));
+        cmdList->SetComputeRootDescriptorTable(4, gpuHandle(kDescLightLinkMasks));
 
         uint32_t gx = (width + 7u) / 8u;
         uint32_t gy = (height + 7u) / 8u;
@@ -3579,13 +3700,14 @@ struct RtxEngine::Impl {
 
         // Transition PT outputs to SRV for split diffuse/specular denoise
         RtSlot& rt = rtSlots[activeRtSlot];
-        D3D12_RESOURCE_BARRIER b1[4] = {
+        D3D12_RESOURCE_BARRIER b1[5] = {
             makeTransition(rt.accumTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             makeTransition(rt.accumSpecTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             makeTransition(rt.albedoTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            makeTransition(rt.normDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            makeTransition(rt.normDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            makeTransition(rt.accumVolTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         };
-        cmdList->ResourceBarrier(4, b1);
+        cmdList->ResourceBarrier(volActive ? 5u : 4u, b1);
 
         // Denoiser decision:
         //   effMode 0: Off (raw path-traced diff + spec combine)
@@ -3716,6 +3838,57 @@ struct RtxEngine::Impl {
                 }
             }
         }
+
+        // 2C. Depth-Aware Volumetric Fog A-Trous Denoiser (Mode 0x300, ONLY when volActive!)
+        ID3D12Resource* finalVolTex = nullptr;
+        uint32_t volPasses = 0u;
+        if (volActive) {
+            bool doVolDenoise = (params.volFogMode == 1u) && (effMode != 0u) && (newSampleCount < 64u);
+            volPasses = !doVolDenoise ? 1u : (params.inInteraction ? 2u : ((newSampleCount <= 16u) ? 3u : 2u));
+            const uint32_t vSteps[3] = { 1u, 2u, 4u };
+            for (uint32_t p = 0; p < volPasses; ++p) {
+                DenoiseCBData vcb = {};
+                vcb.width = width;
+                vcb.height = height;
+                vcb.stepSize = vSteps[p];
+                vcb.sampleCount = doVolDenoise ? newSampleCount : 0u;
+                vcb.passIndex = 0x300u | (doVolDenoise ? p : 0xFFu);
+                vcb.totalPasses = volPasses;
+                vcb.phiColor = 2.0f;
+                vcb.phiNormal = 16.0f;
+                std::memcpy(denoiseCbPtr + cbSlot * 256u, &vcb, sizeof(vcb));
+
+                uint32_t inSlot = (p == 0u) ? kDescSrvAccumVolFog : (((p & 1u) == 1u) ? kDescSrvVolPing : kDescSrvVolPong);
+                uint32_t outSlot = ((p & 1u) == 0u) ? kDescUavVolPing : kDescUavVolPong;
+                ID3D12Resource* outTex = ((p & 1u) == 0u) ? rt.volPingTex.Get() : rt.volPongTex.Get();
+                finalVolTex = outTex;
+
+                cmdList->SetComputeRootConstantBufferView(0, denoiseCbBuf->GetGPUVirtualAddress() + cbSlot * 256u);
+                cmdList->SetComputeRootDescriptorTable(1, gpuHandle(inSlot));
+                cmdList->SetComputeRootDescriptorTable(2, gpuHandle(kDescSrvAlbedo));
+                cmdList->SetComputeRootDescriptorTable(3, gpuHandle(kDescSrvNormDepth));
+                cmdList->SetComputeRootDescriptorTable(4, gpuHandle(specSrvForCombine));
+                cmdList->SetComputeRootDescriptorTable(5, gpuHandle(outSlot));
+                cmdList->Dispatch(gx, gy, 1);
+                ++cbSlot;
+
+                if (p + 1u < volPasses) {
+                    auto trOut = makeTransition(outTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    ID3D12Resource* nextOut = (((p + 1u) & 1u) == 0u) ? rt.volPingTex.Get() : rt.volPongTex.Get();
+                    if (p > 0u) {
+                        D3D12_RESOURCE_BARRIER tr2[2] = {
+                            trOut,
+                            makeTransition(nextOut, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                        };
+                        cmdList->ResourceBarrier(2, tr2);
+                    } else {
+                        cmdList->ResourceBarrier(1, &trOut);
+                    }
+                }
+            }
+        }
+
+        const uint16_t* directVolPtr = nullptr;
 
         auto copyTexToRb = [&](ID3D12Resource* srcTex, ID3D12Resource* dstRb, DXGI_FORMAT fmt, uint32_t cw, uint32_t ch, uint32_t rowPitch) {
             D3D12_TEXTURE_COPY_LOCATION src = {};
@@ -3848,6 +4021,9 @@ struct RtxEngine::Impl {
             } else {
                 bCopyIn.push_back(makeTransition(finalColorTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE));
             }
+            if (volActive && finalVolTex) {
+                bCopyIn.push_back(makeTransition(finalVolTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            }
             cmdList->ResourceBarrier(static_cast<UINT>(bCopyIn.size()), bCopyIn.data());
 
             copyTexToRb(rt.ndcDepthTex.Get(), rt.depthReadback.Get(), DXGI_FORMAT_R32_FLOAT, width, height, rt.depthRowPitch);
@@ -3859,6 +4035,9 @@ struct RtxEngine::Impl {
             } else {
                 copyTexToRb(finalColorTex, rt.colorReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
             }
+            if (volActive && finalVolTex) {
+                copyTexToRb(finalVolTex, rt.volReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
+            }
 
             std::vector<D3D12_RESOURCE_BARRIER> bRestore;
             bRestore.push_back(makeTransition(rt.accumTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
@@ -3867,6 +4046,16 @@ struct RtxEngine::Impl {
             bRestore.push_back(makeTransition(rt.normDepthTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             bRestore.push_back(makeTransition(rt.ndcDepthTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             bRestore.push_back(makeTransition(rt.motionVecTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            if (volActive) {
+                bRestore.push_back(makeTransition(rt.accumVolTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                if (finalVolTex) {
+                    bRestore.push_back(makeTransition(finalVolTex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                }
+                if (volPasses > 1u) {
+                    ID3D12Resource* otherVol = (finalVolTex == rt.volPingTex.Get()) ? rt.volPongTex.Get() : rt.volPingTex.Get();
+                    bRestore.push_back(makeTransition(otherVol, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                }
+            }
             if (useDlssRr) {
                 bRestore.push_back(makeTransition(rt.rrDiffAlbedoTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 bRestore.push_back(makeTransition(rt.rrSpecAlbedoTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
@@ -3900,6 +4089,13 @@ struct RtxEngine::Impl {
             } else {
                 if (!unpackReadback(rt.depthReadback.Get(), height, rt.depthRowPitch, static_cast<size_t>(width) * 4u, hostDepth32f.data())) return false;
             }
+            if (volActive) {
+                if (rt.volReadbackPtr && static_cast<size_t>(rt.colorRowPitch) == static_cast<size_t>(width) * 8u) {
+                    directVolPtr = reinterpret_cast<const uint16_t*>(rt.volReadbackPtr);
+                } else {
+                    if (!unpackReadback(rt.volReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostVolFogRgba16f.data())) return false;
+                }
+            }
             if (dlssOk) {
                 if (!needCpuAlphaPatch && dlss.outReadbackPtr && static_cast<size_t>(dlss.outRowPitch) == static_cast<size_t>(displayWidth) * 8u) {
                     directColorPtr = reinterpret_cast<const uint16_t*>(dlss.outReadbackPtr);
@@ -3924,6 +4120,9 @@ struct RtxEngine::Impl {
             std::vector<D3D12_RESOURCE_BARRIER> bCopyIn;
             bCopyIn.push_back(makeTransition(finalColorTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
             bCopyIn.push_back(makeTransition(rt.ndcDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            if (volActive && finalVolTex) {
+                bCopyIn.push_back(makeTransition(finalVolTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            }
             if (copyAuxForOidn) {
                 bCopyIn.push_back(makeTransition(rt.albedoTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE));
                 bCopyIn.push_back(makeTransition(rt.normDepthTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE));
@@ -3932,6 +4131,9 @@ struct RtxEngine::Impl {
 
             copyTexToRb(finalColorTex, rt.colorReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
             copyTexToRb(rt.ndcDepthTex.Get(), rt.depthReadback.Get(), DXGI_FORMAT_R32_FLOAT, width, height, rt.depthRowPitch);
+            if (volActive && finalVolTex) {
+                copyTexToRb(finalVolTex, rt.volReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
+            }
             if (copyAuxForOidn) {
                 copyTexToRb(rt.albedoTex.Get(), rt.albedoReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
                 copyTexToRb(rt.normDepthTex.Get(), rt.normDepthReadback.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT, width, height, rt.normDepthRowPitch);
@@ -3945,6 +4147,16 @@ struct RtxEngine::Impl {
             bRestore.push_back(makeTransition(rt.normDepthTex.Get(), copyAuxForOidn ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             bRestore.push_back(makeTransition(finalColorTex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             bRestore.push_back(makeTransition(rt.ndcDepthTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            if (volActive) {
+                bRestore.push_back(makeTransition(rt.accumVolTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                if (finalVolTex) {
+                    bRestore.push_back(makeTransition(finalVolTex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                }
+                if (volPasses > 1u) {
+                    ID3D12Resource* otherVol = (finalVolTex == rt.volPingTex.Get()) ? rt.volPongTex.Get() : rt.volPingTex.Get();
+                    bRestore.push_back(makeTransition(otherVol, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                }
+            }
             if (numPasses > 1u) {
                 ID3D12Resource* other = (finalColorTex == rt.pingTex.Get()) ? rt.pongTex.Get() : rt.pingTex.Get();
                 bRestore.push_back(makeTransition(other, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
@@ -3971,6 +4183,13 @@ struct RtxEngine::Impl {
                 directDepthPtr = reinterpret_cast<const float*>(rt.depthReadbackPtr);
             } else {
                 if (!unpackReadback(rt.depthReadback.Get(), height, rt.depthRowPitch, static_cast<size_t>(width) * 4u, hostDepth32f.data())) return false;
+            }
+            if (volActive) {
+                if (rt.volReadbackPtr && static_cast<size_t>(rt.colorRowPitch) == static_cast<size_t>(width) * 8u) {
+                    directVolPtr = reinterpret_cast<const uint16_t*>(rt.volReadbackPtr);
+                } else {
+                    if (!unpackReadback(rt.volReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostVolFogRgba16f.data())) return false;
+                }
             }
 
             // 4. Hybrid AI Denoise (Intel OIDN 2.x CUDA/CPU in-place on RGBA16F at render res, preserving exact hitAlpha!)
@@ -4082,6 +4301,11 @@ struct RtxEngine::Impl {
         outDepth32f = directDepthPtr ? directDepthPtr : hostDepth32f.data();
         outDepthW = width;
         outDepthH = height;
+        if (volActive) {
+            if (outVolFogRgba16f) *outVolFogRgba16f = directVolPtr ? directVolPtr : hostVolFogRgba16f.data();
+            if (outVolW) *outVolW = width;
+            if (outVolH) *outVolH = height;
+        }
         return true;
     }
 };
@@ -4147,6 +4371,18 @@ bool RtxEngine::updateDynamicVertices(const RtxVertex* dynVerts, uint32_t dynVer
 uint32_t RtxEngine::dynamicVertexCount() const { return m_impl ? m_impl->dynVertCount : 0u; }
 bool RtxEngine::updateInstances(const std::vector<RtxInstanceDesc>& newInstances) { return m_impl->updateInstances(newInstances); }
 bool RtxEngine::uploadSkyEnv(int width, int height, const float* rgba32f) { return m_impl->uploadSkyEnv(width, height, rgba32f); }
+void RtxEngine::uploadLightLinkMasks(const uint32_t* masks, uint32_t objCount) {
+    if (!m_impl || !m_impl->available || !m_impl->lightLinkBufPtr || !masks || objCount == 0u) return;
+    uint32_t clamped = std::min(objCount, kMaxLightLinkObjs);
+    std::memcpy(m_impl->lightLinkBufPtr, masks, static_cast<size_t>(clamped) * kLightLinkWordsPerObj * sizeof(uint32_t));
+}
+
+void RtxEngine::uploadLightBlockers(const RtxLightBlocker* blockers, uint32_t count) {
+    if (!m_impl || !m_impl->available || !m_impl->lightBlockerBufPtr || !blockers || count == 0u) return;
+    uint32_t clamped = std::min(count, kMaxLightBlockers);
+    std::memcpy(m_impl->lightBlockerBufPtr, blockers, static_cast<size_t>(clamped) * sizeof(RtxLightBlocker));
+}
+
 void RtxEngine::resetAccumulation() {
     if (m_impl) {
         m_impl->sampleIdx = 0;
@@ -4172,14 +4408,18 @@ bool RtxEngine::renderFrame(
     uint32_t& outColorH,
     const float*& outDepth32f,
     uint32_t& outDepthW,
-    uint32_t& outDepthH
+    uint32_t& outDepthH,
+    const uint16_t** outVolFogRgba16f,
+    uint32_t* outVolW,
+    uint32_t* outVolH
 ) {
     return m_impl->renderFrame(
         params, lights,
         displayWidth, displayHeight,
         renderWidthOverride, renderHeightOverride,
         outRgba16f, outColorW, outColorH,
-        outDepth32f, outDepthW, outDepthH
+        outDepth32f, outDepthW, outDepthH,
+        outVolFogRgba16f, outVolW, outVolH
     );
 }
 

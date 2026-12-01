@@ -35,6 +35,74 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float4 centerAlb = gAlbedo.Load(int3(p, 0));
     float4 centerND = gNormalDepth.Load(int3(p, 0));
 
+    // =========================================================================
+    // MODE 3 (0x300): Depth-Aware Atmospheric Volumetric Fog A-Trous Denoiser
+    //   Runs over ALL pixels (Arnold + Toon + Background), using ONLY linear
+    //   depth silhouettes (ignores surface normals/albedo) and preserving exact
+    //   Beer-Lambert transmittance in .a!
+    // =========================================================================
+    if ((gPassIndex & 0x300u) == 0x300u) {
+        uint vPassIdx = gPassIndex & 0xFFu;
+        if (gSampleCount == 0u || vPassIdx == 0xFFu) {
+            gOutput[tid.xy] = float4(max(centerIn.rgb, float3(0.0f, 0.0f, 0.0f)), saturate(centerIn.a));
+            return;
+        }
+        float cD = centerND.w;
+        float phiD = max(0.06f * min(cD, 1e4f), 0.25f);
+        float3 cVal = max(centerIn.rgb, float3(0.0f, 0.0f, 0.0f));
+
+        // Pass 0 mild 3x3 depth-aware firefly suppression for low-spp interactive frames
+        if (vPassIdx == 0u && gSampleCount <= 16u) {
+            float3 m1 = float3(0.0f, 0.0f, 0.0f);
+            float3 m2 = float3(0.0f, 0.0f, 0.0f);
+            float mW = 0.0f;
+            [unroll]
+            for (int j = -1; j <= 1; ++j) {
+                [unroll]
+                for (int i = -1; i <= 1; ++i) {
+                    int2 q = clamp(p + int2(i, j), int2(0, 0), maxCoord);
+                    float qD = gNormalDepth.Load(int3(q, 0)).w;
+                    float wGeo = exp(-abs(cD - qD) / phiD);
+                    if (wGeo < 0.20f && (i != 0 || j != 0)) continue;
+                    float3 qV = max(gInput.Load(int3(q, 0)).rgb, float3(0.0f, 0.0f, 0.0f));
+                    m1 += qV * wGeo;
+                    m2 += qV * qV * wGeo;
+                    mW += wGeo;
+                }
+            }
+            if (mW > 1e-4f) {
+                float3 localMean = m1 / mW;
+                float3 localStd = sqrt(max(m2 / mW - localMean * localMean, float3(0.0f, 0.0f, 0.0f)));
+                cVal = min(cVal, localMean + localStd * 2.0f + localMean * 0.35f + float3(0.02f, 0.02f, 0.02f));
+            }
+        }
+
+        float cLum = lum(cVal);
+        float sppScale = (gSampleCount <= 8u) ? 2.4f : ((gSampleCount <= 32u) ? 1.4f : 0.75f);
+        float phiVol = max(sppScale * (0.45f * cLum + 0.08f), 0.03f);
+
+        float3 sumC = cVal;
+        float sumW = 1.0f;
+        int step = int(gStepSize);
+        [unroll]
+        for (int dy = -2; dy <= 2; ++dy) {
+            [unroll]
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int2 q = clamp(p + int2(dx, dy) * step, int2(0, 0), maxCoord);
+                float qD = gNormalDepth.Load(int3(q, 0)).w;
+                float3 qV = max(gInput.Load(int3(q, 0)).rgb, float3(0.0f, 0.0f, 0.0f));
+                float wD = exp(-abs(cD - qD) / phiD);
+                float wL = exp(-abs(cLum - lum(qV)) / phiVol);
+                float w = kKernel[abs(dx)] * kKernel[abs(dy)] * wD * wL;
+                sumC += qV * w;
+                sumW += w;
+            }
+        }
+        gOutput[tid.xy] = float4(max(sumC / max(sumW, 1e-6f), float3(0.0f, 0.0f, 0.0f)), saturate(centerIn.a));
+        return;
+    }
+
     if (centerIn.a < 0.5f) {
         gOutput[tid.xy] = centerIn;
         return;
