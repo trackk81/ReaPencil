@@ -40,6 +40,7 @@ constexpr uint32_t kMaxLights = 256;
 constexpr uint32_t kMaxLightLinkObjs = 8192;
 constexpr uint32_t kLightLinkWordsPerObj = kMaxLights / 32u; // 8 uint32s = 256 bits per object
 constexpr uint32_t kMaxLightBlockers = 64;
+constexpr uint32_t kMaxProjLayers = 512;
 // Descriptor layout inside shader-visible CBV/SRV/UAV heap:
 //   [0]  SRV: TLAS (t0)
 //   [1]  SRV: gVertices (t1)
@@ -103,6 +104,7 @@ constexpr uint32_t kDescSrvVolPong = 35;
 constexpr uint32_t kDescUavVolPong = 36;
 constexpr uint32_t kDescLightLinkMasks = 37;
 constexpr uint32_t kDescLightBlockers = 38;
+constexpr uint32_t kDescProjLayers = 39;
 constexpr uint32_t kDescBindlessBase = 48;
 constexpr uint32_t kDescHeapSize = kDescBindlessBase + kMaxBindlessTextures;
 
@@ -1090,6 +1092,8 @@ struct RtxEngine::Impl {
     uint8_t* lightLinkBufPtr = nullptr;
     ComPtr<ID3D12Resource> lightBlockerBuf;
     uint8_t* lightBlockerBufPtr = nullptr;
+    ComPtr<ID3D12Resource> projLayerBuf;
+    uint8_t* projLayerBufPtr = nullptr;
 
     // Scene geometry & BVH (Static + Dynamic ALLOW_UPDATE BLASes)
     struct DynBlasRecord {
@@ -1652,7 +1656,7 @@ struct RtxEngine::Impl {
 
         D3D12_DESCRIPTOR_RANGE1 rLightLink = {};
         rLightLink.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        rLightLink.NumDescriptors = 2; // t9=gLightLinkMasks, t10=gLightBlockers
+        rLightLink.NumDescriptors = 3; // t9=gLightLinkMasks, t10=gLightBlockers, t11=gProjLayers
         rLightLink.BaseShaderRegister = 9;
         rLightLink.RegisterSpace = 0;
         rLightLink.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
@@ -1771,17 +1775,22 @@ struct RtxEngine::Impl {
         if (!createUploadBuffer(nullptr, llBytes, lightLinkBuf)) return false;
         const size_t blkBytes = static_cast<size_t>(kMaxLightBlockers) * sizeof(RtxLightBlocker);
         if (!createUploadBuffer(nullptr, blkBytes, lightBlockerBuf)) return false;
+        const size_t plBytes = static_cast<size_t>(kMaxProjLayers) * sizeof(RtxWorldProjLayer);
+        if (!createUploadBuffer(nullptr, plBytes, projLayerBuf)) return false;
         D3D12_RANGE zeroRange = { 0, 0 };
         frameCbBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&frameCbPtr));
         denoiseCbBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&denoiseCbPtr));
         lightBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&lightBufPtr));
         lightLinkBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&lightLinkBufPtr));
         lightBlockerBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&lightBlockerBufPtr));
+        projLayerBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&projLayerBufPtr));
         if (lightLinkBufPtr) std::memset(lightLinkBufPtr, 0xFF, llBytes);
         if (lightBlockerBufPtr) std::memset(lightBlockerBufPtr, 0, blkBytes);
+        if (projLayerBufPtr) std::memset(projLayerBufPtr, 0, plBytes);
         writeBufferSrv(kDescLights, lightBuf.Get(), kMaxLights, sizeof(RtxLight));
         writeBufferSrv(kDescLightLinkMasks, lightLinkBuf.Get(), kMaxLightLinkObjs * kLightLinkWordsPerObj, sizeof(uint32_t));
         writeBufferSrv(kDescLightBlockers, lightBlockerBuf.Get(), kMaxLightBlockers, sizeof(RtxLightBlocker));
+        writeBufferSrv(kDescProjLayers, projLayerBuf.Get(), kMaxProjLayers, sizeof(RtxWorldProjLayer));
 
         // Create 1x1 white dummy texture & dummy sky buffers so all descriptors are valid immediately
         cmdAlloc->Reset();
@@ -1833,6 +1842,7 @@ struct RtxEngine::Impl {
         if (lightBuf && lightBufPtr) { lightBuf->Unmap(0, nullptr); lightBufPtr = nullptr; }
         if (lightLinkBuf && lightLinkBufPtr) { lightLinkBuf->Unmap(0, nullptr); lightLinkBufPtr = nullptr; }
         if (lightBlockerBuf && lightBlockerBufPtr) { lightBlockerBuf->Unmap(0, nullptr); lightBlockerBufPtr = nullptr; }
+        if (projLayerBuf && projLayerBufPtr) { projLayerBuf->Unmap(0, nullptr); projLayerBufPtr = nullptr; }
         if (dynVbStaging && dynVbStagingPtr) { dynVbStaging->Unmap(0, nullptr); dynVbStagingPtr = nullptr; }
         if (ovVbStaging && ovVbStagingPtr) { ovVbStaging->Unmap(0, nullptr); ovVbStagingPtr = nullptr; }
         if (matStagingBuf && matStagingPtr) { matStagingBuf->Unmap(0, nullptr); matStagingPtr = nullptr; }
@@ -1861,7 +1871,7 @@ struct RtxEngine::Impl {
         overlayTlasInstances.clear();
         vbBuf.Reset(); ibBuf.Reset(); triMatBuf.Reset(); matBuf.Reset();
         totalVertCount = staticVertCount = dynVertCount = 0;
-        frameCbBuf.Reset(); denoiseCbBuf.Reset(); lightBuf.Reset(); lightLinkBuf.Reset(); lightBlockerBuf.Reset();
+        frameCbBuf.Reset(); denoiseCbBuf.Reset(); lightBuf.Reset(); lightLinkBuf.Reset(); lightBlockerBuf.Reset(); projLayerBuf.Reset();
         ptPso.Reset(); ptRootSig.Reset(); denoisePso.Reset(); denoiseRootSig.Reset();
         descHeap.Reset();
         if (fenceEvent) { CloseHandle(fenceEvent); fenceEvent = nullptr; }
@@ -2242,7 +2252,7 @@ struct RtxEngine::Impl {
             def.baseWeight = 0.8f;
             def.specIOR = 1.5f;
             def.opacity = 1.0f;
-            def.baseTexIdx = def.pbrTexIdx = def.opacityTexIdx = def.normalTexIdx = def.emissionTexIdx = def.detailTexIdx = -1;
+            def.baseTexIdx = def.pbrTexIdx = def.opacityTexIdx = def.normalTexIdx = def.emissionTexIdx = def.detailTexIdx = def.sssTexIdx = def.transTexIdx = def.coatTexIdx = def.transProjLayer = -1;
             mats.push_back(def);
         }
 
@@ -4785,6 +4795,12 @@ void RtxEngine::uploadLightBlockers(const RtxLightBlocker* blockers, uint32_t co
     if (!m_impl || !m_impl->available || !m_impl->lightBlockerBufPtr || !blockers || count == 0u) return;
     uint32_t clamped = std::min(count, kMaxLightBlockers);
     std::memcpy(m_impl->lightBlockerBufPtr, blockers, static_cast<size_t>(clamped) * sizeof(RtxLightBlocker));
+}
+
+void RtxEngine::uploadProjLayers(const RtxWorldProjLayer* layers, uint32_t count) {
+    if (!m_impl || !m_impl->available || !m_impl->projLayerBufPtr || !layers || count == 0u) return;
+    uint32_t clamped = std::min(count, kMaxProjLayers);
+    std::memcpy(m_impl->projLayerBufPtr, layers, static_cast<size_t>(clamped) * sizeof(RtxWorldProjLayer));
 }
 
 void RtxEngine::resetAccumulation() {

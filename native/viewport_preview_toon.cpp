@@ -169,6 +169,9 @@ struct MaterialParams {
     float pbrSssAniso = 0.0f;
     int pbrSssType = 1;
     bool pbrThinWalled = false;
+    int pbrCoatTexId = -1;
+    int pbrTransProjLocalIdx = -1;
+    std::vector<reatoon_rtx::RtxWorldProjLayer> rtxProjLayers;
 };
 
 struct TextureSlot {
@@ -5393,6 +5396,8 @@ static void buildRtxMaterialsAndTextures(
 ) {
     outMaterials.clear();
     outMaterials.reserve(gActiveBuckets.size() + 32);
+    std::vector<reatoon_rtx::RtxWorldProjLayer> allProjLayers;
+    allProjLayers.reserve(64);
     for (size_t i = 0; i < gActiveBuckets.size(); ++i) {
         const auto& p = gActiveBuckets[i]->params;
         reatoon_rtx::RtxMaterial m = {};
@@ -5407,7 +5412,7 @@ static void buildRtxMaterialsAndTextures(
         m.coatColor[0] = p.pbrCoatColor[0]; m.coatColor[1] = p.pbrCoatColor[1]; m.coatColor[2] = p.pbrCoatColor[2];
         m.coatWeight = p.pbrCoatWeight;
         m.coatRoughness = p.pbrCoatRoughness;
-        m.coatIOR = (p.pbrCoatIOR > 1.0f) ? p.pbrCoatIOR : 1.5f;
+        m.coatIOR = (p.pbrCoatIOR >= 1.0f) ? p.pbrCoatIOR : 1.5f;
         m.sssWeight = p.pbrSubsurface;
         m.transmission = p.pbrTransmission;
         m.sssColor[0] = p.shadowColor[0]; m.sssColor[1] = p.shadowColor[1]; m.sssColor[2] = p.shadowColor[2];
@@ -5440,8 +5445,30 @@ static void buildRtxMaterialsAndTextures(
         m.sssTexIdx = (p.toonMode == 2) ? p.shadowTexId : -1;
         m.transTexIdx = (p.toonMode == 2) ? p.pbrTransTexId : -1;
         m.sssType = static_cast<uint32_t>(std::max(p.pbrSssType, 0));
+        m.coatTexIdx = (p.toonMode == 2) ? p.pbrCoatTexId : -1;
+        m.projLayerStart = 0u;
+        m.projLayerCount = 0u;
+        m.transProjLayer = -1;
+        if (p.toonMode == 2 && !p.rtxProjLayers.empty()) {
+            uint32_t startIdx = static_cast<uint32_t>(allProjLayers.size());
+            uint32_t avail = (startIdx < 512u) ? (512u - startIdx) : 0u;
+            uint32_t cnt = std::min(static_cast<uint32_t>(p.rtxProjLayers.size()), avail);
+            if (cnt > 0u) {
+                m.projLayerStart = startIdx;
+                m.projLayerCount = cnt;
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    allProjLayers.push_back(p.rtxProjLayers[k]);
+                }
+                if (p.pbrTransProjLocalIdx >= 0 && static_cast<uint32_t>(p.pbrTransProjLocalIdx) < cnt) {
+                    m.transProjLayer = static_cast<int32_t>(startIdx + static_cast<uint32_t>(p.pbrTransProjLocalIdx));
+                }
+            }
+        }
         m.pad2 = 0.0f;
         outMaterials.push_back(m);
+    }
+    if (!allProjLayers.empty()) {
+        gRtxEngine.uploadProjLayers(allProjLayers.data(), static_cast<uint32_t>(allProjLayers.size()));
     }
 
     outTextures.assign(gTextures.size(), reatoon_rtx::RtxTextureUpload{});
@@ -6674,7 +6701,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
             m.baseWeight = 0.8f;
             m.specIOR = 1.5f;
             m.opacity = 1.0f;
-            m.baseTexIdx = m.pbrTexIdx = m.opacityTexIdx = m.normalTexIdx = m.emissionTexIdx = m.detailTexIdx = -1;
+            m.baseTexIdx = m.pbrTexIdx = m.opacityTexIdx = m.normalTexIdx = m.emissionTexIdx = m.detailTexIdx = m.sssTexIdx = m.transTexIdx = m.coatTexIdx = m.transProjLayer = -1;
             m.flags = 0u;
             upload.materials.push_back(m);
             for (; !mIt.isDone(); mIt.next()) {
@@ -6749,7 +6776,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                             m.baseWeight = 0.8f;
                             m.specIOR = 1.5f;
                             m.opacity = 1.0f;
-                            m.baseTexIdx = m.pbrTexIdx = m.opacityTexIdx = m.normalTexIdx = m.emissionTexIdx = m.detailTexIdx = -1;
+                            m.baseTexIdx = m.pbrTexIdx = m.opacityTexIdx = m.normalTexIdx = m.emissionTexIdx = m.detailTexIdx = m.sssTexIdx = m.transTexIdx = m.coatTexIdx = m.transProjLayer = -1;
                             m.flags = 0u; // NOT Arnold-owned -> skipped on primary ray when onlyArnoldPrimary=1
 
                             MPlug ssPlug = fnSg.findPlug("surfaceShader", true, &st);
@@ -6873,7 +6900,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         m.specRoughness = 0.25f;
         m.specIOR = 1.5f;
         m.opacity = 1.0f;
-        m.baseTexIdx = m.pbrTexIdx = m.opacityTexIdx = m.normalTexIdx = m.emissionTexIdx = m.detailTexIdx = m.sssTexIdx = m.transTexIdx = -1;
+        m.baseTexIdx = m.pbrTexIdx = m.opacityTexIdx = m.normalTexIdx = m.emissionTexIdx = m.detailTexIdx = m.sssTexIdx = m.transTexIdx = m.coatTexIdx = m.transProjLayer = -1;
         m.transColor[0] = m.transColor[1] = m.transColor[2] = 1.0f;
         m.sssColor[0] = m.sssColor[1] = m.sssColor[2] = 1.0f;
         m.sssRadius[0] = m.sssRadius[1] = m.sssRadius[2] = 1.0f;
@@ -6993,7 +7020,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
             m.specRoughness = 0.35f;
             m.specIOR = 1.5f;
             m.opacity = 1.0f;
-            m.baseTexIdx = m.pbrTexIdx = m.opacityTexIdx = m.normalTexIdx = m.emissionTexIdx = m.detailTexIdx = -1;
+            m.baseTexIdx = m.pbrTexIdx = m.opacityTexIdx = m.normalTexIdx = m.emissionTexIdx = m.detailTexIdx = m.sssTexIdx = m.transTexIdx = m.coatTexIdx = m.transProjLayer = -1;
             m.flags = 2u; // always visible in RTX for MASH prototypes
             MPlug ssPlug = fnSg.findPlug("surfaceShader", true, &st);
             MPlugArray conns;
@@ -7281,7 +7308,7 @@ public:
         fp.skyIntensity = gSkyDomeActive ? gSkyParams[2] : 0.0f;
         fp.skyDiffScale = gSkyParams[0];
         fp.skySpecScale = gSkyParams[1];
-        fp.skyCameraVis = gSkyCameraVis;
+        fp.skyCameraVis = gSkyCameraVis | (gSkyCastShadows ? 2u : 0u);
         fp.onlyArnoldPrimary = gRtxOnlyArnoldPrimary ? 1u : 0u;
         // Read Arnold's exact GI_diffuse_depth, GI_specular_depth, GI_transmission_depth & GI_volume_depth (cached MObjectHandle!)
         uint32_t arnDiffDepth = 1u, arnSpecDepth = 1u, arnTransDepth = 8u, arnVolDepth = 0u;
@@ -8919,6 +8946,44 @@ extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_pbr_trans_sss(
     p.pbrThinWalled = (thinWalled != 0);
 }
 
+extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_rtx_proj_extras(
+    int coatTexId,
+    int transProjLocalIdx,
+    int numProjLayers,
+    const float* matrices16,
+    const float* colors3,
+    const float* alphas,
+    const int* colorTexIds,
+    const int* projTexIds,
+    const int* uvMaskTexIds,
+    const unsigned int* flags,
+    const float* outsideVals
+) {
+    auto* tb = getEditableBucket();
+    if (!tb) return;
+    auto& p = tb->params;
+    p.pbrCoatTexId = coatTexId;
+    p.pbrTransProjLocalIdx = transProjLocalIdx;
+    p.rtxProjLayers.clear();
+    if (numProjLayers > 0 && matrices16 && colors3 && alphas && colorTexIds && projTexIds && uvMaskTexIds && flags && outsideVals) {
+        p.rtxProjLayers.reserve(static_cast<size_t>(numProjLayers));
+        for (int i = 0; i < numProjLayers; ++i) {
+            reatoon_rtx::RtxWorldProjLayer pl = {};
+            std::memcpy(pl.worldToProjUv, matrices16 + i * 16, 16 * sizeof(float));
+            pl.color[0] = colors3[i * 3 + 0];
+            pl.color[1] = colors3[i * 3 + 1];
+            pl.color[2] = colors3[i * 3 + 2];
+            pl.alpha = alphas[i];
+            pl.colorTexIdx = colorTexIds[i];
+            pl.projTexIdx = projTexIds[i];
+            pl.uvMaskTexIdx = uvMaskTexIds[i];
+            pl.flags = flags[i];
+            pl.outsideVal = outsideVals[i];
+            p.rtxProjLayers.push_back(pl);
+        }
+    }
+}
+
 extern "C" __declspec(dllexport) void rp_toon_set_sky_ibl(
     int enabled,
     int envTexId,
@@ -9136,7 +9201,7 @@ extern "C" __declspec(dllexport) void rp_toon_rtx_proxy_add_asset(
         def.baseWeight = 0.85f;
         def.specIOR = 1.5f;
         def.opacity = 1.0f;
-        def.baseTexIdx = def.pbrTexIdx = def.opacityTexIdx = def.normalTexIdx = def.emissionTexIdx = def.detailTexIdx = def.sssTexIdx = def.transTexIdx = -1;
+        def.baseTexIdx = def.pbrTexIdx = def.opacityTexIdx = def.normalTexIdx = def.emissionTexIdx = def.detailTexIdx = def.sssTexIdx = def.transTexIdx = def.coatTexIdx = def.transProjLayer = -1;
         def.transColor[0] = def.transColor[1] = def.transColor[2] = 1.0f;
         def.sssColor[0] = def.sssColor[1] = def.sssColor[2] = 1.0f;
         def.sssRadius[0] = def.sssRadius[1] = def.sssRadius[2] = 1.0f;
@@ -9487,10 +9552,10 @@ extern "C" __declspec(dllexport) void rp_toon_resample_place2d(
     const bool hasRotF = std::fabs(rotFDeg) > 1e-5f;
     const bool hasRot = std::fabs(rotDeg) > 1e-5f;
     const float kDeg2Rad = 3.14159265358979323846f / 180.0f;
-    const float cf = hasRotF ? std::cos(-rotFDeg * kDeg2Rad) : 1.0f;
-    const float sf = hasRotF ? std::sin(-rotFDeg * kDeg2Rad) : 0.0f;
-    const float ca = hasRot ? std::cos(-rotDeg * kDeg2Rad) : 1.0f;
-    const float sa = hasRot ? std::sin(-rotDeg * kDeg2Rad) : 0.0f;
+    const float cf = hasRotF ? std::cos(rotFDeg * kDeg2Rad) : 1.0f;
+    const float sf = hasRotF ? std::sin(rotFDeg * kDeg2Rad) : 0.0f;
+    const float ca = hasRot ? std::cos(rotDeg * kDeg2Rad) : 1.0f;
+    const float sa = hasRot ? std::sin(rotDeg * kDeg2Rad) : 0.0f;
     const size_t rowStride = static_cast<size_t>(srcW) * 4u;
 
     for (int y = 0; y < outH; ++y) {
@@ -9755,15 +9820,20 @@ extern "C" __declspec(dllexport) void rp_toon_blend_layer(
                     d[1] = std::min(bg, tg) * a + bg * ia;
                     d[2] = std::min(bb, tb) * a + bb * ia;
                     break;
-                case 10: // Saturate
-                    d[0] = br * (1.0f + tr * a);
-                    d[1] = bg * (1.0f + tg * a);
-                    d[2] = bb * (1.0f + tb * a);
+                case 10: // Arnold layer_rgba hard_light (Maya layeredTexture Saturate -> mtoa hard_light)
+                    {
+                        auto hl = [](float b, float t) -> float {
+                            return (t <= 0.5f) ? (2.0f * b * t) : (1.0f - 2.0f * (1.0f - b) * (1.0f - t));
+                        };
+                        d[0] = br + (hl(br, tr) - br) * a;
+                        d[1] = bg + (hl(bg, tg) - bg) * a;
+                        d[2] = bb + (hl(bb, tb) - bb) * a;
+                    }
                     break;
-                case 11: // Desaturate
-                    d[0] = br * std::max(1.0f - tr * a, 0.0f);
-                    d[1] = bg * std::max(1.0f - tg * a, 0.0f);
-                    d[2] = bb * std::max(1.0f - tb * a, 0.0f);
+                case 11: // Arnold layer_rgba exclusion (Maya layeredTexture Desaturate -> mtoa exclusion)
+                    d[0] = br + ((br + tr - 2.0f * br * tr) - br) * a;
+                    d[1] = bg + ((bg + tg - 2.0f * bg * tg) - bg) * a;
+                    d[2] = bb + ((bb + tb - 2.0f * bb * tb) - bb) * a;
                     break;
                 case 12: // Illuminate
                     d[0] = br * (2.0f * tr * a + ia);

@@ -54,9 +54,28 @@ struct RtxMaterial {
     int32_t sssTexIdx;
     int32_t transTexIdx;
     uint32_t sssType;      // 0=diffusion, 1=randomwalk, 2=randomwalk_v2
+    int32_t coatTexIdx;    // optional UV coat weight map (-1 = none)
+    uint32_t projLayerStart; // start index in gProjLayers (t11)
+    uint32_t projLayerCount; // number of world-space projection / post-proj layers
+    int32_t transProjLayer;  // direct index into gProjLayers for transmission weight (-1 = none)
     float pad2;
 };
-static_assert(sizeof(RtxMaterial) == 224, "RtxMaterial size mismatch");
+static_assert(sizeof(RtxMaterial) == 240, "RtxMaterial size mismatch");
+
+struct RtxWorldProjLayer {
+    float worldToProjUv[16]; // row-major 4x4 (place3dTexture worldInverseMatrix * planar * optional p2d)
+    float color[3];          // constant RGB (used when colorTexIdx < 0)
+    float alpha;             // scalar alpha multiplier
+    int32_t colorTexIdx;     // optional UV texture for layer color (-1 = use color[3])
+    int32_t projTexIdx;      // 3D-projected 2D texture (-1 = pure UV layer in post-proj stack)
+    int32_t uvMaskTexIdx;    // optional UV mask multiplied with projected alpha (-1 = none)
+    uint32_t flags;          // bits 0..3: blendMode, bit4: projIsAlpha, bit5: clampOutside, bit6: invertProj,
+                             // bits 8..9: targetChannel (0=baseColor, 1=coat, 2=transmission, 3=specular),
+                             // bit 10: uvMaskIsAlpha
+    float outsideVal;        // scalar value outside [0,1] when clampOutside is set
+    float pad[3];
+};
+static_assert(sizeof(RtxWorldProjLayer) == 112, "RtxWorldProjLayer size mismatch");
 
 struct RtxLight {
     float pos[3];
@@ -272,6 +291,7 @@ public:
     bool uploadSkyEnv(int width, int height, const float* rgba32f);
     void uploadLightLinkMasks(const uint32_t* masks, uint32_t objCount);
     void uploadLightBlockers(const RtxLightBlocker* blockers, uint32_t count);
+    void uploadProjLayers(const RtxWorldProjLayer* layers, uint32_t count);
     void resetAccumulation();
     uint32_t sampleCount() const;
 

@@ -58,7 +58,25 @@ struct RtxMaterial {
     int sssTexIdx;
     int transTexIdx;
     uint sssType;      // 0=diffusion, 1=randomwalk, 2=randomwalk_v2
+    int coatTexIdx;    // optional UV coat weight map (-1 = none)
+    uint projLayerStart; // start index in gProjLayers (t11)
+    uint projLayerCount; // number of world-space projection / post-proj layers
+    int transProjLayer;  // direct index into gProjLayers for transmission weight (-1 = none)
     float pad2;
+};
+
+struct RtxWorldProjLayer {
+    float4x4 worldToProjUv;
+    float3 color;
+    float alpha;
+    int colorTexIdx;
+    int projTexIdx;
+    int uvMaskTexIdx;
+    uint flags;        // bits 0..3: blendMode, bit4: projIsAlpha, bit5: clampOutside, bit6: invertProj,
+                       // bits 8..9: targetChannel (0=baseColor, 1=coat, 2=transmission, 3=specular),
+                       // bit 10: uvMaskIsAlpha
+    float outsideVal;
+    float3 pad;
 };
 
 struct RtxLight {
@@ -154,6 +172,7 @@ StructuredBuffer<float> gSkyMarginalCDF : register(t7);
 StructuredBuffer<float> gSkyConditionalCDF : register(t8);
 StructuredBuffer<uint> gLightLinkMasks : register(t9);
 StructuredBuffer<RtxLightBlocker> gLightBlockers : register(t10);
+StructuredBuffer<RtxWorldProjLayer> gProjLayers : register(t11);
 
 bool isLightLinked(uint objId, uint lightIdx) {
     if (gLightLinkObjCount == 0u || objId >= gLightLinkObjCount) return true;
@@ -376,6 +395,34 @@ float4 sampleMatTex(int texIdx, float2 uv) {
     return gTextures[NonUniformResourceIndex(texIdx)].SampleLevel(gLinearWrap, uv, 0);
 }
 
+float4 evalWorldProjLayer(RtxWorldProjLayer pl, float3 worldPos, float2 baseUv, out float outScalar) {
+    float4 pCol = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    float pVal = 1.0f;
+    if (pl.projTexIdx >= 0) {
+        float4 q = mul(pl.worldToProjUv, float4(worldPos, 1.0f));
+        bool clampOutside = ((pl.flags & 32u) != 0u);
+        if (clampOutside && (q.x < 0.0f || q.x > 1.0f || q.y < 0.0f || q.y > 1.0f)) {
+            pVal = pl.outsideVal;
+            pCol = float4(pVal, pVal, pVal, pVal);
+        } else {
+            pCol = sampleMatTex(pl.projTexIdx, q.xy);
+            pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        }
+        if ((pl.flags & 64u) != 0u) {
+            pCol.rgb = saturate(1.0f - pCol.rgb);
+            pVal = saturate(1.0f - pVal);
+        }
+    }
+    if (pl.uvMaskTexIdx >= 0) {
+        float4 ms = sampleMatTex(pl.uvMaskTexIdx, baseUv);
+        float mv = ((pl.flags & 1024u) != 0u) ? ms.a : dot(ms.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        pCol.rgb *= mv;
+        pVal *= mv;
+    }
+    outScalar = saturate(pVal);
+    return pCol;
+}
+
 // Arnold aiGobo projection onto SpotLight cone (dirFromLight is unit vector from light -> point)
 float3 evalSpotGobo(RtxLight lt, float3 dirFromLight) {
     if (lt.goboTexIdx < 0) return float3(1.0f, 1.0f, 1.0f);
@@ -467,7 +514,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
         float hitT = q.CommittedRayT();
         float f0 = (m.specIOR - 1.0f) / max(m.specIOR + 1.0f, 1e-4f);
         f0 = saturate(f0 * f0);
-        // Compute exit vs entry face to attenuate Beer-Lambert volume or surface tint cleanly
+        // Compute exit vs entry face + UV/worldPos for textured/projected transmission shadows
         uint i0 = gIndices[triIdx * 3u + 0u];
         uint i1 = gIndices[triIdx * 3u + 1u];
         uint i2 = gIndices[triIdx * 3u + 2u];
@@ -477,17 +524,33 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
         float3 p2 = mul(o2w, float4(gVertices[i2].pos, 1.0f));
         float3 gN = cross(p1 - p0, p2 - p0);
         bool isFront = (dot(gN, dir) < 0.0f);
+        if (m.transProjLayer >= 0) {
+            float2 b = q.CommittedTriangleBarycentrics();
+            float2 hitUv = gVertices[i0].uv * (1.0f - b.x - b.y) + gVertices[i1].uv * b.x + gVertices[i2].uv * b.y;
+            float3 hitPos = curOrig + dir * hitT;
+            float pVal;
+            evalWorldProjLayer(gProjLayers[m.transProjLayer], hitPos, hitUv, pVal);
+            trW *= pVal;
+        } else if (m.pbrTexIdx >= 0) {
+            float2 b = q.CommittedTriangleBarycentrics();
+            float2 hitUv = gVertices[i0].uv * (1.0f - b.x - b.y) + gVertices[i1].uv * b.x + gVertices[i2].uv * b.y;
+            trW *= sampleMatTex(m.pbrTexIdx, hitUv).a;
+        }
+        if (trW <= 0.02f) {
+            return float3(0.0f, 0.0f, 0.0f);
+        }
 
         float3 tCol = saturate(m.transColor);
         if (!isFront) {
-            // Exiting a transmissive solid (e.g., shadow ray from inside Honey volume or exiting back of glass)
+            // Exiting a transmissive solid or passing through the back of a single-sided sheet
+            float backTr = (step == 0) ? trW : 1.0f;
             if (m.transDepth > 1e-5f) {
                 float3 sigA = -log(max(tCol, float3(1e-4f, 1e-4f, 1e-4f))) / m.transDepth;
                 float3 sigS = max(m.transScatter, float3(0, 0, 0)) / m.transDepth;
                 // Reduced scatter extinction accounts for forward multi-scatter illumination inside Honey/Amber
-                transmittance *= exp(-(sigA + sigS * 0.40f) * hitT) * saturate(1.0f - f0);
+                transmittance *= backTr * exp(-(sigA + sigS * 0.40f) * hitT) * saturate(1.0f - f0);
             } else {
-                transmittance *= saturate(1.0f - f0);
+                transmittance *= backTr * saturate(1.0f - f0);
             }
         } else {
             // Entering a transmissive solid from outside
@@ -742,13 +805,20 @@ float3 applyMayaBlend(float3 baseCol, float3 topCol, float alpha, uint mode) {
     if (mode == 7u) return lerp(baseCol, abs(baseCol - topCol), a);                // Difference
     if (mode == 8u) return lerp(baseCol, max(baseCol, topCol), a);                 // Lighten
     if (mode == 9u) return lerp(baseCol, min(baseCol, topCol), a);                 // Darken
-    if (mode == 10u) return baseCol * (1.0f + topCol * a);                         // Saturate
-    if (mode == 11u) return baseCol * max(1.0f - topCol * a, float3(0, 0, 0));     // Desaturate
+    if (mode == 10u) {                                                             // Arnold layer_rgba hard_light (Maya Saturate)
+        float3 hl = float3(
+            (topCol.r <= 0.5f) ? (2.0f * baseCol.r * topCol.r) : (1.0f - 2.0f * (1.0f - baseCol.r) * (1.0f - topCol.r)),
+            (topCol.g <= 0.5f) ? (2.0f * baseCol.g * topCol.g) : (1.0f - 2.0f * (1.0f - baseCol.g) * (1.0f - topCol.g)),
+            (topCol.b <= 0.5f) ? (2.0f * baseCol.b * topCol.b) : (1.0f - 2.0f * (1.0f - baseCol.b) * (1.0f - topCol.b))
+        );
+        return lerp(baseCol, hl, a);
+    }
+    if (mode == 11u) return lerp(baseCol, baseCol + topCol - 2.0f * baseCol * topCol, a); // Arnold exclusion (Maya Desaturate)
     if (mode == 12u) return baseCol * (2.0f * topCol * a + (1.0f - a));            // Illuminate
     return lerp(baseCol, topCol, a);                                               // Over (1)
 }
 
-EvalMat evaluateMaterial(RtxMaterial m, float2 uv0, float2 uv1) {
+EvalMat evaluateMaterial(RtxMaterial m, float3 worldPos, float2 uv0, float2 uv1) {
     EvalMat em;
     float2 baseUv = ((m.flags & 16u) != 0u) ? uv1 : uv0;
     float3 bCol = m.baseColor;
@@ -764,12 +834,41 @@ EvalMat evaluateMaterial(RtxMaterial m, float2 uv0, float2 uv1) {
     float rough = saturate(m.specRoughness);
     float sW = saturate(m.specWeight);
     float tWMap = 1.0f;
+    float coatW = saturate(m.coatWeight);
     if (m.pbrTexIdx >= 0) {
         float4 pm = sampleMatTex(m.pbrTexIdx, uv0);
         met = saturate(met * pm.r);
         rough = saturate(rough * pm.g);
         sW = saturate(sW * pm.b);
         tWMap = pm.a;
+    }
+    if (m.coatTexIdx >= 0) {
+        coatW = saturate(coatW * sampleMatTex(m.coatTexIdx, baseUv).r);
+    }
+    if (m.projLayerCount > 0u) {
+        [loop]
+        for (uint pi = 0u; pi < m.projLayerCount; ++pi) {
+            RtxWorldProjLayer pl = gProjLayers[m.projLayerStart + pi];
+            uint targetCh = (pl.flags >> 8u) & 3u;
+            float pScalar = 1.0f;
+            float4 pSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
+            if (pl.projTexIdx >= 0 || pl.uvMaskTexIdx >= 0) {
+                pSample = evalWorldProjLayer(pl, worldPos, baseUv, pScalar);
+            }
+            if (targetCh == 0u) {
+                bool projIsAlpha = ((pl.flags & 16u) != 0u);
+                float3 topCol = (pl.colorTexIdx >= 0) ? sampleMatTex(pl.colorTexIdx, baseUv).rgb
+                              : ((!projIsAlpha && pl.projTexIdx >= 0) ? (pl.color * pSample.rgb) : pl.color);
+                float topAlpha = projIsAlpha ? (pl.alpha * pScalar) : pl.alpha;
+                bCol = applyMayaBlend(bCol, topCol, topAlpha, pl.flags & 15u);
+            } else if (targetCh == 1u) {
+                coatW = saturate(coatW * pScalar);
+            } else if (targetCh == 2u) {
+                tWMap *= pScalar;
+            } else if (targetCh == 3u) {
+                sW = saturate(sW * pScalar);
+            }
+        }
     }
     float ior = max(m.specIOR, 1.0f);
     float f0s = (ior - 1.0f) / max(ior + 1.0f, 1e-4f);
@@ -820,7 +919,7 @@ EvalMat evaluateMaterial(RtxMaterial m, float2 uv0, float2 uv1) {
     em.alpha = max(rough * rough, 0.0015f);
     float tRough = clamp(rough + m.transExtraRough, 0.0f, 1.0f);
     em.transAlpha = max(tRough * tRough, 0.0015f);
-    em.coatWeight = saturate(m.coatWeight);
+    em.coatWeight = saturate(coatW);
     em.coatCol = m.coatColor;
     float cr = clamp(m.coatRoughness, 0.02f, 1.0f);
     em.coatAlpha = max(cr * cr, 0.002f);
@@ -2055,7 +2154,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 }
                 if (gSkyIntensity > 0.0f) {
                     if (bounce == 0u) {
-                        if (gSkyCameraVis != 0u) {
+                        if ((gSkyCameraVis & 1u) != 0u) {
                             float skyPdf;
                             float3 skyCol = evalSkyRadiance(rayDir, skyPdf);
                             radDiff += throughput * skyCol;
@@ -2069,7 +2168,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                                 firstRoughness = 1.0f;
                             }
                         }
-                    } else {
+                    } else if ((gSkyCameraVis & 2u) != 0u) {
                         float skyLobe = prevSampledSpec ? gSkySpecScale : gSkyDiffScale;
                         if (skyLobe > 1e-5f) {
                             float skyPdf;
@@ -2093,7 +2192,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             }
 
             RtxMaterial mat = gMaterials[hit.matId];
-            EvalMat em = evaluateMaterial(mat, hit.uv, hit.uv1);
+            EvalMat em = evaluateMaterial(mat, hit.pos, hit.uv, hit.uv1);
 
             // Exiting a transmissive dielectric back-face (refract out to air OR Total Internal Reflection!)
             if (inMedium && !hit.frontFace && em.transmission > 0.01f) {
@@ -2153,8 +2252,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     hitAlpha = 1.0f;
                     primaryRough = em.unlit ? 1.0f : em.rough;
                 }
-                // Preserve sharp refracted details (e.g. lantern bulbs / framed paintings / outdoor views) through clear glass panes
-                float guideRough = ((em.transmission > 0.25f && em.specIOR <= 1.001f) || (em.transmission > 0.5f && em.transAlpha < 0.05f && em.transDepth <= 1e-5f))
+                // Preserve sharp refracted details (e.g. lantern bulbs / plastic wrap / outdoor views) through clear glass/plastic
+                float guideRough = ((em.transmission > 0.25f && em.specIOR <= 1.001f) || (em.transmission > 0.35f && em.transAlpha < 0.04f))
                     ? min(primaryRough, 0.01f) : (em.unlit ? 1.0f : em.rough);
                 if (s == 0u) {
                     // Effective surface guide albedo for OIDN / A-Trous / DLSS-RR (includes SSS & Transmission color!)
@@ -2243,9 +2342,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     float3 fD = diffT * gSkyDiffScale;
                     float3 fS = specT * gSkySpecScale;
                     if (luminance(fD + fS) > 1e-7f) {
-                        float3 vis = traceShadowTransmittanceRGB(shadowOrig, Lsky, 1e15f);
+                        bool skyCastShd = ((gSkyCameraVis & 2u) != 0u);
+                        float3 vis = skyCastShd ? traceShadowTransmittanceRGB(shadowOrig, Lsky, 1e15f) : float3(1.0f, 1.0f, 1.0f);
                         if (any(vis > 0.0f)) {
-                            float w = misWeight(skyPdf, bsdfPdf);
+                            float w = skyCastShd ? misWeight(skyPdf, bsdfPdf) : 1.0f;
                             float3 skyScale = throughput * skyRad * vis * (ndotl * w / skyPdf);
                             if (bounce == 0u) {
                                 radDiff += fD * skyScale;
@@ -2367,7 +2467,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 transDepth++;
                 if (bounce == 0u) {
                     pathIsPrimarySpec = (em.transAlpha < 0.04f);
-                    if (em.specIOR <= 1.001f && em.transmission > 0.35f) {
+                    if ((em.specIOR <= 1.001f || em.transAlpha < 0.04f) && em.transmission > 0.35f) {
                         passGuideThrough = true;
                     }
                 }
