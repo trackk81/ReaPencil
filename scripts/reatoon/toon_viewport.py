@@ -3026,34 +3026,76 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
 
     if ntype == 'fractal':
         amp = _get_float(node, 'amplitude', 1.0)
-        ratio = _get_float(node, 'ratio', 0.707)
-        sig = ('fractal', node, round(amp, 4), round(ratio, 4))
+        ratio = max(0.05, min(0.95, _get_float(node, 'ratio', 0.707)))
+        threshold = _get_float(node, 'threshold', 0.0)
+        freq_ratio = max(1.1, min(4.0, _get_float(node, 'frequencyRatio', 2.0)))
+        bias = max(-0.99, min(0.99, _get_float(node, 'bias', 0.0)))
+        inflection = _get_bool(node, 'inflection', False)
+        invert = _get_bool(node, 'invert', False)
+        cgain = _get_rgb(node, 'colorGain', (1.0, 1.0, 1.0))
+        coff = _get_rgb(node, 'colorOffset', (0.0, 0.0, 0.0))
+        p2d = _get_place2d_params(node)
+        sig = (
+            'fractal', node, round(amp, 4), round(ratio, 4), round(threshold, 4),
+            round(freq_ratio, 3), round(bias, 4), inflection, invert,
+            tuple(round(x, 4) for x in cgain), tuple(round(x, 4) for x in coff), p2d,
+        )
         cached = _subgraph_cache.get(sig)
         if cached is not None:
             return cached[0], cached[1], sig
-        res = 256
-        rng = np.random.default_rng(1337)
-        acc = np.zeros((res, res), dtype=np.float32)
-        weight = 1.0
-        w_sum = 0.0
-        for gsize in (8, 16, 32, 64):
-            grid = rng.random((gsize, gsize), dtype=np.float32)
-            coords = np.linspace(0.0, gsize, res, endpoint=False, dtype=np.float32)
-            i0 = np.floor(coords).astype(np.int32) % gsize
-            i1 = (i0 + 1) % gsize
-            f = coords - np.floor(coords)
-            f = f * f * (3.0 - 2.0 * f)
-            row_interp = grid[i0][:, i0] * (1.0 - f)[None, :] + grid[i0][:, i1] * f[None, :]
-            row_interp1 = grid[i1][:, i0] * (1.0 - f)[None, :] + grid[i1][:, i1] * f[None, :]
-            acc += (row_interp * (1.0 - f)[:, None] + row_interp1 * f[:, None]) * weight
-            w_sum += weight
-            weight *= max(min(ratio, 0.95), 0.1)
-        val = np.clip((acc / max(w_sum, 1e-6)) * amp, 0.0, 1.0).astype(np.float32)
-        out_arr = np.empty((res, res, 4), dtype=np.float32)
-        out_arr[..., 0] = val
-        out_arr[..., 1] = val
-        out_arr[..., 2] = val
-        out_arr[..., 3] = val
+        res = 128
+        out_arr = None
+        try:
+            vals = cmds.colorAtPoint(node, o='RGB', su=res, sv=res, minU=0.0, maxU=1.0, minV=0.0, maxV=1.0)
+            if vals and len(vals) == res * res * 3:
+                rgb = np.asarray(vals, dtype=np.float32).reshape(res, res, 3)
+                out_arr = np.empty((res, res, 4), dtype=np.float32)
+                out_arr[..., :3] = np.clip(rgb, 0.0, 1.0)
+                out_arr[..., 3] = np.clip(0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2], 0.0, 1.0)
+        except Exception:
+            out_arr = None
+        if out_arr is None:
+            res = 256
+            seed = 2166136261
+            for ch in node:
+                seed = ((seed ^ ord(ch)) * 16777619) & 0xFFFFFFFF
+            rng = np.random.default_rng(seed)
+            acc = np.zeros((res, res), dtype=np.float32)
+            weight = 1.0
+            w_sum = 0.0
+            freq = 4.0
+            u_base = np.linspace(0.0, 1.0, res, endpoint=False, dtype=np.float32)
+            for _ in range(5):
+                gsize = max(4, min(128, int(round(freq))))
+                grid = rng.uniform(-1.0, 1.0, size=(gsize, gsize)).astype(np.float32)
+                coords = u_base * float(gsize)
+                i0 = np.floor(coords).astype(np.int32) % gsize
+                i1 = (i0 + 1) % gsize
+                f = coords - np.floor(coords)
+                f = f * f * (3.0 - 2.0 * f)
+                row0 = grid[i0][:, i0] * (1.0 - f)[None, :] + grid[i0][:, i1] * f[None, :]
+                row1 = grid[i1][:, i0] * (1.0 - f)[None, :] + grid[i1][:, i1] * f[None, :]
+                oct_v = row0 * (1.0 - f)[:, None] + row1 * f[:, None]
+                if inflection:
+                    oct_v = np.abs(oct_v)
+                acc += oct_v * weight
+                w_sum += weight
+                weight *= ratio
+                freq *= freq_ratio
+            fbm = acc / max(w_sum, 1e-6)
+            val = np.clip(threshold + 0.5 + fbm * (amp * 0.8), 0.0, 1.0)
+            if abs(bias) > 1e-4:
+                p = math.log(max(0.01, min(0.99, 0.5 - 0.45 * bias))) / math.log(0.5)
+                val = np.power(np.clip(val, 0.0, 1.0), p)
+            if invert:
+                val = 1.0 - val
+            val = val.astype(np.float32)
+            out_arr = np.empty((res, res, 4), dtype=np.float32)
+            out_arr[..., 0] = np.clip(val * cgain[0] + coff[0], 0.0, 1.0)
+            out_arr[..., 1] = np.clip(val * cgain[1] + coff[1], 0.0, 1.0)
+            out_arr[..., 2] = np.clip(val * cgain[2] + coff[2], 0.0, 1.0)
+            out_arr[..., 3] = val
+            out_arr = _apply_place2d_sample(out_arr, p2d, res, res)
         _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
         return (1.0, 1.0, 1.0), out_arr, sig
 
@@ -4593,25 +4635,31 @@ def _extract_standard_surface(shader, uv1_nodes=None):
     spec_aniso = _get_float(shader, 'specularAnisotropy', 0.0)
     spec_rot = _get_float(shader, 'specularRotation', 0.0)
 
-    # Optional scalar maps for metalness / specularRoughness / specular -> pack into 1 RGBA pbrMapsTex
+    # Optional scalar maps for metalness / specularRoughness / specular / transmission -> pack into 1 RGBA pbrMapsTex
     met_src, met_plug = _source_node(shader, 'metalness')
     rough_src, rough_plug = _source_node(shader, 'specularRoughness')
     spec_src, spec_plug = _source_node(shader, 'specular')
+    trans_w_src, trans_w_plug = _source_node(shader, 'transmission')
+    trans_weight = max(0.0, min(1.0, _get_float(shader, 'transmission', 0.0)))
     pbr_maps_tex = -1
-    if met_src or rough_src or spec_src:
+    if met_src or rough_src or spec_src or trans_w_src:
         m_c, m_a, m_s = _evaluate_color_source(met_src, out_plug=met_plug) if met_src else ((1.0, 1.0, 1.0), None, ('c',))
         r_c, r_a, r_s = _evaluate_color_source(rough_src, out_plug=rough_plug) if rough_src else ((1.0, 1.0, 1.0), None, ('c',))
         s_c, s_a, s_s = _evaluate_color_source(spec_src, out_plug=spec_plug) if spec_src else ((1.0, 1.0, 1.0), None, ('c',))
+        t_c, t_a, t_s = _evaluate_color_source(trans_w_src, out_plug=trans_w_plug) if trans_w_src else ((1.0, 1.0, 1.0), None, ('c',))
         m_s_val, m_2d = _extract_plug_scalar(m_a, m_c, met_src, met_plug) if met_src else (1.0, None)
         r_s_val, r_2d = _extract_plug_scalar(r_a, r_c, rough_src, rough_plug) if rough_src else (1.0, None)
         s_s_val, s_2d = _extract_plug_scalar(s_a, s_c, spec_src, spec_plug) if spec_src else (1.0, None)
+        t_s_val, t_2d = _extract_plug_scalar(t_a, t_c, trans_w_src, trans_w_plug) if trans_w_src else (1.0, None)
         if met_src:
             met_val = 1.0 if m_2d is not None else float(m_s_val)
         if rough_src:
             spec_rough = 1.0 if r_2d is not None else float(r_s_val)
         if spec_src:
             spec_weight = 1.0 if s_2d is not None else float(s_s_val)
-        arrays = [a for a in (m_2d, r_2d, s_2d) if a is not None]
+        if trans_w_src:
+            trans_weight = 1.0 if t_2d is not None else max(0.0, min(1.0, float(t_s_val)))
+        arrays = [a for a in (m_2d, r_2d, s_2d, t_2d) if a is not None]
         if arrays:
             th = max(a.shape[0] for a in arrays)
             tw = max(a.shape[1] for a in arrays)
@@ -4628,10 +4676,11 @@ def _extract_standard_surface(shader, uv1_nodes=None):
                 packed[..., 1] = _fit_ch(r_2d)
             if s_2d is not None:
                 packed[..., 2] = _fit_ch(s_2d)
-            pbr_maps_tex = _upload_texture_array(packed, ('pbr_maps', m_s, met_plug, r_s, rough_plug, s_s, spec_plug))
+            if t_2d is not None:
+                packed[..., 3] = np.clip(_fit_ch(t_2d), 0.0, 1.0)
+            pbr_maps_tex = _upload_texture_array(packed, ('pbr_maps', m_s, met_plug, r_s, rough_plug, s_s, spec_plug, t_s, trans_w_plug))
 
     # Transmission & Subsurface Scattering (exact Arnold aiStandardSurface parameters)
-    trans_weight = max(0.0, min(1.0, _get_float(shader, 'transmission', 0.0)))
     trans_col, trans_tex = _resolve_color_and_tex(shader, 'transmissionColor', (1.0, 1.0, 1.0)) if trans_weight > 0.0 else ((1.0, 1.0, 1.0), -1)
     trans_depth = max(0.0, _get_float(shader, 'transmissionDepth', 0.0))
     trans_scatter = _get_rgb(shader, 'transmissionScatter', (0.0, 0.0, 0.0))
@@ -5166,7 +5215,8 @@ def _patch_pbr_scalar_spec(spec):
     spec['spec_anisotropy'] = _get_float(shader, 'specularAnisotropy', 0.0)
     spec['spec_rotation'] = _get_float(shader, 'specularRotation', 0.0)
 
-    spec['pbr_transmission'] = tw
+    if not _source_node(shader, 'transmission')[0]:
+        spec['pbr_transmission'] = tw
     if tw > 0.0 and spec.get('pbr_trans_tex_id', -1) < 0 and not _source_node(shader, 'transmissionColor')[0]:
         spec['pbr_trans_color'] = _get_rgb(shader, 'transmissionColor', (1.0, 1.0, 1.0))
     spec['pbr_trans_depth'] = max(0.0, _get_float(shader, 'transmissionDepth', 0.0))

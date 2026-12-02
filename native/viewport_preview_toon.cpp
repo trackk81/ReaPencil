@@ -60,6 +60,7 @@
 #include <maya/MIntArray.h>
 #include <maya/MItDag.h>
 #include <maya/MItDependencyGraph.h>
+#include <maya/MItDependencyNodes.h>
 #include <maya/MItMeshPolygon.h>
 #include <maya/MMatrix.h>
 #include <maya/MMatrixArray.h>
@@ -656,8 +657,10 @@ static std::vector<reatoon_rtx::RtxVertex> gRtxOverlayDynVerts;
 static bool gWireOnShadedThisFrame = false;
 static bool gHasSelectedMeshComponents = false;
 static MSelectionList gOverlayNonMeshCache;
+static MSelectionList gOverlayImagePlaneCache;
 static MSelectionList gOverlayFrameSet;
 static bool gUseOverlayObjectSet = false;
+static bool gHasOverlayImagePlanes = false;
 static unsigned gOverlayCacheRev = ~0u;
 static unsigned gOverlayCacheGeomGen = ~0u;
 static unsigned gOverlayCacheFrame = ~0u;
@@ -834,7 +837,7 @@ struct RtxProxyNodeRecord {
 struct RtxLiveProxyBinding {
     MDagPath dagPath;
     uint32_t instMeshIdx = 0;
-    uint8_t instanceMask = 0x03;
+    uint8_t instanceMask = 0x07;
     int32_t overrideMatIdx = -1;
 };
 struct RtxProtoSubInstance {
@@ -845,7 +848,7 @@ struct RtxProtoSubInstance {
 };
 struct RtxLiveInstancerBinding {
     MDagPath instancerPath;
-    uint8_t instanceMask = 0x03;
+    uint8_t instanceMask = 0x07;
     std::unordered_map<unsigned long long, std::vector<RtxProtoSubInstance>> protoMap;
 };
 static std::unordered_map<std::string, RtxProxyAssetData> gRtxPendingProxyAssets;
@@ -3249,8 +3252,10 @@ static void buildQuadDrawObjectSets(const MString& panelDest) {
     gQuadDrawBgObjects.clear();
     gQuadDrawActiveObjects.clear();
     gOverlayNonMeshCache.clear();
+    gOverlayImagePlaneCache.clear();
     gOverlayFrameSet.clear();
     gUseOverlayObjectSet = false;
+    gHasOverlayImagePlanes = false;
     gOverlayCacheRev = ~0u;
     gOverlayCacheGeomGen = ~0u;
     gOverlayCacheFrame = ~0u;
@@ -3783,6 +3788,26 @@ public:
     }
     const MSelectionList* objectSetOverride() override { return &helperSel; }
     MSceneFilterOption renderFilterOverride() override { return kRenderNonShadedItems; }
+    MClearOperation& clearOperation() override {
+        mClearOperation.setMask(MClearOperation::kClearNone);
+        return mClearOperation;
+    }
+};
+
+class ImagePlanePass : public MSceneRender {
+public:
+    ImagePlanePass() : MSceneRender("ReaPencil_image_planes") {}
+    const MCameraOverride* cameraOverride() override {
+        return gHasMainCam ? &gMainCam : nullptr;
+    }
+    MSceneFilterOption renderFilterOverride() override {
+        return kRenderShadedItems;
+    }
+    MUint64 getObjectTypeExclusions() override {
+        // Keep kExcludeCameras cleared so VP2 traverses camera-attached imagePlanes;
+        // kRenderShadedItems ensures camera wireframe icons are not drawn here.
+        return MFrameContext::kExcludeAll & ~(MFrameContext::kExcludeImagePlane | MFrameContext::kExcludeCameras);
+    }
     MClearOperation& clearOperation() override {
         mClearOperation.setMask(MClearOperation::kClearNone);
         return mClearOperation;
@@ -5376,7 +5401,7 @@ static void buildRtxMaterialsAndTextures(
         m.specColor[0] = p.specColor[0]; m.specColor[1] = p.specColor[1]; m.specColor[2] = p.specColor[2];
         m.specWeight = p.specWeight;
         m.specRoughness = p.specRoughness;
-        m.specIOR = (p.pbrSpecIOR > 1.0f) ? p.pbrSpecIOR : 1.5f;
+        m.specIOR = (p.pbrSpecIOR >= 1.0f) ? p.pbrSpecIOR : 1.5f;
         m.metalness = p.pbrMetalness;
         m.diffRoughness = p.pbrDiffuseRoughness;
         m.coatColor[0] = p.pbrCoatColor[0]; m.coatColor[1] = p.pbrCoatColor[1]; m.coatColor[2] = p.pbrCoatColor[2];
@@ -6907,7 +6932,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         RtxLiveProxyBinding lp;
         lp.dagPath = pn.dagPath;
         lp.instMeshIdx = static_cast<uint32_t>(imIdx);
-        lp.instanceMask = static_cast<uint8_t>((pv ? 0x01u : 0u) | (cs ? 0x02u : 0u));
+        lp.instanceMask = static_cast<uint8_t>((pv ? 0x01u : 0u) | (cs ? 0x02u : 0u) | 0x04u);
         lp.overrideMatIdx = resolveProxyOverrideMat(pn);
         gRtxLiveProxies.push_back(lp);
         ++visibleArnoldMeshes;
@@ -7022,7 +7047,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
 
             RtxLiveInstancerBinding liveInst;
             liveInst.instancerPath = instDp;
-            liveInst.instanceMask = static_cast<uint8_t>((pv ? 0x01u : 0u) | (cs ? 0x02u : 0u));
+            liveInst.instanceMask = static_cast<uint8_t>((pv ? 0x01u : 0u) | (cs ? 0x02u : 0u) | 0x04u);
 
             for (unsigned pi = 0; pi < allPaths.length(); ++pi) {
                 MDagPath protoRoot = allPaths[pi];
@@ -7899,6 +7924,7 @@ class PreviewToonOverride : public MRenderOverride {
     MultiShaderToonPass multiShaderTransparent{"ReaPencil_toon_multi_transparent", true};
     std::vector<std::unique_ptr<ToonMultiPass>> toonMultiPasses;
     AlphaDepthPass alphaDepth;
+    ImagePlanePass imagePlanePass;
     OverlayPass overlay;
     RtxSelectionWirePass rtxSelectionWire;
     MHUDRender hud;
@@ -8211,6 +8237,19 @@ public:
 
             if (gRtxActiveThisFrame && volFogActive) ops.push_back(&rtxVolFog);
             if (gAlphaMode) ops.push_back(&alphaDepth);
+            // Detect active viewport imagePlanes (camera-attached or free) in O(#imagePlanes) (~0.001ms)
+            gHasOverlayImagePlanes = false;
+            {
+                MStatus ipSt;
+                MItDependencyNodes itIp(MFn::kImagePlane, &ipSt);
+                if (ipSt && !itIp.isDone()) {
+                    gHasOverlayImagePlanes = true;
+                }
+            }
+            if (gHasOverlayImagePlanes) {
+                ops.push_back(&imagePlanePass);
+            }
+
             if (gRtxActiveThisFrame) {
                 ops.push_back(&rtxSelectionWire);
                 // Restrict OverlayPass to non-mesh UI items (+ component-selected meshes) so VP2 skips
@@ -8261,6 +8300,13 @@ public:
                 if (volFogActive) ops.push_back(&rtxVolFog);
             }
             if (gAlphaMode) ops.push_back(&alphaDepth);
+            gHasOverlayImagePlanes = false;
+            {
+                MStatus ipSt;
+                MItDependencyNodes itIp(MFn::kImagePlane, &ipSt);
+                if (ipSt && !itIp.isDone()) gHasOverlayImagePlanes = true;
+            }
+            if (gHasOverlayImagePlanes) ops.push_back(&imagePlanePass);
             if (gRtxActiveThisFrame) ops.push_back(&rtxSelectionWire);
             ops.push_back(&overlay);
             ops.push_back(&hud);
@@ -8515,8 +8561,10 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gQuadDrawBgObjects.clear();
     gQuadDrawActiveObjects.clear();
     gOverlayNonMeshCache.clear();
+    gOverlayImagePlaneCache.clear();
     gOverlayFrameSet.clear();
     gUseOverlayObjectSet = false;
+    gHasOverlayImagePlanes = false;
     gOverlayCacheRev = ~0u;
     gOverlayCacheGeomGen = ~0u;
     gOverlayCacheFrame = ~0u;
@@ -9941,8 +9989,10 @@ MStatus uninitializePlugin(MObject) {
     gQuadDrawBgObjects.clear();
     gQuadDrawActiveObjects.clear();
     gOverlayNonMeshCache.clear();
+    gOverlayImagePlaneCache.clear();
     gOverlayFrameSet.clear();
     gUseOverlayObjectSet = false;
+    gHasOverlayImagePlanes = false;
     gOverlayCacheRev = ~0u;
     gOverlayCacheGeomGen = ~0u;
     gOverlayCacheFrame = ~0u;

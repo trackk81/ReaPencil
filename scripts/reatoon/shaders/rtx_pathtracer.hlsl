@@ -530,7 +530,7 @@ SssBoundaryHit traceSssBoundary(float3 origin, float3 dir, float tMax) {
     ray.TMax = max(tMax, 2e-4f);
 
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x03u, ray);
+    q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x05u, ray);
     q.Proceed();
 
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
@@ -763,13 +763,15 @@ EvalMat evaluateMaterial(RtxMaterial m, float2 uv0, float2 uv1) {
     float met = saturate(m.metalness);
     float rough = saturate(m.specRoughness);
     float sW = saturate(m.specWeight);
+    float tWMap = 1.0f;
     if (m.pbrTexIdx >= 0) {
         float4 pm = sampleMatTex(m.pbrTexIdx, uv0);
         met = saturate(met * pm.r);
         rough = saturate(rough * pm.g);
         sW = saturate(sW * pm.b);
+        tWMap = pm.a;
     }
-    float ior = max(m.specIOR, 1.001f);
+    float ior = max(m.specIOR, 1.0f);
     float f0s = (ior - 1.0f) / max(ior + 1.0f, 1e-4f);
     f0s *= f0s;
 
@@ -782,7 +784,7 @@ EvalMat evaluateMaterial(RtxMaterial m, float2 uv0, float2 uv1) {
     em.specWeight = sW;
 
     // Transmission (refraction + optional Beer-Lambert volume absorption & scatter)
-    em.transmission = saturate(m.transmission) * (1.0f - met);
+    em.transmission = saturate(m.transmission * tWMap) * (1.0f - met);
     float3 tCol = saturate(m.transColor);
     if (m.transTexIdx >= 0 && em.transmission > 1e-4f) {
         tCol *= sampleMatTex(m.transTexIdx, baseUv).rgb;
@@ -1042,6 +1044,14 @@ bool sampleBSDF(
             pdf = -1.0f;
             return true;
         }
+        if (em.specIOR <= 1.001f) {
+            // Exact Arnold IOR == 1.0 (air-to-air): passes straight through without bending or entering a solid dielectric
+            L = -V;
+            float3 tint = (em.transDepth <= 1e-5f) ? em.transColor : float3(1.0f, 1.0f, 1.0f);
+            weight = transFactor * tint / max(pTrans, 1e-5f);
+            pdf = -1.0f;
+            return true;
+        }
         float eta = 1.0f / em.specIOR;
         float3 refr = refract(-V, H, eta);
         if (dot(refr, refr) < 1e-6f) {
@@ -1194,15 +1204,24 @@ void evalAnalyticalLightsSplit(
     uint nEval = min(gLightCount, maxEval);
     bool stratified = (gLightCount > maxEval);
     uint ringOffset = stratified ? min((uint)(rand01(rng) * float(gLightCount)), gLightCount - 1u) : 0u;
-    float lightPickScale = stratified ? (float(gLightCount) / float(nEval)) : 1.0f;
+    float basePickScale = stratified ? (float(gLightCount) / float(nEval)) : 1.0f;
 
     float3 shadowOrig = pos + geomN * 2e-3f;
 
     [loop]
-    for (uint k = 0u; k < nEval; ++k) {
-        uint i = stratified ? ((ringOffset + (k * gLightCount) / nEval) % gLightCount) : k;
-        if (!isLightLinked(objId, i)) continue;
+    for (uint i = 0u; i < gLightCount; ++i) {
         RtxLight lt = gLights[i];
+        bool isBoundedLocal = ((lt.type == 1u || lt.type == 2u) && (lt.decay.w > lt.decay.z + 1e-5f));
+        float lightPickScale = 1.0f;
+        if (isBoundedLocal) {
+            float3 dpChk = lt.pos - pos;
+            if (dot(dpChk, dpChk) >= lt.decay.w * lt.decay.w) continue;
+        } else if (stratified) {
+            uint d = (i + gLightCount - ringOffset) % gLightCount;
+            if (((d * nEval) % gLightCount) >= nEval) continue;
+            lightPickScale = basePickScale;
+        }
+        if (!isLightLinked(objId, i)) continue;
         if (!evalAllPrimary && lt.indirectScale <= 1e-5f) continue;
         float dScale = ((lt.flags & 1u) != 0u) ? lt.diffScale : 0.0f;
         float sScale = ((lt.flags & 2u) != 0u) ? lt.specScale : 0.0f;
@@ -1932,6 +1951,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
         // Interior dielectric medium state (Glass / Honey / Jade)
         bool inMedium = false;
+        bool pureTransPath = true;
+        bool passGuideThrough = false;
         float medIor = 1.0f;
         float medDepth = 0.0f;
         float3 medSigmaA = float3(0, 0, 0);
@@ -1939,7 +1960,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
         float medAniso = 0.0f;
 
         for (uint bounce = 0u; bounce < gMaxBounces; ++bounce) {
-            uint mask = (bounce == 0u) ? 0x01u : (inMedium ? 0x03u : 0x02u);
+            // 0x01=Camera/Primary, 0x02=Shadow (traceShadowTransmittanceRGB), 0x04=Secondary GI/Reflection/Transmission
+            uint mask = (bounce == 0u) ? 0x01u : 0x04u;
             SurfaceHit hit = traceClosest(rayOrig, rayDir, mask, rng);
 
             // Real-time Atmospheric Volumetric Fog along primary camera ray [0, hit.t] (covers Arnold + Toon + Sky!)
@@ -2074,7 +2096,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             EvalMat em = evaluateMaterial(mat, hit.uv, hit.uv1);
 
             // Exiting a transmissive dielectric back-face (refract out to air OR Total Internal Reflection!)
-            if (inMedium && !hit.frontFace) {
+            if (inMedium && !hit.frontFace && em.transmission > 0.01f) {
                 if (transDepth >= gMaxTransDepth) break;
                 transDepth++;
                 float3 V = -rayDir;
@@ -2123,15 +2145,17 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 continue;
             }
 
-            if (bounce == 0u) {
-                if (gOnlyArnoldPrimary != 0u && ((mat.flags & 2u) == 0u)) {
+            if (bounce == 0u || (passGuideThrough && s == 0u)) {
+                if (bounce == 0u && gOnlyArnoldPrimary != 0u && ((mat.flags & 2u) == 0u)) {
                     break;
                 }
-                hitAlpha = 1.0f;
-                primaryRough = em.unlit ? 1.0f : em.rough;
-                // Preserve sharp refracted details (e.g. framed paintings / outdoor views) through clear glass panes
-                float guideRough = (em.transmission > 0.5f && em.transAlpha < 0.05f && em.transDepth <= 1e-5f)
-                    ? min(primaryRough, 0.03f) : primaryRough;
+                if (bounce == 0u) {
+                    hitAlpha = 1.0f;
+                    primaryRough = em.unlit ? 1.0f : em.rough;
+                }
+                // Preserve sharp refracted details (e.g. lantern bulbs / framed paintings / outdoor views) through clear glass panes
+                float guideRough = ((em.transmission > 0.25f && em.specIOR <= 1.001f) || (em.transmission > 0.5f && em.transAlpha < 0.05f && em.transDepth <= 1e-5f))
+                    ? min(primaryRough, 0.01f) : (em.unlit ? 1.0f : em.rough);
                 if (s == 0u) {
                     // Effective surface guide albedo for OIDN / A-Trous / DLSS-RR (includes SSS & Transmission color!)
                     float3 guideAlb = em.diffAlbedo + em.sssCol * em.sssWeight + em.transColor * em.transmission;
@@ -2139,7 +2163,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     firstAlbedo = em.unlit ? em.emission : max(guideAlb, float3(0.05f, 0.05f, 0.05f));
                     firstRoughness = guideRough;
                     firstNormal = hit.shadN;
-                    firstLinDepth = hit.t;
+                    if (bounce == 0u) {
+                        firstLinDepth = hit.t;
+                    }
                     if (em.unlit) {
                         firstRrDiffAlbedo = saturate(em.emission);
                         firstRrSpecAlbedo = float3(0.0f, 0.0f, 0.0f);
@@ -2156,15 +2182,18 @@ void main(uint3 tid : SV_DispatchThreadID) {
                         }
                         firstRrSpecAlbedo = specAlb;
                     }
-                    float4 clipP = mul(gViewProj, float4(hit.pos, 1.0f));
-                    firstNdcDepth = saturate((clipP.z / max(clipP.w, 1e-6f)) * 0.5f + 0.5f);
-                    if (gUseDlss != 0u) {
-                        float4 prevClip = mul(gPrevViewProj, float4(hit.pos, 1.0f));
-                        float2 curNdc = clipP.xy / max(abs(clipP.w), 1e-6f);
-                        float2 prevNdc = prevClip.xy / max(abs(prevClip.w), 1e-6f);
-                        firstMotionVec = (prevNdc - curNdc) * 0.5f * float2(float(gWidth), float(gHeight));
+                    if (bounce == 0u) {
+                        float4 clipP = mul(gViewProj, float4(hit.pos, 1.0f));
+                        firstNdcDepth = saturate((clipP.z / max(clipP.w, 1e-6f)) * 0.5f + 0.5f);
+                        if (gUseDlss != 0u) {
+                            float4 prevClip = mul(gPrevViewProj, float4(hit.pos, 1.0f));
+                            float2 curNdc = clipP.xy / max(abs(clipP.w), 1e-6f);
+                            float2 prevNdc = prevClip.xy / max(abs(prevClip.w), 1e-6f);
+                            firstMotionVec = (prevNdc - curNdc) * 0.5f * float2(float(gWidth), float(gHeight));
+                        }
                     }
                 }
+                passGuideThrough = false;
             }
 
             // Add self-emission
@@ -2186,13 +2215,13 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
             // 1. Direct Analytical Lights (NEE + Quad Area MIS + Colored Transmissive Shadows)
             float3 directD, directS;
-            evalAnalyticalLightsSplit(em, hit.pos, hit.geomN, N, V, hit.objId, qmcAreaXi, (bounce == 0u), (bounce == 0u), rng, directD, directS);
+            evalAnalyticalLightsSplit(em, hit.pos, hit.geomN, N, V, hit.objId, qmcAreaXi, pureTransPath, pureTransPath, rng, directD, directS);
             if (bounce == 0u) {
                 radDiff += throughput * directD;
                 radSpec += throughput * directS;
             } else {
                 float3 directTot = throughput * (directD + directS);
-                if (effClamp > 0.0f) {
+                if (!pureTransPath && effClamp > 0.0f) {
                     float peak = max(directTot.r, max(directTot.g, directTot.b));
                     if (peak > effClamp) directTot *= effClamp / peak;
                 }
@@ -2338,13 +2367,16 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 transDepth++;
                 if (bounce == 0u) {
                     pathIsPrimarySpec = (em.transAlpha < 0.04f);
+                    if (em.specIOR <= 1.001f && em.transmission > 0.35f) {
+                        passGuideThrough = true;
+                    }
                 }
                 throughput *= bsdfWeight;
                 prevBsdfPdf = -1.0f;
                 prevSampledSpec = (em.transAlpha < 0.04f);
                 rayOrig = hit.pos - hit.geomN * 2e-3f;
                 rayDir = nextDir;
-                if (!em.thinWalled) {
+                if (!em.thinWalled && (em.specIOR > 1.001f || em.transDepth > 1e-5f)) {
                     inMedium = true;
                     medIor = em.specIOR;
                     medDepth = em.transDepth;
@@ -2361,6 +2393,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 continue;
             }
 
+            pureTransPath = false;
             bool sampledSpec = (lobeType == 1u);
             if (sampledSpec) {
                 if (specDepth >= gMaxSpecDepth) break;

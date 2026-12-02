@@ -2208,23 +2208,23 @@ struct RtxEngine::Impl {
             addPart(grp.nonOpaqueIndices, grp.nonOpaqueTriMats, false);
         };
 
-        appendGroup(scene.groupBoth, 0x03u, false, -1);
-        appendGroup(scene.groupShadowOnly, 0x02u, false, -1);
-        appendGroup(scene.groupPrimaryOnly, 0x01u, false, -1);
+        appendGroup(scene.groupBoth, 0x07u, false, -1);
+        appendGroup(scene.groupShadowOnly, 0x06u, false, -1);
+        appendGroup(scene.groupPrimaryOnly, 0x05u, false, -1);
         staticVertCount = static_cast<uint32_t>(allVerts.size());
 
         instMeshParts.resize(scene.instanceMeshes.size());
         for (size_t mi = 0; mi < scene.instanceMeshes.size(); ++mi) {
-            appendGroup(scene.instanceMeshes[mi].geom, 0x03u, false, static_cast<int32_t>(mi));
+            appendGroup(scene.instanceMeshes[mi].geom, 0x07u, false, static_cast<int32_t>(mi));
         }
 
         dynVertStart = static_cast<uint32_t>(allVerts.size());
         dynIdxStart = static_cast<uint32_t>(allIndices.size());
         dynTriStart = static_cast<uint32_t>(allTriMats.size());
 
-        appendGroup(scene.dynGroupBoth, 0x03u, true, -1);
-        appendGroup(scene.dynGroupShadowOnly, 0x02u, true, -1);
-        appendGroup(scene.dynGroupPrimaryOnly, 0x01u, true, -1);
+        appendGroup(scene.dynGroupBoth, 0x07u, true, -1);
+        appendGroup(scene.dynGroupShadowOnly, 0x06u, true, -1);
+        appendGroup(scene.dynGroupPrimaryOnly, 0x05u, true, -1);
         dynVertCount = static_cast<uint32_t>(allVerts.size()) - dynVertStart;
         const uint32_t dynIdxCount = static_cast<uint32_t>(allIndices.size()) - dynIdxStart;
         const uint32_t dynTriCount = static_cast<uint32_t>(allTriMats.size()) - dynTriStart;
@@ -2658,9 +2658,9 @@ struct RtxEngine::Impl {
             addPart(g.opaqueIndices, g.opaqueTriMats, true);
             addPart(g.nonOpaqueIndices, g.nonOpaqueTriMats, false);
         };
-        appendOv(ovBoth, 0x03u);
-        appendOv(ovShadowOnly, 0x02u);
-        appendOv(ovPrimaryOnly, 0x01u);
+        appendOv(ovBoth, 0x07u);
+        appendOv(ovShadowOnly, 0x06u);
+        appendOv(ovPrimaryOnly, 0x05u);
 
         if (overlayVertStart + ovVerts.size() > vbCapVerts ||
             overlayIdxStart + ovIndices.size() > ibCapIndices ||
@@ -2960,9 +2960,9 @@ struct RtxEngine::Impl {
                 addPart(g.opaqueIndices, g.opaqueTriMats, true);
                 addPart(g.nonOpaqueIndices, g.nonOpaqueTriMats, false);
             };
-            appendDyn(dynBoth, 0x03u);
-            appendDyn(dynShadowOnly, 0x02u);
-            appendDyn(dynPrimaryOnly, 0x01u);
+            appendDyn(dynBoth, 0x07u);
+            appendDyn(dynShadowOnly, 0x06u);
+            appendDyn(dynPrimaryOnly, 0x05u);
 
             if (dVerts.size() > dynVertCap || dIndices.size() > dynIdxCap || dTriMats.size() > dynTriCap) {
                 return false; // Overflowed dynamic headroom -> caller falls back to uploadScene() with larger cap
@@ -2993,9 +2993,9 @@ struct RtxEngine::Impl {
             addPart(g.opaqueIndices, g.opaqueTriMats, true);
             addPart(g.nonOpaqueIndices, g.nonOpaqueTriMats, false);
         };
-        appendOv(ovBoth, 0x03u);
-        appendOv(ovShadowOnly, 0x02u);
-        appendOv(ovPrimaryOnly, 0x01u);
+        appendOv(ovBoth, 0x07u);
+        appendOv(ovShadowOnly, 0x06u);
+        appendOv(ovPrimaryOnly, 0x05u);
 
         if (overlayVertStart + ovVerts.size() > vbCapVerts ||
             overlayIdxStart + ovIndices.size() > ibCapIndices ||
