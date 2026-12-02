@@ -33,8 +33,9 @@ def enabled():
 
 
 def eligible(passes):
-    # Clean brush keeps the line shape: Dash must retain navigation reuse too.
-    return enabled() and any(int(s.get('brush_preset',0)) in (1,2,3) or s.get('line_pattern')==1 and not s.get('brush_preset') for p in (passes or []) for s in p['styles'])
+    # Only CPU-expanded preset styles need navigation caching; GPU-shaded brushes & patterns run at 60+ fps live!
+    from . import retained_viewport
+    return enabled() and any(retained_viewport._preview_preset_active(s) for p in (passes or []) for s in p['styles'])
 
 
 def reset():

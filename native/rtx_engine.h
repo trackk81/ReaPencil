@@ -58,9 +58,13 @@ struct RtxMaterial {
     uint32_t projLayerStart; // start index in gProjLayers (t11)
     uint32_t projLayerCount; // number of world-space projection / post-proj layers
     int32_t transProjLayer;  // direct index into gProjLayers for transmission weight (-1 = none)
+    float thinFilmThickness; // Arnold thinFilmThickness in nm (0 = disabled)
+    float thinFilmIOR;       // Arnold thinFilmIOR (default 1.5)
+    float transDispersion;   // Arnold transmissionDispersion (Abbe number Vd; 0 = disabled)
     float pad2;
+    float pad3;
 };
-static_assert(sizeof(RtxMaterial) == 240, "RtxMaterial size mismatch");
+static_assert(sizeof(RtxMaterial) == 256, "RtxMaterial size mismatch");
 
 struct RtxWorldProjLayer {
     float worldToProjUv[16]; // row-major 4x4 (place3dTexture worldInverseMatrix * planar * optional p2d)

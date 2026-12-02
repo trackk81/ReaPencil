@@ -7,6 +7,7 @@ uniform vec4 eyeVector;
 uniform vec4 lineColor = {0,0,0,1};
 uniform float lineWidth = 1.5;
 uniform vec4 brushParams = {0,1,1,24};
+uniform vec4 patternParams = {0,20,3,0.6};
 uniform float brushScale = 1.0;
 uniform float brushOpacity = 1.0;
 uniform texture2D brushTexture;
@@ -77,8 +78,14 @@ GLSLShader RTGeometry {
         }
         if(GS_IN[0].dynamic>0.5 && GS_IN[0].active==GS_IN[1].active)return;
         vec4 a=gl_in[0].gl_Position,b=gl_in[1].gl_Position;
+        float patAmp=0.0;
+        if(patternParams.x>1.5)patAmp=abs(patternParams.z);
+        if(patternParams.x>5.5)patAmp=abs(patternParams.z)*2.0;
+        float extent=(lineWidth+1.0)*.5;
+        if(brushParams.x>0.0)extent=max(extent,lineWidth*brushScale*(.55+brushParams.y*.25)+1.0);
+        extent+=patAmp+1.0;
         float low=0.0,high=1.0;
-        float mx=1.0+(lineWidth+2.0)/viewportSize.x,my=1.0+(lineWidth+2.0)/viewportSize.y;
+        float mx=1.0+(extent*2.0+2.0)/viewportSize.x,my=1.0+(extent*2.0+2.0)/viewportSize.y;
         if(!clipPlane(a.w+a.z,b.w+b.z,low,high)||!clipPlane(a.w-a.z,b.w-b.z,low,high))return;
         if(!clipPlane(a.w*mx+a.x,b.w*mx+b.x,low,high)||!clipPlane(a.w*mx-a.x,b.w*mx-b.x,low,high))return;
         if(!clipPlane(a.w*my+a.y,b.w*my+b.y,low,high)||!clipPlane(a.w*my-a.y,b.w*my-b.y,low,high))return;
@@ -87,8 +94,6 @@ GLSLShader RTGeometry {
         vec2 delta=(last.xy/last.w-first.xy/first.w)*viewportSize;
         if(dot(delta,delta)<1e-12)return;
         vec2 perpendicular=normalize(vec2(-delta.y,delta.x));
-        float extent=(lineWidth+1.0)*.5;
-        if(brushParams.x>0.0)extent=max(extent,lineWidth*brushScale*(1.0+brushParams.y*.25)+1.0);
         vec2 side=perpendicular*extent*2.0/viewportSize;
         vec2 axis=normalize(delta);
         vec4 start=axis.x>0.0 || (axis.x==0.0 && axis.y<0.0)?a:b;
@@ -119,11 +124,26 @@ GLSLShader RTPixel {
         float z=-(dot(plane.xy,xy)+plane.w)/plane.z*.5+.5;
         return (z>=0.0 && z<=1.0)?z:fallback;
     }
-    float brushNoise(float position,int seed) {
-        uint n=uint(int(floor(position))) ^ (uint(seed)*747796405u);
+    float brushHash(int idx,int seed) {
+        uint n=uint(idx) ^ (uint(seed)*747796405u);
         n=(n^(n>>16u))*2246822519u;
         n=(n^(n>>13u))*3266489917u;
         return float(n^(n>>16u))/4294967295.0;
+    }
+    float brushNoise(float position,int seed) {
+        float fl=floor(position);
+        int i0=int(fl);
+        float t=position-fl;
+        t=t*t*(3.0-2.0*t);
+        return mix(brushHash(i0,seed),brushHash(i0+1,seed),t);
+    }
+    float segSignedDist(vec2 p,vec2 a,vec2 b,out float outT) {
+        vec2 ab=b-a;
+        float len2=max(dot(ab,ab),1e-8);
+        outT=clamp(dot(p-a,ab)/len2,0.0,1.0);
+        vec2 d=p-(a+ab*outT);
+        float s=(ab.x*d.y-ab.y*d.x)>=0.0?1.0:-1.0;
+        return length(d)*s;
     }
     void main() {
         bool reduceWidth=widthDepthReduction.y>widthDepthReduction.x;
@@ -143,29 +163,83 @@ GLSLShader RTPixel {
             if(currentWidth<=0.0)discard;
         }
         float coverage=clamp((currentWidth+1.0)*.5-abs(PS_IN.strip.x),0.0,1.0);
-        int brush=int(brushParams.x);
-        if(brush>0){
+        int brush=int(brushParams.x+0.5);
+        int pat=int(patternParams.x+0.5);
+        if(brush>0 || pat>0){
             float along=dot(PS_IN.brushAxis.xy,gl_FragCoord.xy)+PS_IN.brushAxis.z;
             float across=dot(PS_IN.centerLine.xy,gl_FragCoord.xy)+PS_IN.centerLine.z;
             if(dot(PS_IN.brushAxis.xy,vec2(PS_IN.centerLine.y,-PS_IN.centerLine.x))<0.0)across=-across;
-            float width=currentWidth*brushScale;
-            if(brush==4){
-                float v=.5-across/max(width,.001);
-                coverage=(v>=0.0 && v<=1.0)?texture(brushSampler,vec2(fract(along/max(brushParams.w,.001)),v)).a*brushParams.z:0.0;
-            }else{
-                int lanes=brush==1?7:brush==2?9:5;
-                if(brush==3)width*=.55;
-                float spacing=width/float(lanes);
-                float envelope=.6+.4*brushNoise(along*.055,brush*97);
-                float sharedOffset=width*.1*brushParams.y*(brushNoise(along*.12,brush*73)-.5);
-                float threshold=1.0-(brush==1?.90:brush==2?.67:.84)*brushParams.z;
-                coverage=0.0;
-                for(int lane=0;lane<lanes;++lane){
-                    if(brushNoise(along*.9,lane+brush*41)<=threshold)continue;
-                    float offset=(float(lane)-float(lanes-1)*.5)*spacing*envelope+sharedOffset;
-                    offset+=width*.13*brushParams.y*(brushNoise(along*.65,lane+brush*17)-.5);
-                    coverage=max(coverage,clamp(spacing*.56+.5-abs(across-offset),0.0,1.0));
+            float period=max(patternParams.y,1.0);
+            float amp=patternParams.z;
+            if(pat==1){
+                if(fract(along/period)>=patternParams.w)discard;
+            }else if(pat==2){
+                float f=fract(along/period);
+                float off=amp*(1.0-4.0*abs(f-0.5));
+                float sl=sqrt(1.0+(4.0*amp/period)*(4.0*amp/period));
+                across=(across-off)/sl;
+            }else if(pat==3){
+                float q=along/period;
+                float off=amp*sin(6.2831853*q);
+                float d=6.2831853*amp/period*cos(6.2831853*q);
+                across=(across-off)/sqrt(1.0+d*d);
+            }else if(pat==4){
+                float f=fract(along/period);
+                float off=-amp*sin(3.14159265*f);
+                float d=-3.14159265*amp/period*cos(3.14159265*f);
+                across=(across-off)/sqrt(1.0+d*d);
+            }else if(pat==5){
+                float cell=floor(along/period);
+                float bestA=1e9,bestAlong=along;
+                vec2 pt=vec2(along,across);
+                for(int c=-1;c<=1;++c){
+                    float cx=(cell+float(c)+0.5)*period;
+                    vec2 p0=vec2(cx+0.275*period,-amp);
+                    vec2 p1=vec2(cx-0.275*period,amp);
+                    float st;float sd=segSignedDist(pt,p0,p1,st);
+                    if(abs(sd)<abs(bestA)){bestA=sd;bestAlong=(cell+float(c)+st)*period;}
                 }
+                across=bestA;along=bestAlong;
+            }else if(pat==6){
+                float cell=floor(along/period);
+                float bestA=1e9,bestAlong=along;
+                vec2 pt=vec2(along,across);
+                for(int c=-1;c<=1;++c){
+                    float base=(cell+float(c))*period;
+                    vec2 prev=vec2(base,0.0);
+                    for(int k=1;k<=10;++k){
+                        float u=float(k)*0.1;
+                        float ang=6.2831853*u;
+                        vec2 cur=vec2(base+u*period+0.34*period*sin(ang),amp*(1.0-cos(ang)));
+                        float st;float sd=segSignedDist(pt,prev,cur,st);
+                        if(abs(sd)<abs(bestA)){bestA=sd;bestAlong=base+(float(k-1)+st)*0.1*period;}
+                        prev=cur;
+                    }
+                }
+                across=bestA;along=bestAlong;
+            }
+            if(brush>0){
+                float width=currentWidth*brushScale;
+                if(brush==4){
+                    float v=.5-across/max(width,.001);
+                    coverage=(v>=0.0 && v<=1.0)?texture(brushSampler,vec2(fract(along/max(brushParams.w,.001)),v)).a*brushParams.z:0.0;
+                }else{
+                    int lanes=brush==1?7:brush==2?9:5;
+                    if(brush==3)width*=.55;
+                    float spacing=width/float(lanes);
+                    float envelope=.6+.4*brushNoise(along*.055,brush*97);
+                    float sharedOffset=width*.1*brushParams.y*(brushNoise(along*.12,brush*73)-.5);
+                    float threshold=1.0-(brush==1?.90:brush==2?.67:.84)*brushParams.z;
+                    coverage=0.0;
+                    for(int lane=0;lane<lanes;++lane){
+                        if(brushNoise(along*.9,lane+brush*41)<=threshold)continue;
+                        float offset=(float(lane)-float(lanes-1)*.5)*spacing*envelope+sharedOffset;
+                        offset+=width*.13*brushParams.y*(brushNoise(along*.65,lane+brush*17)-.5);
+                        coverage=max(coverage,clamp(spacing*.56+.5-abs(across-offset),0.0,1.0));
+                    }
+                }
+            }else{
+                coverage=clamp((currentWidth+1.0)*.5-abs(across),0.0,1.0);
             }
             coverage*=brushOpacity;
         }

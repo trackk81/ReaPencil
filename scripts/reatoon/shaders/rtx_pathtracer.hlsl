@@ -62,7 +62,11 @@ struct RtxMaterial {
     uint projLayerStart; // start index in gProjLayers (t11)
     uint projLayerCount; // number of world-space projection / post-proj layers
     int transProjLayer;  // direct index into gProjLayers for transmission weight (-1 = none)
+    float thinFilmThickness; // Arnold thinFilmThickness in nm (0 = disabled)
+    float thinFilmIOR;       // Arnold thinFilmIOR (default 1.5)
+    float transDispersion;   // Arnold transmissionDispersion (Abbe number Vd; 0 = disabled)
     float pad2;
+    float pad3;
 };
 
 struct RtxWorldProjLayer {
@@ -395,10 +399,270 @@ float4 sampleMatTex(int texIdx, float2 uv) {
     return gTextures[NonUniformResourceIndex(texIdx)].SampleLevel(gLinearWrap, uv, 0);
 }
 
-float4 evalWorldProjLayer(RtxWorldProjLayer pl, float3 worldPos, float2 baseUv, out float outScalar) {
+float4 projParamVec(float4x4 m, uint idx) {
+    // Unpacks floats [idx*4 .. idx*4+3] from column-major float4x4 (matches Python mat16[idx*4 : idx*4+4])
+    return float4(m[0][idx], m[1][idx], m[2][idx], m[3][idx]);
+}
+
+float4 sampleLut1D(int texIdx, float u) {
+    float s = saturate(u);
+    if (texIdx < 0) return float4(s, s, s, s);
+    float su = clamp(s, 0.5f / 512.0f, 1.0f - 0.5f / 512.0f);
+    return sampleMatTex(texIdx, float2(su, 0.5f));
+}
+
+// --- 3D Procedural Noise (aiNoise FBM & aiCellNoise Worley) ---
+float hash31(int3 p) {
+    uint h = (uint)p.x * 374761393u + (uint)p.y * 668265263u + (uint)p.z * 2147483647u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return float((h ^ (h >> 16u)) & 0x00FFFFFFu) / 16777215.0f;
+}
+
+float3 hash33(int3 p) {
+    uint h0 = (uint)p.x * 374761393u + (uint)p.y * 668265263u + (uint)p.z * 1442695041u;
+    uint h1 = h0 ^ 0x27d4eb2du;
+    uint h2 = h0 ^ 0x165667b1u;
+    h0 = ((h0 ^ (h0 >> 13u)) * 1274126177u); h0 ^= (h0 >> 16u);
+    h1 = ((h1 ^ (h1 >> 13u)) * 1274126177u); h1 ^= (h1 >> 16u);
+    h2 = ((h2 ^ (h2 >> 13u)) * 1274126177u); h2 ^= (h2 >> 16u);
+    return float3(h0 & 0xFFFFu, h1 & 0xFFFFu, h2 & 0xFFFFu) / 65535.0f;
+}
+
+float valueNoise3D(float3 p) {
+    int3 i = (int3)floor(p);
+    float3 f = frac(p);
+    f = f * f * (3.0f - 2.0f * f);
+    float c000 = hash31(i + int3(0, 0, 0));
+    float c100 = hash31(i + int3(1, 0, 0));
+    float c010 = hash31(i + int3(0, 1, 0));
+    float c110 = hash31(i + int3(1, 1, 0));
+    float c001 = hash31(i + int3(0, 0, 1));
+    float c101 = hash31(i + int3(1, 0, 1));
+    float c011 = hash31(i + int3(0, 1, 1));
+    float c111 = hash31(i + int3(1, 1, 1));
+    float c00 = lerp(c000, c100, f.x);
+    float c10 = lerp(c010, c110, f.x);
+    float c01 = lerp(c001, c101, f.x);
+    float c11 = lerp(c011, c111, f.x);
+    return lerp(lerp(c00, c10, f.y), lerp(c01, c11, f.y), f.z);
+}
+
+float evalNoise3D(float3 p, int octaves, float lacunarity, float distortion, float amplitude) {
+    if (abs(distortion) > 1e-4f) {
+        float3 d = float3(
+            valueNoise3D(p + float3(17.1f, 3.7f, 9.2f)),
+            valueNoise3D(p + float3(5.3f, 23.9f, 11.4f)),
+            valueNoise3D(p + float3(13.7f, 7.1f, 31.3f))
+        ) * 2.0f - 1.0f;
+        p += d * distortion;
+    }
+    float acc = 0.0f;
+    float norm = 0.0f;
+    float amp = 1.0f;
+    float freq = 1.0f;
+    int nOct = clamp(octaves, 1, 8);
+    [loop]
+    for (int i = 0; i < nOct; ++i) {
+        acc += valueNoise3D(p * freq) * amp;
+        norm += amp;
+        amp *= 0.5f;
+        freq *= max(lacunarity, 1.0f);
+    }
+    return saturate((acc / max(norm, 1e-5f)) * max(amplitude, 0.0f));
+}
+
+float evalCellNoise3D(float3 p, float randomness, float amplitude, int mode) {
+    int3 ip = (int3)floor(p);
+    float3 fp = frac(p);
+    float minD1 = 8.0f;
+    float minD2 = 8.0f;
+    float cellId = 0.0f;
+    float rnd = saturate(randomness);
+    [loop]
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                int3 cell = ip + int3(dx, dy, dz);
+                float3 jitter = lerp(float3(0.5f, 0.5f, 0.5f), hash33(cell), rnd);
+                float3 diff = float3(dx, dy, dz) + jitter - fp;
+                float d = length(diff);
+                if (d < minD1) {
+                    minD2 = minD1;
+                    minD1 = d;
+                    cellId = hash31(cell);
+                } else if (d < minD2) {
+                    minD2 = d;
+                }
+            }
+        }
+    }
+    // mode: 0=noise/cell, 1=worley1 (F1), 2=worley2 (F2-F1), 3=alligator
+    float v = (mode == 0) ? cellId : ((mode == 2) ? (minD2 - minD1) : minD1);
+    return saturate(v * max(amplitude, 0.0f));
+}
+
+// --- Hardware RT RayQuery Ambient Occlusion (aiAmbientOcclusion) ---
+float evalAmbientOcclusionDXR(float3 worldPos, float3 N, float farClip, float spread, float falloff, bool invertN, inout uint rng) {
+    float3 aoN = normalize(invertN ? -N : N);
+    float3 T, B;
+    buildOrthonormalBasis(aoN, T, B);
+    float tMax = max(farClip, 1e-3f);
+    float sp = clamp(spread, 0.01f, 1.0f);
+    float occ = 0.0f;
+    const uint kSamples = 4u;
+    [loop]
+    for (uint s = 0u; s < kSamples; ++s) {
+        float2 xi = rand2(rng);
+        float r = sqrt(saturate((float(s) + xi.x) / float(kSamples))) * sp;
+        float phi = TWO_PI * xi.y;
+        float z = sqrt(max(1.0f - r * r, 0.0f));
+        float3 dir = normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + aoN * z);
+
+        RayDesc ray;
+        ray.Origin = worldPos + aoN * 2e-3f;
+        ray.Direction = dir;
+        ray.TMin = 1e-3f;
+        ray.TMax = tMax;
+
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> q;
+        q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0x02u, ray);
+        q.Proceed();
+        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+            float hitT = q.CommittedRayT();
+            occ += (falloff > 1e-4f) ? exp(-falloff * hitT) : 1.0f;
+        }
+    }
+    return saturate(1.0f - occ / float(kSamples));
+}
+
+// --- Hardware RT RayQuery Curvature (aiCurvature: convex / concave / both) ---
+float evalCurvatureDXR(float3 worldPos, float3 N, float radius, float bias, float mult, int mode, float threshold, inout uint rng) {
+    float3 n = normalize(N);
+    float3 T, B;
+    buildOrthonormalBasis(n, T, B);
+    float baseR = max(radius, 1e-3f);
+    float sumC = 0.0f;
+    const uint kProbes = 4u;
+    [loop]
+    for (uint k = 0u; k < kProbes; ++k) {
+        float2 xi = rand2(rng);
+        float phi = (float(k) + xi.x) * (0.5f * PI);
+        float r = baseR * (0.45f + 0.55f * xi.y);
+        float3 tangOff = (T * cos(phi) + B * sin(phi)) * r;
+
+        // Probe 1: check for concave wall rising inside the hemisphere above the tangent offset
+        float3 liftOrig = worldPos + n * (0.04f * r);
+        float3 probeTop = worldPos + n * (0.65f * r) + tangOff;
+        float3 toTop = probeTop - liftOrig;
+        float toTopLen = length(toTop);
+
+        RayDesc r1;
+        r1.Origin = liftOrig;
+        r1.Direction = toTop / max(toTopLen, 1e-5f);
+        r1.TMin = 1e-4f;
+        r1.TMax = toTopLen;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> q1;
+        q1.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0x02u, r1);
+        q1.Proceed();
+
+        float signedCurv = 0.0f;
+        if (q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+            signedCurv = -saturate(1.0f - q1.CommittedRayT() / max(toTopLen, 1e-5f));
+        } else {
+            // Probe 2: drop vertically along -N from probeTop to measure surface drop-off (convex) or rise (concave)
+            RayDesc r2;
+            r2.Origin = probeTop;
+            r2.Direction = -n;
+            r2.TMin = 1e-4f;
+            r2.TMax = 1.65f * r;
+            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> q2;
+            q2.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0x02u, r2);
+            q2.Proceed();
+            if (q2.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+                signedCurv = clamp((q2.CommittedRayT() - 0.65f * r) / r, -1.0f, 1.0f);
+            } else {
+                signedCurv = 1.0f;
+            }
+        }
+        float c = (mode == 1) ? max(-signedCurv, 0.0f) : ((mode == 2) ? abs(signedCurv) : max(signedCurv, 0.0f));
+        sumC += c;
+    }
+    float val = sumC / float(kProbes);
+    val = saturate((val - threshold) * max(mult, 0.0f));
+    float b = clamp(bias, 0.001f, 0.999f);
+    if (abs(b - 0.5f) > 1e-3f && val > 1e-5f) {
+        val = pow(val, log(b) / log(0.5f));
+    }
+    return saturate(val);
+}
+
+// --- Seamless 3D Triplanar Box Projection (aiTriplanar) ---
+float4 evalTriplanarDXR(int texIdx, float3 worldPos, float3 N, float3 scale, float3 offset, float3 rotRad, float blend) {
+    float3 p = worldPos * scale + offset;
+    float3 an = abs(normalize(N));
+    float sharpness = lerp(32.0f, 2.0f, saturate(blend));
+    float3 w = pow(max(an, float3(1e-4f, 1e-4f, 1e-4f)), sharpness);
+    w /= max(w.x + w.y + w.z, 1e-5f);
+    float2 uvX = p.zy;
+    float2 uvY = p.xz;
+    float2 uvZ = p.xy;
+    if (abs(rotRad.x) > 1e-4f) { float c = cos(rotRad.x), s = sin(rotRad.x); uvX = float2(c * uvX.x - s * uvX.y, s * uvX.x + c * uvX.y); }
+    if (abs(rotRad.y) > 1e-4f) { float c = cos(rotRad.y), s = sin(rotRad.y); uvY = float2(c * uvY.x - s * uvY.y, s * uvY.x + c * uvY.y); }
+    if (abs(rotRad.z) > 1e-4f) { float c = cos(rotRad.z), s = sin(rotRad.z); uvZ = float2(c * uvZ.x - s * uvZ.y, s * uvZ.x + c * uvZ.y); }
+    float4 cx = sampleMatTex(texIdx, uvX);
+    float4 cy = sampleMatTex(texIdx, uvY);
+    float4 cz = sampleMatTex(texIdx, uvZ);
+    return cx * w.x + cy * w.y + cz * w.z;
+}
+
+float4 evalWorldProjLayer(
+    RtxWorldProjLayer pl, float3 worldPos, float3 N, bool frontFace,
+    float2 baseUv, float facingRatio, inout uint rng, out float outScalar
+) {
     float4 pCol = float4(1.0f, 1.0f, 1.0f, 1.0f);
     float pVal = 1.0f;
-    if (pl.projTexIdx >= 0) {
+    if ((pl.flags & 65536u) != 0u) {
+        // samplerInfo.flippedNormal (0 = front face, 1 = back face)
+        float fn = frontFace ? 0.0f : 1.0f;
+        pCol = sampleLut1D(pl.projTexIdx, fn);
+        pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    } else if ((pl.flags & 4096u) != 0u) {
+        // Real-time Hardware RT aiAmbientOcclusion
+        float4 v0 = projParamVec(pl.worldToProjUv, 0u);
+        float ao = evalAmbientOcclusionDXR(worldPos, N, v0.x, v0.y, v0.z, v0.w > 0.5f, rng);
+        pCol = sampleLut1D(pl.projTexIdx, ao);
+        pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    } else if ((pl.flags & 8192u) != 0u) {
+        // Real-time Hardware RT aiCurvature
+        float4 v0 = projParamVec(pl.worldToProjUv, 0u);
+        float4 v1 = projParamVec(pl.worldToProjUv, 1u);
+        float curv = evalCurvatureDXR(worldPos, N, v0.x, v0.y, v0.z, (int)round(v0.w), v1.x, rng);
+        pCol = sampleLut1D(pl.projTexIdx, curv);
+        pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    } else if ((pl.flags & 16384u) != 0u) {
+        // Seamless 3D aiTriplanar box projection
+        float4 v0 = projParamVec(pl.worldToProjUv, 0u);
+        float4 v1 = projParamVec(pl.worldToProjUv, 1u);
+        float4 v2 = projParamVec(pl.worldToProjUv, 2u);
+        pCol = evalTriplanarDXR(pl.projTexIdx, worldPos, N, v0.xyz, v1.xyz, v2.xyz, v0.w);
+        pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    } else if ((pl.flags & 32768u) != 0u) {
+        // Seamless 3D aiNoise / aiCellNoise
+        float4 v0 = projParamVec(pl.worldToProjUv, 0u);
+        float4 v1 = projParamVec(pl.worldToProjUv, 1u);
+        float4 v2 = projParamVec(pl.worldToProjUv, 2u);
+        float4 v3 = projParamVec(pl.worldToProjUv, 3u);
+        float3 np = worldPos * v0.xyz + v1.xyz + float3(v3.x, v3.x * 0.73f, v3.x * 1.31f);
+        float nv = (v2.y > 0.5f)
+            ? evalCellNoise3D(np, v2.x, v2.z, (int)round(v2.w))
+            : evalNoise3D(np, (int)round(v0.w), v1.w, v2.x, v2.z);
+        pCol = sampleLut1D(pl.projTexIdx, nv);
+        pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    } else if ((pl.flags & 2048u) != 0u) {
+        // Real-time samplerInfo.facingRatio / aiFacingRatio
+        pCol = sampleLut1D(pl.projTexIdx, saturate(facingRatio));
+        pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    } else if (pl.projTexIdx >= 0) {
         float4 q = mul(pl.worldToProjUv, float4(worldPos, 1.0f));
         bool clampOutside = ((pl.flags & 32u) != 0u);
         if (clampOutside && (q.x < 0.0f || q.x > 1.0f || q.y < 0.0f || q.y > 1.0f)) {
@@ -408,10 +672,10 @@ float4 evalWorldProjLayer(RtxWorldProjLayer pl, float3 worldPos, float2 baseUv, 
             pCol = sampleMatTex(pl.projTexIdx, q.xy);
             pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
         }
-        if ((pl.flags & 64u) != 0u) {
-            pCol.rgb = saturate(1.0f - pCol.rgb);
-            pVal = saturate(1.0f - pVal);
-        }
+    }
+    if ((pl.flags & 64u) != 0u) {
+        pCol.rgb = saturate(1.0f - pCol.rgb);
+        pVal = saturate(1.0f - pVal);
     }
     if (pl.uvMaskTexIdx >= 0) {
         float4 ms = sampleMatTex(pl.uvMaskTexIdx, baseUv);
@@ -464,7 +728,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
         : RAY_FLAG_NONE;
 
     [loop]
-    for (uint step = 0u; step < 4u; ++step) {
+    for (uint step = 0u; step < 6u; ++step) {
         if (remT <= 2e-3f) break;
         RayDesc ray;
         ray.Origin = curOrig;
@@ -529,7 +793,10 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
             float2 hitUv = gVertices[i0].uv * (1.0f - b.x - b.y) + gVertices[i1].uv * b.x + gVertices[i2].uv * b.y;
             float3 hitPos = curOrig + dir * hitT;
             float pVal;
-            evalWorldProjLayer(gProjLayers[m.transProjLayer], hitPos, hitUv, pVal);
+            float3 shdN = normalize(gN);
+            float shdFr = saturate(abs(dot(shdN, dir)));
+            uint shdRng = 0x9e3779b9u ^ triIdx ^ (gSampleIndex * 1664525u);
+            evalWorldProjLayer(gProjLayers[m.transProjLayer], hitPos, shdN, isFront, hitUv, shdFr, shdRng, pVal);
             trW *= pVal;
         } else if (m.pbrTexIdx >= 0) {
             float2 b = q.CommittedTriangleBarycentrics();
@@ -541,9 +808,14 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
         }
 
         float3 tCol = saturate(m.transColor);
-        if (!isFront) {
+        bool isThin = ((m.flags & 64u) != 0u);
+        if (isThin) {
+            // Thin-walled sheets have zero thickness -> ignore transDepth/transScatter volume extinction!
+            float thinF = (m.thinFilmThickness > 1e-3f) ? 0.08f : f0;
+            transmittance *= trW * lerp(float3(1.0f, 1.0f, 1.0f), tCol, 0.5f) * saturate(1.0f - thinF);
+        } else if (!isFront) {
             // Exiting a transmissive solid or passing through the back of a single-sided sheet
-            float backTr = (step == 0) ? trW : 1.0f;
+            float backTr = (step == 0u) ? trW : 1.0f;
             if (m.transDepth > 1e-5f) {
                 float3 sigA = -log(max(tCol, float3(1e-4f, 1e-4f, 1e-4f))) / m.transDepth;
                 float3 sigS = max(m.transScatter, float3(0, 0, 0)) / m.transDepth;
@@ -785,11 +1057,15 @@ struct EvalMat {
     float coatAlpha;
     float coatWeight;
     float coatF0;
+    float coatIOR;
     float metalness;
     float specWeight;
     float transmission;
     float transDepth;
     float transScatterAniso;
+    float transDispersion;
+    float thinFilmThickness;
+    float thinFilmIOR;
     float sssWeight;
     float sssAniso;
     bool thinWalled;
@@ -805,11 +1081,11 @@ float3 applyMayaBlend(float3 baseCol, float3 topCol, float alpha, uint mode) {
     if (mode == 7u) return lerp(baseCol, abs(baseCol - topCol), a);                // Difference
     if (mode == 8u) return lerp(baseCol, max(baseCol, topCol), a);                 // Lighten
     if (mode == 9u) return lerp(baseCol, min(baseCol, topCol), a);                 // Darken
-    if (mode == 10u) {                                                             // Arnold layer_rgba hard_light (Maya Saturate)
+    if (mode == 10u) {                                                             // Arnold layer_rgba hard_light (Maya Saturate: branches on baseCol <= 0.5!)
         float3 hl = float3(
-            (topCol.r <= 0.5f) ? (2.0f * baseCol.r * topCol.r) : (1.0f - 2.0f * (1.0f - baseCol.r) * (1.0f - topCol.r)),
-            (topCol.g <= 0.5f) ? (2.0f * baseCol.g * topCol.g) : (1.0f - 2.0f * (1.0f - baseCol.g) * (1.0f - topCol.g)),
-            (topCol.b <= 0.5f) ? (2.0f * baseCol.b * topCol.b) : (1.0f - 2.0f * (1.0f - baseCol.b) * (1.0f - topCol.b))
+            (baseCol.r <= 0.5f) ? (2.0f * baseCol.r * topCol.r) : (1.0f - 2.0f * (1.0f - baseCol.r) * (1.0f - topCol.r)),
+            (baseCol.g <= 0.5f) ? (2.0f * baseCol.g * topCol.g) : (1.0f - 2.0f * (1.0f - baseCol.g) * (1.0f - topCol.g)),
+            (baseCol.b <= 0.5f) ? (2.0f * baseCol.b * topCol.b) : (1.0f - 2.0f * (1.0f - baseCol.b) * (1.0f - topCol.b))
         );
         return lerp(baseCol, hl, a);
     }
@@ -818,7 +1094,10 @@ float3 applyMayaBlend(float3 baseCol, float3 topCol, float alpha, uint mode) {
     return lerp(baseCol, topCol, a);                                               // Over (1)
 }
 
-EvalMat evaluateMaterial(RtxMaterial m, float3 worldPos, float2 uv0, float2 uv1) {
+EvalMat evaluateMaterial(
+    RtxMaterial m, float3 worldPos, float3 N, bool frontFace,
+    float2 uv0, float2 uv1, float facingRatio, inout uint rng
+) {
     EvalMat em;
     float2 baseUv = ((m.flags & 16u) != 0u) ? uv1 : uv0;
     float3 bCol = m.baseColor;
@@ -846,19 +1125,21 @@ EvalMat evaluateMaterial(RtxMaterial m, float3 worldPos, float2 uv0, float2 uv1)
         coatW = saturate(coatW * sampleMatTex(m.coatTexIdx, baseUv).r);
     }
     if (m.projLayerCount > 0u) {
+        const uint kDynMask = (2048u | 4096u | 8192u | 16384u | 32768u | 65536u);
         [loop]
         for (uint pi = 0u; pi < m.projLayerCount; ++pi) {
             RtxWorldProjLayer pl = gProjLayers[m.projLayerStart + pi];
             uint targetCh = (pl.flags >> 8u) & 3u;
+            bool isDyn = ((pl.flags & kDynMask) != 0u);
             float pScalar = 1.0f;
             float4 pSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
-            if (pl.projTexIdx >= 0 || pl.uvMaskTexIdx >= 0) {
-                pSample = evalWorldProjLayer(pl, worldPos, baseUv, pScalar);
+            if (pl.projTexIdx >= 0 || pl.uvMaskTexIdx >= 0 || isDyn) {
+                pSample = evalWorldProjLayer(pl, worldPos, N, frontFace, baseUv, facingRatio, rng, pScalar);
             }
             if (targetCh == 0u) {
                 bool projIsAlpha = ((pl.flags & 16u) != 0u);
                 float3 topCol = (pl.colorTexIdx >= 0) ? sampleMatTex(pl.colorTexIdx, baseUv).rgb
-                              : ((!projIsAlpha && pl.projTexIdx >= 0) ? (pl.color * pSample.rgb) : pl.color);
+                              : ((!projIsAlpha && (pl.projTexIdx >= 0 || isDyn)) ? (pl.color * pSample.rgb) : pl.color);
                 float topAlpha = projIsAlpha ? (pl.alpha * pScalar) : pl.alpha;
                 bCol = applyMayaBlend(bCol, topCol, topAlpha, pl.flags & 15u);
             } else if (targetCh == 1u) {
@@ -889,10 +1170,13 @@ EvalMat evaluateMaterial(RtxMaterial m, float3 worldPos, float2 uv0, float2 uv1)
         tCol *= sampleMatTex(m.transTexIdx, baseUv).rgb;
     }
     em.transColor = saturate(tCol);
-    em.transDepth = max(m.transDepth, 0.0f);
-    em.transScatter = max(m.transScatter, float3(0, 0, 0));
-    em.transScatterAniso = clamp(m.transScatterAniso, -0.95f, 0.95f);
     em.thinWalled = ((m.flags & 64u) != 0u);
+    em.transDepth = em.thinWalled ? 0.0f : max(m.transDepth, 0.0f);
+    em.transScatter = em.thinWalled ? float3(0, 0, 0) : max(m.transScatter, float3(0, 0, 0));
+    em.transScatterAniso = clamp(m.transScatterAniso, -0.95f, 0.95f);
+    em.transDispersion = em.thinWalled ? 0.0f : max(m.transDispersion, 0.0f);
+    em.thinFilmThickness = max(m.thinFilmThickness, 0.0f);
+    em.thinFilmIOR = max(m.thinFilmIOR, 1.0f);
 
     // Subsurface Scattering (exact Arnold aiStandardSurface blending: (1-trans)*((1-sss)*base + sss*SSS))
     float rawSssW = saturate(m.sssWeight);
@@ -924,13 +1208,17 @@ EvalMat evaluateMaterial(RtxMaterial m, float3 worldPos, float2 uv0, float2 uv1)
     float cr = clamp(m.coatRoughness, 0.02f, 1.0f);
     em.coatAlpha = max(cr * cr, 0.002f);
     if (em.coatWeight > 0.05f) em.rough = min(em.rough, cr);
-    float f0c = (m.coatIOR - 1.0f) / max(m.coatIOR + 1.0f, 1e-4f);
+    em.coatIOR = max(m.coatIOR, 1.0f);
+    float f0c = (em.coatIOR - 1.0f) / max(em.coatIOR + 1.0f, 1e-4f);
     em.coatF0 = f0c * f0c;
     em.emission = m.emissionColor * m.emissionWeight;
     if (m.emissionTexIdx >= 0 && m.emissionWeight > 0.0f) {
         em.emission *= sampleMatTex(m.emissionTexIdx, baseUv).rgb;
     }
     em.unlit = ((m.flags & 8u) != 0u) || (m.baseWeight <= 1e-4f && sW <= 1e-4f && met <= 1e-4f && em.coatWeight <= 1e-4f && em.transmission <= 1e-4f && rawSssW <= 1e-4f);
+    if (em.unlit && m.projLayerCount > 0u && m.emissionTexIdx < 0 && m.emissionWeight > 0.0f) {
+        em.emission *= bColClamped;
+    }
     return em;
 }
 
@@ -950,6 +1238,109 @@ float fresnelDielectric(float cosI, float etaI, float etaT) {
     float rParl = (etaT * cosI - etaI * cosT) / max(etaT * cosI + etaI * cosT, 1e-6f);
     float rPerp = (etaI * cosI - etaT * cosT) / max(etaI * cosI + etaT * cosT, 1e-6f);
     return saturate(0.5f * (rParl * rParl + rPerp * rPerp));
+}
+
+// Wyman-Sloan-Shirley (2013) piecewise-Gaussian CIE 1931 XYZ color matching functions (wl in nm)
+float3 evalCieXyz(float wl) {
+    float t1 = (wl - 442.0f) * ((wl < 442.0f) ? 0.0624f : 0.0374f);
+    float t2 = (wl - 599.8f) * ((wl < 599.8f) ? 0.0264f : 0.0323f);
+    float t3 = (wl - 501.1f) * ((wl < 501.1f) ? 0.0490f : 0.0382f);
+    float x = 0.362f * exp(-0.5f * t1 * t1) + 1.056f * exp(-0.5f * t2 * t2) - 0.065f * exp(-0.5f * t3 * t3);
+    float u1 = (wl - 568.8f) * ((wl < 568.8f) ? 0.0213f : 0.0247f);
+    float u2 = (wl - 530.9f) * ((wl < 530.9f) ? 0.0613f : 0.0322f);
+    float y = 0.821f * exp(-0.5f * u1 * u1) + 0.286f * exp(-0.5f * u2 * u2);
+    float v1 = (wl - 437.0f) * ((wl < 437.0f) ? 0.0845f : 0.0278f);
+    float v2 = (wl - 459.0f) * ((wl < 459.0f) ? 0.0385f : 0.0725f);
+    float z = 1.217f * exp(-0.5f * v1 * v1) + 0.681f * exp(-0.5f * v2 * v2);
+    return float3(x, y, z);
+}
+
+// White-balanced spectral sampling weight over [400, 700] nm: integral/300 == (1, 1, 1)
+float3 evalSpectralWeightRGB(float wl) {
+    float3 xyz = evalCieXyz(wl);
+    float3 rgb = float3(
+         3.2404542f * xyz.x - 1.5371385f * xyz.y - 0.4985314f * xyz.z,
+        -0.9692660f * xyz.x + 1.8760108f * xyz.y + 0.0415560f * xyz.z,
+         0.0556434f * xyz.x - 0.2040259f * xyz.y + 1.0572252f * xyz.z
+    );
+    return max(rgb, float3(0.0f, 0.0f, 0.0f)) * float3(1.707921f, 2.603977f, 2.762069f);
+}
+
+// Exact Arnold Abbe-number Cauchy chromatic dispersion: n(wl) using Fraunhofer C/d/F lines (nm)
+float evalDispersiveIOR(float nd, float abbe, float wl) {
+    if (abbe <= 1e-3f || wl <= 0.0f) return nd;
+    // 1/486.13^2 - 1/656.27^2 = 1.909544e-6, 1/587.56^2 = 2.896649e-6
+    float invWl2 = 1.0f / (wl * wl);
+    float dn = ((nd - 1.0f) / max(abbe, 1.0f)) * ((invWl2 - 2.896649e-6f) / 1.909544e-6f);
+    return max(nd + dn, 1.01f);
+}
+
+// Exact Airy thin-film interference reflectance (10-band CIE 1931 spectral integration; matches Arnold thinFilm!)
+float3 evalThinFilmAiryRGB(float cos1, float n2, float n3, float thicknessNm, float metalness, float3 metalF0) {
+    cos1 = clamp(cos1, 1e-4f, 1.0f);
+    float n1 = 1.0f;
+    float sin2_1 = max(1.0f - cos1 * cos1, 0.0f);
+    float sin2_2 = (n1 / max(n2, 1.0f)) * (n1 / max(n2, 1.0f)) * sin2_1;
+    if (sin2_2 >= 1.0f) return float3(1.0f, 1.0f, 1.0f);
+    float cos2 = sqrt(max(1.0f - sin2_2, 0.0f));
+
+    // Interface 1: air (n1=1) -> thin film (n2)
+    float r12s = (n1 * cos1 - n2 * cos2) / max(n1 * cos1 + n2 * cos2, 1e-6f);
+    float r12p = (n2 * cos1 - n1 * cos2) / max(n2 * cos1 + n1 * cos2, 1e-6f);
+
+    // Interface 2: thin film (n2) -> substrate (dielectric n3 or conductor metalF0)
+    float sin2_3 = (n2 / max(n3, 1.0f)) * (n2 / max(n3, 1.0f)) * sin2_2;
+    bool tir23 = (sin2_3 >= 1.0f);
+    float r23s = 0.0f, r23p = 0.0f;
+    float phi23s = 0.0f, phi23p = 0.0f;
+    if (!tir23) {
+        float cos3 = sqrt(max(1.0f - sin2_3, 0.0f));
+        r23s = (n2 * cos2 - n3 * cos3) / max(n2 * cos2 + n3 * cos3, 1e-6f);
+        r23p = (n3 * cos2 - n2 * cos3) / max(n3 * cos2 + n2 * cos3, 1e-6f);
+    } else {
+        float cos3im = sqrt(max(sin2_3 - 1.0f, 0.0f));
+        r23s = 1.0f;
+        r23p = 1.0f;
+        phi23s = -2.0f * atan2(n3 * cos3im, max(n2 * cos2, 1e-6f));
+        phi23p = -2.0f * atan2(n2 * cos3im, max(n3 * cos2, 1e-6f));
+    }
+
+    float opd = 2.0f * n2 * thicknessNm * cos2;
+    // 10 wavelengths uniformly spanning [415..685] nm with pre-normalized CIE XYZ -> sRGB weights (sum = 1,1,1)
+    static const float kWls[10] = { 415.0f, 445.0f, 475.0f, 505.0f, 535.0f, 565.0f, 595.0f, 625.0f, 655.0f, 685.0f };
+    float3 sumDiel = float3(0.0f, 0.0f, 0.0f);
+    float3 sumW = float3(0.0f, 0.0f, 0.0f);
+    float r12s2 = r12s * r12s;
+    float r12p2 = r12p * r12p;
+    float r23s2 = r23s * r23s;
+    float r23p2 = r23p * r23p;
+    [unroll]
+    for (int i = 0; i < 10; ++i) {
+        float wl = kWls[i];
+        float3 xyz = evalCieXyz(wl);
+        float3 wRgb = float3(
+             3.2404542f * xyz.x - 1.5371385f * xyz.y - 0.4985314f * xyz.z,
+            -0.9692660f * xyz.x + 1.8760108f * xyz.y + 0.0415560f * xyz.z,
+             0.0556434f * xyz.x - 0.2040259f * xyz.y + 1.0572252f * xyz.z
+        );
+        float delta = TWO_PI * opd / wl;
+        float cds = cos(delta + phi23s);
+        float cdp = cos(delta + phi23p);
+        float Rs = (r12s2 + r23s2 + 2.0f * r12s * r23s * cds) / max(1.0f + r12s2 * r23s2 + 2.0f * r12s * r23s * cds, 1e-6f);
+        float Rp = (r12p2 + r23p2 + 2.0f * r12p * r23p * cdp) / max(1.0f + r12p2 * r23p2 + 2.0f * r12p * r23p * cdp, 1e-6f);
+        sumDiel += (0.5f * (Rs + Rp)) * wRgb;
+        sumW += wRgb;
+    }
+    float3 F_diel = saturate(sumDiel / max(sumW, float3(1e-5f, 1e-5f, 1e-5f)));
+    if (metalness <= 1e-4f) return F_diel;
+    // Conductor substrate interference approximation (phase shift pi at film->metal boundary)
+    float3 r23m = -sqrt(clamp(metalF0, float3(0.01f, 0.01f, 0.01f), float3(0.999f, 0.999f, 0.999f)));
+    float3 r23m2 = r23m * r23m;
+    float3 r12avg = float3(0.5f * (r12s + r12p), 0.5f * (r12s + r12p), 0.5f * (r12s + r12p));
+    float3 r12avg2 = float3(0.5f * (r12s2 + r12p2), 0.5f * (r12s2 + r12p2), 0.5f * (r12s2 + r12p2));
+    float3 cosMet = cos(TWO_PI * opd / float3(615.0f, 540.0f, 460.0f));
+    float3 F_met = saturate((r12avg2 + r23m2 + 2.0f * r12avg * r23m * cosMet) / max(1.0f + r12avg2 * r23m2 + 2.0f * r12avg * r23m * cosMet, 1e-5f));
+    return lerp(F_diel, F_met, metalness);
 }
 
 float3 sampleHenyeyGreenstein(float3 dIn, float g, float2 xi) {
@@ -982,9 +1373,15 @@ float3 sampleCosineHemisphere(float3 N, float2 xi) {
     return normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + N * sqrt(max(0.0f, 1.0f - xi.x)));
 }
 
-// Exact Arnold Standard Surface Fresnel: scales dielectric Fresnel by specColor*specWeight
+// Exact Arnold Standard Surface Fresnel: supports Airy Thin-Film Iridescence + dielectric/conductor Fresnel
 float3 evalArnoldFresnel(EvalMat em, float cosT) {
-    float fd = (em.transmission > 1e-4f) ? fresnelDielectric(cosT, 1.0f, em.specIOR) : fresnelSchlick(cosT, float3(em.f0s, em.f0s, em.f0s)).r;
+    if (em.thinFilmThickness > 1e-3f) {
+        float3 F_irid = evalThinFilmAiryRGB(cosT, em.thinFilmIOR, em.specIOR, em.thinFilmThickness, em.metalness, em.baseCol);
+        return lerp(F_irid * em.specColor * em.specWeight, F_irid, em.metalness);
+    }
+    float fd = (em.transmission > 1e-4f || em.specIOR <= 1.001f)
+        ? fresnelDielectric(cosT, 1.0f, em.specIOR)
+        : fresnelSchlick(cosT, float3(em.f0s, em.f0s, em.f0s)).r;
     float3 F_diel = float3(fd, fd, fd) * em.specColor * em.specWeight;
     float3 F_met = fresnelSchlick(cosT, em.baseCol);
     return lerp(F_diel, F_met, em.metalness);
@@ -1021,7 +1418,8 @@ void computeLobeProbs(
     EvalMat em, float ndotv,
     out float pCoat, out float pSpec, out float pTrans, out float pSss, out float pDiff
 ) {
-    float wCoat = em.coatWeight * fresnelSchlick(ndotv, float3(em.coatF0, em.coatF0, em.coatF0)).r;
+    float fcScalar = (em.coatWeight > 0.0f && em.coatIOR > 1.001f) ? (em.coatWeight * fresnelDielectric(ndotv, 1.0f, em.coatIOR)) : 0.0f;
+    float wCoat = fcScalar;
     float3 F = evalArnoldFresnel(em, ndotv);
     float fLum = luminance(F);
     float wSpec = (1.0f - wCoat) * fLum;
@@ -1032,8 +1430,8 @@ void computeLobeProbs(
 
     // Unbiased importance-sampling floors to prevent extreme firefly weights on grazing/low-F0 dielectrics
     float baseSum = wCoat + wSpec + wTrans + wSss + wDiff + 1e-4f;
-    if (em.coatWeight > 0.01f) wCoat = max(wCoat, 0.12f * baseSum);
-    if (em.specWeight > 0.01f || em.metalness > 0.01f) wSpec = max(wSpec, 0.20f * baseSum);
+    if (em.coatWeight > 0.01f && em.coatIOR > 1.001f) wCoat = max(wCoat, 0.12f * baseSum);
+    if ((em.specWeight > 0.01f && (em.specIOR > 1.001f || em.thinFilmThickness > 1e-3f)) || em.metalness > 0.01f) wSpec = max(wSpec, 0.20f * baseSum);
     if (em.transmission > 0.01f) wTrans = max(wTrans, 0.25f * baseSum * em.transmission);
     if (em.sssWeight > 0.01f) wSss = max(wSss, 0.35f * baseSum * em.sssWeight);
 
@@ -1068,8 +1466,9 @@ void evalBSDFSplit(EvalMat em, float3 N, float3 V, float3 L, out float3 specTerm
     float3 coatF = float3(0, 0, 0);
     float3 coatAtten = float3(1, 1, 1);
     float pdfCoat = 0.0f;
-    if (em.coatWeight > 0.0f) {
-        float3 Fc = fresnelSchlick(vdoth, float3(em.coatF0, em.coatF0, em.coatF0)) * em.coatWeight;
+    if (em.coatWeight > 0.0f && em.coatIOR > 1.001f) {
+        float fc = fresnelDielectric(vdoth, 1.0f, em.coatIOR) * em.coatWeight;
+        float3 Fc = float3(fc, fc, fc);
         coatAtten = 1.0f - Fc;
         float Dc = D_GGX(ndoth, em.coatAlpha);
         float Gc = G1_GGX(ndotv, em.coatAlpha) * G1_GGX(ndotl, em.coatAlpha);
@@ -1104,9 +1503,10 @@ float3 evalBSDF(EvalMat em, float3 N, float3 V, float3 L, out float pdf) {
 
 // lobeType: 0=diffuse, 1=spec/coat, 2=transmission (refraction), 3=random-walk SSS
 bool sampleBSDF(
-    EvalMat em, float3 N, float3 V, inout uint rng,
-    out float3 L, out float3 weight, out float pdf, out uint lobeType
+    EvalMat em, float3 N, float3 V, inout uint rng, inout float rayLambda, float qmcWlU,
+    out float3 L, out float3 weight, out float pdf, out uint lobeType, out float sampledIor
 ) {
+    sampledIor = em.specIOR;
     float ndotv = max(dot(N, V), 1e-4f);
     float pCoat, pSpec, pTrans, pSss, pDiff;
     computeLobeProbs(em, ndotv, pCoat, pSpec, pTrans, pSss, pDiff);
@@ -1134,11 +1534,15 @@ bool sampleBSDF(
         float3 Hlocal = sampleGGXVNDF(Vlocal, em.transAlpha, xi);
         float3 H = normalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z);
         float vdoth = max(dot(V, H), 1e-4f);
-        float3 Fc = (em.coatWeight > 0.0f) ? (fresnelSchlick(vdoth, float3(em.coatF0, em.coatF0, em.coatF0)) * em.coatWeight) : float3(0, 0, 0);
+        float fcS = (em.coatWeight > 0.0f && em.coatIOR > 1.001f) ? (fresnelDielectric(vdoth, 1.0f, em.coatIOR) * em.coatWeight) : 0.0f;
+        float3 Fc = float3(fcS, fcS, fcS);
         float3 Fs = evalArnoldFresnel(em, vdoth);
         float3 transFactor = saturate(1.0f - Fc) * saturate(1.0f - Fs) * (1.0f - em.metalness) * em.transmission;
         if (em.thinWalled) {
-            L = normalize(-V + (H - N) * (em.transAlpha * 0.5f));
+            // Exact Arnold thin-walled microfacet transmission: reflect across H then mirror across macro-normal N
+            float3 R = reflect(-V, H);
+            float rn = dot(R, N);
+            L = (rn > 1e-4f) ? normalize(R - 2.0f * rn * N) : -V;
             weight = transFactor * em.transColor / max(pTrans, 1e-5f);
             pdf = -1.0f;
             return true;
@@ -1151,7 +1555,23 @@ bool sampleBSDF(
             pdf = -1.0f;
             return true;
         }
-        float eta = 1.0f / em.specIOR;
+        // Chromatic Dispersion (Arnold transmissionDispersion Abbe number): hero-wavelength spectral sampling
+        float3 dispWeight = float3(1.0f, 1.0f, 1.0f);
+        float effIor = em.specIOR;
+        if (em.transDispersion > 1e-3f) {
+            if (rayLambda <= 0.0f) {
+                rayLambda = 400.0f + 300.0f * qmcWlU;
+                dispWeight = evalSpectralWeightRGB(rayLambda);
+            }
+            effIor = evalDispersiveIOR(em.specIOR, em.transDispersion, rayLambda);
+            sampledIor = effIor;
+            if (em.thinFilmThickness <= 1e-3f) {
+                float fdDisp = fresnelDielectric(vdoth, 1.0f, effIor);
+                float3 FsDisp = float3(fdDisp, fdDisp, fdDisp) * em.specColor * em.specWeight;
+                transFactor = saturate(1.0f - Fc) * saturate(1.0f - FsDisp) * (1.0f - em.metalness) * em.transmission;
+            }
+        }
+        float eta = 1.0f / effIor;
         float3 refr = refract(-V, H, eta);
         if (dot(refr, refr) < 1e-6f) {
             // Rare grazing microfacet TIR fallback -> treat as glossy reflection
@@ -1162,14 +1582,15 @@ bool sampleBSDF(
             // Multiply by transColor ONLY when transDepth == 0 (surface tint, e.g. Jade);
             // when transDepth > 0 (e.g. Honey), interior Beer-Lambert + volume scatter applies exact color!
             float3 tint = (em.transDepth <= 1e-5f) ? em.transColor : float3(1.0f, 1.0f, 1.0f);
-            weight = transFactor * tint / max(pTrans, 1e-5f);
+            weight = transFactor * tint * dispWeight / max(pTrans, 1e-5f);
             pdf = -1.0f;
             return true;
         }
     } else if (uLobe < pCoat + pSpec + pTrans + pSss && pSss > 0.0f) {
         // 3D Hardware Random-Walk Subsurface Scattering entry
         lobeType = 3u;
-        float3 Fc = (em.coatWeight > 0.0f) ? (fresnelSchlick(ndotv, float3(em.coatF0, em.coatF0, em.coatF0)) * em.coatWeight) : float3(0, 0, 0);
+        float fcS = (em.coatWeight > 0.0f && em.coatIOR > 1.001f) ? (fresnelDielectric(ndotv, 1.0f, em.coatIOR) * em.coatWeight) : 0.0f;
+        float3 Fc = float3(fcS, fcS, fcS);
         float3 Fs = evalArnoldFresnel(em, ndotv);
         L = sampleCosineHemisphere(-N, xi);
         weight = saturate(1.0f - Fc) * saturate(1.0f - Fs) * (1.0f - em.metalness) * em.sssWeight / max(pSss, 1e-5f);
@@ -2052,6 +2473,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         bool inMedium = false;
         bool pureTransPath = true;
         bool passGuideThrough = false;
+        float rayLambda = 0.0f;
         float medIor = 1.0f;
         float medDepth = 0.0f;
         float3 medSigmaA = float3(0, 0, 0);
@@ -2192,7 +2614,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
             }
 
             RtxMaterial mat = gMaterials[hit.matId];
-            EvalMat em = evaluateMaterial(mat, hit.pos, hit.uv, hit.uv1);
+            float hitFacingRatio = saturate(abs(dot(hit.shadN, -rayDir)));
+            EvalMat em = evaluateMaterial(mat, hit.pos, hit.shadN, hit.frontFace, hit.uv, hit.uv1, hitFacingRatio, rng);
 
             // Exiting a transmissive dielectric back-face (refract out to air OR Total Internal Reflection!)
             if (inMedium && !hit.frontFace && em.transmission > 0.01f) {
@@ -2224,15 +2647,21 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     }
                 }
                 if (rand01(rng) < F || dot(refrOut, refrOut) < 1e-6f) {
-                    // Internal Fresnel / Total Internal Reflection (stays inside medium!)
+                    // Internal Fresnel / Total Internal Reflection (stays strictly inside geometric hemisphere!)
+                    float3 reflDir = normalize(reflect(-V, H));
+                    float rn = dot(reflDir, hit.geomN);
+                    if (rn < 0.01f) reflDir = normalize(reflDir + hit.geomN * (0.02f - rn));
                     rayOrig = hit.pos + hit.geomN * 2e-3f;
-                    rayDir = normalize(reflect(-V, H));
+                    rayDir = reflDir;
                     prevBsdfPdf = -1.0f;
                     prevSampledSpec = true;
                 } else {
-                    // Refract cleanly out into air!
+                    // Refract cleanly out into air (keep strictly outside geometric hemisphere on curved spheres!)
+                    float3 exitDir = normalize(refrOut);
+                    float en = dot(exitDir, -hit.geomN);
+                    if (en < 0.01f) exitDir = normalize(exitDir - hit.geomN * (0.02f - en));
                     rayOrig = hit.pos - hit.geomN * 2e-3f;
-                    rayDir = normalize(refrOut);
+                    rayDir = exitDir;
                     inMedium = false;
                     medIor = 1.0f;
                     medDepth = 0.0f;
@@ -2243,8 +2672,15 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 }
                 continue;
             }
+            // Grazing smooth-normal skim onto an adjacent front-face triangle while already inside a dielectric
+            if (inMedium && hit.frontFace && em.transmission > 0.01f && !em.thinWalled) {
+                rayOrig = hit.pos - hit.geomN * 2e-3f;
+                continue;
+            }
 
-            if (bounce == 0u || (passGuideThrough && s == 0u)) {
+            bool skipGuideThisHit = (passGuideThrough && bounce > 0u && em.transmission > 0.35f &&
+                                     (em.thinWalled || em.specIOR <= 1.001f || em.transAlpha < 0.04f));
+            if (bounce == 0u || (passGuideThrough && s == 0u && !skipGuideThisHit)) {
                 if (bounce == 0u && gOnlyArnoldPrimary != 0u && ((mat.flags & 2u) == 0u)) {
                     break;
                 }
@@ -2267,19 +2703,33 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     }
                     if (em.unlit) {
                         firstRrDiffAlbedo = saturate(em.emission);
-                        firstRrSpecAlbedo = float3(0.0f, 0.0f, 0.0f);
+                        firstRrSpecAlbedo = (bounce > 0u && pathIsPrimarySpec) ? saturate(em.emission) : float3(0.0f, 0.0f, 0.0f);
                     } else {
                         float3 nRr = hit.shadN;
                         if (dot(nRr, -rayDir) < 0.0f) nRr = hit.geomN;
                         float ndotvRr = saturate(dot(nRr, -rayDir));
-                        firstRrDiffAlbedo = saturate((em.diffAlbedo + em.sssCol * em.sssWeight + em.transColor * em.transmission * 0.5f) * (1.0f - em.metalness));
+                        bool transGoesToSpec = (em.transmission > 0.05f && em.transAlpha < 0.04f);
+                        float3 diffBase = saturate((em.diffAlbedo + em.sssCol * em.sssWeight + (transGoesToSpec ? float3(0, 0, 0) : (em.transColor * em.transmission * 0.5f))) * (1.0f - em.metalness));
                         float3 specF0 = lerp(em.specColor * em.f0s, em.baseCol, em.metalness) * em.specWeight;
                         float3 specAlb = envBRDFApprox(specF0, em.rough, ndotvRr);
-                        if (em.coatWeight > 1e-4f) {
+                        if (em.thinFilmThickness > 1e-3f) {
+                            specAlb = max(specAlb, evalThinFilmAiryRGB(ndotvRr, em.thinFilmIOR, em.specIOR, em.thinFilmThickness, em.metalness, em.baseCol));
+                        }
+                        if (transGoesToSpec) {
+                            specAlb = saturate(specAlb + em.transColor * em.transmission * (1.0f - em.metalness));
+                        }
+                        if (em.coatWeight > 1e-4f && em.coatIOR > 1.001f) {
                             float3 coatAlb = envBRDFApprox(em.coatCol * em.coatF0, sqrt(em.coatAlpha), ndotvRr) * em.coatWeight;
                             specAlb = saturate(specAlb * (1.0f - em.coatWeight * 0.5f) + coatAlb);
                         }
-                        firstRrSpecAlbedo = specAlb;
+                        if (bounce > 0u && pathIsPrimarySpec) {
+                            // Background surface seen through clear/thin-walled glass feeds radSpec -> match DLSS-RR spec albedo!
+                            firstRrDiffAlbedo = float3(0.0f, 0.0f, 0.0f);
+                            firstRrSpecAlbedo = max(specAlb, max(diffBase, float3(0.15f, 0.15f, 0.15f)));
+                        } else {
+                            firstRrDiffAlbedo = diffBase;
+                            firstRrSpecAlbedo = specAlb;
+                        }
                     }
                     if (bounce == 0u) {
                         float4 clipP = mul(gViewProj, float4(hit.pos, 1.0f));
@@ -2374,7 +2824,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
             float3 bsdfWeight;
             float bsdfPdf;
             uint lobeType = 0u;
-            if (!sampleBSDF(em, N, V, rng, nextDir, bsdfWeight, bsdfPdf, lobeType)) break;
+            float sampledIor = em.specIOR;
+            float qmcWlU = frac(0.61803399f * float(gSampleIndex + s) + float(pcgHash(pxSeed ^ 0x9E3779B9u) & 0x00FFFFFFu) * (1.0f / 16777216.0f));
+            if (!sampleBSDF(em, N, V, rng, rayLambda, qmcWlU, nextDir, bsdfWeight, bsdfPdf, lobeType, sampledIor)) break;
 
             if (lobeType == 3u) {
                 // --- 3D Hardware Single-Channel Random-Walk SSS (Exact Arnold Chiang-Kutz-Burley 2016) ---
@@ -2467,7 +2919,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 transDepth++;
                 if (bounce == 0u) {
                     pathIsPrimarySpec = (em.transAlpha < 0.04f);
-                    if ((em.specIOR <= 1.001f || em.transAlpha < 0.04f) && em.transmission > 0.35f) {
+                    // Only pass DLSS-RR guides through deterministically when Fresnel == 0 (air-to-air IOR=1.0 without thin-film)
+                    // so curved reflective glass/bubbles never get 80/20 salt-and-pepper normal maps!
+                    if (em.specIOR <= 1.001f && em.thinFilmThickness <= 1e-3f && em.transmission > 0.35f) {
                         passGuideThrough = true;
                     }
                 }
@@ -2476,9 +2930,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 prevSampledSpec = (em.transAlpha < 0.04f);
                 rayOrig = hit.pos - hit.geomN * 2e-3f;
                 rayDir = nextDir;
-                if (!em.thinWalled && (em.specIOR > 1.001f || em.transDepth > 1e-5f)) {
+                if (!em.thinWalled && (sampledIor > 1.001f || em.transDepth > 1e-5f)) {
                     inMedium = true;
-                    medIor = em.specIOR;
+                    medIor = sampledIor;
                     medDepth = em.transDepth;
                     if (medDepth > 1e-5f) {
                         medSigmaA = -log(max(em.transColor, float3(1e-4f, 1e-4f, 1e-4f))) / medDepth;

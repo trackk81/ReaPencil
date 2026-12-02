@@ -82,10 +82,14 @@ _map_uv_payload=None
 
 
 def _gpu_brush(style):
-    return (hasattr(_library, 'rt_style_brush') and not style.get('line_pattern')
-            and style.get('brush_preset', 0) in (1, 2, 3, 4)
-            and not any(style.get(k) for k in ('width_profile', 'alpha_profile', '_surface_stroke'))
-            and (style['brush_preset'] != 4 or bool(style.get('brush_image'))))
+    pat = int(style.get('line_pattern', 0))
+    bpr = int(style.get('brush_preset', 0))
+    has_pat = pat in (1, 2, 3, 4, 5, 6) and hasattr(_library, 'rt_style_pattern')
+    has_bpr = bpr in (1, 2, 3, 4) and (bpr != 4 or bool(style.get('brush_image')))
+    return (hasattr(_library, 'rt_style_brush')
+            and (pat == 0 or has_pat)
+            and (has_pat or has_bpr)
+            and not any(style.get(k) for k in ('width_profile', 'alpha_profile', '_surface_stroke')))
 
 
 def _preview_preset_active(style):
@@ -102,13 +106,24 @@ def _set_style(style_id,width,color):
     gpu_brush = _gpu_brush(style)
     if hasattr(_library, 'rt_style_brush'):
         from .png_pattern import mask
-        image = mask(style['brush_image']) if gpu_brush and style['brush_preset'] == 4 else None
-        params = (c.c_float*4)(style['brush_preset'] if gpu_brush else 0,
+        bpr = int(style.get('brush_preset', 0))
+        image = mask(style['brush_image']) if gpu_brush and bpr == 4 else None
+        params = (c.c_float*4)(bpr if (gpu_brush and bpr in (1, 2, 3, 4)) else 0,
                               style.get('brush_roughness', 1.), style.get('brush_density', 1.),
                               style.get('brush_stamp_spacing', 24.))
         _library.rt_style_brush(style_id, params, style.get('brush_width_scale', 1.),
                                 style.get('line_opacity', 1.), None if image is None else image.ctypes.data,
                                 0 if image is None else image.shape[1], 0 if image is None else image.shape[0])
+    if hasattr(_library, 'rt_style_pattern'):
+        pat = int(style.get('line_pattern', 0)) if gpu_brush else 0
+        period = float(style.get('pattern_period', 20.))
+        amp = float(style.get('pattern_amplitude', 3.))
+        dl = float(style.get('dash_length', 0.))
+        dg = float(style.get('dash_gap', -1.))
+        dash_ratio = (dl / max(dl + dg, 1e-4)) if (pat == 1 and dl > 0. and dg >= 0.) else 0.6
+        if pat == 1 and dl > 0. and dg >= 0.:
+            period = max(dl + dg, 1.)
+        _library.rt_style_pattern(style_id, float(pat), period, amp, float(dash_ratio))
     curve=style.get('width_depth_reduction',[])
     if curve and not style.get('width_reduction_origin'):
         from .depth_reduction import validate
@@ -204,6 +219,9 @@ def bind(lib):
         lib.rt_brush_effect.argtypes=[c.c_char_p]
         lib.rt_brush_effect.restype=None
         lib.rt_brush_effect(str(Path(__file__).parent/'shaders/retained_brush206.ogsfx').encode('utf-8'))
+    if hasattr(lib, 'rt_style_pattern'):
+        lib.rt_style_pattern.argtypes=[c.c_uint,c.c_float,c.c_float,c.c_float,c.c_float]
+        lib.rt_style_pattern.restype=None
     lib.rt_effect(str(Path(__file__).parent/'shaders/retained_lines174.ogsfx').encode('utf-8'))
     if hasattr(lib,'rt_scope'):
         lib.rt_scope.argtypes=[c.c_char_p,c.c_void_p,c.c_uint];lib.rt_scope.restype=None

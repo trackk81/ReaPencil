@@ -169,6 +169,9 @@ struct MaterialParams {
     float pbrSssAniso = 0.0f;
     int pbrSssType = 1;
     bool pbrThinWalled = false;
+    float pbrThinFilmThickness = 0.0f;
+    float pbrThinFilmIOR = 1.5f;
+    float pbrTransDispersion = 0.0f;
     int pbrCoatTexId = -1;
     int pbrTransProjLocalIdx = -1;
     std::vector<reatoon_rtx::RtxWorldProjLayer> rtxProjLayers;
@@ -545,6 +548,7 @@ static unsigned gShadowRenders = 0;
 static unsigned gMixedBatchCount = 0;
 static unsigned gBucketRevision = 0;
 static unsigned gUploadedRevision = ~0u;
+static unsigned gUploadedMatRev = ~0u;
 static unsigned gSceneGeomGeneration = 0;
 static std::string gLastError;
 
@@ -580,6 +584,7 @@ static MSelectionList gQuadDrawActiveObjects;
 static bool gHasQuadDrawBg = false;
 static bool gHasQuadDrawActive = false;
 static bool gQuadDrawActive = false;
+static bool gModelingToolActive = false;
 static bool gQuadDrawCheckedOnce = false;
 static int gQuadDrawOverrideMode = -1;   // -1=auto (ToolChanged), 0=force off, 1=force on
 static int gDefaultMatOverrideMode = -1; // -1=auto (kDefaultMaterial), 0=force off, 1=force on
@@ -2760,6 +2765,24 @@ static bool syncBucketsToGpu() {
     }
 
     if (gUploadedRevision == gBucketRevision && (gForceMultiPass ? !gMultiShaders.empty() : gToonShader != nullptr)) {
+        if (gUploadedMatRev != gMaterialRevision) {
+            bool activeAllPbr = !gActiveBuckets.empty();
+            for (const auto& ab : gActiveBuckets) {
+                if (ab && ab->params.toonMode != 2) { activeAllPbr = false; break; }
+            }
+            if (!(gRtxEnabled && activeAllPbr)) {
+                uploadTextures();
+            }
+            if (gForceMultiPass) {
+                for (size_t i = 0; i < gActiveBuckets.size() && i < gMultiShaders.size(); ++i) {
+                    if (gMultiShaders[i] && gActiveBuckets[i]) {
+                        bindMaterialUniforms(gMultiShaders[i], gActiveBuckets[i]->params);
+                    }
+                }
+            }
+            gLastBoundBucket = -2;
+            gUploadedMatRev = gMaterialRevision;
+        }
         return true;
     }
     bool pendingAllPbr = !gPendingBuckets.empty();
@@ -2896,6 +2919,7 @@ static bool syncBucketsToGpu() {
     }
 
     gUploadedRevision = gBucketRevision;
+    gUploadedMatRev = gMaterialRevision;
     return true;
 }
 
@@ -3142,15 +3166,33 @@ static bool refreshQuadDrawState() {
     MString ctxName;
     MStatus st = MGlobal::executeCommand("currentCtx", ctxName, false, false);
     bool active = false;
+    bool modelingTool = false;
     if (st && ctxName.length() > 0) {
         std::string s = ctxName.asChar();
         for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         if (s.find("quaddraw") != std::string::npos || s.find("quadraw") != std::string::npos) {
             active = true;
         }
+        if (s.find("multicut") != std::string::npos ||
+            s.find("polysplit") != std::string::npos ||
+            s.find("edgeloop") != std::string::npos ||
+            s.find("targetweld") != std::string::npos ||
+            s.find("nexconnect") != std::string::npos ||
+            s.find("polyappend") != std::string::npos ||
+            s.find("polycut") != std::string::npos ||
+            s.find("slideedge") != std::string::npos ||
+            s.find("polyextrude") != std::string::npos ||
+            s.find("polybevel") != std::string::npos ||
+            s.find("polycreate") != std::string::npos ||
+            s.find("sculptmesh") != std::string::npos ||
+            s.find("dr_mtk") != std::string::npos ||
+            s.find("nexctx") != std::string::npos) {
+            modelingTool = true;
+        }
     }
-    bool changed = (gQuadDrawActive != active);
+    bool changed = (gQuadDrawActive != active) || (gModelingToolActive != modelingTool);
     gQuadDrawActive = active;
+    gModelingToolActive = modelingTool;
     return changed;
 }
 
@@ -5449,6 +5491,11 @@ static void buildRtxMaterialsAndTextures(
         m.projLayerStart = 0u;
         m.projLayerCount = 0u;
         m.transProjLayer = -1;
+        m.thinFilmThickness = std::max(0.0f, p.pbrThinFilmThickness);
+        m.thinFilmIOR = (p.pbrThinFilmIOR >= 1.0f) ? p.pbrThinFilmIOR : 1.5f;
+        m.transDispersion = std::max(0.0f, p.pbrTransDispersion);
+        m.pad2 = 0.0f;
+        m.pad3 = 0.0f;
         if (p.toonMode == 2 && !p.rtxProjLayers.empty()) {
             uint32_t startIdx = static_cast<uint32_t>(allProjLayers.size());
             uint32_t avail = (startIdx < 512u) ? (512u - startIdx) : 0u;
@@ -6919,16 +6966,20 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
             m.specWeight = readFloatPlug(fnMat, "specular", 1.0f);
             readColorPlug(fnMat, "specularColor", m.specColor[0], m.specColor[1], m.specColor[2]);
             m.specRoughness = std::max(0.02f, readFloatPlug(fnMat, "specularRoughness", 0.2f));
-            m.specIOR = std::max(1.01f, readFloatPlug(fnMat, "specularIOR", 1.5f));
+            m.specIOR = std::max(1.0f, readFloatPlug(fnMat, "specularIOR", 1.5f));
             m.metalness = std::clamp(readFloatPlug(fnMat, "metalness", 0.0f), 0.0f, 1.0f);
             m.coatWeight = readFloatPlug(fnMat, "coat", 0.0f);
             m.coatRoughness = std::max(0.01f, readFloatPlug(fnMat, "coatRoughness", 0.1f));
+            m.coatIOR = std::max(1.0f, readFloatPlug(fnMat, "coatIOR", 1.5f));
             m.transmission = std::clamp(readFloatPlug(fnMat, "transmission", 0.0f), 0.0f, 1.0f);
             readColorPlug(fnMat, "transmissionColor", m.transColor[0], m.transColor[1], m.transColor[2]);
             m.transDepth = std::max(0.0f, readFloatPlug(fnMat, "transmissionDepth", 0.0f));
             readColorPlug(fnMat, "transmissionScatter", m.transScatter[0], m.transScatter[1], m.transScatter[2]);
             m.transScatterAniso = std::clamp(readFloatPlug(fnMat, "transmissionScatterAnisotropy", 0.0f), -0.95f, 0.95f);
             m.transExtraRough = std::clamp(readFloatPlug(fnMat, "transmissionExtraRoughness", 0.0f), 0.0f, 1.0f);
+            m.transDispersion = std::max(0.0f, readFloatPlug(fnMat, "transmissionDispersion", 0.0f));
+            m.thinFilmThickness = std::max(0.0f, readFloatPlug(fnMat, "thinFilmThickness", 0.0f));
+            m.thinFilmIOR = std::max(1.0f, readFloatPlug(fnMat, "thinFilmIOR", 1.5f));
             m.sssWeight = std::clamp(readFloatPlug(fnMat, "subsurface", 0.0f), 0.0f, 1.0f);
             readColorPlug(fnMat, "subsurfaceColor", m.sssColor[0], m.sssColor[1], m.sssColor[2]);
             readColorPlug(fnMat, "subsurfaceRadius", m.sssRadius[0], m.sssRadius[1], m.sssRadius[2]);
@@ -8067,14 +8118,51 @@ public:
         gHasSelectedMeshComponents = false;
         MSelectionList compSelMeshes;
         {
+            auto addMeshAndShapes = [&](const MDagPath& dp) {
+                if (!dp.isValid()) return;
+                compSelMeshes.add(dp, MObject::kNullObj, true);
+                if (!dp.node().hasFn(MFn::kMesh)) {
+                    MStatus ditSt;
+                    MItDag itSub(MItDag::kDepthFirst, MFn::kMesh, &ditSt);
+                    if (ditSt && itSub.reset(dp, MItDag::kDepthFirst, MFn::kMesh)) {
+                        for (; !itSub.isDone(); itSub.next()) {
+                            MDagPath mp;
+                            if (itSub.getPath(mp) && mp.isValid()) {
+                                MStatus mst;
+                                MFnDagNode fnD(mp, &mst);
+                                if (mst && !fnD.isIntermediateObject()) {
+                                    compSelMeshes.add(mp, MObject::kNullObj, true);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            // 1) Active component selections (or active object selections while in a modeling/cut tool)
             MSelectionList selCheck;
             if (MGlobal::getActiveSelectionList(selCheck) && selCheck.length() > 0) {
                 for (unsigned si = 0; si < selCheck.length(); ++si) {
                     MDagPath sp;
                     MObject comp;
-                    if (selCheck.getDagPath(si, sp, comp) && !comp.isNull()) {
+                    if (selCheck.getDagPath(si, sp, comp) && sp.isValid()) {
+                        if (!comp.isNull() || gModelingToolActive) {
+                            gHasSelectedMeshComponents = true;
+                            addMeshAndShapes(sp);
+                        }
+                    }
+                }
+            }
+
+            // 2) Hilite list: meshes in Component Edit Mode (Vertex/Edge/Face/Multi/Multi-Cut)
+            //    even when ZERO vertices/edges/faces are currently selected!
+            MSelectionList hiliteCheck;
+            if (MGlobal::getHiliteList(hiliteCheck) && hiliteCheck.length() > 0) {
+                for (unsigned hi = 0; hi < hiliteCheck.length(); ++hi) {
+                    MDagPath hp;
+                    if (hiliteCheck.getDagPath(hi, hp) && hp.isValid()) {
                         gHasSelectedMeshComponents = true;
-                        compSelMeshes.add(sp, MObject::kNullObj, true);
+                        addMeshAndShapes(hp);
                     }
                 }
             }
@@ -8281,7 +8369,7 @@ public:
                 ops.push_back(&rtxSelectionWire);
                 // Restrict OverlayPass to non-mesh UI items (+ component-selected meshes) so VP2 skips
                 // traversing 100s of meshes and re-evaluating dirty VP2 shader swatches/ramps!
-                if (!gWireOnShadedThisFrame && gRtxSelectionHighlight) {
+                if (!gWireOnShadedThisFrame && gRtxSelectionHighlight && !(gModelingToolActive && !gHasSelectedMeshComponents)) {
                     if (gOverlayCacheRev != gBucketRevision ||
                         gOverlayCacheGeomGen != gSceneGeomGeneration ||
                         (gFrameCounter - gOverlayCacheFrame) >= 30u) {
@@ -8607,6 +8695,7 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gSkyDomeActive = false;
     gSkyEnvTexId = -1;
     gUploadedRevision = ~0u;
+    gUploadedMatRev = ~0u;
     gPythonNeedsSetup = true;
 }
 
@@ -8944,6 +9033,19 @@ extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_pbr_trans_sss(
     p.pbrSssAniso = std::clamp(sssAniso, -0.95f, 0.95f);
     p.pbrSssType = sssType;
     p.pbrThinWalled = (thinWalled != 0);
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_pbr_optics(
+    float thinFilmThickness,
+    float thinFilmIOR,
+    float transDispersion
+) {
+    auto* tb = getEditableBucket();
+    if (!tb) return;
+    auto& p = tb->params;
+    p.pbrThinFilmThickness = std::max(0.0f, thinFilmThickness);
+    p.pbrThinFilmIOR = (thinFilmIOR >= 1.0f) ? thinFilmIOR : 1.5f;
+    p.pbrTransDispersion = std::max(0.0f, transDispersion);
 }
 
 extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_rtx_proj_extras(
@@ -9820,10 +9922,10 @@ extern "C" __declspec(dllexport) void rp_toon_blend_layer(
                     d[1] = std::min(bg, tg) * a + bg * ia;
                     d[2] = std::min(bb, tb) * a + bb * ia;
                     break;
-                case 10: // Arnold layer_rgba hard_light (Maya layeredTexture Saturate -> mtoa hard_light)
+                case 10: // Arnold layer_rgba hard_light (Maya layeredTexture Saturate -> mtoa hard_light; branches on b <= 0.5)
                     {
                         auto hl = [](float b, float t) -> float {
-                            return (t <= 0.5f) ? (2.0f * b * t) : (1.0f - 2.0f * (1.0f - b) * (1.0f - t));
+                            return (b <= 0.5f) ? (2.0f * b * t) : (1.0f - 2.0f * (1.0f - b) * (1.0f - t));
                         };
                         d[0] = br + (hl(br, tr) - br) * a;
                         d[1] = bg + (hl(bg, tg) - bg) * a;
@@ -10036,6 +10138,7 @@ MStatus uninitializePlugin(MObject) {
         gToolChangedCbId = 0;
     }
     gQuadDrawActive = false;
+    gModelingToolActive = false;
     gQuadDrawCheckedOnce = false;
     gQuadDrawOverrideMode = -1;
     gDefaultMatOverrideMode = -1;

@@ -36,7 +36,7 @@ using namespace MHWRender;
 struct ProfileRange {size_t first,count,slow;int64_t owner;};
 struct ProfileData {std::vector<ProfileRange> ranges;std::vector<double> world;std::vector<int64_t> ids,flags;std::vector<float> normals,fixed;};
 struct Group {int alpha=-1;ProfileData profile;std::vector<float> positions,a,neighbors,mapUV;float width,color[4];unsigned style;int reuse=-1;MBoundingBox box;};
-struct Style {int colorMap=-1,widthMap=-1;float mapAmount[2]={0,0},mapDash[2]={0,0};int mapFacing=0;bool surface=false,profiled=false;std::vector<float> table;unsigned nw=0,na=0,revision=0,uploaded=~0u;double angles[3]={-30,90,0};int outline=0;MTexture* texture=nullptr; MTexture* brushTexture=nullptr; std::vector<unsigned char> brush; unsigned brushWidth=0,brushHeight=0,brushRevision=0,brushUploaded=~0u; float brushParams[4]={0,1,1,24}; float brushScale=1,brushOpacity=1;float width=0,color[4]={0,0,0,1};float depth[4]={0,0,1,1};float alphaDepth[4]={0,0,1,1};};
+struct Style {int colorMap=-1,widthMap=-1;float mapAmount[2]={0,0},mapDash[2]={0,0};int mapFacing=0;bool surface=false,profiled=false;std::vector<float> table;unsigned nw=0,na=0,revision=0,uploaded=~0u;double angles[3]={-30,90,0};int outline=0;MTexture* texture=nullptr; MTexture* brushTexture=nullptr; std::vector<unsigned char> brush; unsigned brushWidth=0,brushHeight=0,brushRevision=0,brushUploaded=~0u; float brushParams[4]={0,1,1,24}; float patternParams[4]={0,20,3,0.6f}; float brushScale=1,brushOpacity=1;float width=0,color[4]={0,0,0,1};float depth[4]={0,0,1,1};float alphaDepth[4]={0,0,1,1};};
 static std::vector<Style> styles;
 struct AlphaMask {std::vector<float> distance;unsigned w,h;MTexture* texture=nullptr;};
 static std::vector<AlphaMask> alphaMasks;
@@ -151,12 +151,20 @@ extern "C" __declspec(dllexport) void rt_profile_fixed(const float* u,unsigned n
 }
 extern "C" __declspec(dllexport) void rt_style_brush(unsigned id,const float* params,float scale,float opacity,const unsigned char* mask,unsigned w,unsigned h){
     auto& s=styles.at(id);
-    std::copy_n(params,4,s.brushParams);s.brushScale=scale;s.brushOpacity=opacity;
+    std::copy_n(params,4,s.brushParams);s.brushScale=scale;s.brushOpacity=opacity;++styleVersion;
     size_t count=size_t(w)*h;
     if(s.brushWidth==w && s.brushHeight==h && (!count || std::equal(s.brush.begin(),s.brush.end(),mask)))return;
     s.brushWidth=w;s.brushHeight=h;
     if(count)s.brush.assign(mask,mask+count);else s.brush.clear();
     ++s.brushRevision;
+}
+extern "C" __declspec(dllexport) void rt_style_pattern(unsigned id,float pattern,float period,float amplitude,float dashRatio){
+    auto& s=styles.at(id);
+    s.patternParams[0]=pattern;
+    s.patternParams[1]=std::max(period,1.0f);
+    s.patternParams[2]=amplitude;
+    s.patternParams[3]=std::clamp(dashRatio,0.05f,0.98f);
+    ++styleVersion;
 }
 static void uploadBrush(Style& s,MTextureManager* manager){
     if(s.brushUploaded==s.brushRevision)return;
@@ -173,8 +181,9 @@ static void uploadBrush(Style& s,MTextureManager* manager){
     s.brushUploaded=s.brushRevision;
 }
 static void brushUniforms(MShaderInstance* shader,Style& s){
-    if(s.brushParams[0]<=0||s.profiled||s.surface)return;
+    if((s.brushParams[0]<=0&&s.patternParams[0]<=0)||s.profiled||s.surface)return;
     shader->setParameter("brushParams",s.brushParams);
+    shader->setParameter("patternParams",s.patternParams);
     shader->setParameter("brushScale",s.brushScale);
     shader->setParameter("brushOpacity",s.brushOpacity);
     MTextureAssignment a;a.texture=s.brushTexture;
@@ -577,7 +586,7 @@ public:
                 auto& g=groups[j];
                 if(g.reuse>=0){if(!frameCache||unsigned(g.reuse)>=frameCache->groups.size())throw std::runtime_error("Invalid retained group reuse");next->groups.push_back(frameCache->groups[g.reuse]);continue;}
                 unsigned n=unsigned(g.positions.size()/3);if(!n)continue;
-                auto shader=manager->getEffectsFileShader(mapEffect((g.alpha>=0?alphaEffect:(styles[g.style].surface?(styles[g.style].profiled?surfaceProfileEffect:surfaceEffect):(styles[g.style].profiled?profileEffect:(styles[g.style].brushParams[0]>0?brushEffect:effect)))),styles[g.style]).c_str(),"Main",nullptr,0,true,preDraw,postDraw);
+                auto shader=manager->getEffectsFileShader(mapEffect((g.alpha>=0?alphaEffect:(styles[g.style].surface?(styles[g.style].profiled?surfaceProfileEffect:surfaceEffect):(styles[g.style].profiled?profileEffect:((styles[g.style].brushParams[0]>0||styles[g.style].patternParams[0]>0)?brushEffect:effect)))),styles[g.style]).c_str(),"Main",nullptr,0,true,preDraw,postDraw);
                 if(!shader)throw std::runtime_error("Line shader allocation failed");
                 auto block=std::make_shared<GPUGroup>();auto& gpu=*block;gpu.shader=shader;gpu.alpha=g.alpha;gpu.style=g.style;gpu.box=g.box;gpu.count=n;gpu.revision=version;gpu.profile=std::move(g.profile);gpu.slowCount=std::count_if(gpu.profile.flags.begin(),gpu.profile.flags.end(),[](int64_t f){return !(f&(512|1024));});profileUniforms(shader,styles[g.style]);brushUniforms(shader,styles[g.style]);mapUniforms(shader,styles[g.style]);
                 shader->setParameter("lineColor",g.color);shader->setParameter("lineWidth",g.width);if(g.style<styles.size())shader->setParameter("widthDepthReduction",styles[g.style].depth);if(g.style<styles.size())shader->setParameter("alphaDepthReduction",styles[g.style].alphaDepth);
