@@ -303,6 +303,7 @@ RWTexture2D<float4> gRrSpecAlbedoOut : register(u7);
 RWTexture2D<float4> gRrNormRoughOut : register(u8);
 RWTexture2D<float> gRrSpecHitDistOut : register(u9);
 RWTexture2D<float4> gAccumVolFog : register(u10);
+RWTexture2D<float> gCompDepthOut : register(u11);
 
 // --- Fast PCG Hash RNG ---
 uint pcgHash(uint v) {
@@ -2519,7 +2520,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float firstRoughness = 1.0f;
     float3 firstNormal = float3(0, 0, 0);
     float firstLinDepth = 0.0f;
-    float firstNdcDepth = 1.0f;
+    float firstNdcDepth = 1.0f;   // Strict [0, 1] HW NDC depth for DLSS / DLSS-RR
+    float firstCompDepth = 3.0f;  // Composite depth sentinel: [0..1] = geom hit, 2.0 = visible sky, 3.0 = miss/non-RTX
     float2 firstMotionVec = float2(0.0f, 0.0f);
     float hitAlpha = 0.0f;
 
@@ -2685,7 +2687,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
                             radDiff += throughput * skyCol;
                             hitAlpha = 1.0f;
                             if (s == 0u) {
-                                firstNdcDepth = 0.99995f; // Far-plane sentinel (<0.99998) so visible SkyDome renders behind all VP2/Toon meshes!
+                                firstNdcDepth = 1.0f;  // True far-plane depth for DLSS / DLSS-RR
+                                firstCompDepth = 2.0f; // Unambiguous visible SkyDome sentinel (never collides with distant geometry!)
                                 firstAlbedo = max(skyCol, float3(0.05f, 0.05f, 0.05f));
                                 firstRrDiffAlbedo = saturate(skyCol);
                                 firstRrSpecAlbedo = float3(0.0f, 0.0f, 0.0f);
@@ -2836,7 +2839,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     }
                     if (bounce == 0u) {
                         float4 clipP = mul(gViewProj, float4(hit.pos, 1.0f));
-                        firstNdcDepth = saturate((clipP.z / max(clipP.w, 1e-6f)) * 0.5f + 0.5f);
+                        float rawNdcDepth = saturate((clipP.z / max(clipP.w, 1e-6f)) * 0.5f + 0.5f);
+                        firstNdcDepth = rawNdcDepth;
+                        firstCompDepth = rawNdcDepth;
                         if (gUseDlss != 0u) {
                             float4 prevClip = mul(gPrevViewProj, float4(hit.pos, 1.0f));
                             float2 curNdc = clipP.xy / max(abs(clipP.w), 1e-6f);
@@ -3101,6 +3106,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         gAlbedoOut[tid.xy] = float4(firstAlbedo, firstRoughness);
         gNormalDepthOut[tid.xy] = float4(firstNormal, firstLinDepth);
         gNdcDepthOut[tid.xy] = firstNdcDepth;
+        gCompDepthOut[tid.xy] = firstCompDepth;
         gMotionVecOut[tid.xy] = firstMotionVec;
         gRrDiffAlbedoOut[tid.xy] = float4(firstRrDiffAlbedo, 1.0f);
         gRrSpecAlbedoOut[tid.xy] = float4(firstRrSpecAlbedo, 1.0f);

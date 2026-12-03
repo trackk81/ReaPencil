@@ -88,7 +88,7 @@ _TOON_NODE_TYPES = (
     'aiToon', 'aiStandardSurface', 'aiLayerRgba', 'aiLayerShader', 'aiLayerFloat', 'aiMatte',
     'aiMixShader', 'aiFlat', 'aiRampRgb', 'aiRampFloat', 'aiSkyDomeLight',
     'lambert', 'blinn', 'phong', 'phongE', 'standardSurface', 'surfaceShader',
-    'aiStandIn', 'gpuCache', 'mayaUsdProxyShape', 'instancer',
+    'aiStandIn', 'gpuCache', 'mayaUsdProxyShape', 'instancer', 'MASH_Waiter', 'MASH_Repro',
     'aiColorCorrect', 'aiRange', 'aiComposite', 'aiMixRgba', 'aiAdd', 'aiSubtract', 'aiMultiply',
     'aiDivide', 'aiPow', 'aiNegate', 'aiComplement', 'aiAbs', 'aiMin', 'aiMax', 'aiShuffle',
     'aiRgbToFloat', 'aiFloatToRgba', 'aiCompare', 'aiSwitch', 'aiUserDataColor', 'aiUserDataFloat',
@@ -697,6 +697,9 @@ def _watch_single_obj(obj):
 _LIGHT_NODE_TYPES = frozenset((
     'aiAreaLight', 'aiSkyDomeLight', 'aiMeshLight', 'aiPhotometricLight',
 ))
+_PROXY_INST_NODE_TYPES = frozenset((
+    'aiStandIn', 'gpuCache', 'mayaUsdProxyShape', 'instancer', 'MASH_Waiter', 'MASH_Repro',
+))
 
 
 def _node_added(node, *_):
@@ -729,8 +732,8 @@ def _node_added(node, *_):
             _sky_dirty = True
             mark_dirty()
             _schedule_sky_refresh()
-        elif t in _LIGHT_NODE_TYPES:
-            # Adding an Arnold light affects scene illumination immediately.
+        elif t in _LIGHT_NODE_TYPES or t in _PROXY_INST_NODE_TYPES:
+            # Adding an Arnold light, proxy (aiStandIn/gpuCache/USD), or MASH/instancer affects scene immediately.
             _geom_dirty = True
             mark_dirty()
         # Newly created shaders / shadingEngines / texture / utility nodes in Hypershade
@@ -766,7 +769,7 @@ def _node_removed(node, *_):
             _sky_dirty = True
             mark_dirty()
             _schedule_sky_refresh()
-        elif t in _LIGHT_NODE_TYPES:
+        elif t in _LIGHT_NODE_TYPES or t in _PROXY_INST_NODE_TYPES:
             _geom_dirty = True
             mark_dirty()
         elif nname in _light_tex_nodes:
@@ -899,7 +902,7 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             return
     except Exception:
         pass
-    global _watchers_stale
+    global _watchers_stale, _geom_dirty, _sky_dirty
     is_conn = bool(msg & (om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken))
     try:
         node_obj = plug.node()
@@ -950,8 +953,17 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             except Exception:
                 pass
             return
+        if ntype in _PROXY_INST_NODE_TYPES:
+            if is_conn or attr_name in (
+                'dso', 'useFrameExtension', 'frameNumber', 'frameOffset', 'overrideShaders',
+                'cacheFileName', 'cacheGeomPath', 'filePath', 'primPath',
+                'inputHierarchy', 'inputPoints', 'visibility', 'primaryVisibility', 'castsShadows',
+            ):
+                _geom_dirty = True
+                mark_dirty()
+                _schedule_vp_refresh(16)
+            return
         if ntype in _LIGHT_NODE_TYPES:
-            global _geom_dirty, _sky_dirty
             if is_conn and other_plug is not None and not other_plug.isNull:
                 try:
                     o_obj = other_plug.node()
@@ -8107,7 +8119,7 @@ def sync(force=False):
     # so indoor/mixed scenes receive full Arnold area-light GI instead of falling back to unlit VP2.
     include_maya_std = False
     try:
-        if cmds.ls(type=['aiAreaLight', 'aiSkyDomeLight', 'aiMeshLight', 'aiPhotometricLight', 'aiStandardSurface', 'standardSurface']):
+        if cmds.ls(type=['aiAreaLight', 'aiSkyDomeLight', 'aiMeshLight', 'aiPhotometricLight', 'aiStandardSurface', 'standardSurface', 'aiStandIn', 'instancer']):
             include_maya_std = True
     except Exception:
         pass
@@ -8215,9 +8227,15 @@ def sync(force=False):
             seen_ordered.add(sg)
     _sg_order[:] = ordered_sgs
     global _last_cpp_sync_sig
+    try:
+        from . import rtx_proxy_loader as _rpl_sig
+        proxy_sig = _rpl_sig.proxy_scene_signature()
+    except Exception:
+        proxy_sig = ()
     cur_cpp_sig = (
         tuple(non_toon_meshes),
         tuple((sg, tuple(bucket_targets.get(sg) or ()), _spec_sig(sg_specs[sg])) for sg in ordered_sgs),
+        proxy_sig,
     )
     if (not force) and (_library is not None) and (cur_cpp_sig == _last_cpp_sync_sig):
         _dirty = False
@@ -8266,7 +8284,11 @@ def sync(force=False):
             from . import rtx_proxy_loader
             proxy_count = int(rtx_proxy_loader.sync_proxies_to_cpp(_library))
             _last_proxy_sync_time = cmds.currentTime(q=True)
-        except Exception:
+        except Exception as _exc:
+            try:
+                om.MGlobal.displayWarning(f'ReaPencil proxy sync warning: {_exc}')
+            except Exception:
+                pass
             proxy_count = 0
         has_instancers = bool(cmds.ls(type='instancer'))
         if has_pbr or proxy_count > 0 or has_instancers:

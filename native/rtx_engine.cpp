@@ -85,26 +85,27 @@ constexpr uint32_t kDescUavRrSpecAlbedo = 16;
 constexpr uint32_t kDescUavRrNormRough = 17;
 constexpr uint32_t kDescUavRrSpecHitDist = 18;
 constexpr uint32_t kDescUavAccumVolFog = 19;
-constexpr uint32_t kDescSrvAccum = 20;
-constexpr uint32_t kDescSrvAlbedo = 21;
-constexpr uint32_t kDescSrvNormDepth = 22;
-constexpr uint32_t kDescSrvAccumSpec = 23;
-constexpr uint32_t kDescSrvPing = 24;
-constexpr uint32_t kDescUavPing = 25;
-constexpr uint32_t kDescSrvPong = 26;
-constexpr uint32_t kDescUavPong = 27;
-constexpr uint32_t kDescSrvSpecPing = 28;
-constexpr uint32_t kDescUavSpecPing = 29;
-constexpr uint32_t kDescSrvSpecPong = 30;
-constexpr uint32_t kDescUavSpecPong = 31;
-constexpr uint32_t kDescSrvAccumVolFog = 32;
-constexpr uint32_t kDescSrvVolPing = 33;
-constexpr uint32_t kDescUavVolPing = 34;
-constexpr uint32_t kDescSrvVolPong = 35;
-constexpr uint32_t kDescUavVolPong = 36;
-constexpr uint32_t kDescLightLinkMasks = 37;
-constexpr uint32_t kDescLightBlockers = 38;
-constexpr uint32_t kDescProjLayers = 39;
+constexpr uint32_t kDescUavCompDepth = 20;
+constexpr uint32_t kDescSrvAccum = 21;
+constexpr uint32_t kDescSrvAlbedo = 22;
+constexpr uint32_t kDescSrvNormDepth = 23;
+constexpr uint32_t kDescSrvAccumSpec = 24;
+constexpr uint32_t kDescSrvPing = 25;
+constexpr uint32_t kDescUavPing = 26;
+constexpr uint32_t kDescSrvPong = 27;
+constexpr uint32_t kDescUavPong = 28;
+constexpr uint32_t kDescSrvSpecPing = 29;
+constexpr uint32_t kDescUavSpecPing = 30;
+constexpr uint32_t kDescSrvSpecPong = 31;
+constexpr uint32_t kDescUavSpecPong = 32;
+constexpr uint32_t kDescSrvAccumVolFog = 33;
+constexpr uint32_t kDescSrvVolPing = 34;
+constexpr uint32_t kDescUavVolPing = 35;
+constexpr uint32_t kDescSrvVolPong = 36;
+constexpr uint32_t kDescUavVolPong = 37;
+constexpr uint32_t kDescLightLinkMasks = 38;
+constexpr uint32_t kDescLightBlockers = 39;
+constexpr uint32_t kDescProjLayers = 40;
 constexpr uint32_t kDescBindlessBase = 48;
 constexpr uint32_t kDescHeapSize = kDescBindlessBase + kMaxBindlessTextures;
 
@@ -1197,7 +1198,8 @@ struct RtxEngine::Impl {
         ComPtr<ID3D12Resource> accumSpecTex;     // RGBA32F (primary glossy specular + coat)
         ComPtr<ID3D12Resource> albedoTex;        // RGBA16F (rgb=albedo, a=roughness)
         ComPtr<ID3D12Resource> normDepthTex;     // RGBA32F
-        ComPtr<ID3D12Resource> ndcDepthTex;      // R32F
+        ComPtr<ID3D12Resource> ndcDepthTex;      // R32F (strict [0,1] HW NDC depth for DLSS / DLSS-RR)
+        ComPtr<ID3D12Resource> compDepthTex;     // R32F (composite sentinel: [0..1]=geom, 2.0=sky, 3.0=miss)
         ComPtr<ID3D12Resource> motionVecTex;     // RG16F (2D screen-space motion vectors for DLSS)
         ComPtr<ID3D12Resource> rrDiffAlbedoTex;  // RGBA16F (DLSS-RR diffuse albedo, 0 for metals)
         ComPtr<ID3D12Resource> rrSpecAlbedoTex;  // RGBA16F (DLSS-RR EnvBRDF specular albedo)
@@ -1228,7 +1230,7 @@ struct RtxEngine::Impl {
             if (depthReadback && depthReadbackPtr) { D3D12_RANGE wr = { 0, 0 }; depthReadback->Unmap(0, &wr); depthReadbackPtr = nullptr; }
             if (volReadback && volReadbackPtr) { D3D12_RANGE wr = { 0, 0 }; volReadback->Unmap(0, &wr); volReadbackPtr = nullptr; }
             accumTex.Reset(); accumSpecTex.Reset(); albedoTex.Reset();
-            normDepthTex.Reset(); ndcDepthTex.Reset(); motionVecTex.Reset();
+            normDepthTex.Reset(); ndcDepthTex.Reset(); compDepthTex.Reset(); motionVecTex.Reset();
             rrDiffAlbedoTex.Reset(); rrSpecAlbedoTex.Reset();
             rrNormRoughTex.Reset(); rrSpecHitDistTex.Reset();
             pingTex.Reset(); pongTex.Reset(); specPingTex.Reset(); specPongTex.Reset();
@@ -1428,6 +1430,7 @@ struct RtxEngine::Impl {
         writeTexture2DUav(kDescUavRrNormRough, rt.rrNormRoughTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         writeTexture2DUav(kDescUavRrSpecHitDist, rt.rrSpecHitDistTex.Get(), DXGI_FORMAT_R16_FLOAT);
         writeTexture2DUav(kDescUavAccumVolFog, rt.accumVolTex.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT);
+        writeTexture2DUav(kDescUavCompDepth, rt.compDepthTex.Get(), DXGI_FORMAT_R32_FLOAT);
         writeTexture2DSrv(kDescSrvAccum, rt.accumTex.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT);
         writeTexture2DSrv(kDescSrvAlbedo, rt.albedoTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         writeTexture2DSrv(kDescSrvNormDepth, rt.normDepthTex.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT);
@@ -1493,6 +1496,7 @@ struct RtxEngine::Impl {
         if (!makeRt(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.albedoTex)) return false;
         if (!makeRt(DXGI_FORMAT_R32G32B32A32_FLOAT, rt.normDepthTex)) return false;
         if (!makeRt(DXGI_FORMAT_R32_FLOAT, rt.ndcDepthTex)) return false;
+        if (!makeRt(DXGI_FORMAT_R32_FLOAT, rt.compDepthTex)) return false;
         if (!makeRt(DXGI_FORMAT_R16G16_FLOAT, rt.motionVecTex)) return false;
         if (!makeRt(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.rrDiffAlbedoTex)) return false;
         if (!makeRt(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.rrSpecAlbedoTex)) return false;
@@ -1637,7 +1641,7 @@ struct RtxEngine::Impl {
 
         D3D12_DESCRIPTOR_RANGE1 rUav = {};
         rUav.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-        rUav.NumDescriptors = 11; // u0..u10 (+accumVolFog)
+        rUav.NumDescriptors = 12; // u0..u11 (+accumVolFog, +compDepth)
         rUav.BaseShaderRegister = 0;
         rUav.RegisterSpace = 0;
         rUav.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
@@ -4421,12 +4425,12 @@ struct RtxEngine::Impl {
                 );
             }
 
-            // RtxCompositePass derives exact hit/miss alpha directly from uDepthTex (dC < 0.99999) whenever DLSS is active,
-            // eliminating the extra low-res colorReadback copy + CPU patchDisplayAlpha loop on every frame!
+            // RtxCompositePass derives exact hit/sky/miss state from compDepthTex ([0..1]=geom, 2.0=sky, 3.0=miss),
+            // eliminating both the extra CPU patchDisplayAlpha loop and any far-distance depth sentinel collision!
             const bool needCpuAlphaPatch = false;
 
             std::vector<D3D12_RESOURCE_BARRIER> bCopyIn;
-            bCopyIn.push_back(makeTransition(rt.ndcDepthTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            bCopyIn.push_back(makeTransition(rt.compDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
             if (dlssOk) {
                 bCopyIn.push_back(makeTransition(dlss.outTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
                 if (needCpuAlphaPatch) {
@@ -4440,7 +4444,7 @@ struct RtxEngine::Impl {
             }
             cmdList->ResourceBarrier(static_cast<UINT>(bCopyIn.size()), bCopyIn.data());
 
-            copyTexToRb(rt.ndcDepthTex.Get(), rt.depthReadback.Get(), DXGI_FORMAT_R32_FLOAT, width, height, rt.depthRowPitch);
+            copyTexToRb(rt.compDepthTex.Get(), rt.depthReadback.Get(), DXGI_FORMAT_R32_FLOAT, width, height, rt.depthRowPitch);
             if (dlssOk) {
                 copyTexToRb(dlss.outTex.Get(), dlss.outReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, displayWidth, displayHeight, dlss.outRowPitch);
                 if (needCpuAlphaPatch) {
@@ -4458,7 +4462,8 @@ struct RtxEngine::Impl {
             bRestore.push_back(makeTransition(rt.accumSpecTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             bRestore.push_back(makeTransition(rt.albedoTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             bRestore.push_back(makeTransition(rt.normDepthTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-            bRestore.push_back(makeTransition(rt.ndcDepthTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            bRestore.push_back(makeTransition(rt.ndcDepthTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            bRestore.push_back(makeTransition(rt.compDepthTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             bRestore.push_back(makeTransition(rt.motionVecTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             if (volActive) {
                 bRestore.push_back(makeTransition(rt.accumVolTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
@@ -4530,10 +4535,10 @@ struct RtxEngine::Impl {
                 }
             }
         } else {
-            // 3. Copy final RGBA16F color & R32F NDC depth (plus albedo + normalDepth ONCE per camera stop for OIDN)
+            // 3. Copy final RGBA16F color & R32F composite depth (plus albedo + normalDepth ONCE per camera stop for OIDN)
             std::vector<D3D12_RESOURCE_BARRIER> bCopyIn;
             bCopyIn.push_back(makeTransition(finalColorTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
-            bCopyIn.push_back(makeTransition(rt.ndcDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            bCopyIn.push_back(makeTransition(rt.compDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
             if (volActive && finalVolTex) {
                 bCopyIn.push_back(makeTransition(finalVolTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
             }
@@ -4544,7 +4549,7 @@ struct RtxEngine::Impl {
             cmdList->ResourceBarrier(static_cast<UINT>(bCopyIn.size()), bCopyIn.data());
 
             copyTexToRb(finalColorTex, rt.colorReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
-            copyTexToRb(rt.ndcDepthTex.Get(), rt.depthReadback.Get(), DXGI_FORMAT_R32_FLOAT, width, height, rt.depthRowPitch);
+            copyTexToRb(rt.compDepthTex.Get(), rt.depthReadback.Get(), DXGI_FORMAT_R32_FLOAT, width, height, rt.depthRowPitch);
             if (volActive && finalVolTex) {
                 copyTexToRb(finalVolTex, rt.volReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
             }
@@ -4560,7 +4565,7 @@ struct RtxEngine::Impl {
             bRestore.push_back(makeTransition(rt.albedoTex.Get(), copyAuxForOidn ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             bRestore.push_back(makeTransition(rt.normDepthTex.Get(), copyAuxForOidn ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             bRestore.push_back(makeTransition(finalColorTex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-            bRestore.push_back(makeTransition(rt.ndcDepthTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            bRestore.push_back(makeTransition(rt.compDepthTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             if (volActive) {
                 bRestore.push_back(makeTransition(rt.accumVolTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 if (finalVolTex) {
