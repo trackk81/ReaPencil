@@ -4083,7 +4083,7 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
         cached = _subgraph_cache.get(sig)
         if cached is not None:
             return cached[0], cached[1], sig
-        fn_conv = _rgb_to_hsv_np if ntype == 'rgbToHsv' else _hsv_to_rgb_np
+        fn_conv = _maya_rgb_to_hsv_np if ntype == 'rgbToHsv' else _maya_hsv_to_rgb_np
         if va is None:
             r = fn_conv(np.array([[list(vc)]], dtype=np.float32))[0, 0]
             res = (float(r[0]), float(r[1]), float(r[2]))
@@ -4524,7 +4524,7 @@ def _eval_color_input(node, attr, default=(0.0, 0.0, 0.0), depth=0, ch_suffixes=
     return col, None, ('c', tuple(round(float(x), 5) for x in col))
 
 
-def _rgb_to_hsv_np(rgb):
+def _maya_rgb_to_hsv_np(rgb):
     """Maya-compatible RGB -> HSV where H is in [0, 360], S and V in [0, 1]."""
     r = rgb[..., 0]
     g = rgb[..., 1]
@@ -4544,7 +4544,7 @@ def _rgb_to_hsv_np(rgb):
     return np.stack([h, s, cmax], axis=-1).astype(np.float32)
 
 
-def _hsv_to_rgb_np(hsv):
+def _maya_hsv_to_rgb_np(hsv):
     """Maya-compatible HSV -> RGB where H is in [0, 360] (or wrapped), S and V in [0, 1]."""
     h = np.mod(hsv[..., 0], 360.0) / 60.0
     s = np.clip(hsv[..., 1], 0.0, 1.0)
