@@ -1190,6 +1190,7 @@ static std::unordered_set<unsigned long long> gRtxBaseDynKeys;
 static bool gRtxHasBaseLayout = false;
 static unsigned gRtxBaseNonToonCount = 0u;
 static uint64_t gRtxBaseNonToonHash = 0ull;
+static uint64_t gRtxBaseProxyInstHash = 0ull;
 static std::unordered_map<unsigned long long, uint64_t> gRtxOverlayPoseHashes;
 static MObjectHandle gArnoldOptsHandle;
 static bool gArnoldOptsResolved = false;
@@ -3147,6 +3148,58 @@ static bool syncBucketsToGpu() {
 
 // --- MSceneRender Operations ---
 
+// Per-frame Isolate Select cache: Maya MSceneRender::objectSetOverride() replaces the viewport's
+// Isolate Select filter, so every pass that overrides objectSetOverride() MUST intersect with
+// the active panel's filteredObjectList!
+static bool gFrameIsoActive = false;
+static std::unordered_set<unsigned long long> gFrameIsoKeys;
+static MSelectionList gIsoNonToonObjects;
+static MSelectionList gIsoToonObjects;
+static MSelectionList gIsoOpaqueToonObjects;
+static MSelectionList gIsoTransparentToonObjects;
+static MSelectionList gIsoShadowCasterObjects;
+static std::vector<MSelectionList> gIsoBucketSelections;
+
+static void buildIsoKeySet(const MSelectionList& isoList, std::unordered_set<unsigned long long>& outKeys) {
+    outKeys.clear();
+    const unsigned n = isoList.length();
+    if (n == 0u) return;
+    outKeys.reserve(static_cast<size_t>(n) * 2u);
+    for (unsigned i = 0; i < n; ++i) {
+        MDagPath dp;
+        MObject comp;
+        if (isoList.getDagPath(i, dp, comp) && dp.isValid()) {
+            outKeys.insert(dagPathKey(dp));
+        }
+    }
+}
+
+static bool isPathInIsoKeys(const MDagPath& path, const std::unordered_set<unsigned long long>& isoKeys) {
+    if (isoKeys.empty()) return false;
+    MDagPath cur = path;
+    while (cur.length() > 0) {
+        if (isoKeys.count(dagPathKey(cur)) > 0) return true;
+        if (!cur.pop()) break;
+    }
+    return false;
+}
+
+static void filterSelectionListByIso(
+    const MSelectionList& src,
+    MSelectionList& dst,
+    const std::unordered_set<unsigned long long>& isoKeys
+) {
+    dst.clear();
+    const unsigned n = src.length();
+    for (unsigned i = 0; i < n; ++i) {
+        MDagPath dp;
+        MObject comp;
+        if (src.getDagPath(i, dp, comp) && dp.isValid() && isPathInIsoKeys(dp, isoKeys)) {
+            dst.add(dp, comp, true);
+        }
+    }
+}
+
 class ShadowDepthPass : public MSceneRender {
 public:
     int slotIdx = 0;
@@ -3166,9 +3219,11 @@ public:
     }
     MSceneFilterOption renderFilterOverride() override { return kRenderShadedItems; }
     const MSelectionList* objectSetOverride() override {
+        if (gFrameIsoActive) return &gIsoShadowCasterObjects;
         return gShadowCasterObjects.length() > 0 ? &gShadowCasterObjects : nullptr;
     }
     MUint64 getObjectTypeExclusions() override {
+        if (gFrameIsoActive && gIsoShadowCasterObjects.length() == 0) return kExcludeAll;
         return kExcludeNurbsCurves | kExcludeLocators | kExcludeJoints | kExcludeCameras | kExcludeLights;
     }
     const MShaderInstance* shaderOverride() override { return gShadowShader; }
@@ -3207,9 +3262,11 @@ public:
     }
     MSceneFilterOption renderFilterOverride() override { return kRenderShadedItems; }
     const MSelectionList* objectSetOverride() override {
+        if (gFrameIsoActive) return &gIsoShadowCasterObjects;
         return gShadowCasterObjects.length() > 0 ? &gShadowCasterObjects : nullptr;
     }
     MUint64 getObjectTypeExclusions() override {
+        if (gFrameIsoActive && gIsoShadowCasterObjects.length() == 0) return kExcludeAll;
         return kExcludeNurbsCurves | kExcludeLocators | kExcludeJoints | kExcludeCameras | kExcludeLights;
     }
     const MShaderInstance* shaderOverride() override { return gShadowShader; }
@@ -3265,9 +3322,12 @@ public:
         gFrameProf.basePassMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gFrameProf.basePre).count();
     }
     MSceneFilterOption renderFilterOverride() override { return kRenderShadedItems; }
-    const MSelectionList* objectSetOverride() override { return &gNonToonObjects; }
+    const MSelectionList* objectSetOverride() override {
+        return gFrameIsoActive ? &gIsoNonToonObjects : &gNonToonObjects;
+    }
     MUint64 getObjectTypeExclusions() override {
-        return gHasNonToonObjects
+        bool hasAny = gFrameIsoActive ? (gIsoNonToonObjects.length() > 0) : gHasNonToonObjects;
+        return hasAny
             ? (kExcludeNurbsCurves | kExcludeLocators | kExcludeJoints | kExcludeCameras | kExcludeLights)
             : kExcludeAll;
     }
@@ -3288,10 +3348,16 @@ public:
     }
     MSceneFilterOption renderFilterOverride() override { return kRenderShadedItems; }
     const MSelectionList* objectSetOverride() override {
+        if (gFrameIsoActive) return gHasTransparentToon ? &gIsoOpaqueToonObjects : &gIsoToonObjects;
         return gHasTransparentToon ? &gActiveOpaqueToonObjects : &gActiveToonObjects;
     }
     MUint64 getObjectTypeExclusions() override {
-        return gHasOpaqueToon
+        bool hasAny = gHasOpaqueToon;
+        if (gFrameIsoActive) {
+            const auto& lst = gHasTransparentToon ? gIsoOpaqueToonObjects : gIsoToonObjects;
+            hasAny = hasAny && (lst.length() > 0);
+        }
+        return hasAny
             ? (kExcludeNurbsCurves | kExcludeLocators | kExcludeJoints | kExcludeCameras | kExcludeLights)
             : kExcludeAll;
     }
@@ -3318,9 +3384,12 @@ public:
         return gHasMainCam ? &gMainCam : nullptr;
     }
     MSceneFilterOption renderFilterOverride() override { return kRenderShadedItems; }
-    const MSelectionList* objectSetOverride() override { return &gActiveTransparentToonObjects; }
+    const MSelectionList* objectSetOverride() override {
+        return gFrameIsoActive ? &gIsoTransparentToonObjects : &gActiveTransparentToonObjects;
+    }
     MUint64 getObjectTypeExclusions() override {
-        return gHasTransparentToon
+        bool hasAny = gHasTransparentToon && (!gFrameIsoActive || gIsoTransparentToonObjects.length() > 0);
+        return hasAny
             ? (kExcludeNurbsCurves | kExcludeLocators | kExcludeJoints | kExcludeCameras | kExcludeLights)
             : kExcludeAll;
     }
@@ -3340,9 +3409,13 @@ public:
     }
     MSceneFilterOption renderFilterOverride() override { return kRenderShadedItems; }
     const MSelectionList* objectSetOverride() override {
+        if (gFrameIsoActive && bucketIndex < gIsoBucketSelections.size()) return &gIsoBucketSelections[bucketIndex];
         return bucketIndex < gActiveBuckets.size() ? &gActiveBuckets[bucketIndex]->selection : nullptr;
     }
     MUint64 getObjectTypeExclusions() override {
+        if (gFrameIsoActive && (bucketIndex >= gIsoBucketSelections.size() || gIsoBucketSelections[bucketIndex].length() == 0)) {
+            return kExcludeAll;
+        }
         return kExcludeNurbsCurves | kExcludeLocators | kExcludeJoints | kExcludeCameras | kExcludeLights;
     }
     const MShaderInstance* shaderOverride() override {
@@ -3355,12 +3428,12 @@ public:
 };
 
 static bool isPathInIsolateList(const MDagPath& path, const MSelectionList& isoList) {
-    MDagPath cur = path;
-    while (cur.length() > 0) {
-        if (isoList.hasItem(cur) || isoList.hasItemPartly(cur, MObject::kNullObj)) return true;
-        if (!cur.pop()) break;
+    if (gFrameIsoActive) {
+        return isPathInIsoKeys(path, gFrameIsoKeys);
     }
-    return false;
+    std::unordered_set<unsigned long long> tmpKeys;
+    buildIsoKeySet(isoList, tmpKeys);
+    return isPathInIsoKeys(path, tmpKeys);
 }
 
 // Full Maya viewport shaded visibility check:
@@ -4105,6 +4178,9 @@ public:
         return gUseOverlayObjectSet ? kWireFrame : kNoDisplayModeOverride;
     }
     MUint64 getObjectTypeExclusions() override {
+        if (gUseOverlayObjectSet && gOverlayFrameSet.length() == 0) {
+            return MFrameContext::kExcludeAll;
+        }
         if (gUseOverlayObjectSet && !gHasSelectedMeshComponents) {
             return MFrameContext::kExcludeMeshes;
         }
@@ -6441,11 +6517,13 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
     // Query active viewport panel's Isolate Select state (Shift+I / Show > Isolate Select)
     bool hasIsoFilter = false;
     MSelectionList isoList;
+    std::unordered_set<unsigned long long> isoKeys;
     if (destination.length() > 0) {
         M3dView view;
         if (M3dView::getM3dViewFromModelPanel(destination, view) && view.viewIsFiltered()) {
             if (view.filteredObjectList(isoList)) {
                 hasIsoFilter = true;
+                buildIsoKeySet(isoList, isoKeys);
             }
         }
     }
@@ -6460,7 +6538,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         return h ^ v;
     };
     auto readVisFlags = [&](const MDagPath& path, bool& outVis, bool& outPv, bool& outCs) {
-        outVis = isDagPathShadedVisible(path) && (!hasIsoFilter || isPathInIsolateList(path, isoList));
+        outVis = isDagPathShadedVisible(path) && (!hasIsoFilter || isPathInIsoKeys(path, isoKeys));
         if (!outVis) { outPv = false; outCs = false; return; }
         MStatus st;
         MFnDependencyNode fn(path.node(), &st);
@@ -6470,7 +6548,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
     auto readVisFlagsCached = [&](MeshMaterialLookup& entry, bool& outVis, bool& outPv, bool& outCs) {
         const MDagPath& path = entry.dagPath;
         if (!path.isValid() || !path.isVisible()) { outVis = outPv = outCs = false; return; }
-        if (hasIsoFilter && !isPathInIsolateList(path, isoList)) { outVis = outPv = outCs = false; return; }
+        if (hasIsoFilter && !isPathInIsoKeys(path, isoKeys)) { outVis = outPv = outCs = false; return; }
         if (!entry.visPlugsCached) {
             MStatus st;
             MFnDependencyNode fn(path.node(), &st);
@@ -6893,6 +6971,31 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
     };
     const uint64_t curNonToonHash = computeNonToonHash();
 
+    auto computeProxyInstHash = [&]() -> uint64_t {
+        uint64_t h = 0x3c6ef372fe94f82bULL;
+        for (const auto& pn : gRtxActiveProxyNodes) {
+            if (!pn.dagPath.isValid()) continue;
+            bool v = false, pv = false, cs = false;
+            readVisFlags(pn.dagPath, v, pv, cs);
+            uint64_t bits = (v ? 1ULL : 0ULL) | (pv ? 2ULL : 0ULL) | (cs ? 4ULL : 0ULL);
+            h = hashMix(h, (pn.dagKey * 1099511628211ULL) ^ ((bits + 16ULL) * 0xbf58476d1ce4e5b9ULL));
+        }
+        if (gCachedHasInstancers || !gRtxLiveInstancers.empty()) {
+            MStatus ist;
+            MItDag itInst(MItDag::kDepthFirst, MFn::kInstancer, &ist);
+            for (; ist && !itInst.isDone(); itInst.next()) {
+                MDagPath dp;
+                if (!itInst.getPath(dp) || !dp.isValid()) continue;
+                bool v = false, pv = false, cs = false;
+                readVisFlags(dp, v, pv, cs);
+                uint64_t bits = (v ? 1ULL : 0ULL) | (pv ? 2ULL : 0ULL) | (cs ? 4ULL : 0ULL);
+                h = hashMix(h, (dagPathKey(dp) * 1099511628211ULL) ^ ((bits + 24ULL) * 0x9e3779b97f4a7c15ULL));
+            }
+        }
+        return h;
+    };
+    const uint64_t curProxyInstHash = computeProxyInstHash();
+
     // FAST PATH 1A (OVERLAY) & 1B (DYN_OVERLAY):
     // - 1A (~1-3ms): mesh add, overlay move/delete, whole-mesh shader re-assignment (zero Static/Dyn BLAS rebuild!)
     // - 1B (~3-12ms): first vertex edit on static mesh (DXR 1.1 NaN-retire + promote to Dyn BLAS),
@@ -6901,7 +7004,9 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
     if (gRtxUploadedHasAnyMesh && gRtxHasBaseLayout && !gRtxBaseStaticMeshes.empty()
         && gRtxUploadedProxyRev == gRtxProxyRevision) {
         const unsigned curNonToonCount = gHasNonToonObjects ? gNonToonObjects.length() : 0u;
-        bool canUseFastBase = (curNonToonCount == gRtxBaseNonToonCount) && (curNonToonHash == gRtxBaseNonToonHash);
+        bool canUseFastBase = (curNonToonCount == gRtxBaseNonToonCount)
+                           && (curNonToonHash == gRtxBaseNonToonHash)
+                           && (curProxyInstHash == gRtxBaseProxyInstHash);
         // Ensure no non-Arnold mesh is dynamic (if so, fall back to full uploadScene)
         if (canUseFastBase && gHasNonToonObjects) {
             for (unsigned i = 0; i < gNonToonObjects.length(); ++i) {
@@ -7011,11 +7116,15 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 }
             }
 
-            // Check whether existing dynamic meshes changed visibility or topology (NOT pose-only — pose refits live!)
+            // Check whether existing dynamic meshes changed visibility, Isolate Select state, or topology (NOT pose-only — pose refits live!)
             if (!needDynRebuild) {
                 for (unsigned long long dk : gRtxBaseDynKeys) {
                     auto itM = gActiveMeshMap.find(dk);
-                    if (itM == gActiveMeshMap.end() || !isDagPathShadedVisible(itM->second.dagPath)) {
+                    bool v = false, pv = false, cs = false;
+                    if (itM != gActiveMeshMap.end()) {
+                        readVisFlagsCached(itM->second, v, pv, cs);
+                    }
+                    if (itM == gActiveMeshMap.end() || !v || (!pv && !cs)) {
                         needDynRebuild = true;
                         break;
                     }
@@ -7034,12 +7143,17 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                     }
                 }
             }
-            // Also check if any dynamic key is not yet in gRtxBaseDynKeys
+            // Also check if any visible/isolated dynamic key is not yet in gRtxBaseDynKeys
             if (!needDynRebuild) {
                 for (unsigned long long dk : gRtxDynamicMeshKeys) {
-                    if (gActiveMeshMap.count(dk) > 0 && gRtxBaseDynKeys.count(dk) == 0) {
-                        needDynRebuild = true;
-                        break;
+                    auto itM = gActiveMeshMap.find(dk);
+                    if (itM != gActiveMeshMap.end() && gRtxBaseDynKeys.count(dk) == 0) {
+                        bool v = false, pv = false, cs = false;
+                        readVisFlagsCached(itM->second, v, pv, cs);
+                        if (v && (pv || cs)) {
+                            needDynRebuild = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -7316,9 +7430,17 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 uint64_t curInstHash = 0ull;
                 bool unknownProto = false;
                 collectLiveInstances(liveInsts, curInstHash, unknownProto);
+                // If Isolate Select / Hide retired EVERY base static mesh and left zero dynamic/overlay/instance geometry,
+                // fall through to full upload so visibleArnoldMeshes==0 disables RTX cleanly on this exact frame!
+                const bool allStaticRetired = (retiredStaticKeys.size() >= gRtxBaseStaticMeshes.size());
+                const bool hasAnyDynNow = reuseExistingDyn
+                    ? !gRtxBaseDynKeys.empty()
+                    : (!dynBoth.vertices.empty() || !dynShadow.vertices.empty() || !dynPrimary.vertices.empty());
+                const bool hasAnyOvNow = (!ovBoth.vertices.empty() || !ovShadow.vertices.empty() || !ovPrimary.vertices.empty());
+                const bool emptyRtxAfterRetire = allStaticRetired && !hasAnyDynNow && !hasAnyOvNow && liveInsts.empty();
                 auto tDynExtract = std::chrono::steady_clock::now();
-                if (!unknownProto) gRtxAsync.waitIdle();
-                if (!unknownProto && gRtxEngine.updateDynamicAndOverlay(
+                if (!unknownProto && !emptyRtxAfterRetire) gRtxAsync.waitIdle();
+                if (!unknownProto && !emptyRtxAfterRetire && gRtxEngine.updateDynamicAndOverlay(
                         dynBoth, dynShadow, dynPrimary,
                         ovBoth, ovShadow, ovPrimary,
                         retiredStaticVertRanges,
@@ -7443,7 +7565,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
     for (const auto& kv : gActiveMeshMap) {
         const auto& entry = kv.second;
         if (!isDagPathShadedVisible(entry.dagPath)) continue;
-        if (hasIsoFilter && !isPathInIsolateList(entry.dagPath, isoList)) continue;
+        if (hasIsoFilter && !isPathInIsoKeys(entry.dagPath, isoKeys)) continue;
         visited.insert(kv.first);
 
         bool isDyn = (gRtxDynamicMeshKeys.count(kv.first) > 0);
@@ -7682,7 +7804,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 MFnDagNode fnD(dp, &mItSt);
                 if (!mItSt || fnD.isIntermediateObject()) continue;
                 if (!isDagPathShadedVisible(dp)) continue;
-                if (hasIsoFilter && !isPathInIsolateList(dp, isoList)) continue;
+                if (hasIsoFilter && !isPathInIsoKeys(dp, isoKeys)) continue;
                 unsigned long long k = dagPathKey(dp);
                 if (visited.count(k)) continue;
                 bool isDyn = (gRtxDynamicMeshKeys.count(k) > 0) || isMeshAutoDeforming(dp);
@@ -7715,7 +7837,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         for (unsigned i = 0; i < gNonToonObjects.length(); ++i) {
             MDagPath dp;
             if (!gNonToonObjects.getDagPath(i, dp) || !isDagPathShadedVisible(dp)) continue;
-            if (hasIsoFilter && !isPathInIsolateList(dp, isoList)) continue;
+            if (hasIsoFilter && !isPathInIsoKeys(dp, isoKeys)) continue;
             unsigned long long k = dagPathKey(dp);
             if (visited.count(k)) continue;
 
@@ -8224,6 +8346,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
     gRtxUploadedMatRev = gMaterialRevision;
     gRtxBaseNonToonCount = gHasNonToonObjects ? gNonToonObjects.length() : 0u;
     gRtxBaseNonToonHash = curNonToonHash;
+    gRtxBaseProxyInstHash = curProxyInstHash;
     gRtxHasBaseLayout = true;
     gRtxUploadedHasAnyMesh = true;
     gFrameProf.rtxSyncMs = ms(tStart, tUpload);
@@ -9347,8 +9470,34 @@ public:
             gFrameProf.lightsMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tLightStart).count();
         }
 
+        gFrameIsoActive = false;
+        gFrameIsoKeys.clear();
+        if (panelDest.length() > 0) {
+            M3dView isoView;
+            MSelectionList isoLst;
+            if (M3dView::getM3dViewFromModelPanel(panelDest, isoView) && isoView.viewIsFiltered()) {
+                if (isoView.filteredObjectList(isoLst)) {
+                    gFrameIsoActive = true;
+                    buildIsoKeySet(isoLst, gFrameIsoKeys);
+                }
+            }
+        }
+
         gRtxActiveThisFrame = false;
         if (useToon) {
+            if (gFrameIsoActive) {
+                filterSelectionListByIso(gNonToonObjects, gIsoNonToonObjects, gFrameIsoKeys);
+                filterSelectionListByIso(gActiveToonObjects, gIsoToonObjects, gFrameIsoKeys);
+                filterSelectionListByIso(gActiveOpaqueToonObjects, gIsoOpaqueToonObjects, gFrameIsoKeys);
+                filterSelectionListByIso(gActiveTransparentToonObjects, gIsoTransparentToonObjects, gFrameIsoKeys);
+                filterSelectionListByIso(gShadowCasterObjects, gIsoShadowCasterObjects, gFrameIsoKeys);
+                if (gForceMultiPass) {
+                    gIsoBucketSelections.resize(gActiveBuckets.size());
+                    for (size_t i = 0; i < gActiveBuckets.size(); ++i) {
+                        filterSelectionListByIso(gActiveBuckets[i]->selection, gIsoBucketSelections[i], gFrameIsoKeys);
+                    }
+                }
+            }
             if ((gHasPbrBuckets || hasProxyOrInstancer || volFogActive) && gRtxEnabled) {
                 gRtxActiveThisFrame = syncRtxSceneFromMaya(panelDest);
             }
@@ -9493,11 +9642,23 @@ public:
                         gOverlayCacheGeomGen = gSceneGeomGeneration;
                         gOverlayCacheFrame = gFrameCounter;
                     }
-                    gOverlayFrameSet = gOverlayNonMeshCache;
-                    if (gHasSelectedMeshComponents) {
-                        for (unsigned ci = 0; ci < compSelMeshes.length(); ++ci) {
-                            MDagPath cp;
-                            if (compSelMeshes.getDagPath(ci, cp)) gOverlayFrameSet.add(cp, MObject::kNullObj, true);
+                    if (gFrameIsoActive) {
+                        filterSelectionListByIso(gOverlayNonMeshCache, gOverlayFrameSet, gFrameIsoKeys);
+                        if (gHasSelectedMeshComponents) {
+                            for (unsigned ci = 0; ci < compSelMeshes.length(); ++ci) {
+                                MDagPath cp;
+                                if (compSelMeshes.getDagPath(ci, cp) && isPathInIsoKeys(cp, gFrameIsoKeys)) {
+                                    gOverlayFrameSet.add(cp, MObject::kNullObj, true);
+                                }
+                            }
+                        }
+                    } else {
+                        gOverlayFrameSet = gOverlayNonMeshCache;
+                        if (gHasSelectedMeshComponents) {
+                            for (unsigned ci = 0; ci < compSelMeshes.length(); ++ci) {
+                                MDagPath cp;
+                                if (compSelMeshes.getDagPath(ci, cp)) gOverlayFrameSet.add(cp, MObject::kNullObj, true);
+                            }
                         }
                     }
                     gUseOverlayObjectSet = true;
@@ -9736,6 +9897,7 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     resetRtxLightLinkObjs();
     gRtxBaseNonToonCount = 0u;
     gRtxBaseNonToonHash = 0ull;
+    gRtxBaseProxyInstHash = 0ull;
     gEditBucketIdx = -1;
     gEditedBucketPrevOpaque.clear();
     gRtxDeformedThisFrame = false;
