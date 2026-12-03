@@ -100,7 +100,7 @@ def set_option(name,enabled):
         viewport_alpha.OPTION,viewport_alpha_gpu.OPTION,
         toon_viewport.OPTION,toon_viewport.SHADOW_OPTION,
         toon_viewport.RTX_OPTION,toon_viewport.RTX_DENOISE_OPTION,toon_viewport.RTX_DENOISE_MODE_OPTION,
-        toon_viewport.RTX_DLSS_MODE_OPTION,toon_viewport.RTX_DYNAMIC_RES_OPTION,toon_viewport.RTX_SEL_HIGHLIGHT_OPTION,
+        toon_viewport.RTX_DLSS_MODE_OPTION,toon_viewport.RTX_ORBIT_BOOST_OPTION,toon_viewport.RTX_DYNAMIC_RES_OPTION,toon_viewport.RTX_SMOOTH_MESH_OPTION,toon_viewport.RTX_SEL_HIGHLIGHT_OPTION,
     )
     if name not in valid:raise ValueError('Unknown viewport preference')
     if name==LINES_ENABLED:
@@ -148,8 +148,16 @@ def set_option(name,enabled):
         toon_viewport.set_rtx_dlss_mode(enabled)
         cmds.refresh(force=True)
         return
+    if name==toon_viewport.RTX_ORBIT_BOOST_OPTION:
+        toon_viewport.set_rtx_orbit_boost_mode(enabled)
+        cmds.refresh(force=True)
+        return
     if name==toon_viewport.RTX_DYNAMIC_RES_OPTION:
         toon_viewport.set_rtx_dynamic_res_enabled(enabled)
+        cmds.refresh(force=True)
+        return
+    if name==toon_viewport.RTX_SMOOTH_MESH_OPTION:
+        toon_viewport.set_rtx_smooth_mesh_enabled(enabled)
         cmds.refresh(force=True)
         return
     if name==toon_viewport.RTX_SEL_HIGHLIGHT_OPTION:
@@ -315,12 +323,43 @@ def show():
         dlss_msg = label('DLSS unavailable on this GPU/driver (falls back to native / dynamic resolution).',
                          'DLSS 미지원 환경 (자동으로 네이티브 / 동적 해상도 모드 동작)')
     cmds.text('reaPencilPreviewRtxDlssStatusText', label=dlss_msg, align='left', wordWrap=True, height=22)
+    orbit_items = (
+        (0, label('Off (Keep full quality while orbiting)', '끄기 (회전 중 원본 품질 유지)')),
+        (1, label('Fast Orbit (Light rays while orbiting · 0 extra VRAM, Recommended)', '빠른 회전 (회전 중 경량 광선 · 추가 VRAM 없음, 권장)')),
+        (2, label('Hybrid 120fps (Fast Orbit + Async 3D Reprojection · Heavy scenes)', '하이브리드 120fps (빠른 회전 + 비동기 3D 재투영 · 초대형 씬용)')),
+    )
+    rtx_orbit = cmds.optionMenuGrp('reaPencilPreviewRtxOrbitBoostControl', label=label('Camera orbit boost', '카메라 회전 가속'))
+    for _, item_label in orbit_items:
+        cmds.menuItem(label=item_label)
+    cur_orbit = toon_viewport.rtx_orbit_boost_mode()
+    cur_orbit_idx = next((idx + 1 for idx, (m, _) in enumerate(orbit_items) if m == cur_orbit), 2)
+    cmds.optionMenuGrp(rtx_orbit, e=True, select=cur_orbit_idx)
+    def _on_rtx_orbit(*_):
+        sel_idx = int(cmds.optionMenuGrp(rtx_orbit, q=True, select=True)) - 1
+        mode = orbit_items[sel_idx][0] if 0 <= sel_idx < len(orbit_items) else 1
+        toon_viewport.set_rtx_orbit_boost_mode(mode)
+        cmds.refresh(force=True)
+    cmds.optionMenuGrp(rtx_orbit, e=True, changeCommand=_on_rtx_orbit)
+    cmds.text(
+        label=label(
+            'Fast Orbit cuts secondary GI/AO/SSS rays while dragging (zero extra VRAM, crisp full quality on stop). Hybrid 120fps adds async 3D reprojection on <45fps heavy scenes.',
+            '빠른 회전은 회전 중에만 간접광·AO·SSS 광선을 경량화해 VRAM 추가 없이 가속하며 정지 시 즉시 원본 품질로 복원됩니다. 하이브리드 120fps는 초대형 씬에서 비동기 3D 재투영을 추가합니다.',
+        ),
+        align='left', wordWrap=True, height=34,
+    )
     cmds.checkBox(
         'reaPencilPreviewRtxDynamicResControl',
         label=label('Dynamic resolution 50% while dragging/deforming when DLSS is Off',
                     'DLSS 끄기 상태에서 조작·디폼 중 동적 해상도 50% (정지 시 100% 복원)'),
         value=toon_viewport.rtx_dynamic_res_enabled(),
         changeCommand=lambda v: set_option(toon_viewport.RTX_DYNAMIC_RES_OPTION, v)
+    )
+    cmds.checkBox(
+        'reaPencilPreviewRtxSmoothMeshControl',
+        label=label('Reflect Smooth Mesh Preview (3 key) in RTX viewport',
+                    '스무스 메시 프리뷰 (3번 키) 실시간 RTX 반영'),
+        value=toon_viewport.rtx_smooth_mesh_enabled(),
+        changeCommand=lambda v: set_option(toon_viewport.RTX_SMOOTH_MESH_OPTION, v)
     )
     cmds.checkBox(
         'reaPencilPreviewRtxSelHighlightControl',

@@ -226,7 +226,16 @@ inline void convertFloatRowToHalfRtx(const float* src, uint16_t* dst, size_t cou
 }
 
 bool readBinaryFile(const std::string& path, std::vector<uint8_t>& out) {
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    std::ifstream ifs;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (wlen > 1) {
+        std::wstring wpath(static_cast<size_t>(wlen), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wpath[0], wlen);
+        ifs.open(wpath, std::ios::binary | std::ios::ate);
+    }
+    if (!ifs.is_open()) {
+        ifs.open(path, std::ios::binary | std::ios::ate);
+    }
     if (!ifs.is_open()) return false;
     std::streamsize sz = ifs.tellg();
     if (sz <= 0) return false;
@@ -890,35 +899,21 @@ struct DlssBackend {
 
         bool created = false;
         if (useRr) {
-            // Try RR2 Preset F first (withAlpha -> withoutAlpha), then fallback to Default preset
             upscalesAlpha = true;
             created = tryCreate(true, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F);
-            if (!created) {
-                upscalesAlpha = false;
-                created = tryCreate(false, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F);
-            }
-            if (!created) {
-                upscalesAlpha = true;
-                created = tryCreate(true, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default);
-            }
-            if (!created) {
-                upscalesAlpha = false;
-                created = tryCreate(false, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default);
-            }
+            if (!created) { upscalesAlpha = false; created = tryCreate(false, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F); }
+            if (!created) { upscalesAlpha = true; created = tryCreate(true, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default); }
+            if (!created) { upscalesAlpha = false; created = tryCreate(false, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default); }
         } else {
             upscalesAlpha = true;
             created = tryCreate(true, 0u);
-            if (!created) {
-                upscalesAlpha = false;
-                created = tryCreate(false, 0u);
-            }
+            if (!created) { upscalesAlpha = false; created = tryCreate(false, 0u); }
         }
         if (!created) {
             releaseFeature();
             return false;
         }
 
-        // Create display-res output texture & readback + render-res upload staging (for OIDN -> DLSS path)
         D3D12_RESOURCE_DESC td = {};
         td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         td.Width = dw;
@@ -1275,6 +1270,8 @@ struct RtxEngine::Impl {
     float lastSkyInt = -1.0f;
     float lastSkyRot[16] = {};
     uint32_t lastOnlyArnold = 999u;
+    bool lastFastOrbit = false;
+    bool lastInInteraction = false;
     std::vector<RtxLight> lastLights;
     uint32_t lastVolFogMode = 0u;
     float lastVolFogSig[15] = {};
@@ -3885,7 +3882,9 @@ struct RtxEngine::Impl {
         if (outVolH) *outVolH = 0u;
         if (!available || !hasScene || displayWidth == 0 || displayHeight == 0) return false;
 
-        // Decide whether NVIDIA DLSS 4.5+ Ray Reconstruction (RR2) or Super Resolution (SR) is active
+        // Decide whether NVIDIA DLSS 4.5+ Ray Reconstruction (RR2) or Super Resolution (SR) is active.
+        // Keep the single cached DLSS handle intact across orbit start/stop (zero extra VRAM, zero NGX stalls!).
+        const bool fastOrbit = params.inInteraction && (params.orbitBoostMode >= 1u);
         uint32_t effMode = params.enableDenoise ? params.denoiseMode : 0u;
         bool useDlss = false;
         bool useDlssRr = false;
@@ -3894,7 +3893,6 @@ struct RtxEngine::Impl {
 
         const bool wantDlssRr = (effMode == 3u) && dlss.rrAvailable && displayWidth >= 64u && displayHeight >= 64u;
         if (wantDlssRr) {
-            // If DLSS SR dropdown is Off (0), run Ray Reconstruction in DLAA (100% native resolution) mode!
             uint32_t rrQualityMode = (params.dlssMode >= 1u && params.dlssMode <= 5u) ? params.dlssMode : 1u;
             uint32_t optW = displayWidth, optH = displayHeight;
             if (dlss.getOptimalRenderSize(displayWidth, displayHeight, rrQualityMode, true, optW, optH)) {
@@ -3916,7 +3914,6 @@ struct RtxEngine::Impl {
             }
         }
         if (!useDlssRr && effMode == 3u) {
-            // Graceful fallback to Hybrid (GPU A-Trous + Intel OIDN AI) when DLSS-RR is unavailable
             effMode = 2u;
         }
         if (!useDlssRr && params.dlssMode >= 1u && params.dlssMode <= 5u && dlss.available &&
@@ -3943,7 +3940,11 @@ struct RtxEngine::Impl {
         if (!ensureRenderTargets(width, height)) return false;
 
         // Detect camera, light, sky, or mode change -> reset temporal accumulation
-        bool changed = params.forceResetAccum || (sampleIdx == 0);
+        const bool modeTransition = (fastOrbit != lastFastOrbit) || (params.inInteraction != lastInInteraction);
+        bool changed = params.forceResetAccum || (sampleIdx == 0) || modeTransition;
+        if (modeTransition) {
+            dlssResetPending = true;
+        }
         if (!changed) {
             for (int i = 0; i < 16; ++i) {
                 if (std::fabs(params.viewProj[i] - lastViewProj[i]) > 1e-4f ||
@@ -3988,6 +3989,8 @@ struct RtxEngine::Impl {
             std::memcpy(lastSkyTint, params.skyColorTint, sizeof(lastSkyTint));
             lastSkyInt = params.skyIntensity;
             lastOnlyArnold = params.onlyArnoldPrimary;
+            lastFastOrbit = fastOrbit;
+            lastInInteraction = params.inInteraction;
             lastVolFogMode = params.volFogMode;
             std::memcpy(lastVolFogSig, curVolSig, sizeof(lastVolFogSig));
             lastLights = lights;
@@ -4020,9 +4023,11 @@ struct RtxEngine::Impl {
         cb.height = height;
         cb.sampleIndex = sampleIdx;
         cb.sppThisFrame = spp;
-        cb.maxBounces = params.inInteraction
+        cb.maxBounces = fastOrbit
             ? std::clamp(params.maxBounces, 1u, 3u)
-            : std::clamp(params.maxBounces, 1u, 14u);
+            : (params.inInteraction
+                ? std::clamp(params.maxBounces, 1u, 3u)
+                : std::clamp(params.maxBounces, 1u, 14u));
         cb.lightCount = lCount;
         cb.skyWidth = skyWidth;
         cb.skyHeight = skyHeight;
@@ -4039,9 +4044,11 @@ struct RtxEngine::Impl {
         std::memcpy(cb.prevViewProj, hasPrevFrame ? prevFrameViewProj : params.viewProj, sizeof(cb.prevViewProj));
         cb.jitterOffset[0] = jitterX;
         cb.jitterOffset[1] = jitterY;
-        cb.maxTransDepth = params.inInteraction
-            ? std::clamp(params.maxTransDepth, 0u, 4u)
-            : std::clamp(params.maxTransDepth, 0u, 12u);
+        cb.maxTransDepth = fastOrbit
+            ? std::clamp(params.maxTransDepth, 0u, 3u)
+            : (params.inInteraction
+                ? std::clamp(params.maxTransDepth, 0u, 4u)
+                : std::clamp(params.maxTransDepth, 0u, 12u));
         cb.maxVolumeDepth = std::clamp(params.maxVolumeDepth, 0u, 8u);
         const bool volActive = (params.volFogMode != 0u);
         cb.volFogMode = params.volFogMode;
@@ -4055,13 +4062,15 @@ struct RtxEngine::Impl {
         std::memcpy(cb.volFogGroundPt, params.volFogGroundPt, sizeof(cb.volFogGroundPt));
         cb.volFogAffectCam = std::clamp(params.volFogAffectCam, 0.0f, 1.0f);
         std::memcpy(cb.volFogGroundN, params.volFogGroundN, sizeof(cb.volFogGroundN));
-        cb.volFogSamples = params.inInteraction
-            ? std::clamp(params.volFogSamples, 1u, 2u)
-            : std::clamp(params.volFogSamples, 1u, 12u);
+        cb.volFogSamples = fastOrbit
+            ? 1u
+            : (params.inInteraction
+                ? std::clamp(params.volFogSamples, 1u, 2u)
+                : std::clamp(params.volFogSamples, 1u, 12u));
         cb.skyVolumeScale = std::max(params.skyVolumeScale, 0.0f);
         cb.lightLinkObjCount = std::min(params.lightLinkObjCount, kMaxLightLinkObjs);
         cb.lightBlockerCount = std::min(params.lightBlockerCount, kMaxLightBlockers);
-        cb.sceneFlags = (hasAnyNonOpaqueOrTrans ? 1u : 0u) | (params.inInteraction ? 2u : 0u);
+        cb.sceneFlags = (hasAnyNonOpaqueOrTrans ? 1u : 0u) | (params.inInteraction ? 2u : 0u) | (fastOrbit ? 4u : 0u);
         std::memcpy(frameCbPtr, &cb, sizeof(cb));
 
         uint32_t newSampleCount = sampleIdx + spp;
@@ -4810,6 +4819,8 @@ void RtxEngine::resetAccumulation() {
         m_impl->nextCpuOidnTarget = 16u;
         m_impl->dlssResetPending = true;
         m_impl->hasPrevFrame = false;
+        m_impl->lastFastOrbit = false;
+        m_impl->lastInInteraction = false;
         m_impl->prevUsedOidn = false;
         m_impl->prevUsedRr = false;
     }

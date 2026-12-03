@@ -101,14 +101,18 @@ _TOON_NODE_TYPES = (
     'brownian', 'crater', 'cloud', 'mountain', 'water',
     'layeredTexture', 'remapHsv', 'remapColor', 'remapValue', 'setRange', 'clamp', 'reverse', 'ramp', 'file', 'aiImage',
     'place2dTexture', 'projection', 'place3dTexture', 'samplerInfo', 'shadingEngine',
+    'aiImagerColorCurves', 'aiImagerExposure', 'aiImagerColorCorrect',
 )
+_IMAGER_NODE_TYPES = frozenset(('aiImagerColorCurves', 'aiImagerExposure', 'aiImagerColorCorrect'))
 
 
 RTX_OPTION = 'reaPencilPreviewRtxEnabled'
 RTX_DENOISE_OPTION = 'reaPencilPreviewRtxDenoise'
 RTX_DENOISE_MODE_OPTION = 'reaPencilPreviewRtxDenoiseMode'  # 0=Off, 1=GPU A-Trous, 2=Hybrid (GPU + AI OIDN)
 RTX_DLSS_MODE_OPTION = 'reaPencilPreviewRtxDlssMode'        # 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)
+RTX_ORBIT_BOOST_OPTION = 'reaPencilPreviewRtxOrbitBoost'    # 0=Off, 1=Fast Orbit (Auto DLSS Ultra Perf + Fast Rays), 2=Hybrid 120fps (+ Async 3D Reprojection)
 RTX_DYNAMIC_RES_OPTION = 'reaPencilPreviewRtxDynamicRes'    # True = 50% res during camera drag / live deformation
+RTX_SMOOTH_MESH_OPTION = 'reaPencilPreviewRtxSmoothMesh'    # True = reflect Maya viewport Smooth Mesh Preview (3 key / displaySmoothMesh) in RTX
 RTX_SEL_HIGHLIGHT_OPTION = 'reaPencilPreviewRtxSelHighlight'  # True = high-contrast halo + neon selection wireframe in RTX viewport
 RTX_SAMPLES_OPTION = 'reaPencilPreviewRtxSamples'
 RTX_VOL_FOG_MODE_OPTION = 'reaPencilPreviewRtxVolFogMode'         # 0=Auto(Arnold), 1=On(Override), 2=Off
@@ -229,6 +233,39 @@ def set_rtx_dynamic_res_enabled(value):
     cmds.optionVar(intValue=(RTX_DYNAMIC_RES_OPTION, int(bool(value))))
     if _library is not None and hasattr(_library, 'rp_toon_set_rtx_dynamic_res'):
         _library.rp_toon_set_rtx_dynamic_res(int(bool(value)))
+
+
+def rtx_smooth_mesh_enabled():
+    return bool(cmds.optionVar(q=RTX_SMOOTH_MESH_OPTION)) if cmds.optionVar(exists=RTX_SMOOTH_MESH_OPTION) else True
+
+
+def set_rtx_smooth_mesh_enabled(value):
+    flag = bool(value)
+    cmds.optionVar(intValue=(RTX_SMOOTH_MESH_OPTION, int(flag)))
+    if _library is not None and hasattr(_library, 'rp_toon_set_rtx_smooth_mesh'):
+        _library.rp_toon_set_rtx_smooth_mesh(int(flag))
+    else:
+        _apply_rtx_options()
+
+
+def rtx_orbit_boost_mode():
+    """Return Camera Orbit Boost mode: 0=Off, 1=Fast Orbit (default), 2=Hybrid 120fps."""
+    if cmds.optionVar(exists=RTX_ORBIT_BOOST_OPTION):
+        v = int(cmds.optionVar(q=RTX_ORBIT_BOOST_OPTION))
+        if v in (0, 1, 2):
+            return v
+    return 1
+
+
+def set_rtx_orbit_boost_mode(mode):
+    m = int(mode)
+    if m not in (0, 1, 2):
+        m = 1
+    cmds.optionVar(intValue=(RTX_ORBIT_BOOST_OPTION, m))
+    if _library is not None and hasattr(_library, 'rp_toon_set_rtx_orbit_boost'):
+        _library.rp_toon_set_rtx_orbit_boost(m)
+    else:
+        _apply_rtx_options()
 
 
 def rtx_selection_highlight_enabled():
@@ -371,6 +408,10 @@ def _apply_rtx_options():
         _library.rp_toon_set_rtx_dlss_mode(int(rtx_dlss_mode()))
     if hasattr(_library, 'rp_toon_set_rtx_dynamic_res'):
         _library.rp_toon_set_rtx_dynamic_res(int(rtx_dynamic_res_enabled()))
+    if hasattr(_library, 'rp_toon_set_rtx_smooth_mesh'):
+        _library.rp_toon_set_rtx_smooth_mesh(int(rtx_smooth_mesh_enabled()))
+    if hasattr(_library, 'rp_toon_set_rtx_orbit_boost'):
+        _library.rp_toon_set_rtx_orbit_boost(int(rtx_orbit_boost_mode()))
     if hasattr(_library, 'rp_toon_set_rtx_selection_highlight'):
         _library.rp_toon_set_rtx_selection_highlight(int(rtx_selection_highlight_enabled()))
     _push_rtx_vol_fog()
@@ -431,7 +472,11 @@ def _schedule_rtx_refine(delay_ms=16):
                     from PySide6 import QtCore, QtWidgets
                 except ImportError:
                     from PySide2 import QtCore, QtWidgets
-                if QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton:
+                async_ready = (
+                    hasattr(_library, 'rp_toon_rtx_has_async_ready')
+                    and bool(_library.rp_toon_rtx_has_async_ready())
+                )
+                if QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton and not async_ready:
                     _schedule_rtx_refine(90)
                     return
             except Exception:
@@ -454,9 +499,9 @@ def _schedule_rtx_refine(delay_ms=16):
             _rtx_refine_timer = QtCore.QTimer()
             _rtx_refine_timer.setSingleShot(True)
             _rtx_refine_timer.timeout.connect(_tick)
-        # During interaction (delay >= 50ms), restart timer to debounce until drag settles;
-        # during idle convergence, don't reset an already-running shorter timer.
-        if delay >= 50 or not _rtx_refine_timer.isActive():
+        # Always restart timer if a shorter settle tick (e.g. 16ms) arrives while a slower 110ms debounce was pending,
+        # or if a debounce timer (>= 50ms) is refreshing during continuous interaction.
+        if delay >= 50 or not _rtx_refine_timer.isActive() or _rtx_refine_timer.remainingTime() > delay + 10:
             _rtx_refine_pending = True
             _rtx_refine_timer.start(delay)
     except Exception:
@@ -898,6 +943,13 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             mark_dirty()
             _schedule_vp_refresh()
             return
+        if ntype in _IMAGER_NODE_TYPES or (nname == 'defaultArnoldRenderOptions' and attr_name == 'imagers'):
+            try:
+                utils.executeDeferred(_sync_arnold_imagers)
+                _schedule_vp_refresh(16)
+            except Exception:
+                pass
+            return
         if ntype in _LIGHT_NODE_TYPES:
             global _geom_dirty, _sky_dirty
             if is_conn and other_plug is not None and not other_plug.isNull:
@@ -1209,6 +1261,12 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_set_rtx_dynamic_res'):
         lib.rp_toon_set_rtx_dynamic_res.argtypes = [c.c_int]
         lib.rp_toon_set_rtx_dynamic_res.restype = None
+    if hasattr(lib, 'rp_toon_set_rtx_smooth_mesh'):
+        lib.rp_toon_set_rtx_smooth_mesh.argtypes = [c.c_int]
+        lib.rp_toon_set_rtx_smooth_mesh.restype = None
+    if hasattr(lib, 'rp_toon_get_rtx_smooth_mesh'):
+        lib.rp_toon_get_rtx_smooth_mesh.argtypes = []
+        lib.rp_toon_get_rtx_smooth_mesh.restype = c.c_int
     if hasattr(lib, 'rp_toon_resample_place2d'):
         lib.rp_toon_resample_place2d.argtypes = [
             c.c_void_p, c.c_int, c.c_int,
@@ -1259,6 +1317,29 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_get_rtx_dynamic_res'):
         lib.rp_toon_get_rtx_dynamic_res.argtypes = []
         lib.rp_toon_get_rtx_dynamic_res.restype = c.c_int
+    if hasattr(lib, 'rp_toon_set_rtx_orbit_boost'):
+        lib.rp_toon_set_rtx_orbit_boost.argtypes = [c.c_int]
+        lib.rp_toon_set_rtx_orbit_boost.restype = None
+    if hasattr(lib, 'rp_toon_get_rtx_orbit_boost'):
+        lib.rp_toon_get_rtx_orbit_boost.argtypes = []
+        lib.rp_toon_get_rtx_orbit_boost.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_last_render_ms'):
+        lib.rp_toon_rtx_last_render_ms.argtypes = []
+        lib.rp_toon_rtx_last_render_ms.restype = c.c_double
+    if hasattr(lib, 'rp_toon_debug_force_interaction'):
+        lib.rp_toon_debug_force_interaction.argtypes = [c.c_int]
+        lib.rp_toon_debug_force_interaction.restype = None
+    if hasattr(lib, 'rp_toon_rtx_has_async_ready'):
+        lib.rp_toon_rtx_has_async_ready.argtypes = []
+        lib.rp_toon_rtx_has_async_ready.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_last_reprojected'):
+        lib.rp_toon_rtx_last_reprojected.argtypes = []
+        lib.rp_toon_rtx_last_reprojected.restype = c.c_int
+    if hasattr(lib, 'rp_toon_set_rtx_imager_params'):
+        lib.rp_toon_set_rtx_imager_params.argtypes = [
+            c.c_int, c.c_float, c.c_float, c.c_float, c.c_float, c.c_void_p,
+        ]
+        lib.rp_toon_set_rtx_imager_params.restype = None
     if hasattr(lib, 'rp_toon_rtx_samples'):
         lib.rp_toon_rtx_samples.argtypes = []
         lib.rp_toon_rtx_samples.restype = c.c_uint
@@ -1934,10 +2015,12 @@ def _apply_place2d_sample(arr, params, out_w=None, out_h=None):
         if out_w is None or (arr.shape[1] == out_w and arr.shape[0] == out_h):
             return arr
     src_h, src_w = arr.shape[0], arr.shape[1]
-    w = out_w or max(src_w, 1024 if max(abs(ru), abs(rv)) > 2.0 else src_w)
-    h = out_h or max(src_h, 1024 if max(abs(ru), abs(rv)) > 2.0 else src_h)
-    w = min(w, 1024)
-    h = min(h, 1024)
+    max_rep = max(abs(ru), abs(rv))
+    max_cap = 2048 if max_rep >= 6.0 else 1024
+    w = out_w or max(src_w, max_cap if max_rep > 2.0 else src_w)
+    h = out_h or max(src_h, max_cap if max_rep > 2.0 else src_h)
+    w = min(w, max_cap)
+    h = min(h, max_cap)
 
     lib = _library
     if lib is not None and hasattr(lib, 'rp_toon_resample_place2d'):
@@ -5735,6 +5818,124 @@ def _sync_light_gobos():
             _library.rp_toon_set_light_gobo(al.encode('utf-8'), int(tex_id), 0.0)
 
 
+def _sync_arnold_imagers():
+    """Sync enabled Arnold Imagers (aiImagerColorCurves, aiImagerExposure, aiImagerColorCorrect) to RTX GL composite."""
+    if _library is None or not hasattr(_library, 'rp_toon_set_rtx_imager_params'):
+        return
+    try:
+        if not cmds.objExists('defaultArnoldRenderOptions') or not cmds.attributeQuery('imagers', node='defaultArnoldRenderOptions', exists=True):
+            _library.rp_toon_set_rtx_imager_params(0, 1.0, 1.0, 1.0, 0.18, None)
+            return
+        try:
+            sel_opt = om.MSelectionList()
+            sel_opt.add('defaultArnoldRenderOptions')
+            _watch_single_obj(sel_opt.getDependNode(0))
+        except Exception:
+            pass
+        roots = cmds.listConnections('defaultArnoldRenderOptions.imagers', s=True, d=False) or []
+        if not roots:
+            _library.rp_toon_set_rtx_imager_params(0, 1.0, 1.0, 1.0, 0.18, None)
+            return
+        # Walk each imager's upstream .input chain so execution matches Arnold's exact imager order
+        ordered = []
+        visited = set()
+        def _walk(n):
+            if not n or n in visited or not cmds.objExists(n):
+                return
+            visited.add(n)
+            if cmds.attributeQuery('input', node=n, exists=True):
+                ins = cmds.listConnections(f'{n}.input', s=True, d=False) or []
+                for inp in ins:
+                    _walk(inp)
+            ordered.append(n)
+        for r in roots:
+            _walk(r)
+
+        any_active = False
+        exp_mul = 1.0
+        sat = 1.0
+        contrast = 1.0
+        pivot = 0.18
+        lut = np.linspace(0.0, 1.0, 256, dtype=np.float32)[:, None].repeat(3, axis=1)
+
+        for n in ordered:
+            nt = cmds.nodeType(n)
+            if nt not in _IMAGER_NODE_TYPES:
+                continue
+            try:
+                _watch_single_obj(_om_dep(n).object() if _om_dep(n) is not None else om.MSelectionList().add(n).getDependNode(0))
+            except Exception:
+                pass
+            if not _get_bool(n, 'enable', True):
+                continue
+            if nt == 'aiImagerExposure':
+                ev = _get_float(n, 'exposure', 0.0)
+                if abs(ev) > 1e-5:
+                    exp_mul *= float(2.0 ** ev)
+                    any_active = True
+            elif nt == 'aiImagerColorCorrect':
+                ev = _get_float(n, 'exposure', 0.0)
+                s_v = _get_float(n, 'saturation', 1.0)
+                c_v = _get_float(n, 'contrast', 1.0)
+                p_v = _get_float(n, 'contrastPivot', 0.18)
+                if abs(ev) > 1e-5 or abs(s_v - 1.0) > 1e-4 or abs(c_v - 1.0) > 1e-4:
+                    exp_mul *= float(2.0 ** ev)
+                    sat *= float(max(0.0, s_v))
+                    contrast *= float(max(0.01, c_v))
+                    pivot = float(max(1e-4, p_v))
+                    any_active = True
+            elif nt == 'aiImagerColorCurves':
+                def _read_curve(attr_name):
+                    if not cmds.attributeQuery(attr_name, node=n, exists=True):
+                        return None
+                    idxs = cmds.getAttr(f'{n}.{attr_name}', multiIndices=True) or []
+                    pts = []
+                    for i in idxs:
+                        pos = _get_float(n, f'{attr_name}[{i}].{attr_name}_Position', 0.0)
+                        val = _get_float(n, f'{attr_name}[{i}].{attr_name}_FloatValue', 0.0)
+                        itp = int(_get_float(n, f'{attr_name}[{i}].{attr_name}_Interp', 1.0))
+                        pts.append((pos, (val, val, val), itp))
+                    if not pts:
+                        return None
+                    # Check if curve differs from identity [(0,0), (1,1)]
+                    c_lut = _eval_1d_ramp_entries(pts, 256)[:, 0]
+                    ident = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+                    if float(np.max(np.abs(c_lut - ident))) <= 1e-5:
+                        return None
+                    return c_lut
+
+                c_rgb = _read_curve('rampRGB')
+                c_r = _read_curve('rampR')
+                c_g = _read_curve('rampG')
+                c_b = _read_curve('rampB')
+                if c_rgb is not None:
+                    for ch in range(3):
+                        idx_f = np.clip(lut[:, ch] * 255.0, 0.0, 255.0)
+                        i0 = np.floor(idx_f).astype(np.int32)
+                        i1 = np.minimum(i0 + 1, 255)
+                        t = idx_f - i0
+                        lut[:, ch] = c_rgb[i0] * (1.0 - t) + c_rgb[i1] * t
+                    any_active = True
+                for ch, c_ch in enumerate((c_r, c_g, c_b)):
+                    if c_ch is not None:
+                        idx_f = np.clip(lut[:, ch] * 255.0, 0.0, 255.0)
+                        i0 = np.floor(idx_f).astype(np.int32)
+                        i1 = np.minimum(i0 + 1, 255)
+                        t = idx_f - i0
+                        lut[:, ch] = c_ch[i0] * (1.0 - t) + c_ch[i1] * t
+                        any_active = True
+
+        if any_active:
+            lut_c = np.ascontiguousarray(lut, dtype=np.float32)
+            _library.rp_toon_set_rtx_imager_params(
+                1, float(exp_mul), float(sat), float(contrast), float(pivot), lut_c.ctypes.data,
+            )
+        else:
+            _library.rp_toon_set_rtx_imager_params(0, 1.0, 1.0, 1.0, 0.18, None)
+    except Exception:
+        pass
+
+
 def _sync_sky_dome_ibl():
     """Detect visible aiSkyDomeLight, build/cache L2 SH + 5-band GGX env atlas, upload to C++."""
     if _library is None or not hasattr(_library, 'rp_toon_set_sky_ibl'):
@@ -6260,6 +6461,60 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
             uv_mask_is_alpha=False,
             is_facing_ratio=True,
         )
+
+    if nt == 'aiDot' or (nt == 'vectorProduct' and int(_get_float(node, 'operation', 1.0)) == 1):
+        # Real-time world-space normal directional mask: aiDot(aiStateVector.N, dir) / vectorProduct(N, dir)
+        s1_n, s1_p = _source_node(node, 'input1')
+        s2_n, s2_p = _source_node(node, 'input2')
+        def _is_normal_state(sn, sp):
+            if not sn or not cmds.objExists(sn):
+                return False
+            snt = cmds.nodeType(sn)
+            if snt == 'aiStateVector':
+                if sp in ('N', 'Nf', 'Ng', 'normal'):
+                    return True
+                if sp in (None, '', 'outValue', 'outValueX', 'outValueY', 'outValueZ'):
+                    try:
+                        vstr = str(cmds.getAttr(f'{sn}.variable', asString=True) or '').strip()
+                        return vstr in ('N', 'Nf', 'Ng', 'Ns')
+                    except Exception:
+                        return True
+            if snt == 'samplerInfo' and sp and 'normal' in sp.lower():
+                return True
+            return False
+        other_attr = None
+        if _is_normal_state(s1_n, s1_p):
+            other_attr = 'input2'
+        elif _is_normal_state(s2_n, s2_p):
+            other_attr = 'input1'
+        if other_attr is not None:
+            dv = _get_rgb(node, other_attr, (0.0, 1.0, 0.0))
+            if nt == 'vectorProduct' and _get_bool(node, 'normalizeOutput', False):
+                dl = math.sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2])
+                if dl > 1e-6:
+                    dv = (dv[0] / dl, dv[1] / dl, dv[2] / dl)
+            t = np.linspace(-1.0, 1.0, RAMP_WIDTH, dtype=np.float32)
+            rgba = np.ones((1, RAMP_WIDTH, 4), dtype=np.float32)
+            rgba[0, :, 0] = t
+            rgba[0, :, 1] = t
+            rgba[0, :, 2] = t
+            mat16 = (
+                float(dv[0]), float(dv[1]), float(dv[2]), 0.0,
+                0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            )
+            return dict(
+                mat16=mat16,
+                arr=rgba,
+                sig=('dxr_ndot', round(dv[0], 4), round(dv[1], 4), round(dv[2], 4)),
+                clamp_outside=False,
+                outside_rgb=(0.0, 0.0, 0.0),
+                uv_mask_tex=-1,
+                uv_mask_is_alpha=False,
+                is_facing_ratio=False,
+                dyn_flags=131072,
+            )
 
     if nt in ('ramp', 'aiRampRgb', 'aiRampFloat') and _is_facing_ratio_ramp(node):
         rgba, fsig = _eval_facing_ramp_1d_rgba(node)
@@ -8017,6 +8272,7 @@ def sync(force=False):
         if has_pbr or proxy_count > 0 or has_instancers:
             _sync_sky_dome_ibl()
         _sync_light_gobos()
+        _sync_arnold_imagers()
         _library.rp_toon_end()
         _last_cpp_sync_sig = cur_cpp_sig
 

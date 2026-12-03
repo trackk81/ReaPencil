@@ -101,7 +101,7 @@ struct RtxLight {
     uint32_t blockerMaskLo; // bitmask of attached aiLightBlocker indices 0..31
     uint32_t blockerMaskHi; // bitmask of attached aiLightBlocker indices 32..63
     float shadowDensity;    // Arnold aiShadowDensity (0=no shadow, 1=full opaque shadow)
-    uint32_t padB1;
+    uint32_t quadShapePacked; // low16=aiRoundness (UNORM16), high16=aiSoftEdge (UNORM16)
 };
 static_assert(sizeof(RtxLight) == 144, "RtxLight size mismatch");
 
@@ -205,6 +205,7 @@ struct RtxFrameParams {
     uint32_t denoiseMode = 3;      // 0=Off, 1=GPU A-Trous, 2=Hybrid (GPU A-Trous + Intel OIDN AI), 3=NVIDIA DLSS Ray Reconstruction
     uint32_t dlssMode = 0;         // 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)
     bool inInteraction = false;    // true while camera/object dragging -> always use fast GPU A-Trous / 1-spp RR
+    uint32_t orbitBoostMode = 1;   // 0=Off (full quality), 1=Fast Orbit (fast rays, 0 extra VRAM), 2=Hybrid 120fps (Fast Orbit + Async 3D Reprojection)
     uint32_t targetSamples = 256;
     bool forceResetAccum = false;
     bool hasViewProjMatrices = false;

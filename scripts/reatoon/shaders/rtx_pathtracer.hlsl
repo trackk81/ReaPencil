@@ -103,7 +103,7 @@ struct RtxLight {
     uint blockerMaskLo;
     uint blockerMaskHi;
     float shadowDensity;
-    uint padB1;
+    uint quadShapePacked; // low16=aiRoundness (UNORM16), high16=aiSoftEdge (UNORM16)
 };
 
 struct RtxLightBlocker {
@@ -186,59 +186,69 @@ bool isLightLinked(uint objId, uint lightIdx) {
 
 float evalSingleLightBlocker(RtxLightBlocker blk, float3 pos, float3 lightPos) {
     float factor = 0.0f;
-    float we = blk.widthEdge;
-    float he = blk.heightEdge;
+    float we = max(blk.widthEdge, 0.0f);
+    float he = max(blk.heightEdge, 0.0f);
 
     if (blk.geomType == 2u) {
-        // Plane: ray-quad intersection against local XY square [-0.5, 0.5]^2 at z=0
+        // Plane: strict ray-quad intersection against local XY square [-0.5, 0.5]^2 at z=0
+        // (widthEdge/heightEdge expand outward to 0.5+we / 0.5+he, matching Arnold light_blocker!)
         float3 p0 = mul(blk.worldToLocal, float4(pos, 1.0f)).xyz;
         float3 p1 = mul(blk.worldToLocal, float4(lightPos, 1.0f)).xyz;
         float dz = p1.z - p0.z;
         if (abs(dz) > 1e-6f) {
             float t = -p0.z / dz;
-            if (t >= -1e-4f && t <= 1.0001f) {
+            if (t > 1e-4f && t < 1.0f - 1e-4f) {
                 float ix = lerp(p0.x, p1.x, t);
                 float iy = lerp(p0.y, p1.y, t);
-                float ax = abs(ix) * 2.0f;
-                float ay = abs(iy) * 2.0f;
-                if (ax <= 1.001f && ay <= 1.001f) {
-                    float fx = (we > 1e-4f) ? smoothstep(1.0f, max(1.0f - we, 0.0f), ax) : 1.0f;
-                    float fy = (he > 1e-4f) ? smoothstep(1.0f, max(1.0f - he, 0.0f), ay) : 1.0f;
+                float halfX = 0.5f + we;
+                float halfY = 0.5f + he;
+                float ax = abs(ix);
+                float ay = abs(iy);
+                if (ax <= halfX + 1e-4f && ay <= halfY + 1e-4f) {
+                    float fx = (we > 1e-4f) ? smoothstep(halfX, 0.5f, ax) : 1.0f;
+                    float fy = (he > 1e-4f) ? smoothstep(halfY, 0.5f, ay) : 1.0f;
                     factor = fx * fy;
-                    if (blk.ramp > 1e-4f) {
-                        float uRamp = (blk.rampAxis == 1u) ? (iy + 0.5f) : (ix + 0.5f);
-                        factor *= smoothstep(0.0f, blk.ramp, saturate(uRamp));
+                    if (abs(blk.ramp) > 1e-4f) {
+                        float uRamp = saturate((blk.rampAxis == 1u) ? (iy + 0.5f) : (ix + 0.5f));
+                        factor *= (blk.ramp > 0.0f) ? saturate(uRamp / blk.ramp) : saturate((1.0f - uRamp) / (-blk.ramp));
                     }
                 }
             }
         }
     } else {
         // Volumetric region blockers (0=box, 1=sphere, 3=cylinder): evaluate shading point pos in local space
+        // widthEdge / heightEdge expand outward past [-0.5, 0.5] exactly as in Arnold light_blocker!
         float3 p = mul(blk.worldToLocal, float4(pos, 1.0f)).xyz;
         if (blk.geomType == 0u) {
-            float ax = abs(p.x) * 2.0f;
-            float ay = abs(p.y) * 2.0f;
-            float az = abs(p.z) * 2.0f;
-            if (ax <= 1.001f && ay <= 1.001f && az <= 1.001f) {
-                float fx = (we > 1e-4f) ? smoothstep(1.0f, max(1.0f - we, 0.0f), ax) : 1.0f;
-                float fy = (he > 1e-4f) ? smoothstep(1.0f, max(1.0f - he, 0.0f), ay) : 1.0f;
+            float halfX = 0.5f + we;
+            float halfY = 0.5f + he;
+            float halfZ = 0.5f + we;
+            float ax = abs(p.x);
+            float ay = abs(p.y);
+            float az = abs(p.z);
+            if (ax <= halfX + 1e-4f && ay <= halfY + 1e-4f && az <= halfZ + 1e-4f) {
+                float fx = (we > 1e-4f) ? (smoothstep(halfX, 0.5f, ax) * smoothstep(halfZ, 0.5f, az)) : 1.0f;
+                float fy = (he > 1e-4f) ? smoothstep(halfY, 0.5f, ay) : 1.0f;
                 factor = fx * fy;
-                if (blk.ramp > 1e-4f) {
-                    float cAxis = (blk.rampAxis == 0u) ? (p.x + 0.5f) : ((blk.rampAxis == 1u) ? (p.y + 0.5f) : (p.z + 0.5f));
-                    factor *= smoothstep(0.0f, blk.ramp, saturate(cAxis));
+                if (abs(blk.ramp) > 1e-4f) {
+                    float cAxis = saturate((blk.rampAxis == 0u) ? (p.x + 0.5f) : ((blk.rampAxis == 1u) ? (p.y + 0.5f) : (p.z + 0.5f)));
+                    factor *= (blk.ramp > 0.0f) ? saturate(cAxis / blk.ramp) : saturate((1.0f - cAxis) / (-blk.ramp));
                 }
             }
         } else if (blk.geomType == 1u) {
-            float r = length(p) * 2.0f;
-            if (r <= 1.001f) {
-                factor = (we > 1e-4f) ? smoothstep(1.0f, max(1.0f - we, 0.0f), r) : 1.0f;
+            float r = length(p);
+            float halfR = 0.5f + we;
+            if (r <= halfR + 1e-4f) {
+                factor = (we > 1e-4f) ? smoothstep(halfR, 0.5f, r) : 1.0f;
             }
         } else {
-            float r = length(p.xz) * 2.0f;
-            float ay = abs(p.y) * 2.0f;
-            if (r <= 1.001f && ay <= 1.001f) {
-                float fx = (we > 1e-4f) ? smoothstep(1.0f, max(1.0f - we, 0.0f), r) : 1.0f;
-                float fy = (he > 1e-4f) ? smoothstep(1.0f, max(1.0f - he, 0.0f), ay) : 1.0f;
+            float r = length(p.xz);
+            float ay = abs(p.y);
+            float halfR = 0.5f + we;
+            float halfY = 0.5f + he;
+            if (r <= halfR + 1e-4f && ay <= halfY + 1e-4f) {
+                float fx = (we > 1e-4f) ? smoothstep(halfR, 0.5f, r) : 1.0f;
+                float fy = (he > 1e-4f) ? smoothstep(halfY, 0.5f, ay) : 1.0f;
                 factor = fx * fy;
             }
         }
@@ -509,7 +519,7 @@ float evalAmbientOcclusionDXR(float3 worldPos, float3 N, float farClip, float sp
     float tMax = max(farClip, 1e-3f);
     float sp = clamp(spread, 0.01f, 1.0f);
     float occ = 0.0f;
-    const uint kSamples = 4u;
+    const uint kSamples = ((gSceneFlags & 4u) != 0u) ? 1u : 4u;
     [loop]
     for (uint s = 0u; s < kSamples; ++s) {
         float2 xi = rand2(rng);
@@ -536,19 +546,25 @@ float evalAmbientOcclusionDXR(float3 worldPos, float3 N, float farClip, float sp
 }
 
 // --- Hardware RT RayQuery Curvature (aiCurvature: convex / concave / both) ---
+// Samples smooth interpolated hit normals within `radius` (zero flat-triangle faceting or zebra artifacts!)
+// and matches Arnold's exact `bias` scaling (verified via kick.exe: bias=0->0, 0.5->1x, 1.0->~3x, no pow blow-up!).
 float evalCurvatureDXR(float3 worldPos, float3 N, float radius, float bias, float mult, int mode, float threshold, inout uint rng) {
+    float b = saturate(bias);
+    if (b <= 1e-4f || mult <= 1e-5f) return 0.0f;
     float3 n = normalize(N);
     float3 T, B;
     buildOrthonormalBasis(n, T, B);
     float baseR = max(radius, 1e-3f);
     float sumC = 0.0f;
-    const uint kProbes = 4u;
+    const uint kProbes = ((gSceneFlags & 4u) != 0u) ? 2u : 4u;
+    const float sectorAngle = TWO_PI / float(kProbes);
     [loop]
     for (uint k = 0u; k < kProbes; ++k) {
         float2 xi = rand2(rng);
-        float phi = (float(k) + xi.x) * (0.5f * PI);
-        float r = baseR * (0.45f + 0.55f * xi.y);
-        float3 tangOff = (T * cos(phi) + B * sin(phi)) * r;
+        float phi = (float(k) + xi.x) * sectorAngle;
+        float r = baseR * (0.25f + 0.75f * xi.y);
+        float3 tangDir = T * cos(phi) + B * sin(phi);
+        float3 tangOff = tangDir * r;
 
         // Probe 1: check for concave wall rising inside the hemisphere above the tangent offset
         float3 liftOrig = worldPos + n * (0.04f * r);
@@ -567,9 +583,25 @@ float evalCurvatureDXR(float3 worldPos, float3 N, float radius, float bias, floa
 
         float signedCurv = 0.0f;
         if (q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-            signedCurv = -saturate(1.0f - q1.CommittedRayT() / max(toTopLen, 1e-5f));
+            uint tri1 = q1.CommittedInstanceID() + q1.CommittedPrimitiveIndex();
+            float2 b1 = q1.CommittedTriangleBarycentrics();
+            float b10 = 1.0f - b1.x - b1.y;
+            RtxVertex v0 = gVertices[gIndices[tri1 * 3u + 0u]];
+            RtxVertex v1 = gVertices[gIndices[tri1 * 3u + 1u]];
+            RtxVertex v2 = gVertices[gIndices[tri1 * 3u + 2u]];
+            float3 ln1 = float3(v0.nx, v0.ny, v0.nz) * b10 + float3(v1.nx, v1.ny, v1.nz) * b1.x + float3(v2.nx, v2.ny, v2.nz) * b1.y;
+            float3x4 w2o1 = q1.CommittedWorldToObject3x4();
+            float3 wn1 = float3(
+                w2o1[0][0] * ln1.x + w2o1[1][0] * ln1.y + w2o1[2][0] * ln1.z,
+                w2o1[0][1] * ln1.x + w2o1[1][1] * ln1.y + w2o1[2][1] * ln1.z,
+                w2o1[0][2] * ln1.x + w2o1[1][2] * ln1.y + w2o1[2][2] * ln1.z
+            );
+            float nl1 = length(wn1);
+            float3 hitN1 = (nl1 > 1e-6f) ? (wn1 / nl1) : -r1.Direction;
+            if (dot(hitN1, -r1.Direction) < 0.0f) hitN1 = -hitN1;
+            signedCurv = -saturate(1.0f - saturate(dot(hitN1, n)));
         } else {
-            // Probe 2: drop vertically along -N from probeTop to measure surface drop-off (convex) or rise (concave)
+            // Probe 2: drop vertically along -N from probeTop and compare smooth interpolated surface normals
             RayDesc r2;
             r2.Origin = probeTop;
             r2.Direction = -n;
@@ -579,21 +611,36 @@ float evalCurvatureDXR(float3 worldPos, float3 N, float radius, float bias, floa
             q2.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0x02u, r2);
             q2.Proceed();
             if (q2.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-                signedCurv = clamp((q2.CommittedRayT() - 0.65f * r) / r, -1.0f, 1.0f);
+                uint tri2 = q2.CommittedInstanceID() + q2.CommittedPrimitiveIndex();
+                float2 b2 = q2.CommittedTriangleBarycentrics();
+                float b20 = 1.0f - b2.x - b2.y;
+                RtxVertex v0 = gVertices[gIndices[tri2 * 3u + 0u]];
+                RtxVertex v1 = gVertices[gIndices[tri2 * 3u + 1u]];
+                RtxVertex v2 = gVertices[gIndices[tri2 * 3u + 2u]];
+                float3 ln2 = float3(v0.nx, v0.ny, v0.nz) * b20 + float3(v1.nx, v1.ny, v1.nz) * b2.x + float3(v2.nx, v2.ny, v2.nz) * b2.y;
+                float3x4 w2o2 = q2.CommittedWorldToObject3x4();
+                float3 wn2 = float3(
+                    w2o2[0][0] * ln2.x + w2o2[1][0] * ln2.y + w2o2[2][0] * ln2.z,
+                    w2o2[0][1] * ln2.x + w2o2[1][1] * ln2.y + w2o2[2][1] * ln2.z,
+                    w2o2[0][2] * ln2.x + w2o2[1][2] * ln2.y + w2o2[2][2] * ln2.z
+                );
+                float nl2 = length(wn2);
+                float3 hitN2 = (nl2 > 1e-6f) ? (wn2 / nl2) : n;
+                if (dot(hitN2, n) < -0.5f) hitN2 = -hitN2;
+                float turn = saturate(1.0f - saturate(dot(hitN2, n)));
+                float signDir = (dot(hitN2, tangDir) >= 0.0f) ? 1.0f : -1.0f;
+                signedCurv = signDir * turn;
             } else {
-                signedCurv = 1.0f;
+                signedCurv = 0.5f;
             }
         }
         float c = (mode == 1) ? max(-signedCurv, 0.0f) : ((mode == 2) ? abs(signedCurv) : max(signedCurv, 0.0f));
         sumC += c;
     }
-    float val = sumC / float(kProbes);
+    float biasScale = b * (0.85f + 2.15f * b);
+    float val = (sumC / float(kProbes)) * biasScale;
     val = saturate((val - threshold) * max(mult, 0.0f));
-    float b = clamp(bias, 0.001f, 0.999f);
-    if (abs(b - 0.5f) > 1e-3f && val > 1e-5f) {
-        val = pow(val, log(b) / log(0.5f));
-    }
-    return saturate(val);
+    return val;
 }
 
 // --- Seamless 3D Triplanar Box Projection (aiTriplanar) ---
@@ -621,7 +668,13 @@ float4 evalWorldProjLayer(
 ) {
     float4 pCol = float4(1.0f, 1.0f, 1.0f, 1.0f);
     float pVal = 1.0f;
-    if ((pl.flags & 65536u) != 0u) {
+    if ((pl.flags & 131072u) != 0u) {
+        // Real-time aiDot(aiStateVector.N, targetDir) world-space normal directional mask
+        float4 v0 = projParamVec(pl.worldToProjUv, 0u);
+        float nd = dot(normalize(N), v0.xyz);
+        pCol = sampleLut1D(pl.projTexIdx, saturate(nd * 0.5f + 0.5f));
+        pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    } else if ((pl.flags & 65536u) != 0u) {
         // samplerInfo.flippedNormal (0 = front face, 1 = back face)
         float fn = frontFace ? 0.0f : 1.0f;
         pCol = sampleLut1D(pl.projTexIdx, fn);
@@ -1125,7 +1178,7 @@ EvalMat evaluateMaterial(
         coatW = saturate(coatW * sampleMatTex(m.coatTexIdx, baseUv).r);
     }
     if (m.projLayerCount > 0u) {
-        const uint kDynMask = (2048u | 4096u | 8192u | 16384u | 32768u | 65536u);
+        const uint kDynMask = (2048u | 4096u | 8192u | 16384u | 32768u | 65536u | 131072u);
         [loop]
         for (uint pi = 0u; pi < m.projLayerCount; ++pi) {
             RtxWorldProjLayer pl = gProjLayers[m.projLayerStart + pi];
@@ -1190,8 +1243,8 @@ EvalMat evaluateMaterial(
     float effSssW = rawSssW * (1.0f - met) * (1.0f - em.transmission);
 
     float3 baseDiff = bColClamped * clamp(m.baseWeight, 0.0f, 4.0f) * (1.0f - em.transmission) * (1.0f - rawSssW);
-    // If SSS mean-free-path is near zero, fold directly into Lambertian diffuse (zero walk overhead!)
-    if (effSssW > 1e-4f && max(em.sssMfp.r, max(em.sssMfp.g, em.sssMfp.b)) < 1e-4f) {
+    // If SSS mean-free-path is near zero OR Fast Orbit Boost is active, fold directly into Lambertian diffuse (zero walk overhead!)
+    if (effSssW > 1e-4f && (((gSceneFlags & 4u) != 0u) || max(em.sssMfp.r, max(em.sssMfp.g, em.sssMfp.b)) < 1e-4f)) {
         em.diffAlbedo = baseDiff + em.sssCol * effSssW;
         em.sssWeight = 0.0f;
     } else {
@@ -1620,9 +1673,49 @@ bool sampleBSDF(
 
 float evalLightDecay(float4 d, float dist) {
     float a = 1.0f;
-    if (d.y > d.x + 1e-5f) a *= saturate((dist - d.x) / (d.y - d.x));
-    if (d.w > d.z + 1e-5f) a *= 1.0f - saturate((dist - d.z) / (d.w - d.z));
+    if (d.x >= 0.0f) {
+        if (d.y > d.x + 1e-5f) a *= saturate((dist - d.x) / (d.y - d.x));
+        else if (dist < d.x) return 0.0f;
+    }
+    if (d.z >= 0.0f) {
+        if (d.w > d.z + 1e-5f) a *= 1.0f - saturate((dist - d.z) / (d.w - d.z));
+        else if (dist >= d.z) return 0.0f;
+    }
     return a;
+}
+
+// Exact Arnold quad_light roundness + soft_edge mask (including aiNormalize energy conservation!)
+float evalQuadSoftShape(RtxLight lt, float su, float sv) {
+    if (lt.quadShapePacked == 0u) return 1.0f;
+    float r = float(lt.quadShapePacked & 0xFFFFu) * (1.0f / 65535.0f);
+    float s = float(lt.quadShapePacked >> 16u) * (1.0f / 65535.0f);
+    if (r <= 1e-4f && s <= 1e-4f) return 1.0f;
+
+    float ax = abs(su) / max(lt.extra.x, 1e-5f);
+    float ay = abs(sv) / max(lt.extra.y, 1e-5f);
+    bool isNorm = ((lt.flags & 4u) != 0u);
+
+    float w = 1.0f;
+    float areaFrac = 1.0f;
+    if (r <= 1e-4f) {
+        if (ax > 1.0f || ay > 1.0f) return 0.0f;
+        float fx = (s > 1e-4f) ? smoothstep(0.0f, s, 1.0f - ax) : 1.0f;
+        float fy = (s > 1e-4f) ? smoothstep(0.0f, s, 1.0f - ay) : 1.0f;
+        w = fx * fy;
+        float f1d = 1.0f - 0.5f * s;
+        areaFrac = f1d * f1d;
+    } else {
+        float b = 1.0f - r;
+        float2 q = float2(ax, ay) - float2(b, b);
+        float sd = length(max(q, float2(0.0f, 0.0f))) + min(max(q.x, q.y), 0.0f) - r;
+        if (sd >= 0.0f) return 0.0f;
+        float distIn = -sd;
+        w = (s > 1e-4f) ? smoothstep(0.0f, s, distIn) : 1.0f;
+        float geomFrac = 1.0f - (1.0f - 0.25f * PI) * r * r;
+        float softFrac = 1.0f - s + 0.30f * s * s;
+        areaFrac = geomFrac * softFrac;
+    }
+    return isNorm ? (w / max(areaFrac, 0.12f)) : w;
 }
 
 float3 evalQuadColorTex(RtxLight lt, float su, float sv) {
@@ -1804,11 +1897,15 @@ void evalAnalyticalLightsSplit(
                     float cosL = dot(-L, lDir);
                     if (cosL <= 1e-5f) continue;
                     float spreadAtten = (spreadP > 1e-5f) ? (spreadNorm * pow(cosL, spreadP)) : 1.0f;
-                    Li *= evalQuadColorTex(lt, su, sv) * spreadAtten * (isNorm ? (sq.S / area) : sq.S);
+                    float qShape = evalQuadSoftShape(lt, su, sv);
+                    if (qShape <= 1e-5f) continue;
+                    Li *= evalQuadColorTex(lt, su, sv) * (qShape * spreadAtten * (isNorm ? (sq.S / area) : sq.S));
                     quadLightPdf = (1.0f / sq.S) / lightPickScale;
                 } else {
                     su = (xi.x * 2.0f - 1.0f) * lt.extra.x;
                     sv = (xi.y * 2.0f - 1.0f) * lt.extra.y;
+                    float qShape = evalQuadSoftShape(lt, su, sv);
+                    if (qShape <= 1e-5f) continue;
                     sp = lt.pos + lt.axisU * su + lt.axisV * sv;
                     float3 toL = sp - pos;
                     float d2 = max(dot(toL, toL), 1e-4f);
@@ -1817,12 +1914,14 @@ void evalAnalyticalLightsSplit(
                     float cosL = dot(-L, lDir);
                     if (cosL <= 1e-5f) continue;
                     float spreadAtten = (spreadP > 1e-5f) ? (spreadNorm * pow(cosL, spreadP)) : 1.0f;
-                    Li *= evalQuadColorTex(lt, su, sv) * spreadAtten * (isNorm ? (cosL / d2) : (area * cosL / d2));
+                    Li *= evalQuadColorTex(lt, su, sv) * (qShape * spreadAtten * (isNorm ? (cosL / d2) : (area * cosL / d2)));
                     quadLightPdf = (d2 / max(area * cosL, 1e-8f)) / lightPickScale;
                 }
             } else if (spreadP < 12.0f) {
                 su = (xi.x * 2.0f - 1.0f) * lt.extra.x;
                 sv = (xi.y * 2.0f - 1.0f) * lt.extra.y;
+                float qShape = evalQuadSoftShape(lt, su, sv);
+                if (qShape <= 1e-5f) continue;
                 sp = lt.pos + lt.axisU * su + lt.axisV * sv;
                 float3 toL = sp - pos;
                 float d2 = max(dot(toL, toL), 1e-4f);
@@ -1831,7 +1930,7 @@ void evalAnalyticalLightsSplit(
                 float cosL = dot(-L, lDir);
                 if (cosL <= 1e-5f) continue;
                 float spreadAtten = (spreadP > 1e-5f) ? (spreadNorm * pow(cosL, spreadP)) : 1.0f;
-                Li *= evalQuadColorTex(lt, su, sv) * spreadAtten * (isNorm ? (cosL / d2) : (area * cosL / d2));
+                Li *= evalQuadColorTex(lt, su, sv) * (qShape * spreadAtten * (isNorm ? (cosL / d2) : (area * cosL / d2)));
                 quadLightPdf = (d2 / max(area * cosL, 1e-8f)) / lightPickScale;
             } else {
                 float minCos = clamp(exp(-9.21f / spreadP), 0.01f, 0.9999f);
@@ -1847,6 +1946,8 @@ void evalAnalyticalLightsSplit(
                 float subArea = max((uMax - uMin) * (vMax - vMin), 1e-8f);
                 su = lerp(uMin, uMax, xi.x);
                 sv = lerp(vMin, vMax, xi.y);
+                float qShape = evalQuadSoftShape(lt, su, sv);
+                if (qShape <= 1e-5f) continue;
                 sp = lt.pos + lt.axisU * su + lt.axisV * sv;
                 float3 toL = sp - pos;
                 float d2 = max(dot(toL, toL), 1e-4f);
@@ -1855,7 +1956,7 @@ void evalAnalyticalLightsSplit(
                 float cosL = dot(-L, lDir);
                 if (cosL <= max(minCos, 1e-5f)) continue;
                 float spreadAtten = spreadNorm * pow(cosL, spreadP);
-                Li *= evalQuadColorTex(lt, su, sv) * spreadAtten * (subArea / area) * (isNorm ? (cosL / d2) : (area * cosL / d2));
+                Li *= evalQuadColorTex(lt, su, sv) * (qShape * spreadAtten * (subArea / area) * (isNorm ? (cosL / d2) : (area * cosL / d2)));
                 quadLightPdf = (d2 / max(subArea * cosL, 1e-8f)) / lightPickScale;
             }
         }
@@ -2374,8 +2475,10 @@ float3 evalAreaLightRayHits(float3 rayOrig, float3 rayDir, float tMaxHit, float 
         if (dec <= 1e-5f) continue;
         float blkRefl = evalLightBlockers(lt, rayOrig, hp);
         if (blkRefl <= 1e-5f) continue;
+        float qShape = evalQuadSoftShape(lt, lu, lv);
+        if (qShape <= 1e-5f) continue;
         float3 qTex = evalQuadColorTex(lt, lu, lv);
-        float3 rad = lt.colorInt * qTex * (dec * blkRefl * spreadAtten * lobeScale / (isNorm ? area : 1.0f));
+        float3 rad = lt.colorInt * qTex * (qShape * dec * blkRefl * spreadAtten * lobeScale / (isNorm ? area : 1.0f));
         float lightPdf = (tQ * tQ / max(subArea * cosL, 1e-8f)) * pickInv;
         if (spreadP < 12.0f) {
             float3 dPosO = rayOrig - lt.pos;

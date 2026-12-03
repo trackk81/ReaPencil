@@ -256,6 +256,9 @@ struct MeshMaterialLookup {
     // Pre-resolved plugs for ultra-fast per-frame visHash (avoids 300+ string findPlug calls/frame)
     MPlug plugPv;
     MPlug plugCs;
+    MPlug plugDispSmooth;
+    MPlug plugSmoothLvl;
+    int lastSmoothSig = 0;
     std::vector<MPlug> ancestorOvrEnPlugs;
     bool visPlugsCached = false;
 };
@@ -274,11 +277,13 @@ struct MeshMaterialLookup {
 #endif
 #ifndef GL_RGBA16F
 #define GL_RGBA16F 0x881A
+#define GL_RGB32F 0x8815
 #define GL_R32F 0x822E
 #define GL_HALF_FLOAT 0x140B
 #define GL_RED 0x1903
 #define GL_TEXTURE0 0x84C0
 #define GL_TEXTURE1 0x84C1
+#define GL_TEXTURE2 0x84C2
 #define GL_ACTIVE_TEXTURE 0x84E0
 #define GL_VERTEX_SHADER 0x8B31
 #define GL_FRAGMENT_SHADER 0x8B30
@@ -316,9 +321,11 @@ struct GlApi {
     void (APIENTRY* shaderSource)(GLuint, GLsizei, const GLcharRP* const*, const GLint*) = nullptr;
     void (APIENTRY* compileShader)(GLuint) = nullptr;
     void (APIENTRY* getShaderiv)(GLuint, GLenum, GLint*) = nullptr;
+    void (APIENTRY* getShaderInfoLog)(GLuint, GLsizei, GLsizei*, GLcharRP*) = nullptr;
     GLuint (APIENTRY* createProgram)() = nullptr;
     void (APIENTRY* attachShader)(GLuint, GLuint) = nullptr;
     void (APIENTRY* linkProgram)(GLuint) = nullptr;
+    void (APIENTRY* getProgramInfoLog)(GLuint, GLsizei, GLsizei*, GLcharRP*) = nullptr;
     void (APIENTRY* deleteShader)(GLuint) = nullptr;
     void (APIENTRY* deleteProgram)(GLuint) = nullptr;
     void (APIENTRY* useProgram)(GLuint) = nullptr;
@@ -357,9 +364,11 @@ struct GlApi {
         shaderSource = reinterpret_cast<decltype(shaderSource)>(load("glShaderSource"));
         compileShader = reinterpret_cast<decltype(compileShader)>(load("glCompileShader"));
         getShaderiv = reinterpret_cast<decltype(getShaderiv)>(load("glGetShaderiv"));
+        getShaderInfoLog = reinterpret_cast<decltype(getShaderInfoLog)>(load("glGetShaderInfoLog"));
         createProgram = reinterpret_cast<decltype(createProgram)>(load("glCreateProgram"));
         attachShader = reinterpret_cast<decltype(attachShader)>(load("glAttachShader"));
         linkProgram = reinterpret_cast<decltype(linkProgram)>(load("glLinkProgram"));
+        getProgramInfoLog = reinterpret_cast<decltype(getProgramInfoLog)>(load("glGetProgramInfoLog"));
         deleteShader = reinterpret_cast<decltype(deleteShader)>(load("glDeleteShader"));
         deleteProgram = reinterpret_cast<decltype(deleteProgram)>(load("glDeleteProgram"));
         useProgram = reinterpret_cast<decltype(useProgram)>(load("glUseProgram"));
@@ -492,9 +501,11 @@ struct PbrLightSlot {
     float extra[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float axisU[4] = {1.0f, 0.0f, 0.0f, 1.0f};
     float axisV[4] = {0.0f, 1.0f, 0.0f, 1.0f};
-    float decay[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // aiLightDecay: nearStart, nearEnd, farStart, farEnd
+    float decay[4] = {-1.0f, -1.0f, -1.0f, -1.0f}; // aiLightDecay: nearStart, nearEnd, farStart, farEnd (<0 disabled)
     bool castShadows = false;
     float shadowDensity = 1.0f;
+    float quadRoundness = 0.0f;   // Arnold aiAreaLight aiRoundness (0..1)
+    float quadSoftEdge = 0.0f;    // Arnold aiAreaLight aiSoftEdge (0..1)
     float coneOuterRad = 1.0f;
     int shadowSlot = -1;
     float volumeScale = 1.0f;     // Arnold aiVolume multiplier
@@ -630,6 +641,7 @@ static unsigned gRtxUploadedGeomGen = ~0u;
 static uint64_t gRtxUploadedVisHash = 0ull;
 static bool gRtxUploadedHasAnyMesh = false;
 static bool gRtxDynamicResEnabled = true;
+static bool gRtxSmoothMeshEnabled = true;
 static bool gRtxDeformedThisFrame = false;
 static unsigned gRtxConsecDeformFrames = 0u;
 static bool gRtxLastFrameHalfRes = false;
@@ -647,6 +659,8 @@ struct RtxDynMeshBinding {
     uint64_t lastUvHash = 0;
     uint8_t rawNormMode = 0;         // 0=fallback getNormals, 1=zero-copy getRawNormals (face-vertex order)
     uint32_t rawNormCount = 0;
+    bool isSmoothMesh = false;
+    int smoothSig = 0;
     std::string uvSet0;
     std::string uvSet1;
     std::vector<uint32_t> cornerVertIds;
@@ -803,6 +817,8 @@ struct RtxCachedDynGeom {
     uint32_t numPolys = 0;
     uint8_t rawNormMode = 0;
     uint32_t rawNormCount = 0;
+    bool isSmoothMesh = false;
+    int smoothSig = 0;
     std::string uvSet0;
     std::string uvSet1;
     std::vector<reatoon_rtx::RtxVertex> vertices;
@@ -881,6 +897,8 @@ static uint32_t gRtxMaxBounces = 5;
 static bool gRtxDenoise = true;
 static uint32_t gRtxDenoiseMode = 3; // 0=Off, 1=GPU A-Trous, 2=Hybrid (GPU A-Trous + Intel OIDN AI), 3=NVIDIA DLSS Ray Reconstruction (RR2)
 static uint32_t gRtxDlssMode = 4;    // 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)
+static uint32_t gRtxOrbitBoostMode = 1; // 0=Off (full quality), 1=Fast Orbit (fast rays, 0 extra VRAM), 2=Hybrid 120fps (Fast Orbit + Async 3D Reprojection)
+static int gRtxForceInteractionMode = -1; // -1=auto, 0=force off, 1=force interactive+fastMotion (test hook)
 static bool gRtxOnlyArnoldPrimary = true;
 static bool gRtxSelectionHighlight = true;
 static bool gHasAiToonBuckets = false;
@@ -926,12 +944,212 @@ static GLint gRtxGlLocDepth = -1;
 static GLint gRtxGlLocDepthTexel = -1;
 static GLint gRtxGlLocMixedDepth = -1;
 static GLint gRtxGlLocAlphaFromDepth = -1;
+static GLint gRtxGlLocReprojEnable = -1;
+static GLint gRtxGlLocCurVP = -1;
+static GLint gRtxGlLocCurInvVP = -1;
+static GLint gRtxGlLocPrevVP = -1;
+static GLint gRtxGlLocPrevInvVP = -1;
+static GLint gRtxGlLocImagerLut = -1;
+static GLint gRtxGlLocImagerEnable = -1;
+static GLint gRtxGlLocImagerExposure = -1;
+static GLint gRtxGlLocImagerParams = -1;
 static GLuint gRtxGlColorTex = 0;
 static GLuint gRtxGlDepthTex = 0;
+static GLuint gRtxGlImagerLutTex = 0;
+static bool gRtxImagerEnabled = false;
+static float gRtxImagerExposureMul = 1.0f;
+static float gRtxImagerSat = 1.0f;
+static float gRtxImagerContrast = 1.0f;
+static float gRtxImagerPivot = 0.18f;
+static float gRtxImagerLut[256 * 3] = {};
+static bool gRtxImagerLutDirty = false;
+static bool gRtxPrevFrameFastMotion = false;
+static bool gRtxPrevCamVpValid = false;
+static float gRtxPrevCamVp[16] = {};
+static std::chrono::steady_clock::time_point gRtxLastCamMoveTime = {};
 static uint32_t gRtxGlColorW = 0;
 static uint32_t gRtxGlColorH = 0;
 static uint32_t gRtxGlDepthW = 0;
 static uint32_t gRtxGlDepthH = 0;
+static bool gRtxGlValid = false;
+static float gRtxGlViewProj[16] = {};
+static float gRtxGlInvViewProj[16] = {};
+static uint64_t gRtxGlSceneGen = 0;
+static uint32_t gRtxGlDisplayW = 0;
+static uint32_t gRtxGlDisplayH = 0;
+static bool gRtxGlDlssActive = false;
+static double gRtxLastSyncRenderMs = 0.0;
+static bool gRtxLastFrameReprojected = false;
+static std::vector<uint16_t> gRtxAsyncVolFogHold;
+
+// Dedicated non-blocking background DX12 RTX worker for Hybrid 120fps Async 3D Depth Reprojection.
+// Guarantees zero DX12 races: main thread calls waitIdle() before any scene/material/BVH mutation.
+struct RtxAsyncJob {
+    reatoon_rtx::RtxFrameParams fp = {};
+    std::vector<reatoon_rtx::RtxLight> lights;
+    std::vector<reatoon_rtx::RtxLightBlocker> blockers;
+    uint32_t vw = 0, vh = 0, rw = 0, rh = 0;
+    bool dlssActive = false;
+    uint64_t sceneGen = 0;
+};
+
+struct RtxAsyncCompleted {
+    std::vector<uint16_t> colorRgba16f;
+    std::vector<float> depth32f;
+    std::vector<uint16_t> volFogRgba16f;
+    uint32_t colorW = 0, colorH = 0, depthW = 0, depthH = 0, volW = 0, volH = 0;
+    uint32_t displayW = 0, displayH = 0;
+    float viewProj[16] = {};
+    float invViewProj[16] = {};
+    bool dlssActive = false;
+    uint64_t sceneGen = 0;
+    double renderMs = 0.0;
+};
+
+class RtxAsyncRunner {
+public:
+    void ensureStarted() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (m_started) return;
+        m_stop = false;
+        m_started = true;
+        m_thread = std::thread([this]() { workerLoop(); });
+    }
+
+    void submitLatest(RtxAsyncJob&& job) {
+        ensureStarted();
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_pending = std::move(job);
+            m_hasPending = true;
+        }
+        m_cv.notify_one();
+    }
+
+    bool tryConsumeCompleted(RtxAsyncCompleted& out) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (!m_hasCompleted) return false;
+        out = std::move(m_completed);
+        m_hasCompleted = false;
+        return true;
+    }
+
+    bool isBusy() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return m_busy || m_hasPending;
+    }
+
+    bool hasCompleted() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return m_hasCompleted;
+    }
+
+    void discardCompleted() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_hasCompleted = false;
+    }
+
+    void waitIdle() {
+        std::unique_lock<std::mutex> lk(m_mtx);
+        m_hasPending = false;
+        m_cvIdle.wait(lk, [this]() { return !m_busy; });
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            if (!m_started) return;
+            m_hasPending = false;
+            m_hasCompleted = false;
+            m_stop = true;
+        }
+        m_cv.notify_one();
+        if (m_thread.joinable()) m_thread.join();
+        m_started = false;
+    }
+
+private:
+    void workerLoop() {
+        while (true) {
+            RtxAsyncJob job;
+            {
+                std::unique_lock<std::mutex> lk(m_mtx);
+                m_cv.wait(lk, [this]() { return m_stop || m_hasPending; });
+                if (m_stop) break;
+                job = std::move(m_pending);
+                m_hasPending = false;
+                m_busy = true;
+            }
+
+            if (job.fp.lightBlockerCount > 0u && !job.blockers.empty()) {
+                gRtxEngine.uploadLightBlockers(job.blockers.data(), job.fp.lightBlockerCount);
+            }
+            const uint16_t* rgba16f = nullptr;
+            const float* depth32f = nullptr;
+            const uint16_t* volPtr = nullptr;
+            uint32_t outCW = 0, outCH = 0, outDW = 0, outDH = 0, outVW = 0, outVH = 0;
+            auto t0 = std::chrono::steady_clock::now();
+            bool ok = gRtxEngine.renderFrame(
+                job.fp, job.lights,
+                job.vw, job.vh,
+                job.rw, job.rh,
+                rgba16f, outCW, outCH,
+                depth32f, outDW, outDH,
+                &volPtr, &outVW, &outVH
+            );
+            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+            RtxAsyncCompleted done;
+            if (ok && rgba16f && depth32f && outCW > 0 && outCH > 0 && outDW > 0 && outDH > 0) {
+                const size_t cElems = static_cast<size_t>(outCW) * outCH * 4u;
+                const size_t dElems = static_cast<size_t>(outDW) * outDH;
+                done.colorRgba16f.resize(cElems);
+                std::memcpy(done.colorRgba16f.data(), rgba16f, cElems * sizeof(uint16_t));
+                done.depth32f.resize(dElems);
+                std::memcpy(done.depth32f.data(), depth32f, dElems * sizeof(float));
+                if (volPtr && outVW > 0 && outVH > 0) {
+                    const size_t vElems = static_cast<size_t>(outVW) * outVH * 4u;
+                    done.volFogRgba16f.resize(vElems);
+                    std::memcpy(done.volFogRgba16f.data(), volPtr, vElems * sizeof(uint16_t));
+                    done.volW = outVW;
+                    done.volH = outVH;
+                }
+                done.colorW = outCW; done.colorH = outCH;
+                done.depthW = outDW; done.depthH = outDH;
+                done.displayW = job.vw; done.displayH = job.vh;
+                std::memcpy(done.viewProj, job.fp.viewProj, sizeof(done.viewProj));
+                std::memcpy(done.invViewProj, job.fp.invViewProj, sizeof(done.invViewProj));
+                done.dlssActive = job.dlssActive;
+                done.sceneGen = job.sceneGen;
+                done.renderMs = ms;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(m_mtx);
+                if (ok && done.colorW > 0) {
+                    m_completed = std::move(done);
+                    m_hasCompleted = true;
+                }
+                m_busy = false;
+            }
+            m_cvIdle.notify_all();
+        }
+    }
+
+    std::mutex m_mtx;
+    std::condition_variable m_cv;
+    std::condition_variable m_cvIdle;
+    std::thread m_thread;
+    bool m_started = false;
+    bool m_stop = false;
+    bool m_busy = false;
+    bool m_hasPending = false;
+    bool m_hasCompleted = false;
+    RtxAsyncJob m_pending;
+    RtxAsyncCompleted m_completed;
+};
+
+static RtxAsyncRunner gRtxAsync;
 static GLuint gRtxSelWireProg = 0;
 struct RtxSelWireMeshGpu {
     GLuint vao = 0;
@@ -1141,6 +1359,7 @@ static void updateRtxLightLinkMasks() {
 
     if (!anyCustom) {
         if (gRtxLightLinkActiveObjCount != 0u) {
+            gRtxAsync.waitIdle();
             gRtxLightLinkActiveObjCount = 0u;
             gRtxLightLinkHash = 0ull;
             gRtxEngine.resetAccumulation();
@@ -1156,6 +1375,7 @@ static void updateRtxLightLinkMasks() {
     if (maskHash == 0ull) maskHash = 1ull;
     gRtxLightLinkActiveObjCount = objCount;
     if (maskHash != gRtxLightLinkHash) {
+        gRtxAsync.waitIdle();
         gRtxEngine.uploadLightLinkMasks(gRtxLightLinkMasks.data(), objCount);
         gRtxLightLinkHash = maskHash;
         gRtxEngine.resetAccumulation();
@@ -1875,6 +2095,8 @@ static void updatePbrLightsAndSky() {
 
             float spread = readFloatPlug(fnDep, "aiSpread", 1.0f);
             float area = static_cast<float>(4.0 * halfW * halfH);
+            slot.quadRoundness = std::clamp(readFloatPlug(fnDep, "aiRoundness", 0.0f), 0.0f, 1.0f);
+            slot.quadSoftEdge = std::clamp(readFloatPlug(fnDep, "aiSoftEdge", 0.0f), 0.0f, 1.0f);
 
             slot.type = 3;
             slot.posType[0] = static_cast<float>(wPos.x);
@@ -1931,12 +2153,12 @@ static void updatePbrLightsAndSky() {
                     MString fType = fnF.typeName();
                     if (fType == "aiLightDecay") {
                         if (readBoolPlug(fnF, "useNearAtten", false)) {
-                            slot.decay[0] = readFloatPlug(fnF, "nearStart", 0.0f);
-                            slot.decay[1] = readFloatPlug(fnF, "nearEnd", 0.0f);
+                            slot.decay[0] = std::max(readFloatPlug(fnF, "nearStart", 0.0f), 0.0f);
+                            slot.decay[1] = std::max(readFloatPlug(fnF, "nearEnd", 0.0f), 0.0f);
                         }
                         if (readBoolPlug(fnF, "useFarAtten", false)) {
-                            slot.decay[2] = readFloatPlug(fnF, "farStart", 0.0f);
-                            slot.decay[3] = readFloatPlug(fnF, "farEnd", 0.0f);
+                            slot.decay[2] = std::max(readFloatPlug(fnF, "farStart", 0.0f), 0.0f);
+                            slot.decay[3] = std::max(readFloatPlug(fnF, "farEnd", 0.0f), 0.0f);
                         }
                     } else if (fType == "aiLightBlocker") {
                         MDagPath bPath;
@@ -1961,7 +2183,7 @@ static void updatePbrLightsAndSky() {
                                 MPlug gPlug = fnF.findPlug("geometryType", true, &gSt);
                                 blk.geomType = gSt ? static_cast<uint32_t>(std::max(0, gPlug.asInt())) : 0u;
                                 blk.density = readFloatPlug(fnF, "density", 1.0f);
-                                blk.ramp = std::clamp(readFloatPlug(fnF, "ramp", 0.0f), 0.0f, 1.0f);
+                                blk.ramp = std::clamp(readFloatPlug(fnF, "ramp", 0.0f), -1.0f, 1.0f);
                                 blk.roundness = std::clamp(readFloatPlug(fnF, "roundness", 0.0f), 0.0f, 1.0f);
                                 blk.widthEdge = std::clamp(readFloatPlug(fnF, "widthEdge", 0.0f), 0.0f, 1.0f);
                                 blk.heightEdge = std::clamp(readFloatPlug(fnF, "heightEdge", 0.0f), 0.0f, 1.0f);
@@ -3895,8 +4117,11 @@ public:
 };
 
 static void releaseRtxGlResources() {
+    gRtxGlValid = false;
+    gRtxGlDisplayW = gRtxGlDisplayH = 0;
     if (gRtxGlColorTex) { glDeleteTextures(1, &gRtxGlColorTex); gRtxGlColorTex = 0; }
     if (gRtxGlDepthTex) { glDeleteTextures(1, &gRtxGlDepthTex); gRtxGlDepthTex = 0; }
+    if (gRtxGlImagerLutTex) { glDeleteTextures(1, &gRtxGlImagerLutTex); gRtxGlImagerLutTex = 0; }
     if (gRtxGlVolFogTex) { glDeleteTextures(1, &gRtxGlVolFogTex); gRtxGlVolFogTex = 0; }
     if (gGl.loaded) {
         if (gRtxGlVao) { gGl.deleteVertexArrays(1, &gRtxGlVao); gRtxGlVao = 0; }
@@ -3948,10 +4173,66 @@ static bool ensureRtxGlPipeline() {
         "uniform vec2 uDepthTexel;\n"
         "uniform float uMixedDepth;\n"
         "uniform float uAlphaFromDepth;\n"
+        "uniform float uReprojEnable;\n"
+        "uniform mat4 uCurViewProj;\n"
+        "uniform mat4 uCurInvViewProj;\n"
+        "uniform mat4 uPrevViewProj;\n"
+        "uniform mat4 uPrevInvViewProj;\n"
+        "uniform sampler2D uImagerLutTex;\n"
+        "uniform float uImagerEnable;\n"
+        "uniform float uImagerExposure;\n"
+        "uniform vec4 uImagerParams;\n"
         "out vec4 outColor;\n"
         "void main() {\n"
+        "    vec2 sampleUv = vUv;\n"
         "    float dC = texture(uDepthTex, vUv).r;\n"
-        "    vec4 c = texture(uColorTex, vUv);\n"
+        "    vec4 c;\n"
+        "    if (uReprojEnable > 0.5) {\n"
+        "        vec2 ndcCur = vUv * 2.0 - 1.0;\n"
+        "        vec4 wFar = uCurInvViewProj * vec4(ndcCur, 0.999, 1.0);\n"
+        "        float fw = (abs(wFar.w) > 1e-6) ? wFar.w : 1.0;\n"
+        "        vec4 pFar = uPrevViewProj * vec4(wFar.xyz / fw, 1.0);\n"
+        "        vec2 uvRot = (pFar.w > 1e-5) ? ((pFar.xy / pFar.w) * 0.5 + 0.5) : vUv;\n"
+        "        float dRot = texture(uDepthTex, clamp(uvRot, vec2(0.001), vec2(0.999))).r;\n"
+        "        float dEst = min(dC, dRot);\n"
+        "        sampleUv = uvRot;\n"
+        "        if (dEst < 0.9999) {\n"
+        "            for (int it = 0; it < 2; ++it) {\n"
+        "                vec4 wTry = uCurInvViewProj * vec4(ndcCur, dEst * 2.0 - 1.0, 1.0);\n"
+        "                float tw = (abs(wTry.w) > 1e-6) ? wTry.w : 1.0;\n"
+        "                vec4 pPrev = uPrevViewProj * vec4(wTry.xyz / tw, 1.0);\n"
+        "                if (pPrev.w <= 1e-5) break;\n"
+        "                vec2 uvP = (pPrev.xy / pPrev.w) * 0.5 + 0.5;\n"
+        "                sampleUv = uvP;\n"
+        "                float dPrev = texture(uDepthTex, clamp(uvP, vec2(0.001), vec2(0.999))).r;\n"
+        "                if (dPrev < 0.9999) {\n"
+        "                    vec4 wPrev = uPrevInvViewProj * vec4(clamp(uvP, vec2(0.0), vec2(1.0)) * 2.0 - 1.0, dPrev * 2.0 - 1.0, 1.0);\n"
+        "                    float vwPrev = (abs(wPrev.w) > 1e-6) ? wPrev.w : 1.0;\n"
+        "                    vec4 cReproj = uCurViewProj * vec4(wPrev.xyz / vwPrev, 1.0);\n"
+        "                    if (cReproj.w > 1e-5) {\n"
+        "                        float dNew = clamp((cReproj.z / cReproj.w) * 0.5 + 0.5, 0.0, 0.9999);\n"
+        "                        dEst = mix(dEst, dNew, 0.75);\n"
+        "                    }\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        vec2 uvFinal = clamp(sampleUv, vec2(0.001), vec2(0.999));\n"
+        "        sampleUv = uvFinal;\n"
+        "        c = texture(uColorTex, uvFinal);\n"
+        "        float dFinal = texture(uDepthTex, uvFinal).r;\n"
+        "        if (dFinal < 0.9999) {\n"
+        "            vec4 wF = uPrevInvViewProj * vec4(uvFinal * 2.0 - 1.0, dFinal * 2.0 - 1.0, 1.0);\n"
+        "            float wf = (abs(wF.w) > 1e-6) ? wF.w : 1.0;\n"
+        "            vec4 cF = uCurViewProj * vec4(wF.xyz / wf, 1.0);\n"
+        "            dC = (cF.w > 1e-5) ? clamp((cF.z / cF.w) * 0.5 + 0.5, 0.0, 0.9999) : dFinal;\n"
+        "        } else if (dFinal < 0.99997) {\n"
+        "            dC = 0.99995;\n"
+        "        } else {\n"
+        "            dC = 1.0;\n"
+        "        }\n"
+        "    } else {\n"
+        "        c = texture(uColorTex, vUv);\n"
+        "    }\n"
         "    if (uAlphaFromDepth > 1.5) {\n"
         "        // Sky visible & RTX owns all pixels -> never discard\n"
         "    } else if (uAlphaFromDepth > 0.5) {\n"
@@ -3962,22 +4243,40 @@ static bool ensureRtxGlPipeline() {
         "    if (dC >= 0.99990) {\n"
         "        gl_FragDepth = 0.99999;\n"
         "    } else {\n"
-        "        float dR = texture(uDepthTex, vUv + vec2(uDepthTexel.x, 0.0)).r;\n"
-        "        float dL = texture(uDepthTex, vUv - vec2(uDepthTexel.x, 0.0)).r;\n"
-        "        float dU = texture(uDepthTex, vUv + vec2(0.0, uDepthTexel.y)).r;\n"
-        "        float dD = texture(uDepthTex, vUv - vec2(0.0, uDepthTexel.y)).r;\n"
+        "        vec2 dUv = clamp(sampleUv, vec2(0.0), vec2(1.0));\n"
+        "        float dR = texture(uDepthTex, dUv + vec2(uDepthTexel.x, 0.0)).r;\n"
+        "        float dL = texture(uDepthTex, dUv - vec2(uDepthTexel.x, 0.0)).r;\n"
+        "        float dU = texture(uDepthTex, dUv + vec2(0.0, uDepthTexel.y)).r;\n"
+        "        float dD = texture(uDepthTex, dUv - vec2(0.0, uDepthTexel.y)).r;\n"
         "        float sx = min(abs(dR - dC), abs(dC - dL));\n"
         "        float sy = min(abs(dU - dC), abs(dC - dD));\n"
         "        float slope = max(sx, sy);\n"
-        "        // Scale-invariant perspective depth bias proportional to (1 - dC) ~ near/z so thin meshes\n"
-        "        // sitting close in front of VP2 surfaces are never Z-culled while OverlayPass stays clean.\n"
         "        float oneMinusD = max(1.0 - dC, 1e-6);\n"
         "        float bias = (uMixedDepth > 0.5)\n"
         "            ? min(slope * 0.75 + oneMinusD * 0.0005, oneMinusD * 0.002)\n"
         "            : min(slope * 1.5 + oneMinusD * 0.003, min(oneMinusD * 0.012, 0.002));\n"
         "        gl_FragDepth = min(dC + bias, 0.99998);\n"
         "    }\n"
-        "    outColor = vec4(c.rgb, 1.0);\n"
+        "    vec3 rgb = c.rgb;\n"
+        "    if (uImagerEnable > 0.5) {\n"
+        "        rgb *= uImagerExposure;\n"
+        "        if (abs(uImagerParams.y - 1.0) > 1e-4) {\n"
+        "            float piv = max(uImagerParams.z, 1e-4);\n"
+        "            rgb = max(rgb, vec3(0.0));\n"
+        "            rgb = piv * pow(rgb / piv, vec3(uImagerParams.y));\n"
+        "        }\n"
+        "        if (abs(uImagerParams.x - 1.0) > 1e-4) {\n"
+        "            float luma = dot(rgb, vec3(0.2722287, 0.6740818, 0.0536895));\n"
+        "            rgb = mix(vec3(luma), rgb, uImagerParams.x);\n"
+        "        }\n"
+        "        vec3 cl = clamp(rgb, vec3(0.0), vec3(1.0));\n"
+        "        vec3 hdr = max(rgb - vec3(1.0), vec3(0.0));\n"
+        "        float cr = texture(uImagerLutTex, vec2((cl.r * 255.0 + 0.5) / 256.0, 0.5)).r;\n"
+        "        float cg = texture(uImagerLutTex, vec2((cl.g * 255.0 + 0.5) / 256.0, 0.5)).g;\n"
+        "        float cb = texture(uImagerLutTex, vec2((cl.b * 255.0 + 0.5) / 256.0, 0.5)).b;\n"
+        "        rgb = vec3(cr, cg, cb) + hdr;\n"
+        "    }\n"
+        "    outColor = vec4(rgb, 1.0);\n"
         "}\n";
 
     auto compile = [](GLenum type, const char* src) -> GLuint {
@@ -3986,7 +4285,16 @@ static bool ensureRtxGlPipeline() {
         gGl.compileShader(s);
         GLint ok = 0;
         gGl.getShaderiv(s, GL_COMPILE_STATUS, &ok);
-        if (!ok) { gGl.deleteShader(s); return 0; }
+        if (!ok) {
+            if (gGl.getShaderInfoLog) {
+                char logBuf[1024] = {};
+                GLsizei len = 0;
+                gGl.getShaderInfoLog(s, sizeof(logBuf) - 1, &len, logBuf);
+                gLastError = std::string("RTX GL shader compile error: ") + logBuf;
+            }
+            gGl.deleteShader(s);
+            return 0;
+        }
         return s;
     };
     GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
@@ -4004,7 +4312,16 @@ static bool ensureRtxGlPipeline() {
     gGl.deleteShader(fs);
     GLint ok = 0;
     gGl.getProgramiv(prog, GL_LINK_STATUS, &ok);
-    if (!ok) { gGl.deleteProgram(prog); return false; }
+    if (!ok) {
+        if (gGl.getProgramInfoLog) {
+            char logBuf[1024] = {};
+            GLsizei len = 0;
+            gGl.getProgramInfoLog(prog, sizeof(logBuf) - 1, &len, logBuf);
+            gLastError = std::string("RTX GL program link error: ") + logBuf;
+        }
+        gGl.deleteProgram(prog);
+        return false;
+    }
 
     gRtxGlProg = prog;
     gRtxGlLocColor = gGl.getUniformLocation(prog, "uColorTex");
@@ -4012,6 +4329,15 @@ static bool ensureRtxGlPipeline() {
     gRtxGlLocDepthTexel = gGl.getUniformLocation(prog, "uDepthTexel");
     gRtxGlLocMixedDepth = gGl.getUniformLocation(prog, "uMixedDepth");
     gRtxGlLocAlphaFromDepth = gGl.getUniformLocation(prog, "uAlphaFromDepth");
+    gRtxGlLocReprojEnable = gGl.getUniformLocation(prog, "uReprojEnable");
+    gRtxGlLocCurVP = gGl.getUniformLocation(prog, "uCurViewProj");
+    gRtxGlLocCurInvVP = gGl.getUniformLocation(prog, "uCurInvViewProj");
+    gRtxGlLocPrevVP = gGl.getUniformLocation(prog, "uPrevViewProj");
+    gRtxGlLocPrevInvVP = gGl.getUniformLocation(prog, "uPrevInvViewProj");
+    gRtxGlLocImagerLut = gGl.getUniformLocation(prog, "uImagerLutTex");
+    gRtxGlLocImagerEnable = gGl.getUniformLocation(prog, "uImagerEnable");
+    gRtxGlLocImagerExposure = gGl.getUniformLocation(prog, "uImagerExposure");
+    gRtxGlLocImagerParams = gGl.getUniformLocation(prog, "uImagerParams");
     gGl.genVertexArrays(1, &gRtxGlVao);
     return true;
 }
@@ -4042,7 +4368,16 @@ static bool ensureRtxBgGradPipeline() {
         gGl.compileShader(s);
         GLint ok = 0;
         gGl.getShaderiv(s, GL_COMPILE_STATUS, &ok);
-        if (!ok) { gGl.deleteShader(s); return 0; }
+        if (!ok) {
+            if (gGl.getShaderInfoLog) {
+                char logBuf[1024] = {};
+                GLsizei len = 0;
+                gGl.getShaderInfoLog(s, sizeof(logBuf) - 1, &len, logBuf);
+                gLastError = std::string("RTX GL shader compile error: ") + logBuf;
+            }
+            gGl.deleteShader(s);
+            return 0;
+        }
         return s;
     };
     GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
@@ -4060,7 +4395,16 @@ static bool ensureRtxBgGradPipeline() {
     gGl.deleteShader(fs);
     GLint ok = 0;
     gGl.getProgramiv(prog, GL_LINK_STATUS, &ok);
-    if (!ok) { gGl.deleteProgram(prog); return false; }
+    if (!ok) {
+        if (gGl.getProgramInfoLog) {
+            char logBuf[1024] = {};
+            GLsizei len = 0;
+            gGl.getProgramInfoLog(prog, sizeof(logBuf) - 1, &len, logBuf);
+            gLastError = std::string("RTX GL program link error: ") + logBuf;
+        }
+        gGl.deleteProgram(prog);
+        return false;
+    }
     gRtxBgGradProg = prog;
     return true;
 }
@@ -4091,7 +4435,16 @@ static bool ensureRtxVolFogGlPipeline() {
         gGl.compileShader(s);
         GLint ok = 0;
         gGl.getShaderiv(s, GL_COMPILE_STATUS, &ok);
-        if (!ok) { gGl.deleteShader(s); return 0; }
+        if (!ok) {
+            if (gGl.getShaderInfoLog) {
+                char logBuf[1024] = {};
+                GLsizei len = 0;
+                gGl.getShaderInfoLog(s, sizeof(logBuf) - 1, &len, logBuf);
+                gLastError = std::string("RTX GL shader compile error: ") + logBuf;
+            }
+            gGl.deleteShader(s);
+            return 0;
+        }
         return s;
     };
     GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
@@ -4109,7 +4462,16 @@ static bool ensureRtxVolFogGlPipeline() {
     gGl.deleteShader(fs);
     GLint ok = 0;
     gGl.getProgramiv(prog, GL_LINK_STATUS, &ok);
-    if (!ok) { gGl.deleteProgram(prog); return false; }
+    if (!ok) {
+        if (gGl.getProgramInfoLog) {
+            char logBuf[1024] = {};
+            GLsizei len = 0;
+            gGl.getProgramInfoLog(prog, sizeof(logBuf) - 1, &len, logBuf);
+            gLastError = std::string("RTX GL program link error: ") + logBuf;
+        }
+        gGl.deleteProgram(prog);
+        return false;
+    }
     gRtxGlVolFogProg = prog;
     gRtxGlVolFogLocTex = gGl.getUniformLocation(prog, "uVolFogTex");
     return true;
@@ -4275,7 +4637,16 @@ static bool ensureRtxSelWirePipeline() {
         gGl.compileShader(s);
         GLint ok = 0;
         gGl.getShaderiv(s, GL_COMPILE_STATUS, &ok);
-        if (!ok) { gGl.deleteShader(s); return 0; }
+        if (!ok) {
+            if (gGl.getShaderInfoLog) {
+                char logBuf[1024] = {};
+                GLsizei len = 0;
+                gGl.getShaderInfoLog(s, sizeof(logBuf) - 1, &len, logBuf);
+                gLastError = std::string("RTX GL shader compile error: ") + logBuf;
+            }
+            gGl.deleteShader(s);
+            return 0;
+        }
         return s;
     };
     GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
@@ -4293,9 +4664,368 @@ static bool ensureRtxSelWirePipeline() {
     gGl.deleteShader(fs);
     GLint ok = 0;
     gGl.getProgramiv(prog, GL_LINK_STATUS, &ok);
-    if (!ok) { gGl.deleteProgram(prog); return false; }
+    if (!ok) {
+        if (gGl.getProgramInfoLog) {
+            char logBuf[1024] = {};
+            GLsizei len = 0;
+            gGl.getProgramInfoLog(prog, sizeof(logBuf) - 1, &len, logBuf);
+            gLastError = std::string("RTX GL program link error: ") + logBuf;
+        }
+        gGl.deleteProgram(prog);
+        return false;
+    }
 
     gRtxSelWireProg = prog;
+    return true;
+}
+
+// Read Maya Viewport Smooth Mesh Preview state (1 key = 0, 2 key = 1, 3 key = 2) + smoothLevel.
+// Returns 0 whenever the global Smooth Mesh option is OFF or the mesh is in 1-key cage mode (displaySmoothMesh == 0).
+static inline int readMeshSmoothSig(const MObject& node) {
+    if (!gRtxSmoothMeshEnabled || node.isNull()) return 0;
+    MStatus st;
+    MFnDependencyNode fn(node, &st);
+    if (!st) return 0;
+    MPlug pMode = fn.findPlug("displaySmoothMesh", true, &st);
+    if (!st) return 0;
+    int mode = pMode.asInt(&st);
+    if (!st || mode == 0) return 0;
+    int lvl = 2;
+    MPlug pLvl = fn.findPlug("smoothLevel", true, &st);
+    if (st) {
+        int v = pLvl.asInt(&st);
+        if (st) lvl = std::clamp(v, 0, 6);
+    }
+    int keepBorder = 1;
+    MPlug pKb = fn.findPlug("keepBorder", true, &st);
+    if (st) keepBorder = pKb.asBool() ? 1 : 0;
+    int keepHard = 0;
+    MPlug pKh = fn.findPlug("keepHardEdge", true, &st);
+    if (st) keepHard = pKh.asBool() ? 1 : 0;
+    return (mode & 3) | (lvl << 2) | (keepBorder << 6) | (keepHard << 7);
+}
+
+static uint64_t computeMeshUvHash(
+    MFnMesh& fnMesh,
+    const std::string& uvSet0,
+    const std::string& uvSet1,
+    MFloatArray* outU0,
+    MFloatArray* outV0,
+    MFloatArray* outU1,
+    MFloatArray* outV1
+);
+
+// Extract smooth mesh object-space vertices/normals/UVs via Maya VP2 MGeometryExtractor
+// (used for in-place dynamic smooth mesh updates without BLAS rebuild when vertex count matches).
+static bool extractSmoothMeshVertsOnly(
+    const MDagPath& path,
+    const std::string& uvSet0,
+    const std::string& uvSet1,
+    bool wantUvs,
+    std::vector<float>& outPos,
+    std::vector<float>& outNorm,
+    std::vector<float>& outUv0,
+    std::vector<float>& outUv1,
+    uint32_t& outVertCount,
+    bool& outHasNorm,
+    bool& outHasUv0,
+    bool& outHasUv1
+) {
+    outPos.clear();
+    outNorm.clear();
+    outUv0.clear();
+    outUv1.clear();
+    outVertCount = 0u;
+    outHasNorm = false;
+    outHasUv0 = false;
+    outHasUv1 = false;
+
+    MGeometryRequirements req;
+    MVertexBufferDescriptor posDesc("", MGeometry::kPosition, MGeometry::kFloat, 3);
+    MVertexBufferDescriptor normDesc("", MGeometry::kNormal, MGeometry::kFloat, 3);
+    req.addVertexRequirement(posDesc);
+    req.addVertexRequirement(normDesc);
+
+    const bool hasDualUv = !uvSet1.empty();
+    MVertexBufferDescriptor uv0Desc(hasDualUv ? MString(uvSet0.c_str()) : MString(""), MGeometry::kTexture, MGeometry::kFloat, 2);
+    MVertexBufferDescriptor uv1Desc(MString(uvSet1.c_str()), MGeometry::kTexture, MGeometry::kFloat, 2);
+    if (!uvSet0.empty()) req.addVertexRequirement(uv0Desc);
+    if (hasDualUv) req.addVertexRequirement(uv1Desc);
+
+    MIndexBufferDescriptor idxDesc(
+        MIndexBufferDescriptor::kTriangle,
+        "",
+        MGeometry::kTriangles,
+        0,
+        MObject::kNullObj,
+        MGeometry::kUnsignedInt32
+    );
+    req.addIndexingRequirement(idxDesc);
+
+    MStatus st;
+    MGeometryExtractor extractor(req, path, MHWRender::kPolyGeom_Normal, &st);
+    if (!st) return false;
+    const unsigned vCount = extractor.vertexCount();
+    if (vCount == 0u) return false;
+
+    outPos.resize(static_cast<size_t>(vCount) * 3u, 0.0f);
+    if (!extractor.populateVertexBuffer(outPos.data(), vCount, posDesc)) return false;
+
+    outNorm.resize(static_cast<size_t>(vCount) * 3u, 0.0f);
+    outHasNorm = static_cast<bool>(extractor.populateVertexBuffer(outNorm.data(), vCount, normDesc));
+
+    if (wantUvs && !uvSet0.empty()) {
+        outUv0.resize(static_cast<size_t>(vCount) * 2u, 0.0f);
+        outHasUv0 = static_cast<bool>(extractor.populateVertexBuffer(outUv0.data(), vCount, uv0Desc));
+        if (hasDualUv) {
+            outUv1.resize(static_cast<size_t>(vCount) * 2u, 0.0f);
+            outHasUv1 = static_cast<bool>(extractor.populateVertexBuffer(outUv1.data(), vCount, uv1Desc));
+        }
+    }
+    outVertCount = static_cast<uint32_t>(vCount);
+    return true;
+}
+
+static bool extractSmoothMeshToRtxGroup(
+    const MDagPath& path,
+    int smoothSig,
+    int fullMatIdx,
+    const std::vector<MeshMaterialLookup::FaceRangeBucket>* partialBuckets,
+    const std::vector<reatoon_rtx::RtxMaterial>& materials,
+    reatoon_rtx::RtxGeometryGroup& grp,
+    RtxDynMeshBinding* outBind,
+    const MMatrix* customWorldMat,
+    uint32_t objId
+) {
+    MStatus st;
+    MFnMesh fnMesh(path, &st);
+    if (!st) return false;
+    const uint32_t nCagePts = static_cast<uint32_t>(std::max(fnMesh.numVertices(&st), 0));
+    const uint32_t nCagePolys = static_cast<uint32_t>(std::max(fnMesh.numPolygons(&st), 0));
+    if (!st || nCagePts == 0u || nCagePolys == 0u) return false;
+
+    // Detect primary and optional secondary UV sets (matching cage path)
+    std::string usedUvSet0, usedUvSet1;
+    {
+        MStringArray uvSetNames;
+        fnMesh.getUVSetNames(uvSetNames);
+        if (uvSetNames.length() == 1u) {
+            MFloatArray tmpU, tmpV;
+            if (fnMesh.getUVs(tmpU, tmpV, &uvSetNames[0]) && tmpU.length() > 0) {
+                usedUvSet0 = uvSetNames[0].asChar();
+            }
+        } else if (uvSetNames.length() > 1u) {
+            for (unsigned ui = 0; ui < uvSetNames.length(); ++ui) {
+                MFloatArray tmpU, tmpV;
+                if (fnMesh.getUVs(tmpU, tmpV, &uvSetNames[ui]) && tmpU.length() > 0) {
+                    if (usedUvSet0.empty()) usedUvSet0 = uvSetNames[ui].asChar();
+                    else if (usedUvSet1.empty()) { usedUvSet1 = uvSetNames[ui].asChar(); break; }
+                }
+            }
+        }
+    }
+
+    MGeometryRequirements req;
+    MVertexBufferDescriptor posDesc("", MGeometry::kPosition, MGeometry::kFloat, 3);
+    MVertexBufferDescriptor normDesc("", MGeometry::kNormal, MGeometry::kFloat, 3);
+    req.addVertexRequirement(posDesc);
+    req.addVertexRequirement(normDesc);
+
+    const bool reqUv0 = !usedUvSet0.empty();
+    const bool reqUv1 = !usedUvSet1.empty();
+    MVertexBufferDescriptor uv0Desc(reqUv1 ? MString(usedUvSet0.c_str()) : MString(""), MGeometry::kTexture, MGeometry::kFloat, 2);
+    MVertexBufferDescriptor uv1Desc(MString(usedUvSet1.c_str()), MGeometry::kTexture, MGeometry::kFloat, 2);
+    if (reqUv0) req.addVertexRequirement(uv0Desc);
+    if (reqUv1) req.addVertexRequirement(uv1Desc);
+
+    std::vector<MIndexBufferDescriptor> idxDescs;
+    std::vector<int> descMats;
+    if (fullMatIdx >= 0) {
+        if (static_cast<size_t>(fullMatIdx) >= materials.size()) return false;
+        MIndexBufferDescriptor desc(
+            MIndexBufferDescriptor::kTriangle,
+            "",
+            MGeometry::kTriangles,
+            0,
+            MObject::kNullObj,
+            MGeometry::kUnsignedInt32
+        );
+        req.addIndexingRequirement(desc);
+        idxDescs.push_back(desc);
+        descMats.push_back(fullMatIdx);
+    } else if (partialBuckets && !partialBuckets->empty()) {
+        idxDescs.reserve(partialBuckets->size());
+        descMats.reserve(partialBuckets->size());
+        for (size_t k = 0; k < partialBuckets->size(); ++k) {
+            const auto& pb = (*partialBuckets)[k];
+            if (pb.comp.isNull() || pb.bucketIdx < 0 || static_cast<size_t>(pb.bucketIdx) >= materials.size()) continue;
+            MString idxName = MString("rp_rtx_sm_idx_") + static_cast<int>(k);
+            MIndexBufferDescriptor desc(
+                MIndexBufferDescriptor::kTriangle,
+                idxName,
+                MGeometry::kTriangles,
+                0,
+                pb.comp,
+                MGeometry::kUnsignedInt32
+            );
+            req.addIndexingRequirement(desc);
+            idxDescs.push_back(desc);
+            descMats.push_back(pb.bucketIdx);
+        }
+    }
+    if (idxDescs.empty()) return false;
+
+    MGeometryExtractor extractor(req, path, MHWRender::kPolyGeom_Normal, &st);
+    if (!st) return false;
+    const unsigned vCount = extractor.vertexCount();
+    if (vCount == 0u) return false;
+
+    static std::vector<float> sSmPos, sSmNorm, sSmUv0, sSmUv1;
+    sSmPos.resize(static_cast<size_t>(vCount) * 3u);
+    if (!extractor.populateVertexBuffer(sSmPos.data(), vCount, posDesc)) return false;
+
+    sSmNorm.resize(static_cast<size_t>(vCount) * 3u);
+    const bool hasNorm = static_cast<bool>(extractor.populateVertexBuffer(sSmNorm.data(), vCount, normDesc));
+
+    bool hasUv0 = false;
+    bool hasUv1 = false;
+    if (reqUv0) {
+        sSmUv0.resize(static_cast<size_t>(vCount) * 2u);
+        hasUv0 = static_cast<bool>(extractor.populateVertexBuffer(sSmUv0.data(), vCount, uv0Desc));
+    }
+    if (reqUv1) {
+        sSmUv1.resize(static_cast<size_t>(vCount) * 2u);
+        hasUv1 = static_cast<bool>(extractor.populateVertexBuffer(sSmUv1.data(), vCount, uv1Desc));
+    }
+
+    MMatrix worldMat = customWorldMat ? *customWorldMat : path.inclusiveMatrix(&st);
+    if (!customWorldMat && !st) worldMat.setToIdentity();
+    const double* wm = &worldMat.matrix[0][0];
+    const float m00 = static_cast<float>(wm[0]), m01 = static_cast<float>(wm[1]), m02 = static_cast<float>(wm[2]);
+    const float m10 = static_cast<float>(wm[4]), m11 = static_cast<float>(wm[5]), m12 = static_cast<float>(wm[6]);
+    const float m20 = static_cast<float>(wm[8]), m21 = static_cast<float>(wm[9]), m22 = static_cast<float>(wm[10]);
+    const float tx  = static_cast<float>(wm[12]), ty = static_cast<float>(wm[13]), tz = static_cast<float>(wm[14]);
+    const bool isUnitRot =
+        (std::fabs(m00 - 1.0f) < 1e-6f && std::fabs(m11 - 1.0f) < 1e-6f && std::fabs(m22 - 1.0f) < 1e-6f &&
+         std::fabs(m01) < 1e-6f && std::fabs(m02) < 1e-6f &&
+         std::fabs(m10) < 1e-6f && std::fabs(m12) < 1e-6f &&
+         std::fabs(m20) < 1e-6f && std::fabs(m21) < 1e-6f);
+    const bool isIdentity = isUnitRot && (std::fabs(tx) < 1e-6f && std::fabs(ty) < 1e-6f && std::fabs(tz) < 1e-6f);
+
+    float n00 = 1.0f, n01 = 0.0f, n02 = 0.0f;
+    float n10 = 0.0f, n11 = 1.0f, n12 = 0.0f;
+    float n20 = 0.0f, n21 = 0.0f, n22 = 1.0f;
+    if (!isUnitRot) {
+        MMatrix normalMat = worldMat.inverse().transpose();
+        const double* nm = &normalMat.matrix[0][0];
+        n00 = static_cast<float>(nm[0]); n01 = static_cast<float>(nm[1]); n02 = static_cast<float>(nm[2]);
+        n10 = static_cast<float>(nm[4]); n11 = static_cast<float>(nm[5]); n12 = static_cast<float>(nm[6]);
+        n20 = static_cast<float>(nm[8]); n21 = static_cast<float>(nm[9]); n22 = static_cast<float>(nm[10]);
+    }
+
+    const uint32_t startVertOffset = static_cast<uint32_t>(grp.vertices.size());
+    grp.vertices.resize(static_cast<size_t>(startVertOffset) + static_cast<size_t>(vCount));
+    reatoon_rtx::RtxVertex* dstV = grp.vertices.data() + startVertOffset;
+    const float* pPos = sSmPos.data();
+    const float* pNorm = hasNorm ? sSmNorm.data() : nullptr;
+    const float* pUv0 = hasUv0 ? sSmUv0.data() : nullptr;
+    const float* pUv1 = hasUv1 ? sSmUv1.data() : nullptr;
+
+    for (unsigned i = 0; i < vCount; ++i) {
+        reatoon_rtx::RtxVertex& rv = dstV[i];
+        const float px = pPos[i * 3 + 0], py = pPos[i * 3 + 1], pz = pPos[i * 3 + 2];
+        if (isIdentity) {
+            rv.pos[0] = px; rv.pos[1] = py; rv.pos[2] = pz;
+        } else if (isUnitRot) {
+            rv.pos[0] = px + tx; rv.pos[1] = py + ty; rv.pos[2] = pz + tz;
+        } else {
+            rv.pos[0] = px * m00 + py * m10 + pz * m20 + tx;
+            rv.pos[1] = px * m01 + py * m11 + pz * m21 + ty;
+            rv.pos[2] = px * m02 + py * m12 + pz * m22 + tz;
+        }
+        float nx = 0.0f, ny = 1.0f, nz = 0.0f;
+        if (pNorm) {
+            float sx = pNorm[i * 3 + 0], sy = pNorm[i * 3 + 1], sz = pNorm[i * 3 + 2];
+            if (isUnitRot) {
+                nx = sx; ny = sy; nz = sz;
+            } else {
+                nx = sx * n00 + sy * n10 + sz * n20;
+                ny = sx * n01 + sy * n11 + sz * n21;
+                nz = sx * n02 + sy * n12 + sz * n22;
+            }
+            float lenSq = nx * nx + ny * ny + nz * nz;
+            if (lenSq > 1e-16f) {
+                float inv = 1.0f / std::sqrt(lenSq);
+                nx *= inv; ny *= inv; nz *= inv;
+            } else {
+                nx = 0.0f; ny = 1.0f; nz = 0.0f;
+            }
+        }
+        rv.nx = nx; rv.ny = ny; rv.nz = nz;
+        const float u0 = pUv0 ? pUv0[i * 2 + 0] : 0.0f;
+        const float v0 = pUv0 ? pUv0[i * 2 + 1] : 0.0f;
+        rv.uv[0] = u0; rv.uv[1] = v0;
+        rv.uv1[0] = pUv1 ? pUv1[i * 2 + 0] : u0;
+        rv.uv1[1] = pUv1 ? pUv1[i * 2 + 1] : v0;
+    }
+
+    size_t totalTris = 0;
+    static std::vector<uint32_t> sSmIdx;
+    for (size_t k = 0; k < idxDescs.size(); ++k) {
+        const unsigned primCount = extractor.primitiveCount(idxDescs[k]);
+        if (primCount == 0u) continue;
+        const unsigned minCount = MGeometryExtractor::minimumBufferSize(primCount, MGeometry::kTriangles);
+        if (minCount < 3u) continue;
+        sSmIdx.resize(minCount);
+        if (!extractor.populateIndexBuffer(sSmIdx.data(), primCount, idxDescs[k])) continue;
+
+        const int matIdx = descMats[k];
+        const auto& mat = materials[matIdx];
+        const bool isNonOpaque = (mat.opacity < 0.995f) || (mat.opacityTexIdx >= 0);
+        auto& dstIdx = isNonOpaque ? grp.nonOpaqueIndices : grp.opaqueIndices;
+        auto& dstMat = isNonOpaque ? grp.nonOpaqueTriMats : grp.opaqueTriMats;
+        const uint32_t packedMat = (objId << 16u) | (static_cast<uint32_t>(matIdx) & 0xFFFFu);
+
+        const size_t nTris = static_cast<size_t>(minCount) / 3u;
+        dstIdx.reserve(dstIdx.size() + nTris * 3u);
+        dstMat.reserve(dstMat.size() + nTris);
+        for (size_t t = 0; t < nTris; ++t) {
+            const uint32_t i0 = sSmIdx[t * 3 + 0];
+            const uint32_t i1 = sSmIdx[t * 3 + 1];
+            const uint32_t i2 = sSmIdx[t * 3 + 2];
+            if (i0 >= vCount || i1 >= vCount || i2 >= vCount) continue;
+            dstIdx.push_back(startVertOffset + i0);
+            dstIdx.push_back(startVertOffset + i1);
+            dstIdx.push_back(startVertOffset + i2);
+            dstMat.push_back(packedMat);
+            ++totalTris;
+        }
+    }
+
+    if (totalTris == 0) {
+        grp.vertices.resize(startVertOffset);
+        return false;
+    }
+
+    if (outBind) {
+        outBind->dagPath = path;
+        outBind->numPts = nCagePts;
+        outBind->numPolys = nCagePolys;
+        outBind->localVertOffset = startVertOffset;
+        outBind->vertCount = static_cast<uint32_t>(vCount);
+        outBind->isSmoothMesh = true;
+        outBind->smoothSig = smoothSig;
+        outBind->lastUvHash = computeMeshUvHash(fnMesh, usedUvSet0, usedUvSet1, nullptr, nullptr, nullptr, nullptr);
+        outBind->rawNormMode = 0u;
+        outBind->rawNormCount = 0u;
+        outBind->uvSet0 = usedUvSet0;
+        outBind->uvSet1 = usedUvSet1;
+        outBind->cornerVertIds.clear();
+        outBind->cornerNormIds.clear();
+        outBind->cornerRawNormIds.clear();
+        outBind->cornerUvIds.clear();
+        outBind->cornerUv1Ids.clear();
+    }
     return true;
 }
 
@@ -4309,6 +5039,18 @@ static bool extractMeshToRtxGroup(
     const MMatrix* customWorldMat = nullptr,
     uint32_t objId = 0u
 ) {
+    // When Smooth Mesh Preview reflection is enabled and this mesh has Maya Smooth Mesh Preview active
+    // (displaySmoothMesh != 0, i.e. 2 or 3 key), extract the exact Maya OpenSubdiv smooth mesh.
+    // Meshes with displaySmoothMesh == 0 (1 key) bypass this completely with zero overhead!
+    if (gRtxSmoothMeshEnabled) {
+        const int smoothSig = readMeshSmoothSig(path.node());
+        if (smoothSig != 0) {
+            if (extractSmoothMeshToRtxGroup(path, smoothSig, fullMatIdx, partialBuckets, materials, grp, outBind, customWorldMat, objId)) {
+                return true;
+            }
+        }
+    }
+
     MStatus st;
     MFnMesh fnMesh(path, &st);
     if (!st) return false;
@@ -4581,6 +5323,8 @@ static bool extractMeshToRtxGroup(
         outBind->lastUvHash = extractedUvHash;
         outBind->rawNormMode = detectedRawNormMode;
         outBind->rawNormCount = detectedRawNormCount;
+        outBind->isSmoothMesh = false;
+        outBind->smoothSig = 0;
         outBind->uvSet0 = usedUvSet0;
         outBind->uvSet1 = usedUvSet1;
         outBind->cornerVertIds.clear();
@@ -4851,6 +5595,10 @@ static uint64_t computeMeshQuickHash(const MDagPath& path) {
             h = rtxHashMix64(h, (static_cast<uint64_t>(bits) << 24) ^ static_cast<uint64_t>(i + 32));
         }
     }
+    const int smSig = readMeshSmoothSig(path.node());
+    if (smSig != 0) {
+        h = rtxHashMix64(h, static_cast<uint64_t>(smSig) * 0xbf58476d1ce4e5b9ULL);
+    }
     return h;
 }
 
@@ -4893,6 +5641,10 @@ static uint64_t computeMeshPoseHash(const MDagPath& path, uint32_t& outNPts, uin
             vh ^= static_cast<uint64_t>(tail) + 0x9e3779b97f4a7c15ULL + (vh << 6) + (vh >> 2);
         }
         h = vh;
+    }
+    const int smSig = readMeshSmoothSig(path.node());
+    if (smSig != 0) {
+        h = rtxHashMix64(h, static_cast<uint64_t>(smSig) * 0xbf58476d1ce4e5b9ULL);
     }
     return h;
 }
@@ -4997,6 +5749,14 @@ static int updateMeshBindingsCpu(
         uint32_t nRawNorms = 0;
         std::vector<float> u0Raw, v0Raw, u1Raw, v1Raw;
         uint32_t nUv0 = 0, nUv1 = 0;
+        bool isSmooth = false;
+        bool smHasNorm = false;
+        bool smHasUv0 = false;
+        bool smHasUv1 = false;
+        std::vector<float> smPos;
+        std::vector<float> smNorm;
+        std::vector<float> smUv0;
+        std::vector<float> smUv1;
     };
 
     std::vector<MeshJob> jobs;
@@ -5014,6 +5774,8 @@ static int updateMeshBindingsCpu(
         MStatus st;
         MFnMesh fnMesh(b.dagPath, &st);
         if (!st) return -1;
+        const int curSmSig = readMeshSmoothSig(b.dagPath.node());
+        if (curSmSig != b.smoothSig) return -1;
         const uint32_t nPts = static_cast<uint32_t>(std::max(fnMesh.numVertices(&st), 0));
         const uint32_t nPolys = static_cast<uint32_t>(std::max(fnMesh.numPolygons(&st), 0));
         if (!st || nPts != b.numPts || nPolys != b.numPolys || nPts == 0) return -1;
@@ -5048,10 +5810,14 @@ static int updateMeshBindingsCpu(
             }
             curHash = vh;
         }
+        if (curSmSig != 0) {
+            curHash = rtxHashMix64(curHash, static_cast<uint64_t>(curSmSig) * 0xbf58476d1ce4e5b9ULL);
+        }
 
         const bool posDirty = (curHash != b.lastPoseHash);
         const bool isSel = (selectedKeys.count(b.key) > 0);
-        const bool checkUv = !b.cornerUvIds.empty() && (alwaysCheckUv || isSel || ((myIdx & 3u) == frameMod4));
+        const bool hasUvTrack = b.isSmoothMesh ? !b.uvSet0.empty() : !b.cornerUvIds.empty();
+        const bool checkUv = hasUvTrack && (alwaysCheckUv || isSel || ((myIdx & 3u) == frameMod4));
         MFloatArray u0, v0, u1, v1;
         uint64_t curUvHash = b.lastUvHash;
         bool uvDirty = false;
@@ -5069,6 +5835,58 @@ static int updateMeshBindingsCpu(
         job.nextUvHash = curUvHash;
         job.rawPts = rawPts;
         job.nPts = nPts;
+        job.isSmooth = b.isSmoothMesh;
+
+        if (b.isSmoothMesh) {
+            uint32_t smVerts = 0u;
+            if (!extractSmoothMeshVertsOnly(
+                    b.dagPath, b.uvSet0, b.uvSet1, uvDirty,
+                    job.smPos, job.smNorm, job.smUv0, job.smUv1,
+                    smVerts, job.smHasNorm, job.smHasUv0, job.smHasUv1) ||
+                smVerts != b.vertCount) {
+                return -1;
+            }
+            if (posDirty) {
+                job.m00 = static_cast<float>(wm[0]); job.m01 = static_cast<float>(wm[1]); job.m02 = static_cast<float>(wm[2]);
+                job.m10 = static_cast<float>(wm[4]); job.m11 = static_cast<float>(wm[5]); job.m12 = static_cast<float>(wm[6]);
+                job.m20 = static_cast<float>(wm[8]); job.m21 = static_cast<float>(wm[9]); job.m22 = static_cast<float>(wm[10]);
+                job.tx  = static_cast<float>(wm[12]); job.ty = static_cast<float>(wm[13]); job.tz = static_cast<float>(wm[14]);
+                job.isUnitRot =
+                    (std::fabs(job.m00 - 1.0f) < 1e-6f && std::fabs(job.m11 - 1.0f) < 1e-6f && std::fabs(job.m22 - 1.0f) < 1e-6f &&
+                     std::fabs(job.m01) < 1e-6f && std::fabs(job.m02) < 1e-6f &&
+                     std::fabs(job.m10) < 1e-6f && std::fabs(job.m12) < 1e-6f &&
+                     std::fabs(job.m20) < 1e-6f && std::fabs(job.m21) < 1e-6f);
+                job.isIdentity = job.isUnitRot && (std::fabs(job.tx) < 1e-6f && std::fabs(job.ty) < 1e-6f && std::fabs(job.tz) < 1e-6f);
+                if (!job.isUnitRot) {
+                    const float r0sq = job.m00 * job.m00 + job.m01 * job.m01 + job.m02 * job.m02;
+                    const float r1sq = job.m10 * job.m10 + job.m11 * job.m11 + job.m12 * job.m12;
+                    const float r2sq = job.m20 * job.m20 + job.m21 * job.m21 + job.m22 * job.m22;
+                    const float d01  = job.m00 * job.m10 + job.m01 * job.m11 + job.m02 * job.m12;
+                    const float d02  = job.m00 * job.m20 + job.m01 * job.m21 + job.m02 * job.m22;
+                    const float d12  = job.m10 * job.m20 + job.m11 * job.m21 + job.m12 * job.m22;
+                    job.isOrthonormal =
+                        (std::fabs(r0sq - 1.0f) < 1e-4f && std::fabs(r1sq - 1.0f) < 1e-4f && std::fabs(r2sq - 1.0f) < 1e-4f &&
+                         std::fabs(d01) < 1e-4f && std::fabs(d02) < 1e-4f && std::fabs(d12) < 1e-4f);
+                    if (job.isOrthonormal) {
+                        job.n00 = job.m00; job.n01 = job.m01; job.n02 = job.m02;
+                        job.n10 = job.m10; job.n11 = job.m11; job.n12 = job.m12;
+                        job.n20 = job.m20; job.n21 = job.m21; job.n22 = job.m22;
+                    } else {
+                        MMatrix normalMat = worldMat.inverse().transpose();
+                        const double* nm = &normalMat.matrix[0][0];
+                        job.n00 = static_cast<float>(nm[0]); job.n01 = static_cast<float>(nm[1]); job.n02 = static_cast<float>(nm[2]);
+                        job.n10 = static_cast<float>(nm[4]); job.n11 = static_cast<float>(nm[5]); job.n12 = static_cast<float>(nm[6]);
+                        job.n20 = static_cast<float>(nm[8]); job.n21 = static_cast<float>(nm[9]); job.n22 = static_cast<float>(nm[10]);
+                    }
+                }
+                outPosChanged = true;
+            }
+            if (uvDirty) outUvChanged = true;
+            dirtyMin = std::min(dirtyMin, b.globalDynVertOffset);
+            dirtyMax = std::max(dirtyMax, b.globalDynVertOffset + b.vertCount);
+            jobs.push_back(std::move(job));
+            continue;
+        }
 
         if (posDirty) {
             job.m00 = static_cast<float>(wm[0]); job.m01 = static_cast<float>(wm[1]); job.m02 = static_cast<float>(wm[2]);
@@ -5155,6 +5973,64 @@ static int updateMeshBindingsCpu(
     auto processJobRange = [&](const MeshJob& job, uint32_t kStart, uint32_t kEnd) {
         const RtxDynMeshBinding& b = *job.bind;
         reatoon_rtx::RtxVertex* dst = verts.data() + b.globalDynVertOffset;
+        if (job.isSmooth) {
+            if (job.posDirty) {
+                const float* pPos = job.smPos.data();
+                const float* pNorm = job.smHasNorm ? job.smNorm.data() : nullptr;
+                const float m00 = job.m00, m01 = job.m01, m02 = job.m02;
+                const float m10 = job.m10, m11 = job.m11, m12 = job.m12;
+                const float m20 = job.m20, m21 = job.m21, m22 = job.m22;
+                const float tx = job.tx, ty = job.ty, tz = job.tz;
+                const float n00 = job.n00, n01 = job.n01, n02 = job.n02;
+                const float n10 = job.n10, n11 = job.n11, n12 = job.n12;
+                const float n20 = job.n20, n21 = job.n21, n22 = job.n22;
+                for (uint32_t k = kStart; k < kEnd; ++k) {
+                    const float px = pPos[k * 3 + 0], py = pPos[k * 3 + 1], pz = pPos[k * 3 + 2];
+                    if (job.isIdentity) {
+                        dst[k].pos[0] = px; dst[k].pos[1] = py; dst[k].pos[2] = pz;
+                    } else if (job.isUnitRot) {
+                        dst[k].pos[0] = px + tx; dst[k].pos[1] = py + ty; dst[k].pos[2] = pz + tz;
+                    } else {
+                        dst[k].pos[0] = px * m00 + py * m10 + pz * m20 + tx;
+                        dst[k].pos[1] = px * m01 + py * m11 + pz * m21 + ty;
+                        dst[k].pos[2] = px * m02 + py * m12 + pz * m22 + tz;
+                    }
+                    if (pNorm) {
+                        const float sx = pNorm[k * 3 + 0], sy = pNorm[k * 3 + 1], sz = pNorm[k * 3 + 2];
+                        if (job.isUnitRot) {
+                            dst[k].nx = sx; dst[k].ny = sy; dst[k].nz = sz;
+                        } else if (job.isOrthonormal) {
+                            dst[k].nx = sx * m00 + sy * m10 + sz * m20;
+                            dst[k].ny = sx * m01 + sy * m11 + sz * m21;
+                            dst[k].nz = sx * m02 + sy * m12 + sz * m22;
+                        } else {
+                            float rx = sx * n00 + sy * n10 + sz * n20;
+                            float ry = sx * n01 + sy * n11 + sz * n21;
+                            float rz = sx * n02 + sy * n12 + sz * n22;
+                            float lenSq = rx * rx + ry * ry + rz * rz;
+                            if (lenSq > 1e-16f) {
+                                float inv = 1.0f / std::sqrt(lenSq);
+                                rx *= inv; ry *= inv; rz *= inv;
+                            } else {
+                                rx = 0.0f; ry = 1.0f; rz = 0.0f;
+                            }
+                            dst[k].nx = rx; dst[k].ny = ry; dst[k].nz = rz;
+                        }
+                    }
+                }
+            }
+            if (job.uvDirty && job.smHasUv0) {
+                const float* pUv0 = job.smUv0.data();
+                const float* pUv1 = job.smHasUv1 ? job.smUv1.data() : nullptr;
+                for (uint32_t k = kStart; k < kEnd; ++k) {
+                    const float u0 = pUv0[k * 2 + 0], v0 = pUv0[k * 2 + 1];
+                    dst[k].uv[0] = u0; dst[k].uv[1] = v0;
+                    dst[k].uv1[0] = pUv1 ? pUv1[k * 2 + 0] : u0;
+                    dst[k].uv1[1] = pUv1 ? pUv1[k * 2 + 1] : v0;
+                }
+            }
+            return;
+        }
         if (job.posDirty) {
             const uint32_t* cvIds = b.cornerVertIds.data();
             const int32_t* cnIds = job.useRawNormIds ? b.cornerRawNormIds.data() : b.cornerNormIds.data();
@@ -5515,6 +6391,7 @@ static void buildRtxMaterialsAndTextures(
         outMaterials.push_back(m);
     }
     if (!allProjLayers.empty()) {
+        gRtxAsync.waitIdle();
         gRtxEngine.uploadProjLayers(allProjLayers.data(), static_cast<uint32_t>(allProjLayers.size()));
     }
 
@@ -5555,6 +6432,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
     auto tInit = std::chrono::steady_clock::now();
 
     if (gRtxSkyDirty && gRtxSkyW > 0 && gRtxSkyH > 0 && !gRtxSkyRgba.empty()) {
+        gRtxAsync.waitIdle();
         gRtxEngine.uploadSkyEnv(gRtxSkyW, gRtxSkyH, gRtxSkyRgba.data());
         gRtxSkyDirty = false;
     }
@@ -5601,6 +6479,10 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 if (st) entry.plugPv = pPv;
                 MPlug pCs = fn.findPlug("castsShadows", true, &st);
                 if (st) entry.plugCs = pCs;
+                MPlug pSm = fn.findPlug("displaySmoothMesh", true, &st);
+                if (st) entry.plugDispSmooth = pSm;
+                MPlug pSl = fn.findPlug("smoothLevel", true, &st);
+                if (st) entry.plugSmoothLvl = pSl;
             }
             entry.ancestorOvrEnPlugs.clear();
             MDagPath cur = path;
@@ -5624,6 +6506,14 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         outCs = entry.plugCs.isNull() ? true : entry.plugCs.asBool();
     };
 
+    auto readSmoothSigFast = [](const MeshMaterialLookup& entry) -> int {
+        if (!gRtxSmoothMeshEnabled || entry.plugDispSmooth.isNull()) return 0;
+        int mode = entry.plugDispSmooth.asInt();
+        if (mode == 0) return 0;
+        int lvl = entry.plugSmoothLvl.isNull() ? 2 : std::clamp(entry.plugSmoothLvl.asInt(), 0, 6);
+        return (mode & 3) | (lvl << 2);
+    };
+
     auto tVisStart = std::chrono::steady_clock::now();
     const bool cleanThrottleEligible =
         gRtxUploadedHasAnyMesh &&
@@ -5633,14 +6523,45 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         !hasIsoFilter;
     const bool fastMotionVisThrottle = cleanThrottleEligible && ((gFrameCounter & 7u) != 0u);
 
+    bool forceExactVisHash = false;
+    if (fastMotionVisThrottle) {
+        if (gRtxSmoothMeshEnabled) {
+            for (const auto& kv : gActiveMeshMap) {
+                if (kv.second.visPlugsCached && readSmoothSigFast(kv.second) != kv.second.lastSmoothSig) {
+                    forceExactVisHash = true;
+                    break;
+                }
+            }
+        }
+        if (!forceExactVisHash) {
+            for (const auto& b : gRtxDynBindings) {
+                if (!b.dagPath.isValid() || !b.dagPath.isVisible() || readMeshSmoothSig(b.dagPath.node()) != b.smoothSig) {
+                    forceExactVisHash = true;
+                    break;
+                }
+            }
+        }
+        if (!forceExactVisHash) {
+            for (const auto& b : gRtxOverlayDynBindings) {
+                if (!b.dagPath.isValid() || !b.dagPath.isVisible() || readMeshSmoothSig(b.dagPath.node()) != b.smoothSig) {
+                    forceExactVisHash = true;
+                    break;
+                }
+            }
+        }
+    }
+
     uint64_t visHash = gRtxUploadedVisHash;
-    if (!fastMotionVisThrottle) {
+    if (!fastMotionVisThrottle || forceExactVisHash) {
         visHash = hasIsoFilter ? 0x9e3779b97f4a7c15ULL : 0x517cc1b727220a95ULL;
         visHash = hashMix(visHash, static_cast<uint64_t>(isoList.length()) + 1ULL);
+        visHash = hashMix(visHash, gRtxSmoothMeshEnabled ? 0x13579bdfULL : 0x2468ace0ULL);
         for (auto& kv : gActiveMeshMap) {
             bool v = false, pv = false, cs = false;
             readVisFlagsCached(kv.second, v, pv, cs);
-            uint64_t bits = (v ? 1ULL : 0ULL) | (pv ? 2ULL : 0ULL) | (cs ? 4ULL : 0ULL);
+            int sm = v ? readSmoothSigFast(kv.second) : 0;
+            kv.second.lastSmoothSig = sm;
+            uint64_t bits = (v ? 1ULL : 0ULL) | (pv ? 2ULL : 0ULL) | (cs ? 4ULL : 0ULL) | (static_cast<uint64_t>(sm) << 3u);
             visHash = hashMix(visHash, (kv.first * 1099511628211ULL) ^ (bits * 0xbf58476d1ce4e5b9ULL));
         }
         if (gHasNonToonObjects) {
@@ -5649,7 +6570,8 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 if (!gNonToonObjects.getDagPath(i, dp) || !dp.isValid()) continue;
                 bool v = false, pv = false, cs = false;
                 readVisFlags(dp, v, pv, cs);
-                uint64_t bits = (v ? 1ULL : 0ULL) | (pv ? 2ULL : 0ULL) | (cs ? 4ULL : 0ULL);
+                int sm = v ? readMeshSmoothSig(dp.node()) : 0;
+                uint64_t bits = (v ? 1ULL : 0ULL) | (pv ? 2ULL : 0ULL) | (cs ? 4ULL : 0ULL) | (static_cast<uint64_t>(sm) << 3u);
                 visHash = hashMix(visHash, (dagPathKey(dp) * 1099511628211ULL) ^ ((bits + 8ULL) * 0x94d049bb133111ebULL));
             }
         }
@@ -5672,20 +6594,6 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 visHash = hashMix(visHash, (dagPathKey(dp) * 1099511628211ULL) ^ ((bits + 24ULL) * 0x9e3779b97f4a7c15ULL));
             }
         }
-    } else {
-        // Still verify dynamic & overlay-dynamic meshes are visible on throttled frames (<0.01ms)
-        for (const auto& b : gRtxDynBindings) {
-            if (!b.dagPath.isValid() || !b.dagPath.isVisible()) {
-                visHash ^= 0xdeadbeefULL;
-                break;
-            }
-        }
-        for (const auto& b : gRtxOverlayDynBindings) {
-            if (!b.dagPath.isValid() || !b.dagPath.isVisible()) {
-                visHash ^= 0xfeedfaceULL;
-                break;
-            }
-        }
     }
     auto tVisEnd = std::chrono::steady_clock::now();
     gFrameProf.visHashMs = std::chrono::duration<double, std::milli>(tVisEnd - tVisStart).count();
@@ -5698,6 +6606,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
 
     // FAST PATH 0 (<0.1ms CPU, zero GPU stall): Material-only update (zero mesh extraction, zero BLAS/TLAS rebuild!)
     if (!fullRebuildNeeded && gRtxUploadedHasAnyMesh && gRtxUploadedMatRev != gMaterialRevision) {
+        gRtxAsync.waitIdle();
         auto tMatStart = std::chrono::steady_clock::now();
         std::vector<reatoon_rtx::RtxMaterial> mats;
         std::vector<reatoon_rtx::RtxTextureUpload> texs;
@@ -5844,6 +6753,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                                 } else {
                                     patchRange(0u, vc);
                                 }
+                                gRtxAsync.waitIdle();
                                 if (gRtxEngine.updateStaticVerticesRange(itRec->second.globalVertStart, dstV, vc)) {
                                     itRec->second.uvHash = curUvHash;
                                     itCache->second.uvHash = curUvHash;
@@ -5908,6 +6818,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
             fullRebuildNeeded = true;
         } else {
             if (dynRes == 1 && (dynPosChanged || dynUvChanged)) {
+                gRtxAsync.waitIdle();
                 if (gRtxEngine.updateDynamicVertices(gRtxDynVerts.data(), static_cast<uint32_t>(gRtxDynVerts.size()), dirtyStart, dirtyCount, !dynPosChanged)) {
                     gRtxDeformedThisFrame = true;
                 } else {
@@ -5915,6 +6826,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 }
             }
             if (!fullRebuildNeeded && ovRes == 1 && (ovPosChanged || ovUvChanged)) {
+                gRtxAsync.waitIdle();
                 if (gRtxEngine.updateOverlayVertices(gRtxOverlayDynVerts.data(), static_cast<uint32_t>(gRtxOverlayDynVerts.size()), ovStart, ovCount, !ovPosChanged)) {
                     gRtxDeformedThisFrame = true;
                 } else {
@@ -5929,6 +6841,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 if (unknownProto) {
                     fullRebuildNeeded = true;
                 } else if (instHash != gRtxUploadedInstHash) {
+                    gRtxAsync.waitIdle();
                     if (gRtxEngine.updateInstances(liveInsts)) {
                         gRtxUploadedInstHash = instHash;
                         gRtxDeformedThisFrame = true;
@@ -5972,7 +6885,8 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
             if (!gNonToonObjects.getDagPath(i, dp) || !dp.isValid()) continue;
             bool v = false, pv = false, cs = false;
             readVisFlags(dp, v, pv, cs);
-            uint64_t bits = (v ? 1ULL : 0ULL) | (pv ? 2ULL : 0ULL) | (cs ? 4ULL : 0ULL);
+            int sm = v ? readMeshSmoothSig(dp.node()) : 0;
+            uint64_t bits = (v ? 1ULL : 0ULL) | (pv ? 2ULL : 0ULL) | (cs ? 4ULL : 0ULL) | (static_cast<uint64_t>(sm) << 3u);
             h = hashMix(h, (dagPathKey(dp) * 1099511628211ULL) ^ ((bits + 8ULL) * 0x94d049bb133111ebULL));
         }
         return h;
@@ -6113,7 +7027,8 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                     MStatus dst;
                     MFnMesh fnD(b.dagPath, &dst);
                     if (!dst || static_cast<uint32_t>(std::max(fnD.numVertices(&dst), 0)) != b.numPts ||
-                        static_cast<uint32_t>(std::max(fnD.numPolygons(&dst), 0)) != b.numPolys) {
+                        static_cast<uint32_t>(std::max(fnD.numPolygons(&dst), 0)) != b.numPolys ||
+                        readMeshSmoothSig(b.dagPath.node()) != b.smoothSig) {
                         needDynRebuild = true;
                         break;
                     }
@@ -6163,6 +7078,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 bool unknownProto = false;
                 collectLiveInstances(liveInsts, curInstHash, unknownProto);
                 auto tOvExtract = std::chrono::steady_clock::now();
+                if (!unknownProto) gRtxAsync.waitIdle();
                 if (!unknownProto && gRtxEngine.updateOverlay(ovBoth, ovShadow, ovPrimary, mats, texs, triMatPatches, liveInsts)) {
                     for (const auto& pb : patchedBuckets) {
                         gRtxBaseStaticMeshes[pb.first].fullBucket = pb.second;
@@ -6250,6 +7166,8 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                     outBind.lastUvHash = c.uvHash;
                     outBind.rawNormMode = c.rawNormMode;
                     outBind.rawNormCount = c.rawNormCount;
+                    outBind.isSmoothMesh = c.isSmoothMesh;
+                    outBind.smoothSig = c.smoothSig;
                     outBind.uvSet0 = c.uvSet0;
                     outBind.uvSet1 = c.uvSet1;
                     outBind.cornerVertIds = c.cornerVertIds;
@@ -6355,6 +7273,8 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                                 dstC.numPolys = tmpBind.numPolys;
                                 dstC.rawNormMode = tmpBind.rawNormMode;
                                 dstC.rawNormCount = tmpBind.rawNormCount;
+                                dstC.isSmoothMesh = tmpBind.isSmoothMesh;
+                                dstC.smoothSig = tmpBind.smoothSig;
                                 dstC.uvSet0 = tmpBind.uvSet0;
                                 dstC.uvSet1 = tmpBind.uvSet1;
                                 dstC.vertices = std::move(tmpGrp.vertices);
@@ -6397,6 +7317,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 bool unknownProto = false;
                 collectLiveInstances(liveInsts, curInstHash, unknownProto);
                 auto tDynExtract = std::chrono::steady_clock::now();
+                if (!unknownProto) gRtxAsync.waitIdle();
                 if (!unknownProto && gRtxEngine.updateDynamicAndOverlay(
                         dynBoth, dynShadow, dynPrimary,
                         ovBoth, ovShadow, ovPrimary,
@@ -6587,6 +7508,8 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 outBind.lastUvHash = c.uvHash;
                 outBind.rawNormMode = c.rawNormMode;
                 outBind.rawNormCount = c.rawNormCount;
+                outBind.isSmoothMesh = c.isSmoothMesh;
+                outBind.smoothSig = c.smoothSig;
                 outBind.uvSet0 = c.uvSet0;
                 outBind.uvSet1 = c.uvSet1;
                 outBind.cornerVertIds = c.cornerVertIds;
@@ -6625,6 +7548,8 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                     dstC.numPolys = tmpBind.numPolys;
                     dstC.rawNormMode = tmpBind.rawNormMode;
                     dstC.rawNormCount = tmpBind.rawNormCount;
+                    dstC.isSmoothMesh = tmpBind.isSmoothMesh;
+                    dstC.smoothSig = tmpBind.smoothSig;
                     dstC.uvSet0 = tmpBind.uvSet0;
                     dstC.uvSet1 = tmpBind.uvSet1;
                     dstC.vertices = std::move(tmpGrp.vertices);
@@ -7261,6 +8186,9 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         gRtxEngine.resetAccumulation();
         return false;
     }
+    gRtxAsync.waitIdle();
+    gRtxAsync.discardCompleted();
+    gRtxGlValid = false;
     if (!gRtxEngine.uploadScene(upload)) {
         gLastError = "RTX uploadScene failed: " + gRtxEngine.lastError();
         gRtxUploadedHasAnyMesh = false;
@@ -7394,9 +8322,40 @@ public:
         fp.enableDenoise = gRtxDenoise && (gRtxDenoiseMode != 0u);
         fp.denoiseMode = gRtxDenoise ? gRtxDenoiseMode : 0u;
         fp.dlssMode = gRtxDlssMode;
-        bool isInteractive = (MGlobal::mayaState() == MGlobal::kInteractive);
-        bool inFastMotion = (isInteractive || gRtxBatchSpp <= 1u) && (gInInteractionThisFrame || gRtxDeformedThisFrame);
+        fp.orbitBoostMode = gRtxOrbitBoostMode;
+        bool isInteractive = (gRtxForceInteractionMode >= 0)
+            ? (gRtxForceInteractionMode != 0)
+            : (MGlobal::mayaState() == MGlobal::kInteractive);
+        // Track actual camera movement so Hybrid / Fast Orbit NEVER stays stuck in fastMotion
+        // when the camera is stationary (even if Maya's inUserInteraction lingers)!
+        auto tNowCam = std::chrono::steady_clock::now();
+        bool camMovedNow = false;
+        if (gRtxPrevCamVpValid) {
+            for (int mi = 0; mi < 16; ++mi) {
+                if (std::fabs(fp.viewProj[mi] - gRtxPrevCamVp[mi]) > 1e-5f) {
+                    camMovedNow = true;
+                    break;
+                }
+            }
+        }
+        std::memcpy(gRtxPrevCamVp, fp.viewProj, sizeof(gRtxPrevCamVp));
+        gRtxPrevCamVpValid = true;
+        if (camMovedNow) {
+            gRtxLastCamMoveTime = tNowCam;
+        }
+        double msSinceCamMove = (gRtxLastCamMoveTime.time_since_epoch().count() > 0)
+            ? std::chrono::duration<double, std::milli>(tNowCam - gRtxLastCamMoveTime).count()
+            : 1e9;
+        bool camActivelyMoving = camMovedNow || (msSinceCamMove < 120.0);
+        bool inFastMotion = (gRtxForceInteractionMode >= 0)
+            ? (gRtxForceInteractionMode != 0)
+            : ((isInteractive || gRtxBatchSpp <= 1u) && ((gInInteractionThisFrame && camActivelyMoving) || gRtxDeformedThisFrame));
+        bool exitedFastMotion = gRtxPrevFrameFastMotion && !inFastMotion;
+        gRtxPrevFrameFastMotion = inFastMotion;
         fp.inInteraction = inFastMotion;
+        if (exitedFastMotion && gRtxOrbitBoostMode >= 1u) {
+            fp.forceResetAccum = true;
+        }
         fp.targetSamples = gRtxTargetSamples;
         fp.indirectClamp = 30.0f;
 
@@ -7408,13 +8367,14 @@ public:
             fp.sppThisFrame = gRtxSppIdle;
         }
 
-        // Dynamic Resolution (50% during active camera drag or live mesh deformation when DLSS SR & RR are both off)
+        // Dynamic Resolution (50% during drag when DLSS is off; 40% when Orbit Boost is active & DLSS is off)
         bool dlssActive = (((gRtxDlssMode >= 1u && gRtxDlssMode <= 5u && gRtxEngine.isDlssAvailable()) ||
                             (gRtxDenoise && gRtxDenoiseMode == 3u && gRtxEngine.isDlssRrAvailable())) &&
                            vw >= 64 && vh >= 64);
-        bool useHalfRes = (!dlssActive) && isInteractive && gRtxDynamicResEnabled && inFastMotion && vw >= 256 && vh >= 256;
-        uint32_t rw = useHalfRes ? static_cast<uint32_t>(std::max(vw / 2, 64)) : static_cast<uint32_t>(vw);
-        uint32_t rh = useHalfRes ? static_cast<uint32_t>(std::max(vh / 2, 64)) : static_cast<uint32_t>(vh);
+        bool useHalfRes = (!dlssActive) && isInteractive && (gRtxDynamicResEnabled || gRtxOrbitBoostMode >= 1u) && inFastMotion && vw >= 256 && vh >= 256;
+        float dynScale = (gRtxOrbitBoostMode >= 1u) ? 0.40f : 0.50f;
+        uint32_t rw = useHalfRes ? static_cast<uint32_t>(std::max(static_cast<int>(vw * dynScale), 64)) : static_cast<uint32_t>(vw);
+        uint32_t rh = useHalfRes ? static_cast<uint32_t>(std::max(static_cast<int>(vh * dynScale), 64)) : static_cast<uint32_t>(vh);
         gRtxLastFrameHalfRes = useHalfRes;
 
         // Convert active PBR lights -> RtxLight
@@ -7443,6 +8403,9 @@ public:
             rl.blockerMaskLo = sl.blockerMaskLo;
             rl.blockerMaskHi = sl.blockerMaskHi;
             rl.shadowDensity = std::clamp(sl.shadowDensity, 0.0f, 1.0f);
+            uint32_t qRnd = static_cast<uint32_t>(std::clamp(sl.quadRoundness, 0.0f, 1.0f) * 65535.0f + 0.5f);
+            uint32_t qSft = static_cast<uint32_t>(std::clamp(sl.quadSoftEdge, 0.0f, 1.0f) * 65535.0f + 0.5f);
+            rl.quadShapePacked = (qRnd & 0xFFFFu) | ((qSft & 0xFFFFu) << 16u);
             rtxLights.push_back(rl);
         }
 
@@ -7471,32 +8434,130 @@ public:
         updateRtxLightLinkMasks();
         fp.lightLinkObjCount = gRtxLightLinkActiveObjCount;
         fp.lightBlockerCount = static_cast<uint32_t>(std::min<size_t>(gRtxLightBlockers.size(), 64u));
-        if (fp.lightBlockerCount > 0u) {
-            gRtxEngine.uploadLightBlockers(gRtxLightBlockers.data(), fp.lightBlockerCount);
-        }
 
-        gRtxVolFogPtr = nullptr;
-        gRtxVolFogW = 0;
-        gRtxVolFogH = 0;
+        const uint64_t curSceneGen = (static_cast<uint64_t>(gBucketRevision) << 32)
+                                   ^ (static_cast<uint64_t>(gSceneGeomGeneration) << 16)
+                                   ^ static_cast<uint64_t>(gMaterialRevision);
+
+        // Tier-2 Hybrid 120fps Async 3D Depth Reprojection:
+        // Activates ONLY during active camera orbit on heavy scenes (>22ms RTX) when mode == 2.
+        // Light/medium scenes (<22ms = 45+ fps native!) stay 100% real-time synchronous RTX with zero warp!
+        const bool wantHybridAsync = (gRtxOrbitBoostMode == 2u)
+                                  && isInteractive
+                                  && inFastMotion
+                                  && !gRtxDeformedThisFrame
+                                  && gRtxGlValid
+                                  && (gRtxGlSceneGen == curSceneGen)
+                                  && (gRtxGlDisplayW == static_cast<uint32_t>(vw))
+                                  && (gRtxGlDisplayH == static_cast<uint32_t>(vh))
+                                  && (gRtxAsync.isBusy() || gRtxLastSyncRenderMs > 22.0);
 
         const uint16_t* rgba16f = nullptr;
         const float* depth32f = nullptr;
         uint32_t outColorW = 0, outColorH = 0, outDepthW = 0, outDepthH = 0;
+        RtxAsyncCompleted asyncDone;
+        bool needUploadTex = false;
+        bool doReproject = false;
+        bool effDlssAlpha = dlssActive;
+
         auto tRtxRenderStart = std::chrono::steady_clock::now();
-        if (!gRtxEngine.renderFrame(
-                fp, rtxLights,
-                static_cast<uint32_t>(vw), static_cast<uint32_t>(vh),
-                rw, rh,
-                rgba16f, outColorW, outColorH,
-                depth32f, outDepthW, outDepthH,
-                &gRtxVolFogPtr, &gRtxVolFogW, &gRtxVolFogH)) {
-            return MS::kSuccess;
+        if (wantHybridAsync) {
+            if (gRtxAsync.tryConsumeCompleted(asyncDone) &&
+                asyncDone.sceneGen == curSceneGen &&
+                asyncDone.displayW == static_cast<uint32_t>(vw) &&
+                asyncDone.displayH == static_cast<uint32_t>(vh) &&
+                asyncDone.colorW > 0u && asyncDone.colorH > 0u &&
+                asyncDone.depthW > 0u && asyncDone.depthH > 0u &&
+                asyncDone.colorRgba16f.size() >= static_cast<size_t>(asyncDone.colorW) * asyncDone.colorH * 4u &&
+                asyncDone.depth32f.size() >= static_cast<size_t>(asyncDone.depthW) * asyncDone.depthH) {
+                rgba16f = asyncDone.colorRgba16f.data();
+                outColorW = asyncDone.colorW;
+                outColorH = asyncDone.colorH;
+                depth32f = asyncDone.depth32f.data();
+                outDepthW = asyncDone.depthW;
+                outDepthH = asyncDone.depthH;
+                std::memcpy(gRtxGlViewProj, asyncDone.viewProj, sizeof(gRtxGlViewProj));
+                std::memcpy(gRtxGlInvViewProj, asyncDone.invViewProj, sizeof(gRtxGlInvViewProj));
+                gRtxGlDlssActive = asyncDone.dlssActive;
+                gRtxLastSyncRenderMs = asyncDone.renderMs;
+                if (asyncDone.volW > 0 && asyncDone.volH > 0 &&
+                    asyncDone.volFogRgba16f.size() >= static_cast<size_t>(asyncDone.volW) * asyncDone.volH * 4u) {
+                    gRtxAsyncVolFogHold = std::move(asyncDone.volFogRgba16f);
+                    gRtxVolFogPtr = gRtxAsyncVolFogHold.data();
+                    gRtxVolFogW = asyncDone.volW;
+                    gRtxVolFogH = asyncDone.volH;
+                } else {
+                    gRtxVolFogPtr = nullptr;
+                    gRtxVolFogW = gRtxVolFogH = 0;
+                }
+                needUploadTex = true;
+            }
+            bool camMoved = false;
+            for (int mi = 0; mi < 16; ++mi) {
+                if (std::fabs(fp.viewProj[mi] - gRtxGlViewProj[mi]) > 1e-5f) {
+                    camMoved = true;
+                    break;
+                }
+            }
+            // Queue freshest camera pose to background DX12 worker (non-blocking, ~0.01ms!)
+            if (camMoved || !gRtxAsync.isBusy()) {
+                RtxAsyncJob job;
+                job.fp = fp;
+                job.lights = std::move(rtxLights);
+                if (fp.lightBlockerCount > 0u) {
+                    job.blockers.assign(gRtxLightBlockers.begin(), gRtxLightBlockers.begin() + fp.lightBlockerCount);
+                }
+                job.vw = static_cast<uint32_t>(vw);
+                job.vh = static_cast<uint32_t>(vh);
+                job.rw = rw;
+                job.rh = rh;
+                job.dlssActive = dlssActive;
+                job.sceneGen = curSceneGen;
+                gRtxAsync.submitLatest(std::move(job));
+            }
+
+            doReproject = camMoved;
+            effDlssAlpha = gRtxGlDlssActive;
+            gRtxLastFrameReprojected = doReproject;
+        } else {
+            gRtxAsync.waitIdle();
+            gRtxAsync.discardCompleted();
+            gRtxLastFrameReprojected = false;
+
+            if (fp.lightBlockerCount > 0u) {
+                gRtxEngine.uploadLightBlockers(gRtxLightBlockers.data(), fp.lightBlockerCount);
+            }
+            gRtxVolFogPtr = nullptr;
+            gRtxVolFogW = 0;
+            gRtxVolFogH = 0;
+
+            if (!gRtxEngine.renderFrame(
+                    fp, rtxLights,
+                    static_cast<uint32_t>(vw), static_cast<uint32_t>(vh),
+                    rw, rh,
+                    rgba16f, outColorW, outColorH,
+                    depth32f, outDepthW, outDepthH,
+                    &gRtxVolFogPtr, &gRtxVolFogW, &gRtxVolFogH)) {
+                return MS::kSuccess;
+            }
+            needUploadTex = true;
+            std::memcpy(gRtxGlViewProj, fp.viewProj, sizeof(gRtxGlViewProj));
+            std::memcpy(gRtxGlInvViewProj, fp.invViewProj, sizeof(gRtxGlInvViewProj));
+            gRtxGlSceneGen = curSceneGen;
+            gRtxGlDisplayW = static_cast<uint32_t>(vw);
+            gRtxGlDisplayH = static_cast<uint32_t>(vh);
+            gRtxGlDlssActive = dlssActive;
+            gRtxGlValid = true;
         }
         auto tRtxRenderEnd = std::chrono::steady_clock::now();
-        gFrameProf.rtxRenderMs = std::chrono::duration<double, std::milli>(tRtxRenderEnd - tRtxRenderStart).count();
+        double elapsedRtxMs = std::chrono::duration<double, std::milli>(tRtxRenderEnd - tRtxRenderStart).count();
+        gFrameProf.rtxRenderMs = elapsedRtxMs;
+        if (!wantHybridAsync && inFastMotion) {
+            gRtxLastSyncRenderMs = elapsedRtxMs;
+        }
 
         // Save OpenGL state
-        GLint prevProg = 0, prevVao = 0, prevActiveTex = 0, prevTex0 = 0, prevTex1 = 0;
+        GLint prevProg = 0, prevVao = 0, prevActiveTex = 0, prevTex0 = 0, prevTex1 = 0, prevTex2 = 0;
         GLboolean prevBlend = glIsEnabled(GL_BLEND);
         GLboolean prevDepth = glIsEnabled(GL_DEPTH_TEST);
         GLboolean prevCull = glIsEnabled(GL_CULL_FACE);
@@ -7511,35 +8572,60 @@ public:
         if (!gRtxGlColorTex) glGenTextures(1, &gRtxGlColorTex);
         if (!gRtxGlDepthTex) glGenTextures(1, &gRtxGlDepthTex);
 
-        GLint colFilter = (outColorW != static_cast<uint32_t>(vw) || outColorH != static_cast<uint32_t>(vh)) ? GL_LINEAR : GL_NEAREST;
+        GLint colFilter = (doReproject || gRtxGlColorW != static_cast<uint32_t>(vw) || gRtxGlColorH != static_cast<uint32_t>(vh) || (needUploadTex && (outColorW != static_cast<uint32_t>(vw) || outColorH != static_cast<uint32_t>(vh)))) ? GL_LINEAR : GL_NEAREST;
         gGl.activeTexture(GL_TEXTURE0);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex0);
         glBindTexture(GL_TEXTURE_2D, gRtxGlColorTex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, colFilter);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, colFilter);
-        if (gRtxGlColorW != outColorW || gRtxGlColorH != outColorH) {
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, static_cast<GLsizei>(outColorW), static_cast<GLsizei>(outColorH), 0, GL_RGBA, GL_HALF_FLOAT, rgba16f);
-            gRtxGlColorW = outColorW;
-            gRtxGlColorH = outColorH;
-        } else {
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(outColorW), static_cast<GLsizei>(outColorH), GL_RGBA, GL_HALF_FLOAT, rgba16f);
+        if (needUploadTex && rgba16f && outColorW > 0 && outColorH > 0) {
+            if (gRtxGlColorW != outColorW || gRtxGlColorH != outColorH) {
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, static_cast<GLsizei>(outColorW), static_cast<GLsizei>(outColorH), 0, GL_RGBA, GL_HALF_FLOAT, rgba16f);
+                gRtxGlColorW = outColorW;
+                gRtxGlColorH = outColorH;
+            } else {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(outColorW), static_cast<GLsizei>(outColorH), GL_RGBA, GL_HALF_FLOAT, rgba16f);
+            }
         }
 
         gGl.activeTexture(GL_TEXTURE1);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex1);
         glBindTexture(GL_TEXTURE_2D, gRtxGlDepthTex);
-        if (gRtxGlDepthW != outDepthW || gRtxGlDepthH != outDepthH) {
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, static_cast<GLsizei>(outDepthW), static_cast<GLsizei>(outDepthH), 0, GL_RED, GL_FLOAT, depth32f);
-            gRtxGlDepthW = outDepthW;
-            gRtxGlDepthH = outDepthH;
-        } else {
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(outDepthW), static_cast<GLsizei>(outDepthH), GL_RED, GL_FLOAT, depth32f);
+        if (needUploadTex && depth32f && outDepthW > 0 && outDepthH > 0) {
+            if (gRtxGlDepthW != outDepthW || gRtxGlDepthH != outDepthH) {
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, static_cast<GLsizei>(outDepthW), static_cast<GLsizei>(outDepthH), 0, GL_RED, GL_FLOAT, depth32f);
+                gRtxGlDepthW = outDepthW;
+                gRtxGlDepthH = outDepthH;
+            } else {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(outDepthW), static_cast<GLsizei>(outDepthH), GL_RED, GL_FLOAT, depth32f);
+            }
+        }
+
+        gGl.activeTexture(GL_TEXTURE2);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2);
+        if (gRtxImagerEnabled) {
+            if (!gRtxGlImagerLutTex) {
+                glGenTextures(1, &gRtxGlImagerLutTex);
+                glBindTexture(GL_TEXTURE_2D, gRtxGlImagerLutTex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, 256, 1, 0, GL_RGB, GL_FLOAT, gRtxImagerLut);
+                gRtxImagerLutDirty = false;
+            } else {
+                glBindTexture(GL_TEXTURE_2D, gRtxGlImagerLutTex);
+                if (gRtxImagerLutDirty) {
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGB, GL_FLOAT, gRtxImagerLut);
+                    gRtxImagerLutDirty = false;
+                }
+            }
         }
 
         bool rtxOwnsAllShaded = (!gHasNonToonObjects) || (!gRtxOnlyArnoldPrimary);
@@ -7552,19 +8638,34 @@ public:
         gGl.useProgram(gRtxGlProg);
         gGl.uniform1i(gRtxGlLocColor, 0);
         gGl.uniform1i(gRtxGlLocDepth, 1);
+        if (gRtxGlLocImagerLut >= 0) gGl.uniform1i(gRtxGlLocImagerLut, 2);
+        if (gRtxGlLocImagerEnable >= 0) gGl.uniform1f(gRtxGlLocImagerEnable, gRtxImagerEnabled ? 1.0f : 0.0f);
+        if (gRtxGlLocImagerExposure >= 0) gGl.uniform1f(gRtxGlLocImagerExposure, gRtxImagerExposureMul);
+        if (gRtxGlLocImagerParams >= 0) gGl.uniform4f(gRtxGlLocImagerParams, gRtxImagerSat, gRtxImagerContrast, gRtxImagerPivot, 0.0f);
         gGl.uniform2f(
             gRtxGlLocDepthTexel,
-            (outDepthW > 0u) ? (1.0f / static_cast<float>(outDepthW)) : 0.0f,
-            (outDepthH > 0u) ? (1.0f / static_cast<float>(outDepthH)) : 0.0f
+            (gRtxGlDepthW > 0u) ? (1.0f / static_cast<float>(gRtxGlDepthW)) : 0.0f,
+            (gRtxGlDepthH > 0u) ? (1.0f / static_cast<float>(gRtxGlDepthH)) : 0.0f
         );
         gGl.uniform1f(gRtxGlLocMixedDepth, rtxOwnsAllShaded ? 0.0f : 1.0f);
-        gGl.uniform1f(gRtxGlLocAlphaFromDepth, dlssActive ? 1.0f : 0.0f);
+        gGl.uniform1f(gRtxGlLocAlphaFromDepth, effDlssAlpha ? 1.0f : 0.0f);
+        if (gRtxGlLocReprojEnable >= 0) {
+            gGl.uniform1f(gRtxGlLocReprojEnable, doReproject ? 1.0f : 0.0f);
+            if (doReproject) {
+                gGl.uniformMatrix4fv(gRtxGlLocCurVP, 1, GL_FALSE, fp.viewProj);
+                gGl.uniformMatrix4fv(gRtxGlLocCurInvVP, 1, GL_FALSE, fp.invViewProj);
+                gGl.uniformMatrix4fv(gRtxGlLocPrevVP, 1, GL_FALSE, gRtxGlViewProj);
+                gGl.uniformMatrix4fv(gRtxGlLocPrevInvVP, 1, GL_FALSE, gRtxGlInvViewProj);
+            }
+        }
         gGl.bindVertexArray(gRtxGlVao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
         // Restore OpenGL state cleanly
         gGl.bindVertexArray(static_cast<GLuint>(prevVao));
         gGl.useProgram(static_cast<GLuint>(prevProg));
+        gGl.activeTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2));
         gGl.activeTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex1));
         gGl.activeTexture(GL_TEXTURE0);
@@ -7578,10 +8679,11 @@ public:
         gFrameProf.rtxGlMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tRtxRenderEnd).count();
 
         // Schedule smooth progressive convergence in interactive Maya viewport via debounced Qt timer:
+        // - During Hybrid Async Reprojection: 16ms tick picks up finished background DX12 frame immediately!
         // - During camera/rig drag (inFastMotion): debounced 110ms settle timer guarantees snapping back to 100% full-res after mouse-up!
         // - When idle: 16ms progressive refinement ticks until targetSamples (upgrading to Intel OIDN at >= 16 spp).
-        if (isInteractive && (inFastMotion || useHalfRes || gRtxEngine.sampleCount() < gRtxTargetSamples)) {
-            const char* cmd = inFastMotion
+        if (isInteractive && (doReproject || inFastMotion || useHalfRes || gRtxAsync.isBusy() || gRtxEngine.sampleCount() < gRtxTargetSamples)) {
+            const char* cmd = (inFastMotion && !doReproject)
                 ? "import reatoon.toon_viewport as _tv; _tv._schedule_rtx_refine(110)"
                 : "import reatoon.toon_viewport as _tv; _tv._schedule_rtx_refine(16)";
             MGlobal::executePythonCommandOnIdle(cmd, false);
@@ -8639,6 +9741,13 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gRtxDeformedThisFrame = false;
     gRtxConsecDeformFrames = 0u;
     gRtxLastFrameHalfRes = false;
+    gRtxPrevFrameFastMotion = false;
+    gRtxPrevCamVpValid = false;
+    gRtxImagerEnabled = false;
+    gRtxImagerExposureMul = 1.0f;
+    gRtxImagerSat = 1.0f;
+    gRtxImagerContrast = 1.0f;
+    gRtxImagerPivot = 0.18f;
     gRtxDynamicMeshKeys.clear();
     gRtxOverlayDynKeys.clear();
     gRtxStaticPoseHashes.clear();
@@ -9112,6 +10221,9 @@ extern "C" __declspec(dllexport) int rp_toon_pbr_light_count() {
 }
 
 extern "C" __declspec(dllexport) void rp_toon_set_rtx_enabled(int enabled) {
+    gRtxAsync.waitIdle();
+    gRtxAsync.discardCompleted();
+    gRtxGlValid = false;
     gRtxEnabled = (enabled != 0);
     gRtxEngine.resetAccumulation();
 }
@@ -9158,6 +10270,8 @@ extern "C" __declspec(dllexport) void rp_toon_set_rtx_settings(
     if (maxBounces > 0) gRtxMaxBounces = static_cast<uint32_t>(maxBounces);
     gRtxDenoise = (enableDenoise != 0);
     gRtxOnlyArnoldPrimary = (onlyArnoldPrimary != 0);
+    gRtxAsync.waitIdle();
+    gRtxAsync.discardCompleted();
     gRtxEngine.resetAccumulation();
 }
 
@@ -9168,6 +10282,8 @@ extern "C" __declspec(dllexport) int rp_toon_rtx_available() {
 extern "C" __declspec(dllexport) void rp_toon_set_rtx_denoise_mode(int mode) {
     uint32_t m = (mode <= 0) ? 0u : static_cast<uint32_t>(std::min(mode, 3));
     if (gRtxDenoiseMode != m || gRtxDenoise != (m != 0u)) {
+        gRtxAsync.waitIdle();
+        gRtxAsync.discardCompleted();
         gRtxDenoiseMode = m;
         gRtxDenoise = (m != 0u);
         gRtxEngine.resetAccumulation();
@@ -9194,6 +10310,8 @@ extern "C" __declspec(dllexport) int rp_toon_rtx_oidn_status() {
 extern "C" __declspec(dllexport) void rp_toon_set_rtx_dlss_mode(int mode) {
     uint32_t m = (mode <= 0) ? 0u : static_cast<uint32_t>(std::min(mode, 5));
     if (gRtxDlssMode != m) {
+        gRtxAsync.waitIdle();
+        gRtxAsync.discardCompleted();
         gRtxDlssMode = m;
         gRtxEngine.resetAccumulation();
     }
@@ -9367,6 +10485,9 @@ extern "C" __declspec(dllexport) const char* rp_toon_rtx_perf() {
 }
 
 extern "C" __declspec(dllexport) void rp_toon_rtx_reset() {
+    gRtxAsync.waitIdle();
+    gRtxAsync.discardCompleted();
+    gRtxGlValid = false;
     gRtxEngine.resetAccumulation();
 }
 
@@ -9378,9 +10499,83 @@ extern "C" __declspec(dllexport) int rp_toon_get_rtx_dynamic_res() {
     return gRtxDynamicResEnabled ? 1 : 0;
 }
 
+extern "C" __declspec(dllexport) void rp_toon_set_rtx_smooth_mesh(int enabled) {
+    bool flag = (enabled != 0);
+    if (gRtxSmoothMeshEnabled != flag) {
+        gRtxAsync.waitIdle();
+        gRtxAsync.discardCompleted();
+        gRtxSmoothMeshEnabled = flag;
+        gRtxHasBaseLayout = false;
+        gRtxUploadedVisHash = 0ull;
+        gRtxEngine.resetAccumulation();
+    }
+}
+
+extern "C" __declspec(dllexport) int rp_toon_get_rtx_smooth_mesh() {
+    return gRtxSmoothMeshEnabled ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_rtx_orbit_boost(int mode) {
+    uint32_t m = (mode < 0) ? 0u : ((mode > 2) ? 2u : static_cast<uint32_t>(mode));
+    if (gRtxOrbitBoostMode != m) {
+        gRtxAsync.waitIdle();
+        gRtxAsync.discardCompleted();
+        gRtxOrbitBoostMode = m;
+        gRtxEngine.resetAccumulation();
+    }
+}
+
+extern "C" __declspec(dllexport) int rp_toon_get_rtx_orbit_boost() {
+    return static_cast<int>(gRtxOrbitBoostMode);
+}
+
+extern "C" __declspec(dllexport) double rp_toon_rtx_last_render_ms() {
+    return gRtxLastSyncRenderMs;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_debug_force_interaction(int mode) {
+    gRtxForceInteractionMode = (mode < 0) ? -1 : (mode != 0 ? 1 : 0);
+}
+
+extern "C" __declspec(dllexport) int rp_toon_rtx_has_async_ready() {
+    return gRtxAsync.hasCompleted() ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) int rp_toon_rtx_last_reprojected() {
+    return gRtxLastFrameReprojected ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_rtx_imager_params(
+    int enabled,
+    float exposureMul,
+    float saturation,
+    float contrast,
+    float contrastPivot,
+    const float* lut256x3
+) {
+    gRtxImagerEnabled = (enabled != 0);
+    gRtxImagerExposureMul = (exposureMul > 0.0f && std::isfinite(exposureMul)) ? exposureMul : 1.0f;
+    gRtxImagerSat = std::isfinite(saturation) ? std::max(0.0f, saturation) : 1.0f;
+    gRtxImagerContrast = std::isfinite(contrast) ? std::max(0.01f, contrast) : 1.0f;
+    gRtxImagerPivot = (contrastPivot > 1e-4f && std::isfinite(contrastPivot)) ? contrastPivot : 0.18f;
+    if (lut256x3) {
+        std::memcpy(gRtxImagerLut, lut256x3, sizeof(gRtxImagerLut));
+    } else {
+        for (int i = 0; i < 256; ++i) {
+            float t = static_cast<float>(i) / 255.0f;
+            gRtxImagerLut[i * 3 + 0] = t;
+            gRtxImagerLut[i * 3 + 1] = t;
+            gRtxImagerLut[i * 3 + 2] = t;
+        }
+    }
+    gRtxImagerLutDirty = true;
+}
+
 extern "C" __declspec(dllexport) int rp_toon_rtx_needs_refine() {
     if (!gRtxActiveThisFrame || !gRtxEngine.isAvailable()) return 0;
-    return (gInInteractionThisFrame || gRtxLastFrameHalfRes || gRtxEngine.sampleCount() < gRtxTargetSamples) ? 1 : 0;
+    return (gInInteractionThisFrame || gRtxLastFrameHalfRes || gRtxLastFrameReprojected ||
+            gRtxAsync.isBusy() || gRtxAsync.hasCompleted() ||
+            gRtxEngine.sampleCount() < gRtxTargetSamples) ? 1 : 0;
 }
 
 // Fast native C++ Radiance .hdr (32-bit RLE RGBE) loader + box-downsample to 1024x512 RGBA32F (~15 ms vs ~3.5s in Python!)
@@ -9590,6 +10785,84 @@ extern "C" __declspec(dllexport) void rp_toon_resample_place2d(
     float ru, float rv, float ou, float ov,
     float rotDeg, float rotFDeg, int wu, int wv) {
     if (!src || !dst || srcW <= 0 || srcH <= 0 || outW <= 0 || outH <= 0) return;
+
+    // Anti-aliased separable O(1) sliding-window box prefilter whenever repeatUV downscales the source
+    // (prevents high-repeat grout/tile lines like repeatUV=(7,16) from aliasing away on power-of-2 grids!).
+    std::vector<float> filteredSrc;
+    const float footX = (static_cast<float>(srcW) * std::fabs(ru)) / static_cast<float>(outW);
+    const float footY = (static_cast<float>(srcH) * std::fabs(rv)) / static_cast<float>(outH);
+    const int kw = (footX > 1.25f) ? std::clamp(static_cast<int>(std::round(footX)), 2, std::min(srcW, 33)) : 1;
+    const int kh = (footY > 1.25f) ? std::clamp(static_cast<int>(std::round(footY)), 2, std::min(srcH, 33)) : 1;
+    if (kw > 1 || kh > 1) {
+        const size_t nPix = static_cast<size_t>(srcW) * static_cast<size_t>(srcH) * 4u;
+        std::vector<float> tmpX(nPix);
+        const float* curIn = src;
+        if (kw > 1) {
+            const int halfL = kw / 2;
+            const int halfR = kw - 1 - halfL;
+            const float invKw = 1.0f / static_cast<float>(kw);
+            auto idxX = [srcW, wu](int x) -> int {
+                if (wu) {
+                    int m = x % srcW;
+                    return (m < 0) ? (m + srcW) : m;
+                }
+                return std::clamp(x, 0, srcW - 1);
+            };
+            for (int y = 0; y < srcH; ++y) {
+                const float* sRow = curIn + static_cast<size_t>(y) * static_cast<size_t>(srcW) * 4u;
+                float* dRow = tmpX.data() + static_cast<size_t>(y) * static_cast<size_t>(srcW) * 4u;
+                double acc[4] = {0.0, 0.0, 0.0, 0.0};
+                for (int k = -halfL; k <= halfR; ++k) {
+                    const float* p = sRow + static_cast<size_t>(idxX(k)) * 4u;
+                    acc[0] += p[0]; acc[1] += p[1]; acc[2] += p[2]; acc[3] += p[3];
+                }
+                for (int x = 0; x < srcW; ++x) {
+                    dRow[x * 4 + 0] = static_cast<float>(acc[0] * invKw);
+                    dRow[x * 4 + 1] = static_cast<float>(acc[1] * invKw);
+                    dRow[x * 4 + 2] = static_cast<float>(acc[2] * invKw);
+                    dRow[x * 4 + 3] = static_cast<float>(acc[3] * invKw);
+                    const float* pOut = sRow + static_cast<size_t>(idxX(x - halfL)) * 4u;
+                    const float* pIn  = sRow + static_cast<size_t>(idxX(x + halfR + 1)) * 4u;
+                    acc[0] += pIn[0] - pOut[0];
+                    acc[1] += pIn[1] - pOut[1];
+                    acc[2] += pIn[2] - pOut[2];
+                    acc[3] += pIn[3] - pOut[3];
+                }
+            }
+            curIn = tmpX.data();
+        }
+        if (kh > 1) {
+            filteredSrc.resize(nPix);
+            const int halfT = kh / 2;
+            const int halfB = kh - 1 - halfT;
+            const float invKh = 1.0f / static_cast<float>(kh);
+            const size_t rowF = static_cast<size_t>(srcW) * 4u;
+            auto idxY = [srcH, wv](int y) -> int {
+                if (wv) {
+                    int m = y % srcH;
+                    return (m < 0) ? (m + srcH) : m;
+                }
+                return std::clamp(y, 0, srcH - 1);
+            };
+            std::vector<double> colAcc(rowF, 0.0);
+            for (int k = -halfT; k <= halfB; ++k) {
+                const float* sRow = curIn + static_cast<size_t>(idxY(k)) * rowF;
+                for (size_t i = 0; i < rowF; ++i) colAcc[i] += sRow[i];
+            }
+            for (int y = 0; y < srcH; ++y) {
+                float* dRow = filteredSrc.data() + static_cast<size_t>(y) * rowF;
+                for (size_t i = 0; i < rowF; ++i) dRow[i] = static_cast<float>(colAcc[i] * invKh);
+                const float* rOut = curIn + static_cast<size_t>(idxY(y - halfT)) * rowF;
+                const float* rIn  = curIn + static_cast<size_t>(idxY(y + halfB + 1)) * rowF;
+                for (size_t i = 0; i < rowF; ++i) colAcc[i] += rIn[i] - rOut[i];
+            }
+            src = filteredSrc.data();
+        } else {
+            filteredSrc = std::move(tmpX);
+            src = filteredSrc.data();
+        }
+    }
+
     const float invW = 1.0f / static_cast<float>(outW);
     const float invH = 1.0f / static_cast<float>(outH);
     const float scaleX = static_cast<float>(srcW - 1);
@@ -10180,6 +11453,7 @@ MStatus uninitializePlugin(MObject) {
     releaseTextures();
     releaseRtxGlResources();
     waitRtxPreinit();
+    gRtxAsync.shutdown();
     gWorkerPool.shutdown();
     gRtxEngine.shutdown();
 
