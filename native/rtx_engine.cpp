@@ -2529,10 +2529,12 @@ struct RtxEngine::Impl {
                 bp.inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
                                   D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
             } else if (sg.instMeshIdx < 0 && allowStaticUpdate) {
+                // Never compact updatable static BLASes: DXR 1.1 in-place PERFORM_UPDATE (used for
+                // NaN-retiring static meshes on Isolate Select / Hide / Move) requires exact build-flag
+                // match and uncompacted ResultDataMaxSizeInBytes!
                 bp.inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
-                                  D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE |
-                                  D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
-                bp.tryCompact = (sg.indexCount >= 300000u); // Compact BLASes >= 100k tris
+                                  D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+                bp.tryCompact = false;
             } else {
                 bp.inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE |
                                   D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
@@ -3383,10 +3385,21 @@ struct RtxEngine::Impl {
 
         // 3. Batch all VB/IB/TriMat uploads (NaN retirement + Dynamic region + Overlay region)
         size_t totalNanVerts = 0;
+        bool invalidNanRange = false;
         for (const auto& r : retiredStaticVertRanges) {
-            if (r.vertCount > 0 && r.firstVert + r.vertCount <= staticVertCount) totalNanVerts += r.vertCount;
+            if (r.vertCount == 0) continue;
+            if (r.firstVert + r.vertCount > staticVertCount) {
+                invalidNanRange = true;
+                break;
+            }
+            totalNanVerts += r.vertCount;
         }
-        const bool hasNan = (totalNanVerts > 0 && !staticBlasRecords.empty() && staticBlasScratch != nullptr);
+        if (invalidNanRange || (totalNanVerts > 0 && (staticBlasRecords.empty() || !staticBlasScratch))) {
+            // Cannot NaN-retire retired static meshes without an updatable static BLAS ->
+            // caller MUST fall back to full uploadScene() so no ghost geometry remains!
+            return false;
+        }
+        const bool hasNan = (totalNanVerts > 0);
         const bool hasDyn = (!dVerts.empty() && !dIndices.empty());
         const bool hasOv = (!ovVerts.empty() && !ovIndices.empty());
 

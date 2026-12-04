@@ -639,6 +639,7 @@ static reatoon_rtx::RtxEngine gRtxEngine;
 static unsigned gRtxUploadedRev = ~0u;
 static unsigned gRtxUploadedGeomGen = ~0u;
 static uint64_t gRtxUploadedVisHash = 0ull;
+static bool gRtxUploadedHasIso = false;
 static bool gRtxUploadedHasAnyMesh = false;
 static bool gRtxDynamicResEnabled = true;
 static bool gRtxSmoothMeshEnabled = true;
@@ -6611,8 +6612,9 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         (gRtxUploadedRev == gBucketRevision) &&
         (gRtxUploadedProxyRev == gRtxProxyRevision) &&
         (gRtxUploadedGeomGen == gSceneGeomGeneration) &&
-        !hasIsoFilter;
-    const bool fastMotionVisThrottle = cleanThrottleEligible && ((gFrameCounter & 7u) != 0u);
+        !hasIsoFilter &&
+        !gRtxUploadedHasIso;
+    const bool fastMotionVisThrottle = cleanThrottleEligible && gInInteractionThisFrame && ((gFrameCounter & 7u) != 0u);
 
     bool forceExactVisHash = false;
     if (fastMotionVisThrottle) {
@@ -6717,22 +6719,23 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         fullRebuildNeeded = true;
     }
 
-    // Collect currently selected mesh DAG keys once (reused for static UV patching, dynamic UV checks, and FAST PATH 1B!)
+    // Collect currently selected mesh DAG keys once (including descendant meshes under selected groups/controllers!)
     std::unordered_set<unsigned long long> selectedStaticKeys;
     {
         MSelectionList curSel;
         if (MGlobal::getActiveSelectionList(curSel) && curSel.length() > 0) {
-            for (unsigned si = 0; si < curSel.length(); ++si) {
+            for (unsigned si = 0; si < curSel.length() && selectedStaticKeys.size() < 512u; ++si) {
                 MDagPath sp;
                 if (!curSel.getDagPath(si, sp) || !sp.isValid()) continue;
                 if (sp.node().hasFn(MFn::kMesh)) {
                     selectedStaticKeys.insert(dagPathKey(sp));
                 } else {
-                    unsigned nShapes = 0;
-                    if (sp.numberOfShapesDirectlyBelow(nShapes)) {
-                        for (unsigned sh = 0; sh < nShapes; ++sh) {
-                            MDagPath cp = sp;
-                            if (cp.extendToShapeDirectlyBelow(sh) && cp.node().hasFn(MFn::kMesh)) {
+                    MStatus ditSt;
+                    MItDag itSub(MItDag::kDepthFirst, MFn::kMesh, &ditSt);
+                    if (ditSt && itSub.reset(sp, MItDag::kDepthFirst, MFn::kMesh)) {
+                        for (; !itSub.isDone() && selectedStaticKeys.size() < 512u; itSub.next()) {
+                            MDagPath cp;
+                            if (itSub.getPath(cp) && cp.isValid()) {
                                 selectedStaticKeys.insert(dagPathKey(cp));
                             }
                         }
@@ -7015,7 +7018,8 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
     //                 dynamic topology edit (extrude/bevel/delete face -> rebuild ONLY Dyn BLAS!),
     //                 or deleting/hiding a static mesh — ZERO Base Static BLAS rebuild!
     if (gRtxUploadedHasAnyMesh && gRtxHasBaseLayout && !gRtxBaseStaticMeshes.empty()
-        && gRtxUploadedProxyRev == gRtxProxyRevision) {
+        && gRtxUploadedProxyRev == gRtxProxyRevision
+        && !(gRtxUploadedHasIso && !hasIsoFilter)) {
         const unsigned curNonToonCount = gHasNonToonObjects ? gNonToonObjects.length() : 0u;
         bool canUseFastBase = (curNonToonCount == gRtxBaseNonToonCount)
                            && (curNonToonHash == gRtxBaseNonToonHash)
@@ -7228,6 +7232,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                     gRtxUploadedRev = gBucketRevision;
                     gRtxUploadedGeomGen = gSceneGeomGeneration;
                     gRtxUploadedVisHash = visHash;
+                    gRtxUploadedHasIso = hasIsoFilter;
                     gRtxUploadedMatRev = gMaterialRevision;
                     gRtxUploadedInstHash = curInstHash;
                     gRtxDeformedThisFrame = true;
@@ -7523,6 +7528,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                     gRtxUploadedRev = gBucketRevision;
                     gRtxUploadedGeomGen = gSceneGeomGeneration;
                     gRtxUploadedVisHash = visHash;
+                    gRtxUploadedHasIso = hasIsoFilter;
                     gRtxUploadedMatRev = gMaterialRevision;
                     gRtxUploadedInstHash = curInstHash;
                     gRtxDeformedThisFrame = true;
@@ -8317,6 +8323,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         gRtxUploadedRev = gBucketRevision;
         gRtxUploadedGeomGen = gSceneGeomGeneration;
         gRtxUploadedVisHash = visHash;
+        gRtxUploadedHasIso = hasIsoFilter;
         gRtxUploadedMatRev = gMaterialRevision;
         gRtxUploadedHasAnyMesh = false;
         gRtxHasBaseLayout = false;
@@ -8358,6 +8365,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
     gRtxUploadedRev = gBucketRevision;
     gRtxUploadedGeomGen = gSceneGeomGeneration;
     gRtxUploadedVisHash = visHash;
+    gRtxUploadedHasIso = hasIsoFilter;
     gRtxUploadedProxyRev = gRtxProxyRevision;
     gRtxUploadedInstHash = curInstHash;
     gRtxUploadedMatRev = gMaterialRevision;
@@ -9901,6 +9909,7 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gRtxUploadedRev = ~0u;
     gRtxUploadedGeomGen = ~0u;
     gRtxUploadedVisHash = 0ull;
+    gRtxUploadedHasIso = false;
     gRtxUploadedProxyRev = ~0u;
     gRtxUploadedInstHash = 0ull;
     gRtxUploadedMatRev = ~0u;
