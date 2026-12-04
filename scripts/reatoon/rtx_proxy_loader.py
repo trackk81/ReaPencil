@@ -222,7 +222,10 @@ def _load_texture_array_for_proxy(tex_path, color_space="srgb", base_dir="", max
         return None, ""
 
     abs_p = os.path.abspath(p)
-    cs = (color_space or "srgb").lower()
+    cs = (color_space or "srgb").strip().lower()
+    if not cs or cs == "auto":
+        ext_img = os.path.splitext(abs_p)[1].lower()
+        cs = "linear" if ext_img in (".exr", ".hdr") else "srgb"
     acescg = tv._is_acescg_workspace()
     try:
         mtime = os.path.getmtime(abs_p)
@@ -275,7 +278,10 @@ def _load_texture_file_for_proxy(tex_path, color_space="srgb", base_dir=""):
     arr, abs_p = _load_texture_array_for_proxy(tex_path, color_space=color_space, base_dir=base_dir, max_res=1024)
     if arr is None:
         return -1
-    cs = (color_space or "srgb").lower()
+    cs = (color_space or "srgb").strip().lower()
+    if not cs or cs == "auto":
+        ext_img = os.path.splitext(abs_p)[1].lower()
+        cs = "linear" if ext_img in (".exr", ".hdr") else "srgb"
     acescg = tv._is_acescg_workspace()
     try:
         mtime = os.path.getmtime(abs_p)
@@ -331,9 +337,50 @@ def _to_grid(val, tex, shape):
     return out
 
 
-def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=256):
+def _rgb_to_hsv_np(rgb):
+    """Vectorized exact RGB -> HSV matching Arnold color_convert (H,S,V in [0,1])."""
+    r = rgb[..., 0]
+    g = rgb[..., 1]
+    b = rgb[..., 2]
+    mx = np.maximum(np.maximum(r, g), b)
+    mn = np.minimum(np.minimum(r, g), b)
+    df = mx - mn
+    h = np.zeros_like(mx, dtype=np.float32)
+    nz = df > 1e-7
+    if np.any(nz):
+        df_s = np.where(nz, df, 1.0)
+        mr = nz & (mx == r)
+        mg = nz & (~mr) & (mx == g)
+        mb = nz & (~mr) & (~mg)
+        h = np.where(mr, np.mod((g - b) / df_s, 6.0) / 6.0, h)
+        h = np.where(mg, ((b - r) / df_s + 2.0) / 6.0, h)
+        h = np.where(mb, ((r - g) / df_s + 4.0) / 6.0, h)
+        h = np.mod(h, 1.0)
+    s = np.where(mx > 1e-7, df / np.where(mx > 1e-7, mx, 1.0), 0.0).astype(np.float32)
+    v = mx.astype(np.float32)
+    return np.stack([h.astype(np.float32), s, v], axis=-1)
+
+
+def _hsv_to_rgb_np(hsv):
+    """Vectorized exact HSV -> RGB matching Arnold color_convert (H wrapped to [0,1])."""
+    h = np.mod(hsv[..., 0], 1.0)
+    s = np.clip(hsv[..., 1], 0.0, 1.0)
+    v = hsv[..., 2]
+    h6 = h * 6.0
+    hi = np.floor(h6).astype(np.int32) % 6
+    f = h6 - np.floor(h6)
+    p = v * (1.0 - s)
+    q = v * (1.0 - f * s)
+    t = v * (1.0 - (1.0 - f) * s)
+    r = np.select([hi == 0, hi == 1, hi == 2, hi == 3, hi == 4], [v, q, p, p, t], default=v)
+    g = np.select([hi == 0, hi == 1, hi == 2, hi == 3, hi == 4], [t, v, v, q, p], default=p)
+    b = np.select([hi == 0, hi == 1, hi == 2, hi == 3, hi == 4], [p, p, t, v, v], default=q)
+    return np.stack([r, g, b], axis=-1).astype(np.float32)
+
+
+def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=512):
     """Evaluate an Arnold shader graph node inside a proxy .ass into (rgba_tuple, tex_2d_or_None)."""
-    if not node or depth > 12:
+    if not node or depth > 16:
         return (0.0, 0.0, 0.0, 1.0), None
     nid = int(c.cast(node, c.c_void_p).value or 0)
     if nid in eval_cache:
@@ -345,12 +392,73 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=256)
     def _has(p):
         return bool(entry and arnold.AiNodeEntryLookUpParameter(entry, p))
 
+    def _get_link_comp(pname):
+        comp = c.c_int(-1)
+        try:
+            lk = arnold.AiNodeGetLink(node, pname, c.byref(comp))
+            return lk, int(comp.value)
+        except Exception:
+            return arnold.AiNodeGetLink(node, pname), -1
+
+    def _pick_channel(cv, tx, comp):
+        if comp not in (0, 1, 2, 3):
+            return cv, tx
+        fv = float(cv[comp])
+        if tx is not None:
+            ch = tx[..., comp]
+            out = np.stack([ch, ch, ch, ch], axis=-1).astype(np.float32)
+            return (fv, fv, fv, fv), out
+        return (fv, fv, fv, fv), None
+
     def _eval_param_rgba(pname, default=(0.0, 0.0, 0.0, 1.0)):
         if not _has(pname):
             return default, None
-        lk = arnold.AiNodeGetLink(node, pname)
+        lk, comp = _get_link_comp(pname)
         if lk:
-            return _eval_arnold_node(arnold, lk, base_dir, eval_cache, depth + 1, bake_res)
+            cv, tx = _eval_arnold_node(arnold, lk, base_dir, eval_cache, depth + 1, bake_res)
+            return _pick_channel(cv, tx, comp)
+        # Check component-level sublinks (e.g. range.input.r <- H_ramp, input.g <- S_ramp, input.b <- V_ramp!)
+        if arnold.AiNodeIsLinked(node, pname):
+            p = arnold.AiNodeEntryLookUpParameter(entry, pname)
+            pt = arnold.AiParamGetType(p)
+            base_v = list(default)
+            if pt == arnold.AI_TYPE_RGBA:
+                v = arnold.AiNodeGetRGBA(node, pname)
+                base_v = [float(v.r), float(v.g), float(v.b), float(v.a)]
+            elif pt == arnold.AI_TYPE_RGB:
+                v = arnold.AiNodeGetRGB(node, pname)
+                base_v = [float(v.r), float(v.g), float(v.b), 1.0]
+            ch_vals = list(base_v)
+            ch_texs = [None, None, None, None]
+            ref_sh = None
+            any_sub = False
+            for ci, sfx in enumerate(("r", "g", "b", "a")):
+                slk, scomp = _get_link_comp(f"{pname}.{sfx}")
+                if slk:
+                    any_sub = True
+                    scv, stx = _eval_arnold_node(arnold, slk, base_dir, eval_cache, depth + 1, bake_res)
+                    cidx = scomp if scomp in (0, 1, 2, 3) else 0
+                    ch_vals[ci] = float(scv[cidx])
+                    if stx is not None:
+                        ch_texs[ci] = stx[..., cidx]
+                        if ref_sh is None or (stx.shape[0] * stx.shape[1] > ref_sh[0] * ref_sh[1]):
+                            ref_sh = stx.shape[:2]
+            if any_sub:
+                if ref_sh is not None:
+                    out = np.empty((ref_sh[0], ref_sh[1], 4), dtype=np.float32)
+                    for ci in range(4):
+                        if ch_texs[ci] is not None:
+                            ct = ch_texs[ci]
+                            if ct.shape[:2] != ref_sh:
+                                ys = np.clip(np.round(np.linspace(0, ct.shape[0] - 1, ref_sh[0])).astype(np.int32), 0, ct.shape[0] - 1)
+                                xs = np.clip(np.round(np.linspace(0, ct.shape[1] - 1, ref_sh[1])).astype(np.int32), 0, ct.shape[1] - 1)
+                                ct = ct[ys[:, None], xs[None, :]]
+                            out[..., ci] = ct
+                        else:
+                            out[..., ci] = ch_vals[ci]
+                    mean = out.mean(axis=(0, 1))
+                    return (float(mean[0]), float(mean[1]), float(mean[2]), float(mean[3])), out
+                return (ch_vals[0], ch_vals[1], ch_vals[2], ch_vals[3]), None
         p = arnold.AiNodeEntryLookUpParameter(entry, pname)
         pt = arnold.AiParamGetType(p)
         if pt == arnold.AI_TYPE_RGBA:
@@ -367,10 +475,15 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=256)
     def _eval_param_float(pname, default=0.0):
         if not _has(pname):
             return float(default), None
-        lk = arnold.AiNodeGetLink(node, pname)
+        lk, comp = _get_link_comp(pname)
         if lk:
             cv, tx = _eval_arnold_node(arnold, lk, base_dir, eval_cache, depth + 1, bake_res)
-            return float(cv[0]), tx
+            cidx = comp if comp in (0, 1, 2, 3) else 0
+            if tx is not None:
+                ch = tx[..., cidx]
+                out = np.stack([ch, ch, ch, ch], axis=-1).astype(np.float32)
+                return float(cv[cidx]), out
+            return float(cv[cidx]), None
         return float(arnold.AiNodeGetFlt(node, pname)), None
 
     res = ((0.0, 0.0, 0.0, 1.0), None)
@@ -406,12 +519,95 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=256)
                 v2 = arnold.AiNodeGetVec2(node, "offset")
                 ou, ov = float(v2.x), float(v2.y)
             if _has("rotate_frame"):
-                rot = float(arnold.AiNodeGetFlt(node, "rotate_frame"))
+                rot += float(arnold.AiNodeGetFlt(node, "rotate_frame"))
+            if _has("rotate"):
+                rot += float(arnold.AiNodeGetFlt(node, "rotate"))
             if abs(ru - 1.0) > 1e-4 or abs(rv - 1.0) > 1e-4 or abs(ou) > 1e-4 or abs(ov) > 1e-4 or abs(rot) > 1e-4:
-                tx = _resample_2d_uv(tx, ru, rv, ou, ov, rot, out_res=bake_res)
+                tx = _resample_2d_uv(tx, ru, rv, ou, ov, rot, out_res=min(bake_res, max(tx.shape[0], tx.shape[1], 256)))
                 mean = tx.mean(axis=(0, 1))
                 cv = (float(mean[0]), float(mean[1]), float(mean[2]), float(mean[3]))
         res = (cv, tx)
+
+    elif ename == "color_convert":
+        cv, tx = _eval_param_rgba("input", (0.0, 0.0, 0.0, 1.0))
+        src_sp = str(arnold.AiNodeGetStr(node, "from") or "RGB").upper() if _has("from") else "RGB"
+        dst_sp = str(arnold.AiNodeGetStr(node, "to") or "RGB").upper() if _has("to") else "RGB"
+        if src_sp == dst_sp:
+            res = (cv, tx)
+        else:
+            def _conv_cc(rgb):
+                x = rgb
+                if src_sp == "HSV":
+                    x = _hsv_to_rgb_np(x)
+                if dst_sp == "HSV":
+                    x = _rgb_to_hsv_np(x)
+                return x
+            if tx is not None:
+                out = tx.copy()
+                out[..., :3] = _conv_cc(out[..., :3])
+                mean = out.mean(axis=(0, 1))
+                res = ((float(mean[0]), float(mean[1]), float(mean[2]), float(mean[3])), out)
+            else:
+                rgb = _conv_cc(np.array(cv[:3], dtype=np.float32)[None, :])[0]
+                res = ((float(rgb[0]), float(rgb[1]), float(rgb[2]), cv[3]), None)
+
+    elif ename == "range":
+        cv, tx = _eval_param_rgba("input", (0.0, 0.0, 0.0, 1.0))
+        imin = float(arnold.AiNodeGetFlt(node, "input_min")) if _has("input_min") else 0.0
+        imax = float(arnold.AiNodeGetFlt(node, "input_max")) if _has("input_max") else 1.0
+        omin = float(arnold.AiNodeGetFlt(node, "output_min")) if _has("output_min") else 0.0
+        omax = float(arnold.AiNodeGetFlt(node, "output_max")) if _has("output_max") else 1.0
+        sstep = bool(arnold.AiNodeGetBool(node, "smoothstep")) if _has("smoothstep") else False
+        contr = float(arnold.AiNodeGetFlt(node, "contrast")) if _has("contrast") else 1.0
+        piv = float(arnold.AiNodeGetFlt(node, "contrast_pivot")) if _has("contrast_pivot") else 0.5
+        bias = float(arnold.AiNodeGetFlt(node, "bias")) if _has("bias") else 0.5
+        gain = float(arnold.AiNodeGetFlt(node, "gain")) if _has("gain") else 0.5
+        is_identity = (
+            abs(imin) < 1e-6 and abs(imax - 1.0) < 1e-6 and
+            abs(omin) < 1e-6 and abs(omax - 1.0) < 1e-6 and
+            (not sstep) and abs(contr - 1.0) < 1e-5 and
+            abs(bias - 0.5) < 1e-5 and abs(gain - 0.5) < 1e-5
+        )
+        if is_identity:
+            res = (cv, tx)
+        else:
+            span = imax - imin
+            if abs(span) < 1e-7:
+                span = 1e-7
+            def _apply_rng(x):
+                t = (x - imin) / span
+                if sstep:
+                    t = np.clip(t, 0.0, 1.0)
+                    t = t * t * (3.0 - 2.0 * t)
+                if abs(contr - 1.0) > 1e-5:
+                    t = (t - piv) * contr + piv
+                if abs(bias - 0.5) > 1e-5:
+                    tc = np.clip(t, 1e-6, 1.0)
+                    t = np.power(tc, math.log(max(min(bias, 0.9999), 1e-4)) / math.log(0.5))
+                if abs(gain - 0.5) > 1e-5:
+                    g_exp = math.log(max(min(1.0 - gain, 0.9999), 1e-4)) / math.log(0.5)
+                    tc = np.clip(t, 0.0, 1.0)
+                    t = np.where(tc < 0.5, 0.5 * np.power(np.maximum(2.0 * tc, 1e-6), g_exp),
+                                 1.0 - 0.5 * np.power(np.maximum(2.0 * (1.0 - tc), 1e-6), g_exp))
+                return (omin + t * (omax - omin)).astype(np.float32)
+            if tx is not None:
+                out = tx.copy()
+                out[..., :3] = _apply_rng(out[..., :3])
+                mean = out.mean(axis=(0, 1))
+                res = ((float(mean[0]), float(mean[1]), float(mean[2]), float(mean[3])), out)
+            else:
+                rgb = _apply_rng(np.array(cv[:3], dtype=np.float32))
+                res = ((float(rgb[0]), float(rgb[1]), float(rgb[2]), cv[3]), None)
+
+    elif ename == "complement":
+        cv, tx = _eval_param_rgba("input", (0.0, 0.0, 0.0, 1.0))
+        if tx is not None:
+            out = tx.copy()
+            out[..., :3] = 1.0 - out[..., :3]
+            mean = out.mean(axis=(0, 1))
+            res = ((float(mean[0]), float(mean[1]), float(mean[2]), float(mean[3])), out)
+        else:
+            res = ((1.0 - cv[0], 1.0 - cv[1], 1.0 - cv[2], cv[3]), None)
 
     elif ename == "rgb_to_float":
         cv, tx = _eval_param_rgba("input", (0.0, 0.0, 0.0, 1.0))
@@ -516,28 +712,86 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=256)
         gamma = float(arnold.AiNodeGetFlt(node, "gamma")) if _has("gamma") else 1.0
         exp = float(arnold.AiNodeGetFlt(node, "exposure")) if _has("exposure") else 0.0
         sat = float(arnold.AiNodeGetFlt(node, "saturation")) if _has("saturation") else 1.0
+        hue_shift = float(arnold.AiNodeGetFlt(node, "hue_shift")) if _has("hue_shift") else 0.0
+        contr = float(arnold.AiNodeGetFlt(node, "contrast")) if _has("contrast") else 1.0
+        piv = float(arnold.AiNodeGetFlt(node, "contrast_pivot")) if _has("contrast_pivot") else 0.18
+        inv_c = bool(arnold.AiNodeGetBool(node, "invert")) if _has("invert") else False
+        inv_a = bool(arnold.AiNodeGetBool(node, "invert_alpha")) if _has("invert_alpha") else False
+        ail = bool(arnold.AiNodeGetBool(node, "alpha_is_luminance")) if _has("alpha_is_luminance") else False
+        amul = float(arnold.AiNodeGetFlt(node, "alpha_multiply")) if _has("alpha_multiply") else 1.0
+        aadd = float(arnold.AiNodeGetFlt(node, "alpha_add")) if _has("alpha_add") else 0.0
+        mask_v = float(arnold.AiNodeGetFlt(node, "mask")) if _has("mask") else 1.0
         gain = 2.0 ** exp
         def _cc(rgb):
             x = np.maximum(rgb, 0.0)
+            if inv_c:
+                x = 1.0 - x
             if abs(gamma - 1.0) > 1e-4 and gamma > 1e-4:
-                x = np.power(x, 1.0 / gamma)
+                x = np.power(np.maximum(x, 0.0), 1.0 / gamma)
+            if abs(hue_shift) > 1e-4:
+                hsv = _rgb_to_hsv_np(x)
+                hsv[..., 0] = np.mod(hsv[..., 0] + hue_shift, 1.0)
+                x = _hsv_to_rgb_np(hsv)
             if abs(sat - 1.0) > 1e-4:
                 lum = 0.2126 * x[..., 0:1] + 0.7152 * x[..., 1:2] + 0.0722 * x[..., 2:3]
                 x = lum + (x - lum) * sat
+            if abs(contr - 1.0) > 1e-4:
+                x = (x - piv) * contr + piv
             x = x * (np.array(mul_c[:3], dtype=np.float32) * gain) + np.array(add_c[:3], dtype=np.float32)
-            return np.maximum(x, 0.0)
+            x = np.maximum(x, 0.0)
+            if abs(mask_v - 1.0) > 1e-4:
+                x = rgb * (1.0 - mask_v) + x * mask_v
+            return x
         if tx is not None:
             out = tx.copy()
             out[..., :3] = _cc(out[..., :3])
+            if ail:
+                a = 0.2126 * out[..., 0] + 0.7152 * out[..., 1] + 0.0722 * out[..., 2]
+            else:
+                a = out[..., 3]
+            if inv_a:
+                a = 1.0 - a
+            out[..., 3] = np.clip(a * amul + aadd, 0.0, 1.0)
             mean = out.mean(axis=(0, 1))
             res = ((float(mean[0]), float(mean[1]), float(mean[2]), float(mean[3])), out)
         else:
-            rgb = _cc(np.array(cv[:3], dtype=np.float32))
-            res = ((float(rgb[0]), float(rgb[1]), float(rgb[2]), cv[3]), None)
+            rgb = _cc(np.array(cv[:3], dtype=np.float32)[None, :])[0]
+            a = (0.2126 * float(rgb[0]) + 0.7152 * float(rgb[1]) + 0.0722 * float(rgb[2])) if ail else cv[3]
+            if inv_a:
+                a = 1.0 - a
+            a = max(0.0, min(1.0, a * amul + aadd))
+            res = ((float(rgb[0]), float(rgb[1]), float(rgb[2]), a), None)
 
     elif ename in ("ramp_rgb", "ramp_float"):
-        iv, itx = _eval_param_float("input", 0.5)
+        rtype = str(arnold.AiNodeGetStr(node, "type") or "custom").lower() if _has("type") else "custom"
+        wrap_mode = str(arnold.AiNodeGetStr(node, "wrap") or "clamp").lower() if _has("wrap") else "clamp"
+        off_v = float(arnold.AiNodeGetFlt(node, "offset")) if _has("offset") else 0.0
+        off_sc = float(arnold.AiNodeGetFlt(node, "offset_scale")) if _has("offset_scale") else 1.0
+        iv, itx = 0.5, None
+        if rtype == "custom":
+            iv, itx = _eval_param_float("input", 0.5)
+        else:
+            r_res = min(bake_res, 256)
+            u_g = np.linspace(0.0, 1.0, r_res, endpoint=False, dtype=np.float32) + (0.5 / r_res)
+            v_g = np.linspace(0.0, 1.0, r_res, endpoint=False, dtype=np.float32) + (0.5 / r_res)
+            if rtype == "u":
+                coord = np.broadcast_to(u_g[None, :], (r_res, r_res))
+            elif rtype == "v":
+                coord = np.broadcast_to(v_g[:, None], (r_res, r_res))
+            elif rtype == "diagonal":
+                coord = 0.5 * (u_g[None, :] + v_g[:, None])
+            elif rtype == "radial":
+                coord = np.mod(np.arctan2(v_g[:, None] - 0.5, u_g[None, :] - 0.5) / (2.0 * math.pi), 1.0)
+            elif rtype == "box":
+                coord = np.clip(np.maximum(np.abs(u_g[None, :] - 0.5), np.abs(v_g[:, None] - 0.5)) * 2.0, 0.0, 1.0)
+            else:
+                coord = np.clip(np.hypot(u_g[None, :] - 0.5, v_g[:, None] - 0.5) * 2.0, 0.0, 1.0)
+            coord = coord.astype(np.float32)
+            itx = np.stack([coord, coord, coord, np.ones_like(coord)], axis=-1)
+            iv = float(coord.mean())
+
         pos_arr = _arnold_array_to_numpy(arnold, arnold.AiNodeGetArray(node, "position"), np.float32, 1) if _has("position") else None
+        interp_arr = _arnold_array_to_numpy(arnold, arnold.AiNodeGetArray(node, "interpolation"), np.uint32, 1) if _has("interpolation") else None
         if ename == "ramp_rgb":
             val_arr = _arnold_array_to_numpy(arnold, arnold.AiNodeGetArray(node, "color"), np.float32, 3) if _has("color") else None
         else:
@@ -547,26 +801,43 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=256)
             order = np.argsort(pos_arr)
             ps = pos_arr[order]
             vs = val_arr[order]
-            if itx is not None:
-                t = np.clip(itx[..., 0], 0.0, 1.0)
-                r = np.interp(t, ps, vs[:, 0]).astype(np.float32)
-                g = np.interp(t, ps, vs[:, 1]).astype(np.float32)
-                b = np.interp(t, ps, vs[:, 2]).astype(np.float32)
-                out = np.stack([r, g, b, np.ones_like(r)], axis=-1)
-                mean = out.mean(axis=(0, 1))
-                res = ((float(mean[0]), float(mean[1]), float(mean[2]), 1.0), out)
+            interps = interp_arr[order] if (interp_arr is not None and len(interp_arr) == len(pos_arr)) else None
+            # Fast identity check for ramp_float ([0,1]->[0,1])
+            if ename == "ramp_float" and len(ps) == 2 and abs(ps[0]) < 1e-5 and abs(ps[1] - 1.0) < 1e-5 and abs(vs[0, 0]) < 1e-5 and abs(vs[1, 0] - 1.0) < 1e-5 and abs(off_v) < 1e-5:
+                if itx is not None:
+                    tc = np.clip(itx[..., 0], 0.0, 1.0).astype(np.float32)
+                    out = np.stack([tc, tc, tc, np.ones_like(tc)], axis=-1)
+                    m = float(tc.mean())
+                    res = ((m, m, m, 1.0), out)
+                else:
+                    tc = max(0.0, min(1.0, iv))
+                    res = ((tc, tc, tc, 1.0), None)
             else:
-                t = max(0.0, min(1.0, iv))
-                r = float(np.interp(t, ps, vs[:, 0]))
-                g = float(np.interp(t, ps, vs[:, 1]))
-                b = float(np.interp(t, ps, vs[:, 2]))
-                res = ((r, g, b, 1.0), None)
+                def _eval_ramp(t_in):
+                    t = t_in + off_v * off_sc
+                    t = np.mod(t, 1.0) if wrap_mode == "periodic" else np.clip(t, 0.0, 1.0)
+                    if interps is not None and np.all(interps == 0):
+                        idx = np.clip(np.searchsorted(ps, t, side="right") - 1, 0, len(ps) - 1)
+                        return vs[idx, 0].astype(np.float32), vs[idx, 1].astype(np.float32), vs[idx, 2].astype(np.float32)
+                    r_o = np.interp(t, ps, vs[:, 0]).astype(np.float32)
+                    g_o = np.interp(t, ps, vs[:, 1]).astype(np.float32)
+                    b_o = np.interp(t, ps, vs[:, 2]).astype(np.float32)
+                    return r_o, g_o, b_o
+                if itx is not None:
+                    r, g, b = _eval_ramp(itx[..., 0])
+                    out = np.stack([r, g, b, np.ones_like(r)], axis=-1)
+                    mean = out.mean(axis=(0, 1))
+                    res = ((float(mean[0]), float(mean[1]), float(mean[2]), 1.0), out)
+                else:
+                    r, g, b = _eval_ramp(np.array([iv], dtype=np.float32))
+                    res = ((float(r[0]), float(g[0]), float(b[0]), 1.0), None)
         else:
             res = ((iv, iv, iv, 1.0), itx)
 
     elif ename == "layer_rgba":
         layers = []
         any_tex_shape = None
+        do_clamp = bool(arnold.AiNodeGetBool(node, "clamp")) if _has("clamp") else False
         for k in range(1, 9):
             en_p = f"enable{k}"
             if _has(en_p) and not arnold.AiNodeGetBool(node, en_p):
@@ -574,11 +845,45 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=256)
             in_v, in_t = _eval_param_rgba(f"input{k}", (0.0, 0.0, 0.0, 1.0))
             mx_v, mx_t = _eval_param_float(f"mix{k}", 1.0)
             op = str(arnold.AiNodeGetStr(node, f"operation{k}") or "over").lower() if _has(f"operation{k}") else "over"
-            if in_t is not None and any_tex_shape is None:
-                any_tex_shape = in_t.shape[:2]
-            if mx_t is not None and any_tex_shape is None:
-                any_tex_shape = mx_t.shape[:2]
+            for cand in (in_t, mx_t):
+                if cand is not None:
+                    if any_tex_shape is None or (cand.shape[0] * cand.shape[1] > any_tex_shape[0] * any_tex_shape[1]):
+                        any_tex_shape = cand.shape[:2]
             layers.append((k, in_v, in_t, mx_v, mx_t, op))
+
+        def _blend_rgb_np(b, t, op):
+            if op == "multiply":
+                return b * t
+            if op in ("plus", "add"):
+                return b + t
+            if op in ("minus", "subtract"):
+                return np.maximum(b - t, 0.0)
+            if op == "screen":
+                return 1.0 - (1.0 - b) * (1.0 - t)
+            if op == "darken":
+                return np.minimum(b, t)
+            if op == "lighten":
+                return np.maximum(b, t)
+            if op == "hard_light":
+                # Matches Arnold layer_rgba hard_light (Maya layeredTexture Saturate -> mtoa hard_light)
+                return np.where(b <= 0.5, 2.0 * b * t, 1.0 - 2.0 * (1.0 - b) * (1.0 - t))
+            if op == "overlay":
+                return np.where(b <= 0.5, 2.0 * b * t, 1.0 - 2.0 * (1.0 - b) * (1.0 - t))
+            if op == "soft_light":
+                return np.where(t <= 0.5, b - (1.0 - 2.0 * t) * b * (1.0 - b), b + (2.0 * t - 1.0) * (np.sqrt(np.maximum(b, 0.0)) - b))
+            if op == "exclusion":
+                return b + t - 2.0 * b * t
+            if op == "difference":
+                return np.abs(b - t)
+            if op == "divide":
+                return b / np.maximum(t, 1e-4)
+            if op == "average":
+                return 0.5 * (b + t)
+            if op == "color_dodge":
+                return np.where(t >= 0.9999, 1.0, np.minimum(1.0, b / np.maximum(1.0 - t, 1e-4)))
+            if op == "color_burn":
+                return np.where(t <= 1e-4, 0.0, 1.0 - np.minimum(1.0, (1.0 - b) / np.maximum(t, 1e-4)))
+            return t
 
         if layers:
             if any_tex_shape is not None:
@@ -587,48 +892,38 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=256)
                 for idx_l, (k, in_v, in_t, mx_v, mx_t, op) in enumerate(layers):
                     top = _to_grid(in_v, in_t, any_tex_shape)
                     a = np.clip(_match_2d(mx_t, any_tex_shape)[..., 0:1] if mx_t is not None else float(mx_v), 0.0, 1.0)
-                    if idx_l == 0:
-                        acc[..., :3] = top[..., :3] * a
-                        acc[..., 3:4] = a
+                    if op == "over":
+                        eff_a = np.clip(a * top[..., 3:4], 0.0, 1.0)
                     else:
-                        if op == "multiply":
-                            blended = acc[..., :3] * top[..., :3]
-                        elif op in ("plus", "add"):
-                            blended = acc[..., :3] + top[..., :3]
-                        elif op in ("minus", "subtract"):
-                            blended = np.maximum(acc[..., :3] - top[..., :3], 0.0)
-                        elif op == "screen":
-                            blended = 1.0 - (1.0 - acc[..., :3]) * (1.0 - top[..., :3])
-                        elif op == "darken":
-                            blended = np.minimum(acc[..., :3], top[..., :3])
-                        elif op == "lighten":
-                            blended = np.maximum(acc[..., :3], top[..., :3])
-                        else:
-                            # overwrite / over
-                            blended = top[..., :3]
-                        acc[..., :3] = acc[..., :3] * (1.0 - a) + blended * a
-                        acc[..., 3:4] = np.clip(acc[..., 3:4] + a * (1.0 - acc[..., 3:4]), 0.0, 1.0)
+                        eff_a = a
+                    if idx_l == 0:
+                        acc[..., :3] = top[..., :3] * eff_a
+                        acc[..., 3:4] = eff_a
+                    else:
+                        blended = _blend_rgb_np(acc[..., :3], top[..., :3], op)
+                        acc[..., :3] = acc[..., :3] * (1.0 - eff_a) + blended * eff_a
+                        acc[..., 3:4] = np.clip(acc[..., 3:4] + eff_a * (1.0 - acc[..., 3:4]), 0.0, 1.0)
+                if do_clamp:
+                    acc[..., :3] = np.clip(acc[..., :3], 0.0, 1.0)
                 mean = acc.mean(axis=(0, 1))
                 res = ((float(mean[0]), float(mean[1]), float(mean[2]), float(mean[3])), acc)
             else:
-                ar, ag, ab, aa = 0.0, 0.0, 0.0, 1.0
+                acc = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+                aa = 1.0
                 for idx_l, (k, in_v, _, mx_v, _, op) in enumerate(layers):
+                    top = np.array(in_v[:3], dtype=np.float32)
                     a = max(0.0, min(1.0, float(mx_v)))
+                    eff_a = max(0.0, min(1.0, a * in_v[3])) if op == "over" else a
                     if idx_l == 0:
-                        ar, ag, ab, aa = in_v[0] * a, in_v[1] * a, in_v[2] * a, a
+                        acc = top * eff_a
+                        aa = eff_a
                     else:
-                        if op == "multiply":
-                            br, bg, bb = ar * in_v[0], ag * in_v[1], ab * in_v[2]
-                        elif op in ("plus", "add"):
-                            br, bg, bb = ar + in_v[0], ag + in_v[1], ab + in_v[2]
-                        elif op in ("minus", "subtract"):
-                            br, bg, bb = max(ar - in_v[0], 0.0), max(ag - in_v[1], 0.0), max(ab - in_v[2], 0.0)
-                        else:
-                            br, bg, bb = in_v[0], in_v[1], in_v[2]
-                        ar = ar * (1.0 - a) + br * a
-                        ag = ag * (1.0 - a) + bg * a
-                        ab = ab * (1.0 - a) + bb * a
-                res = ((ar, ag, ab, aa), None)
+                        blended = _blend_rgb_np(acc, top, op)
+                        acc = acc * (1.0 - eff_a) + blended * eff_a
+                        aa = min(1.0, aa + eff_a * (1.0 - aa))
+                if do_clamp:
+                    acc = np.clip(acc, 0.0, 1.0)
+                res = ((float(acc[0]), float(acc[1]), float(acc[2]), float(aa)), None)
 
     elif ename == "mix_rgba":
         a_v, a_t = _eval_param_rgba("input1", (0.0, 0.0, 0.0, 1.0))
@@ -794,6 +1089,13 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
                 m.opacity = 1.0
                 m.flags |= 1  # alpha cutout
 
+        # Subsurface color/texture
+        if m.sssWeight > 1e-4:
+            sc_rgb, sc_tid = _apply_color_param("subsurface_color", (1.0, 1.0, 1.0))
+            m.sssColor[0], m.sssColor[1], m.sssColor[2] = sc_rgb
+            if sc_tid >= 0:
+                m.sssTexIdx = sc_tid
+
         # Emission color/texture
         if m.emissionWeight > 1e-4:
             ec_rgb, ec_tid = _apply_color_param("emission_color", (1.0, 1.0, 1.0))
@@ -817,22 +1119,20 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
                             m.normalTexIdx = tid
                             m.flags |= 4
     elif ename in ("toon", "aiToon"):
-        bc = _get_rgb("base_color", (0.8, 0.8, 0.8))
-        m.baseColor[0], m.baseColor[1], m.baseColor[2] = bc
         m.baseWeight = _get_flt("base", 1.0)
         m.specWeight = _get_flt("specular", 0.3)
         m.specRoughness = max(0.05, _get_flt("specular_roughness", 0.3))
-        bf, bcs = _arnold_find_image_file(arnold, shader_node, "base_color")
-        if bf:
-            tid = _load_texture_file_for_proxy(bf, bcs, base_dir)
-            if tid >= 0:
-                m.baseTexIdx = tid
-                m.baseColor[0] = m.baseColor[1] = m.baseColor[2] = 1.0
+        bc_rgb, bc_tid = _apply_color_param("base_color", (0.8, 0.8, 0.8))
+        m.baseColor[0], m.baseColor[1], m.baseColor[2] = bc_rgb
+        if bc_tid >= 0:
+            m.baseTexIdx = bc_tid
     elif ename == "flat":
-        bc = _get_rgb("color", (0.7, 0.7, 0.7))
+        bc_rgb, bc_tid = _apply_color_param("color", (0.7, 0.7, 0.7))
         m.baseWeight = 0.0
         m.emissionWeight = 1.0
-        m.emissionColor[0], m.emissionColor[1], m.emissionColor[2] = bc
+        m.emissionColor[0], m.emissionColor[1], m.emissionColor[2] = bc_rgb
+        if bc_tid >= 0:
+            m.emissionTexIdx = bc_tid
         m.flags |= 8  # unlitEmission
     elif ename == "utility":
         # Arnold alembic_proc / usd_proc attaches a default 'utility' shader when no material exists -> keep neutral PBR diffuse
@@ -844,32 +1144,33 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
         m.specWeight = 0.35
         m.specRoughness = 0.35
     elif ename in ("lambert", "MayaLambert", "MayaBlinn", "MayaPhong"):
-        bc = _get_rgb("Kd_color", _get_rgb("color", (0.7, 0.7, 0.7)))
-        m.baseColor[0], m.baseColor[1], m.baseColor[2] = bc
         m.baseWeight = _get_flt("Kd", _get_flt("diffuse", 0.8))
         m.specWeight = 0.15
         m.specRoughness = 0.45
-        for cp in ("Kd_color", "color"):
-            if _has(cp):
-                bf, bcs = _arnold_find_image_file(arnold, shader_node, cp)
-                if bf:
-                    tid = _load_texture_file_for_proxy(bf, bcs, base_dir)
-                    if tid >= 0:
-                        m.baseTexIdx = tid
-                        m.baseColor[0] = m.baseColor[1] = m.baseColor[2] = 1.0
-                    break
+        cp_use = "Kd_color" if _has("Kd_color") else ("color" if _has("color") else None)
+        if cp_use:
+            bc_rgb, bc_tid = _apply_color_param(cp_use, (0.7, 0.7, 0.7))
+            m.baseColor[0], m.baseColor[1], m.baseColor[2] = bc_rgb
+            if bc_tid >= 0:
+                m.baseTexIdx = bc_tid
+        if _has("opacity"):
+            op = _get_rgb("opacity", (1.0, 1.0, 1.0))
+            m.opacity = max(0.0, min(1.0, (op[0] + op[1] + op[2]) / 3.0))
+            of, _ = _arnold_find_image_file(arnold, shader_node, "opacity")
+            if of:
+                tid = _load_texture_file_for_proxy(of, "raw", base_dir)
+                if tid >= 0:
+                    m.opacityTexIdx = tid
+                    m.opacity = 1.0
+                    m.flags |= 1
     else:
         # Generic fallback: probe base_color / color
         for cp in ("base_color", "color", "diffuse_color"):
             if _has(cp):
-                bc = _get_rgb(cp, (0.65, 0.65, 0.65))
-                m.baseColor[0], m.baseColor[1], m.baseColor[2] = bc
-                bf, bcs = _arnold_find_image_file(arnold, shader_node, cp)
-                if bf:
-                    tid = _load_texture_file_for_proxy(bf, bcs, base_dir)
-                    if tid >= 0:
-                        m.baseTexIdx = tid
-                        m.baseColor[0] = m.baseColor[1] = m.baseColor[2] = 1.0
+                bc_rgb, bc_tid = _apply_color_param(cp, (0.65, 0.65, 0.65))
+                m.baseColor[0], m.baseColor[1], m.baseColor[2] = bc_rgb
+                if bc_tid >= 0:
+                    m.baseTexIdx = bc_tid
                 break
     return m
 
@@ -1015,32 +1316,57 @@ def _triangulate_polymesh(arnold, pm_node, world_mat, mat_list, mat_map, base_di
     if n_tris == 0:
         return None
 
-    # Build per-corner vertex table (len(vidxs) vertices if normals/uvs are per-corner; compact & indexed!)
+    # Build welded vertex table (deduplicating shared smooth (vidx, nidx, uvidx) corners cuts proxy RAM/VRAM by ~40%!)
     n_corners = len(vidxs)
     v_clamped = np.minimum(vidxs, len(pos_w) - 1)
-    verts = np.zeros((n_corners, 10), dtype=np.float32)
-    verts[:, 0:3] = pos_w[v_clamped]
+    n_clamped = np.minimum(nidxs, len(norm_w) - 1) if has_norms else None
+    u_clamped = np.minimum(uvidxs, len(uvlist) - 1) if has_uvs else None
 
-    if has_norms:
-        n_clamped = np.minimum(nidxs, len(norm_w) - 1)
-        verts[:, 3:6] = norm_w[n_clamped]
+    if has_norms and n_corners > len(pos_w):
+        if has_uvs:
+            if len(pos_w) < (1 << 21) and len(norm_w) < (1 << 21) and len(uvlist) < (1 << 21):
+                wkey = (
+                    (v_clamped.astype(np.uint64) << 42)
+                    | (n_clamped.astype(np.uint64) << 21)
+                    | u_clamped.astype(np.uint64)
+                )
+            else:
+                wkey = np.ascontiguousarray(np.stack([v_clamped, n_clamped, u_clamped], axis=1), dtype=np.uint32).view(np.dtype((np.void, 12))).ravel()
+        else:
+            wkey = (v_clamped.astype(np.uint64) << 32) | n_clamped.astype(np.uint64)
+        _, uniq_idx, inv_idx = np.unique(wkey, return_index=True, return_inverse=True)
+        n_verts = len(uniq_idx)
+        verts = np.zeros((n_verts, 10), dtype=np.float32)
+        verts[:, 0:3] = pos_w[v_clamped[uniq_idx]]
+        verts[:, 3:6] = norm_w[n_clamped[uniq_idx]]
+        if has_uvs:
+            uv = uvlist[u_clamped[uniq_idx]]
+            verts[:, 6:8] = uv
+            verts[:, 8:10] = uv
+        inv32 = inv_idx.astype(np.uint32, copy=False)
+        c0 = inv32[c0]
+        c1 = inv32[c1]
+        c2 = inv32[c2]
     else:
-        # Compute flat geometric normals and scatter onto triangle corners
-        p0 = verts[c0, 0:3]
-        p1 = verts[c1, 0:3]
-        p2 = verts[c2, 0:3]
-        gn = np.cross(p1 - p0, p2 - p0)
-        gl = np.linalg.norm(gn, axis=1, keepdims=True)
-        gn = np.where(gl > 1e-8, gn / np.maximum(gl, 1e-8), np.array([[0.0, 1.0, 0.0]], dtype=np.float32))
-        verts[c0, 3:6] = gn
-        verts[c1, 3:6] = gn
-        verts[c2, 3:6] = gn
-
-    if has_uvs:
-        u_clamped = np.minimum(uvidxs, len(uvlist) - 1)
-        uv = uvlist[u_clamped]
-        verts[:, 6:8] = uv
-        verts[:, 8:10] = uv
+        verts = np.zeros((n_corners, 10), dtype=np.float32)
+        verts[:, 0:3] = pos_w[v_clamped]
+        if has_norms:
+            verts[:, 3:6] = norm_w[n_clamped]
+        else:
+            # Compute flat geometric normals and scatter onto triangle corners
+            p0 = verts[c0, 0:3]
+            p1 = verts[c1, 0:3]
+            p2 = verts[c2, 0:3]
+            gn = np.cross(p1 - p0, p2 - p0)
+            gl = np.linalg.norm(gn, axis=1, keepdims=True)
+            gn = np.where(gl > 1e-8, gn / np.maximum(gl, 1e-8), np.array([[0.0, 1.0, 0.0]], dtype=np.float32))
+            verts[c0, 3:6] = gn
+            verts[c1, 3:6] = gn
+            verts[c2, 3:6] = gn
+        if has_uvs:
+            uv = uvlist[u_clamped]
+            verts[:, 6:8] = uv
+            verts[:, 8:10] = uv
 
     # Map triangle -> material index
     if shidxs is not None and len(shidxs) == n_faces and len(local_mat_ids) > 1:
@@ -1305,7 +1631,7 @@ def proxy_scene_signature():
     active_types = [t for t in proxy_types if t in existing_types]
     if not active_types:
         return ()
-    nodes = cmds.ls(type=active_types, long=True) or []
+    nodes = cmds.ls(type=active_types, long=True, allPaths=True) or []
     if not nodes:
         return ()
     sig = []
@@ -1354,7 +1680,7 @@ def sync_proxies_to_cpp(lib):
         lib.rp_toon_rtx_proxy_end()
         return 0
 
-    nodes = cmds.ls(type=active_types, long=True) or []
+    nodes = cmds.ls(type=active_types, long=True, allPaths=True) or []
     lib.rp_toon_rtx_proxy_begin()
     if not nodes:
         lib.rp_toon_rtx_proxy_end()
@@ -1404,21 +1730,46 @@ def sync_proxies_to_cpp(lib):
         if not raw_path:
             continue
 
+        # Fast O(1) zero-copy reuse if C++ already holds this proxy asset (avoids keeping GBs in Python RAM!)
+        resolved_fast = _resolve_proxy_path(raw_path, frame_num=fnum, use_frame_ext=use_fext)
+        ext_fast = os.path.splitext(resolved_fast)[1].lower() if resolved_fast else ""
+        if resolved_fast and resolved_fast.lower().endswith(".ass.gz"):
+            ext_fast = ".ass"
         try:
-            asset = load_proxy_asset(
-                raw_path,
-                node_type=ntype,
-                frame_num=fnum,
-                use_frame_ext=use_fext,
-                geom_path=gpath,
-            )
-        except Exception:
-            asset = None
+            mtime_fast = os.stat(resolved_fast).st_mtime_ns if (resolved_fast and os.path.exists(resolved_fast)) else 0
+        except OSError:
+            mtime_fast = 0
+        fkey_fast = int(round(float(fnum))) if (fnum is not None and ext_fast in (".abc", ".usd", ".usda", ".usdc")) else 0
+        ckey_fast = (resolved_fast, mtime_fast, fkey_fast, str(gpath or ""))
+        akey_fast = "|".join(str(x) for x in ckey_fast)
+        meta_cached = _PROXY_ASSET_CACHE.get(ckey_fast)
+        reused_cpp = False
+        if (
+            meta_cached is not None
+            and hasattr(lib, "rp_toon_rtx_proxy_reuse_asset")
+            and lib.rp_toon_rtx_proxy_reuse_asset(akey_fast.encode("utf-8"))
+        ):
+            reused_cpp = True
+            asset = meta_cached
+            uploaded_keys.add(akey_fast)
+        else:
+            if meta_cached is not None and meta_cached.get("verts") is None:
+                _PROXY_ASSET_CACHE.pop(ckey_fast, None)
+            try:
+                asset = load_proxy_asset(
+                    raw_path,
+                    node_type=ntype,
+                    frame_num=fnum,
+                    use_frame_ext=use_fext,
+                    geom_path=gpath,
+                )
+            except Exception:
+                asset = None
         if asset is None:
             continue
 
         akey = asset["key"]
-        if akey not in uploaded_keys:
+        if not reused_cpp and akey not in uploaded_keys:
             uploaded_keys.add(akey)
             v = asset["verts"]
             oi = asset["op_idx"]
@@ -1438,6 +1789,14 @@ def sync_proxies_to_cpp(lib):
                 int(asset["num_mats"]),
                 c.byref(asset["mats"]),
             )
+            # Release heavy Python NumPy buffers once C++ owns the packed 28B asset (saves GBs of RAM!)
+            if hasattr(lib, "rp_toon_rtx_proxy_reuse_asset") and int(v.shape[0]) > 200000:
+                _PROXY_ASSET_CACHE[ckey_fast] = dict(
+                    key=akey,
+                    verts=None,
+                    num_mats=asset["num_mats"],
+                    has_internal_shaders=asset["has_internal_shaders"],
+                )
 
         # Find optional Maya ShadingEngine connected to this proxy shape
         sg_name = ""
@@ -1448,7 +1807,7 @@ def sync_proxies_to_cpp(lib):
         except Exception:
             sg_name = ""
 
-        force_maya_shader = 1 if (override_sh or (not asset["has_internal_shaders"] and bool(sg_name))) else 0
+        force_maya_shader = 1 if ((override_sh or not asset["has_internal_shaders"]) and bool(sg_name)) else 0
         lib.rp_toon_rtx_proxy_add_node(
             node.encode("utf-8"),
             akey.encode("utf-8"),

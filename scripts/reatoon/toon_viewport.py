@@ -1255,6 +1255,9 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_rtx_proxy_begin'):
         lib.rp_toon_rtx_proxy_begin.argtypes = []
         lib.rp_toon_rtx_proxy_begin.restype = None
+    if hasattr(lib, 'rp_toon_rtx_proxy_reuse_asset'):
+        lib.rp_toon_rtx_proxy_reuse_asset.argtypes = [c.c_char_p]
+        lib.rp_toon_rtx_proxy_reuse_asset.restype = c.c_int
     if hasattr(lib, 'rp_toon_rtx_proxy_add_asset'):
         lib.rp_toon_rtx_proxy_add_asset.argtypes = [
             c.c_char_p,
@@ -1659,7 +1662,7 @@ def _upload_texture_array(rgba_f32, cache_key):
     if existing is not None:
         return existing[0]
     tex_id = _next_tex_id
-    if tex_id >= 512:
+    if tex_id >= 2048:
         tex_id = 0
         _tex_cache.clear()
         _next_tex_id = 0
@@ -1687,7 +1690,7 @@ def _upload_mask_r8_array(mask_f32_2d, cache_key):
         rgba[..., :4] = np.clip(mask_f32_2d[..., None], 0.0, 1.0)
         return _upload_texture_array(rgba, cache_key)
     tex_id = _next_tex_id
-    if tex_id >= 512:
+    if tex_id >= 2048:
         tex_id = 0
         _tex_cache.clear()
         _next_tex_id = 0

@@ -1,18 +1,62 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
 namespace reatoon_rtx {
 
+inline uint32_t packOctNormal(float nx, float ny, float nz) {
+    float l1 = std::fabs(nx) + std::fabs(ny) + std::fabs(nz);
+    float ox = 0.0f, oy = 1.0f;
+    if (l1 > 1e-8f) {
+        float inv = 1.0f / l1;
+        ox = nx * inv;
+        oy = ny * inv;
+        if (nz < 0.0f) {
+            float tx = (1.0f - std::fabs(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
+            float ty = (1.0f - std::fabs(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
+            ox = tx;
+            oy = ty;
+        }
+    }
+    int ix = std::clamp(static_cast<int>(std::round(ox * 32767.0f)), -32767, 32767);
+    int iy = std::clamp(static_cast<int>(std::round(oy * 32767.0f)), -32767, 32767);
+    return (static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int16_t>(ix)))) |
+           (static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int16_t>(iy))) << 16u);
+}
+
+inline uint16_t floatToHalfBits(float v) {
+    uint32_t f = 0;
+    std::memcpy(&f, &v, 4);
+    uint32_t sign = (f >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((f >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = f & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant = (mant | 0x00800000u) >> (1 - exp);
+        return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13));
+    }
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x00001000u) >> 13));
+}
+
+inline uint32_t packHalf2(float a, float b) {
+    return static_cast<uint32_t>(floatToHalfBits(a)) | (static_cast<uint32_t>(floatToHalfBits(b)) << 16u);
+}
+
 struct RtxVertex {
     float pos[3];
-    float nx, ny, nz;
+    uint32_t octNormal;  // Octahedral SNORM16x2 unit normal (<0.002 deg error)
     float uv[2];
-    float uv1[2];
+    uint32_t uv1Half2;   // FP16x2 secondary UV1
+    inline void setNormal(float x, float y, float z) { octNormal = packOctNormal(x, y, z); }
+    inline void setUv1(float u, float v) { uv1Half2 = packHalf2(u, v); }
 };
-static_assert(sizeof(RtxVertex) == 40, "RtxVertex must be 40 bytes");
+static_assert(sizeof(RtxVertex) == 28, "RtxVertex must be 28 bytes");
 
 struct RtxMaterial {
     float baseColor[3];
@@ -149,6 +193,9 @@ struct RtxGeometryGroup {
 struct RtxInstanceMesh {
     // Local-space prototype geometry (built once into 1 shared PREFER_FAST_TRACE BLAS per opaque/non-opaque part)
     RtxGeometryGroup geom;
+    // Optional zero-copy borrow of external proxy geometry (avoids duplicating GBs of proxy RAM!)
+    const RtxGeometryGroup* extGeom = nullptr;
+    uint32_t extMatBase = 0u;
 };
 
 struct RtxInstanceDesc {

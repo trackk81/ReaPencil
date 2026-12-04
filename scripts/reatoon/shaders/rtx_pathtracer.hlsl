@@ -11,12 +11,26 @@ static const float TWO_PI = 6.28318530717958647692f;
 
 struct RtxVertex {
     float3 pos;
-    float nx;
-    float ny;
-    float nz;
+    uint octNormal;
     float2 uv;
-    float2 uv1;
+    uint uv1Half2;
 };
+
+float3 unpackOctNormal(uint packed) {
+    int ix = int(packed << 16) >> 16;
+    int iy = int(packed) >> 16;
+    float2 e = clamp(float2(float(ix), float(iy)) * (1.0f / 32767.0f), float2(-1.0f, -1.0f), float2(1.0f, 1.0f));
+    float3 v = float3(e.x, e.y, 1.0f - abs(e.x) - abs(e.y));
+    if (v.z < 0.0f) {
+        float2 s = float2(v.x >= 0.0f ? 1.0f : -1.0f, v.y >= 0.0f ? 1.0f : -1.0f);
+        v.xy = (1.0f - abs(v.yx)) * s;
+    }
+    return normalize(v);
+}
+
+float2 unpackHalf2(uint packed) {
+    return float2(f16tof32(packed & 0xFFFFu), f16tof32(packed >> 16u));
+}
 
 struct RtxMaterial {
     float3 baseColor;
@@ -177,6 +191,7 @@ StructuredBuffer<float> gSkyConditionalCDF : register(t8);
 StructuredBuffer<uint> gLightLinkMasks : register(t9);
 StructuredBuffer<RtxLightBlocker> gLightBlockers : register(t10);
 StructuredBuffer<RtxWorldProjLayer> gProjLayers : register(t11);
+StructuredBuffer<uint> gInstanceFirstTri : register(t12);
 
 bool isLightLinked(uint objId, uint lightIdx) {
     if (gLightLinkObjCount == 0u || objId >= gLightLinkObjCount) return true;
@@ -584,13 +599,13 @@ float evalCurvatureDXR(float3 worldPos, float3 N, float radius, float bias, floa
 
         float signedCurv = 0.0f;
         if (q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-            uint tri1 = q1.CommittedInstanceID() + q1.CommittedPrimitiveIndex();
+            uint tri1 = gInstanceFirstTri[q1.CommittedInstanceID()] + q1.CommittedPrimitiveIndex();
             float2 b1 = q1.CommittedTriangleBarycentrics();
             float b10 = 1.0f - b1.x - b1.y;
             RtxVertex v0 = gVertices[gIndices[tri1 * 3u + 0u]];
             RtxVertex v1 = gVertices[gIndices[tri1 * 3u + 1u]];
             RtxVertex v2 = gVertices[gIndices[tri1 * 3u + 2u]];
-            float3 ln1 = float3(v0.nx, v0.ny, v0.nz) * b10 + float3(v1.nx, v1.ny, v1.nz) * b1.x + float3(v2.nx, v2.ny, v2.nz) * b1.y;
+            float3 ln1 = unpackOctNormal(v0.octNormal) * b10 + unpackOctNormal(v1.octNormal) * b1.x + unpackOctNormal(v2.octNormal) * b1.y;
             float3x4 w2o1 = q1.CommittedWorldToObject3x4();
             float3 wn1 = float3(
                 w2o1[0][0] * ln1.x + w2o1[1][0] * ln1.y + w2o1[2][0] * ln1.z,
@@ -612,13 +627,13 @@ float evalCurvatureDXR(float3 worldPos, float3 N, float radius, float bias, floa
             q2.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0x02u, r2);
             q2.Proceed();
             if (q2.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-                uint tri2 = q2.CommittedInstanceID() + q2.CommittedPrimitiveIndex();
+                uint tri2 = gInstanceFirstTri[q2.CommittedInstanceID()] + q2.CommittedPrimitiveIndex();
                 float2 b2 = q2.CommittedTriangleBarycentrics();
                 float b20 = 1.0f - b2.x - b2.y;
                 RtxVertex v0 = gVertices[gIndices[tri2 * 3u + 0u]];
                 RtxVertex v1 = gVertices[gIndices[tri2 * 3u + 1u]];
                 RtxVertex v2 = gVertices[gIndices[tri2 * 3u + 2u]];
-                float3 ln2 = float3(v0.nx, v0.ny, v0.nz) * b20 + float3(v1.nx, v1.ny, v1.nz) * b2.x + float3(v2.nx, v2.ny, v2.nz) * b2.y;
+                float3 ln2 = unpackOctNormal(v0.octNormal) * b20 + unpackOctNormal(v1.octNormal) * b2.x + unpackOctNormal(v2.octNormal) * b2.y;
                 float3x4 w2o2 = q2.CommittedWorldToObject3x4();
                 float3 wn2 = float3(
                     w2o2[0][0] * ln2.x + w2o2[1][0] * ln2.y + w2o2[2][0] * ln2.z,
@@ -800,7 +815,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
 
         while (q.Proceed()) {
             if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-                uint triIdx = q.CandidateInstanceID() + q.CandidatePrimitiveIndex();
+                uint triIdx = gInstanceFirstTri[q.CandidateInstanceID()] + q.CandidatePrimitiveIndex();
                 float op = evalHitOpacity(triIdx, q.CandidateInstanceContributionToHitGroupIndex(), q.CandidateTriangleBarycentrics());
                 if (op >= 0.995f) {
                     q.CommitNonOpaqueTriangleHit();
@@ -820,7 +835,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
         }
 
         // Check if committed opaque hit is a transmissive dielectric (Glass / Honey / Jade)
-        uint triIdx = q.CommittedInstanceID() + q.CommittedPrimitiveIndex();
+        uint triIdx = gInstanceFirstTri[q.CommittedInstanceID()] + q.CommittedPrimitiveIndex();
         uint contrib = q.CommittedInstanceContributionToHitGroupIndex();
         uint matId = (contrib > 0u) ? (contrib - 1u) : (gTriMat[triIdx] & 0xFFFFu);
         RtxMaterial m = gMaterials[matId];
@@ -923,7 +938,7 @@ SssBoundaryHit traceSssBoundary(float3 origin, float3 dir, float tMax) {
     q.Proceed();
 
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-        uint triIdx = q.CommittedInstanceID() + q.CommittedPrimitiveIndex();
+        uint triIdx = gInstanceFirstTri[q.CommittedInstanceID()] + q.CommittedPrimitiveIndex();
         float2 bary = q.CommittedTriangleBarycentrics();
         float b0 = 1.0f - bary.x - bary.y;
         uint i0 = gIndices[triIdx * 3u + 0u];
@@ -940,7 +955,7 @@ SssBoundaryHit traceSssBoundary(float3 origin, float3 dir, float tMax) {
         float3 gN = cross(p1 - p0, p2 - p0);
         float gLen = length(gN);
         gN = (gLen > 1e-10f) ? (gN / gLen) : float3(0, 1, 0);
-        float3 localN = float3(v0.nx, v0.ny, v0.nz) * b0 + float3(v1.nx, v1.ny, v1.nz) * bary.x + float3(v2.nx, v2.ny, v2.nz) * bary.y;
+        float3 localN = unpackOctNormal(v0.octNormal) * b0 + unpackOctNormal(v1.octNormal) * bary.x + unpackOctNormal(v2.octNormal) * bary.y;
         float3 sN = float3(
             w2o[0][0] * localN.x + w2o[1][0] * localN.y + w2o[2][0] * localN.z,
             w2o[0][1] * localN.x + w2o[1][1] * localN.y + w2o[2][1] * localN.z,
@@ -1007,7 +1022,7 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
     } else {
         while (q.Proceed()) {
             if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-                uint cTriIdx = q.CandidateInstanceID() + q.CandidatePrimitiveIndex();
+                uint cTriIdx = gInstanceFirstTri[q.CandidateInstanceID()] + q.CandidatePrimitiveIndex();
                 float op = evalHitOpacity(cTriIdx, q.CandidateInstanceContributionToHitGroupIndex(), q.CandidateTriangleBarycentrics());
                 if (op >= 0.995f || (op > 0.005f && rand01(rng) < op)) {
                     q.CommitNonOpaqueTriangleHit();
@@ -1017,7 +1032,7 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
     }
 
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-        uint triIdx = q.CommittedInstanceID() + q.CommittedPrimitiveIndex();
+        uint triIdx = gInstanceFirstTri[q.CommittedInstanceID()] + q.CommittedPrimitiveIndex();
         float2 bary = q.CommittedTriangleBarycentrics();
         float b0 = 1.0f - bary.x - bary.y;
         uint i0 = gIndices[triIdx * 3u + 0u];
@@ -1037,9 +1052,9 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
         hit.valid = true;
         hit.t = q.CommittedRayT();
         hit.pos = p0 * b0 + p1 * bary.x + p2 * bary.y;
-        float3 n0 = float3(v0.nx, v0.ny, v0.nz);
-        float3 n1 = float3(v1.nx, v1.ny, v1.nz);
-        float3 n2 = float3(v2.nx, v2.ny, v2.nz);
+        float3 n0 = unpackOctNormal(v0.octNormal);
+        float3 n1 = unpackOctNormal(v1.octNormal);
+        float3 n2 = unpackOctNormal(v2.octNormal);
         float3 localN = n0 * b0 + n1 * bary.x + n2 * bary.y;
         // Exact inverse-transpose normal transform: transpose((float3x3)w2o) * localN
         float3 interpN = float3(
@@ -1055,7 +1070,7 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
         float nLen = length(interpN);
         hit.shadN = (nLen > 1e-6f) ? (interpN / nLen) : hit.geomN;
         hit.uv = v0.uv * b0 + v1.uv * bary.x + v2.uv * bary.y;
-        hit.uv1 = v0.uv1 * b0 + v1.uv1 * bary.x + v2.uv1 * bary.y;
+        hit.uv1 = unpackHalf2(v0.uv1Half2) * b0 + unpackHalf2(v1.uv1Half2) * bary.x + unpackHalf2(v2.uv1Half2) * bary.y;
         uint contrib = q.CommittedInstanceContributionToHitGroupIndex();
         uint packedTri = gTriMat[triIdx];
         hit.matId = (contrib > 0u) ? (contrib - 1u) : (packedTri & 0xFFFFu);
