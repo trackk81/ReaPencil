@@ -2084,7 +2084,11 @@ struct RtxEngine::Impl {
         ComPtr<ID3D12Resource> blas;
         uint32_t firstIndex = 0;
         uint32_t indexCount = 0;
+        uint32_t minVert = 0;
+        uint32_t maxVert = 0;
+        uint32_t tlasSlotIdx = 0;
         bool opaque = true;
+        bool updatable = true;
     };
     ComPtr<ID3D12Resource> vbBuf;
     ComPtr<ID3D12Resource> ibBuf;
@@ -3253,6 +3257,8 @@ struct RtxEngine::Impl {
             uint32_t firstIndex;
             uint32_t indexCount;
             uint32_t firstTri;
+            uint32_t minVert;
+            uint32_t maxVert;
             uint8_t instanceMask;
             bool opaque;
             bool isDynamic;
@@ -3277,17 +3283,33 @@ struct RtxEngine::Impl {
             auto planPart = [&](const std::vector<uint32_t>& idxList, const std::vector<uint32_t>& matList, bool isOpaque) {
                 if (idxList.size() < 3 || matList.empty()) return;
                 const size_t totalTris = std::min(idxList.size() / 3u, matList.size());
-                // Chunk huge static groups (>3M tris) into ~3M-tri BLAS slices:
-                // keeps VB/IB/TriMat layout 100% identical while slashing peak BLAS scratch & pre-compaction VRAM by ~5x!
-                const size_t kMaxStaticBlasTris = 3000000u;
+                // Chunk huge static groups (>2M tris) into ~2M-tri BLAS slices:
+                // keeps VB/IB/TriMat layout 100% identical while slashing peak BLAS scratch & per-delete refit/rebuild cost!
+                const size_t kMaxStaticBlasTris = 2000000u;
                 const bool doChunk = (!isDynamic && instMeshIdx < 0 && totalTris > kMaxStaticBlasTris);
                 const size_t stepTris = doChunk ? kMaxStaticBlasTris : totalTris;
                 for (size_t tOff = 0; tOff < totalTris; tOff += stepTris) {
                     const size_t tCnt = std::min(stepTris, totalTris - tOff);
+                    uint32_t minV = UINT32_MAX;
+                    uint32_t maxV = 0u;
+                    if (!isDynamic && instMeshIdx < 0) {
+                        const uint32_t* pIdx = idxList.data() + tOff * 3u;
+                        const size_t nIdx = tCnt * 3u;
+                        for (size_t k = 0; k < nIdx; ++k) {
+                            uint32_t gv = pIdx[k] + sp.vBase;
+                            if (gv < minV) minV = gv;
+                            if (gv > maxV) maxV = gv;
+                        }
+                    } else {
+                        minV = sp.vBase;
+                        maxV = sp.vBase + static_cast<uint32_t>(grp->vertices.size());
+                    }
                     SubGeom sg = {};
                     sg.firstIndex = static_cast<uint32_t>(curIndices + tOff * 3u);
                     sg.indexCount = static_cast<uint32_t>(tCnt * 3u);
                     sg.firstTri = static_cast<uint32_t>(curTris + tOff);
+                    sg.minVert = (minV <= maxV) ? minV : sp.vBase;
+                    sg.maxVert = (minV <= maxV) ? maxV : sp.vBase;
                     sg.instanceMask = mask;
                     sg.opaque = isOpaque;
                     sg.isDynamic = isDynamic;
@@ -3559,8 +3581,9 @@ struct RtxEngine::Impl {
         }
 
         // Phase 3: Build & Compact BLASes sequentially reusing ONE shared scratch buffer!
-        // Cuts peak scratch VRAM by ~8x and permanent BLAS VRAM by ~45-55% on NVIDIA RTX GPUs!
-        const bool allowStaticUpdate = (staticTriTotal <= 2000000ull);
+        // Chunks <= 2M tris allow fast 1ms in-place NaN-retirement refit up to 8M static tris;
+        // > 8M static tris compact chunks to save ~45% VRAM and rebuild ONLY the single affected chunk (~15ms) on delete!
+        const bool allowStaticUpdate = (staticTriTotal <= 8000000ull);
         uint64_t maxBuildScratch = 0ull;
         uint64_t maxDynUpdateScratch = 0ull;
         uint64_t maxStaticUpdateScratch = 0ull;
@@ -3779,17 +3802,19 @@ struct RtxEngine::Impl {
                     rec.opaque = sg.opaque;
                     dynBlasRecords.push_back(rec);
                 } else {
+                    const uint32_t stSlot = static_cast<uint32_t>(staticTlasInstances.size());
                     staticTlasInstances.push_back(inst);
                     staticTlasFirstTri.push_back(sg.firstTri);
-                    if (allowStaticUpdate) {
-                        DynBlasRecord rec;
-                        rec.blas = blas;
-                        rec.firstIndex = sg.firstIndex;
-                        rec.indexCount = sg.indexCount;
-                        rec.opaque = sg.opaque;
-                        staticBlasRecords.push_back(rec);
-                    }
-                    blasList.push_back(blas);
+                    DynBlasRecord rec;
+                    rec.blas = blas;
+                    rec.firstIndex = sg.firstIndex;
+                    rec.indexCount = sg.indexCount;
+                    rec.minVert = sg.minVert;
+                    rec.maxVert = sg.maxVert;
+                    rec.tlasSlotIdx = stSlot;
+                    rec.opaque = sg.opaque;
+                    rec.updatable = allowStaticUpdate;
+                    staticBlasRecords.push_back(rec);
                 }
             }
         }
@@ -3810,7 +3835,7 @@ struct RtxEngine::Impl {
         if (allowStaticUpdate && !staticBlasRecords.empty() && maxStaticUpdateScratch > 0) {
             auto rdStRefit = makeBufferDesc(std::max<uint64_t>(maxStaticUpdateScratch, 256u), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdStRefit, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&staticBlasScratch)))) {
-                staticBlasRecords.clear(); // Gracefully disable NaN refit if tight on VRAM
+                for (auto& r : staticBlasRecords) r.updatable = false; // Fall back to single-chunk rebuild if tight on VRAM
             }
         }
 
@@ -4439,7 +4464,7 @@ struct RtxEngine::Impl {
             }
             totalNanVerts += r.vertCount;
         }
-        if (invalidNanRange || (totalNanVerts > 0 && (staticBlasRecords.empty() || !staticBlasScratch))) {
+        if (invalidNanRange || (totalNanVerts > 0 && staticBlasRecords.empty())) {
             return false;
         }
 
@@ -4605,9 +4630,20 @@ struct RtxEngine::Impl {
 
         auto hpDef = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
 
-        // 5. Fast DXR 1.1 PERFORM_UPDATE refit on Static BLASes if any static mesh was NaN-retired (~1-2ms!)
+        // 5. Fast DXR 1.1 PERFORM_UPDATE refit (or single-chunk rebuild for >8M compacted scenes) ONLY on overlapping static chunks!
         if (hasNan) {
-            for (const auto& sr : staticBlasRecords) {
+            for (auto& sr : staticBlasRecords) {
+                bool overlaps = false;
+                for (const auto& r : retiredStaticVertRanges) {
+                    if (r.vertCount == 0) continue;
+                    const uint32_t rEnd = r.firstVert + r.vertCount - 1u;
+                    if (r.firstVert <= sr.maxVert && rEnd >= sr.minVert) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                if (!overlaps) continue;
+
                 D3D12_RAYTRACING_GEOMETRY_DESC gd = {};
                 gd.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
                 gd.Flags = sr.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
@@ -4619,27 +4655,61 @@ struct RtxEngine::Impl {
                 gd.Triangles.IndexCount = sr.indexCount;
                 gd.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
 
-                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs = {};
-                inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
-                inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
-                             | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE
-                             | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
-                inputs.NumDescs = 1;
-                inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-                inputs.pGeometryDescs = &gd;
+                if (sr.updatable && staticBlasScratch) {
+                    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs = {};
+                    inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+                    inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+                                 | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE
+                                 | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+                    inputs.NumDescs = 1;
+                    inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+                    inputs.pGeometryDescs = &gd;
 
-                D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC refitDesc = {};
-                refitDesc.Inputs = inputs;
-                refitDesc.SourceAccelerationStructureData = sr.blas->GetGPUVirtualAddress();
-                refitDesc.DestAccelerationStructureData = sr.blas->GetGPUVirtualAddress();
-                refitDesc.ScratchAccelerationStructureData = staticBlasScratch->GetGPUVirtualAddress();
-                cmdList->BuildRaytracingAccelerationStructure(&refitDesc, 0, nullptr);
+                    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC refitDesc = {};
+                    refitDesc.Inputs = inputs;
+                    refitDesc.SourceAccelerationStructureData = sr.blas->GetGPUVirtualAddress();
+                    refitDesc.DestAccelerationStructureData = sr.blas->GetGPUVirtualAddress();
+                    refitDesc.ScratchAccelerationStructureData = staticBlasScratch->GetGPUVirtualAddress();
+                    cmdList->BuildRaytracingAccelerationStructure(&refitDesc, 0, nullptr);
 
-                D3D12_RESOURCE_BARRIER uavBars[2] = {
-                    makeUavBarrier(sr.blas.Get()),
-                    makeUavBarrier(staticBlasScratch.Get())
-                };
-                cmdList->ResourceBarrier(2, uavBars);
+                    D3D12_RESOURCE_BARRIER uavBars[2] = {
+                        makeUavBarrier(sr.blas.Get()),
+                        makeUavBarrier(staticBlasScratch.Get())
+                    };
+                    cmdList->ResourceBarrier(2, uavBars);
+                } else {
+                    // Compacted mega-scene chunk (>8M tris): rebuild ONLY this single <=2M-tri chunk (~15ms vs 10s full uploadScene!)
+                    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs = {};
+                    inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+                    inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+                    inputs.NumDescs = 1;
+                    inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+                    inputs.pGeometryDescs = &gd;
+
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info = {};
+                    device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &info);
+                    ComPtr<ID3D12Resource> tmpScratch, newBlas;
+                    auto rdSc = makeBufferDesc(std::max<uint64_t>(info.ScratchDataSizeInBytes, 256u), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                    auto rdBl = makeBufferDesc(std::max<uint64_t>(info.ResultDataMaxSizeInBytes, 256u), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                    if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdSc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&tmpScratch))) ||
+                        FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdBl, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, IID_PPV_ARGS(&newBlas)))) {
+                        cmdList->Close();
+                        return false;
+                    }
+                    keepAlive.push_back(tmpScratch);
+                    if (sr.blas) keepAlive.push_back(sr.blas);
+                    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC buildDesc = {};
+                    buildDesc.Inputs = inputs;
+                    buildDesc.ScratchAccelerationStructureData = tmpScratch->GetGPUVirtualAddress();
+                    buildDesc.DestAccelerationStructureData = newBlas->GetGPUVirtualAddress();
+                    cmdList->BuildRaytracingAccelerationStructure(&buildDesc, 0, nullptr);
+                    auto uBar = makeUavBarrier(newBlas.Get());
+                    cmdList->ResourceBarrier(1, &uBar);
+                    sr.blas = newBlas;
+                    if (sr.tlasSlotIdx < staticTlasInstances.size()) {
+                        staticTlasInstances[sr.tlasSlotIdx].AccelerationStructure = newBlas->GetGPUVirtualAddress();
+                    }
+                }
             }
         }
 

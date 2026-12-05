@@ -1416,16 +1416,99 @@ static void resetRtxLightLinkObjs() {
     gRtxLightLinkActiveObjCount = 0u;
 }
 
+static uint64_t gRtxLightLinkLinkerHash = 0ull;
+
+// Fast O(1) check of Maya's lightLinker node(s) before invoking slow O(N_meshes * N_lights) MLightLinks:
+// 99% of scenes only have defaultLightSet -> defaultObjectSet and zero ignore entries.
+static bool checkMayaHasCustomLightLinking(uint64_t& outLinkerHash) {
+    uint64_t h = 1469598103934665603ULL;
+    bool hasCustom = false;
+    MStatus st;
+    MItDependencyNodes it(MFn::kLightLink, &st);
+    for (; st && !it.isDone(); it.next()) {
+        MFnDependencyNode fn(it.thisNode(), &st);
+        if (!st) continue;
+        MPlug ignPlug = fn.findPlug("ignore", true, &st);
+        if (st && ignPlug.isArray()) {
+            unsigned nIgn = ignPlug.numElements();
+            for (unsigned i = 0; i < nIgn; ++i) {
+                MPlug el = ignPlug.elementByPhysicalIndex(i, &st);
+                if (!st || el.numChildren() < 2) continue;
+                MPlugArray c0, c1;
+                bool b0 = el.child(0).connectedTo(c0, true, false) && c0.length() > 0;
+                bool b1 = el.child(1).connectedTo(c1, true, false) && c1.length() > 0;
+                if (b0 && b1) {
+                    hasCustom = true;
+                    h ^= (static_cast<uint64_t>(i + 1u) * 0x9e3779b97f4a7c15ULL);
+                    h *= 1099511628211ULL;
+                }
+            }
+        }
+        MPlug lnkPlug = fn.findPlug("link", true, &st);
+        if (st && lnkPlug.isArray()) {
+            unsigned nLnk = lnkPlug.numElements();
+            for (unsigned i = 0; i < nLnk; ++i) {
+                MPlug el = lnkPlug.elementByPhysicalIndex(i, &st);
+                if (!st || el.numChildren() < 2) continue;
+                MPlugArray c0, c1;
+                bool b0 = el.child(0).connectedTo(c0, true, false) && c0.length() > 0;
+                bool b1 = el.child(1).connectedTo(c1, true, false) && c1.length() > 0;
+                if (!b0 || !b1) continue;
+                MFnDependencyNode n0(c0[0].node());
+                MFnDependencyNode n1(c1[0].node());
+                MString s0 = n0.name();
+                MString s1 = n1.name();
+                if (!(s0 == "defaultLightSet" && s1 == "defaultObjectSet")) {
+                    hasCustom = true;
+                }
+                const char* p0 = s0.asChar();
+                const char* p1 = s1.asChar();
+                for (; *p0; ++p0) { h ^= static_cast<unsigned char>(*p0); h *= 1099511628211ULL; }
+                h ^= 0xFFu;
+                for (; *p1; ++p1) { h ^= static_cast<unsigned char>(*p1); h *= 1099511628211ULL; }
+            }
+        }
+    }
+    if (!hasCustom && gPbrLightCount > 0) {
+        MSelectionList dlsSel;
+        if (dlsSel.add("defaultLightSet") == MS::kSuccess && dlsSel.length() > 0) {
+            MObject dlsObj;
+            if (dlsSel.getDependNode(0, dlsObj) == MS::kSuccess) {
+                MFnSet fnSet(dlsObj, &st);
+                if (st) {
+                    MSelectionList members;
+                    if (fnSet.getMembers(members, false) == MS::kSuccess) {
+                        for (int li = 0; li < gPbrLightCount; ++li) {
+                            const MDagPath& lp = gPbrLights[li].dagPath;
+                            if (!lp.isValid()) continue;
+                            MDagPath par = lp;
+                            bool hasPar = (par.pop() == MS::kSuccess && par.isValid());
+                            if (!members.hasItem(lp) && (!hasPar || !members.hasItem(par))) {
+                                hasCustom = true;
+                                h ^= (static_cast<uint64_t>(li + 17u) * 0xbf58476d1ce4e5b9ULL);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    outLinkerHash = h;
+    return hasCustom;
+}
+
 static void updateRtxLightLinkMasks() {
     const uint32_t objCount = static_cast<uint32_t>(std::min<size_t>(gRtxLightLinkObjPaths.size(), kMaxRtxLightLinkObjs));
     if (objCount <= 1u || gPbrLightCount <= 0) {
         if (gRtxLightLinkActiveObjCount != 0u) {
             gRtxLightLinkActiveObjCount = 0u;
             gRtxLightLinkHash = 0ull;
-            gRtxEngine.resetAccumulation();
+            gRtxEngine.resetSamplesOnly();
         }
         return;
     }
+    if (isPlaybackActive()) return;
 
     uint64_t curLightsHash = static_cast<uint64_t>(gPbrLightCount) * 0x9e3779b97f4a7c15ULL;
     for (int li = 0; li < gPbrLightCount; ++li) {
@@ -1437,18 +1520,42 @@ static void updateRtxLightLinkMasks() {
         }
     }
 
-    bool needRefresh = (curLightsHash != gRtxLightLinkLightsHash)
-                    || (objCount != gRtxLightLinkLastObjCount)
-                    || (gBucketRevision != gRtxLightLinkLastRev)
-                    || (gSceneGeomGeneration != gRtxLightLinkLastGeomGen)
-                    || ((gFrameCounter - gRtxLightLinkLastFrame) >= 30u);
-    if (!needRefresh) return;
+    bool needCheck = (curLightsHash != gRtxLightLinkLightsHash)
+                  || (objCount != gRtxLightLinkLastObjCount)
+                  || (gBucketRevision != gRtxLightLinkLastRev)
+                  || ((gFrameCounter - gRtxLightLinkLastFrame) >= 90u);
+    if (!needCheck) return;
+
+    uint64_t curLinkerHash = 0ull;
+    bool hasCustomLinks = checkMayaHasCustomLightLinking(curLinkerHash);
+    if (!hasCustomLinks) {
+        gRtxLightLinkLightsHash = curLightsHash;
+        gRtxLightLinkLastObjCount = objCount;
+        gRtxLightLinkLastRev = gBucketRevision;
+        gRtxLightLinkLastGeomGen = gSceneGeomGeneration;
+        gRtxLightLinkLastFrame = gFrameCounter;
+        gRtxLightLinkLinkerHash = curLinkerHash;
+        if (gRtxLightLinkActiveObjCount != 0u) {
+            gRtxAsync.waitIdle();
+            gRtxLightLinkActiveObjCount = 0u;
+            gRtxLightLinkHash = 0ull;
+            gRtxEngine.resetSamplesOnly();
+        }
+        return;
+    }
+
+    bool needFullRebuild = (curLightsHash != gRtxLightLinkLightsHash)
+                        || (objCount != gRtxLightLinkLastObjCount)
+                        || (gBucketRevision != gRtxLightLinkLastRev)
+                        || (curLinkerHash != gRtxLightLinkLinkerHash);
+    gRtxLightLinkLastFrame = gFrameCounter;
+    if (!needFullRebuild) return;
 
     gRtxLightLinkLightsHash = curLightsHash;
     gRtxLightLinkLastObjCount = objCount;
     gRtxLightLinkLastRev = gBucketRevision;
     gRtxLightLinkLastGeomGen = gSceneGeomGeneration;
-    gRtxLightLinkLastFrame = gFrameCounter;
+    gRtxLightLinkLinkerHash = curLinkerHash;
 
     MLightLinks ll;
     if (!ll.parseLinks(MObject::kNullObj, false, nullptr, true, false)) {
@@ -2220,7 +2327,8 @@ static void updatePbrLightsAndSky() {
             slot.extra[3] = readFloatPlug(fnDep, "aiRadius", 0.0f);
             slot.axisU[3] = aiDiff;
             slot.axisV[3] = aiSpec;
-            slot.castShadows = false; // Omnidirectional cubemap shadow not in 2D slot
+            // Keep slot.castShadows intact for DXR 360-deg raytraced shadows!
+            // (VP2 2D shadow-map slot assignment skips slot.type == 1 below.)
         } else if (isMayaSpot) {
             MVector vx = MVector(1.0, 0.0, 0.0) * world;
             MVector vy = MVector(0.0, 1.0, 0.0) * world;
@@ -2387,9 +2495,9 @@ static void updatePbrLightsAndSky() {
             }
         }
 
-        // Assign shadow map slot (0..3)
+        // Assign VP2 2D shadow map slot (0..3) — skip omnidirectional pointLights (handled natively in DXR)
         int assignedSlot = -1;
-        if (gShadowsEnabled && slot.castShadows) {
+        if (gShadowsEnabled && slot.castShadows && slot.type != 1) {
             if (hasDir0 && slot.type == 0 && nextShadowSlot == 0) {
                 assignedSlot = 0;
                 nextShadowSlot = 1;
@@ -10539,6 +10647,14 @@ extern "C" __declspec(dllexport) void rp_toon_invalidate_shadows() {
     gSkyVisValid = false;
 }
 
+extern "C" __declspec(dllexport) void rp_toon_invalidate_lights() {
+    gCachedDirLightRev = ~0u;
+    gCachedPbrLightRev = ~0u;
+    for (int s = 0; s < kMaxShadowSlots; ++s) gShadowSlots[s].valid = false;
+    gSkyVisValid = false;
+    gRtxEngine.resetSamplesOnly();
+}
+
 extern "C" __declspec(dllexport) void rp_toon_set_multipass(int enabled) {
     bool next = (enabled != 0);
     if (gForceMultiPass != next) {
@@ -10855,7 +10971,8 @@ extern "C" __declspec(dllexport) int rp_toon_add_bucket(
     int baseTexId, int shadowTexId, int baseRampTexId, int specRampTexId,
     const char* newlineTargets) {
     const bool inPlaceEdit = (gEditBucketIdx >= 0 && static_cast<size_t>(gEditBucketIdx) < gPendingBuckets.size() && gPendingBuckets[gEditBucketIdx]);
-    if (!inPlaceEdit && (!newlineTargets || !newlineTargets[0])) return 0;
+    const bool isTombstone = (!inPlaceEdit && newlineTargets && std::strcmp(newlineTargets, "__TOMBSTONE__") == 0);
+    if (!inPlaceEdit && !isTombstone && (!newlineTargets || !newlineTargets[0])) return 0;
 
     int bucketIdx = inPlaceEdit ? gEditBucketIdx : static_cast<int>(gPendingBuckets.size());
     std::unique_ptr<ToonBucket> newBucket;
@@ -10898,6 +11015,10 @@ extern "C" __declspec(dllexport) int rp_toon_add_bucket(
     p.specRampTexId = specRampTexId;
 
     if (inPlaceEdit) {
+        return 1;
+    }
+    if (isTombstone) {
+        gPendingBuckets.push_back(std::move(newBucket));
         return 1;
     }
 

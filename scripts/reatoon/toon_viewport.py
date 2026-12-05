@@ -622,6 +622,27 @@ def _schedule_rtx_fg_present(delay_ms=8):
         _fg_pump_tick()
 
 
+_rtx_refine_pending = False
+_rtx_refine_timer = None
+_rtx_last_refine_ms = 0.0
+_rtx_edit_cooldown_until = 0.0
+
+
+def _pause_rtx_refine(ms=160):
+    """Briefly pause progressive accumulation during interactive edits (Hypershade, delete, undo)
+    so Maya's Qt UI and evalDeferred callbacks never get starved by continuous full-res path-tracing."""
+    global _rtx_refine_pending, _rtx_edit_cooldown_until
+    import time as _time
+    _rtx_edit_cooldown_until = max(_rtx_edit_cooldown_until, _time.perf_counter() + float(ms) * 0.001)
+    if _rtx_refine_timer is not None:
+        try:
+            if _rtx_refine_timer.isActive():
+                _rtx_refine_timer.stop()
+        except Exception:
+            pass
+    _rtx_refine_pending = False
+
+
 def _schedule_rtx_refine(delay_ms=16):
     """Drive smooth interactive RTX progressive accumulation via debounced Qt QTimer + forced refresh."""
     global _rtx_refine_pending, _rtx_refine_timer
@@ -629,14 +650,25 @@ def _schedule_rtx_refine(delay_ms=16):
         return
     if not _library.rp_toon_rtx_needs_refine():
         return
+    import time as _time
     delay = max(int(delay_ms), 16)
+    # Yield breathing room to Maya UI/Hypershade/evalDeferred when individual refine frames are heavy (>25ms)
+    if _rtx_last_refine_ms > 25.0:
+        delay = max(delay, min(int(_rtx_last_refine_ms * 0.65), 110))
+    rem_cool = (_rtx_edit_cooldown_until - _time.perf_counter()) * 1000.0
+    if rem_cool > delay:
+        delay = int(rem_cool)
 
     def _tick():
-        global _rtx_refine_pending
+        global _rtx_refine_pending, _rtx_last_refine_ms
         _rtx_refine_pending = False
         if _library is None or not hasattr(_library, 'rp_toon_rtx_needs_refine'):
             return
         try:
+            rem = (_rtx_edit_cooldown_until - _time.perf_counter()) * 1000.0
+            if rem > 10.0:
+                _schedule_rtx_refine(int(rem))
+                return
             # If user is still holding a mouse button (e.g. paused mid-orbit/mid-drag), wait cleanly until release!
             try:
                 try:
@@ -657,7 +689,9 @@ def _schedule_rtx_refine(delay_ms=16):
                 return
             if not _library.rp_toon_rtx_needs_refine():
                 return
+            t0 = _time.perf_counter()
             cmds.refresh(currentView=True, force=True)
+            _rtx_last_refine_ms = (_time.perf_counter() - t0) * 1000.0
         except Exception:
             pass
 
@@ -846,23 +880,46 @@ def _on_time_changed(*_):
 
 
 def _invalidate_shadows(*_):
+    _pause_rtx_refine(160)
     if _library is not None:
         _library.rp_toon_invalidate_shadows()
         if hasattr(_library, 'rp_toon_rtx_reset'):
             _library.rp_toon_rtx_reset()
-        _schedule_rtx_refine(40)
+        _schedule_rtx_refine(80)
+
+
+def _invalidate_lights_only(*_):
+    """Non-blocking light-only invalidation (light add/delete/undo): refreshes C++ light scan & resets samples
+    without blocking on waitIdle() or forcing full geometry/bucket rebuilds."""
+    _pause_rtx_refine(160)
+    if _library is not None:
+        if hasattr(_library, 'rp_toon_invalidate_lights'):
+            _library.rp_toon_invalidate_lights()
+        else:
+            _library.rp_toon_invalidate_shadows()
+            if hasattr(_library, 'rp_toon_rtx_reset_samples'):
+                _library.rp_toon_rtx_reset_samples()
+        _schedule_vp_refresh(25)
+
+
+_last_proxy_sig = None
+_scene_extras_synced = False
 
 
 def release_gpu(*_):
     """Release all GPU textures, shadow map, shaders, and CPU caches (e.g. renderer switch / scene change)."""
     global _dirty, _watchers_stale, _next_tex_id, _tex_revision, _all_sgs_dirty, _geom_dirty, _last_include_maya_std, _sky_dirty
+    global _last_proxy_sig, _scene_extras_synced
     _stop_rtx_fg_timer()
+    _pause_rtx_refine(200)
     _dirty = True
     _watchers_stale = True
     _all_sgs_dirty = True
     _geom_dirty = True
     _sky_dirty = False
     _last_include_maya_std = False
+    _last_proxy_sig = None
+    _scene_extras_synced = False
     _tex_cache.clear()
     _file_raw_cache.clear()
     _subgraph_cache.clear()
@@ -915,13 +972,16 @@ def _watch_single_obj(obj):
 _LIGHT_NODE_TYPES = frozenset((
     'aiAreaLight', 'aiSkyDomeLight', 'aiMeshLight', 'aiPhotometricLight',
 ))
+_MAYA_LIGHT_TYPES = frozenset((
+    'pointLight', 'spotLight', 'directionalLight', 'areaLight',
+))
 _PROXY_INST_NODE_TYPES = frozenset((
     'aiStandIn', 'gpuCache', 'mayaUsdProxyShape', 'instancer', 'MASH_Waiter', 'MASH_Repro',
 ))
 
 
 def _node_added(node, *_):
-    global _watchers_stale, _all_sgs_dirty, _geom_dirty
+    global _watchers_stale, _all_sgs_dirty, _geom_dirty, _sky_dirty
     try:
         fn = om.MFnDependencyNode(node)
         t = fn.typeName
@@ -940,18 +1000,26 @@ def _node_added(node, *_):
         except RuntimeError:
             pass
         # Adding a mesh does NOT invalidate cached ShadingEngine specs or shader watchers!
+        _pause_rtx_refine(160)
         _geom_dirty = True
         mark_dirty()
+        return
+    if t in _MAYA_LIGHT_TYPES:
+        _invalidate_lights_only()
         return
     if t in _TOON_NODE_TYPES:
         _watch_single_obj(node)
         if t == 'aiSkyDomeLight':
-            global _sky_dirty
             _sky_dirty = True
             mark_dirty()
-            _schedule_sky_refresh()
-        elif t in _LIGHT_NODE_TYPES or t in _PROXY_INST_NODE_TYPES:
-            # Adding an Arnold light, proxy (aiStandIn/gpuCache/USD), or MASH/instancer affects scene immediately.
+            _invalidate_lights_only()
+        elif t in _LIGHT_NODE_TYPES:
+            # Adding an Arnold light does NOT change mesh geometry or shader buckets!
+            _sky_dirty = True
+            mark_dirty()
+            _invalidate_lights_only()
+        elif t in _PROXY_INST_NODE_TYPES:
+            _pause_rtx_refine(160)
             _geom_dirty = True
             mark_dirty()
         # Newly created shaders / shadingEngines / texture / utility nodes in Hypershade
@@ -979,15 +1047,25 @@ def _node_removed(node, *_):
                 return
         except RuntimeError:
             pass
+        _pause_rtx_refine(160)
         _geom_dirty = True
         mark_dirty()
+        return
+    if t in _MAYA_LIGHT_TYPES:
+        _invalidate_lights_only()
         return
     if t in _TOON_NODE_TYPES:
         if t == 'aiSkyDomeLight':
             _sky_dirty = True
             mark_dirty()
-            _schedule_sky_refresh()
-        elif t in _LIGHT_NODE_TYPES or t in _PROXY_INST_NODE_TYPES:
+            _invalidate_lights_only()
+        elif t in _LIGHT_NODE_TYPES:
+            # Deleting an Arnold light does NOT touch mesh geometry or shader buckets: zero full sync!
+            _sky_dirty = True
+            mark_dirty()
+            _invalidate_lights_only()
+        elif t in _PROXY_INST_NODE_TYPES:
+            _pause_rtx_refine(160)
             _geom_dirty = True
             mark_dirty()
         elif nname in _light_tex_nodes:
@@ -1063,12 +1141,10 @@ def _flush_sg_checks():
             changed = True
     if changed:
         global _geom_dirty
+        _pause_rtx_refine(160)
         _geom_dirty = True
         mark_dirty()
-        try:
-            cmds.refresh()
-        except Exception:
-            pass
+        _schedule_vp_refresh(16)
 
 
 def _on_sg_members_modified(sg_obj, *_):
@@ -1189,13 +1265,10 @@ def _attr_changed(msg, plug, other_plug=None, *_):
                     _light_tex_nodes.add(om.MFnDependencyNode(o_obj).name())
                 except Exception:
                     _watchers_stale = True
-            if ntype == 'aiSkyDomeLight':
+            if ntype == 'aiSkyDomeLight' or is_conn:
                 _sky_dirty = True
                 mark_dirty()
-                _schedule_sky_refresh()
-            else:
-                _geom_dirty = True
-                mark_dirty()
+            _invalidate_lights_only()
             return
         if nname in _light_tex_nodes:
             _sky_dirty = True
@@ -1222,8 +1295,8 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             except Exception:
                 pass
         # Fallback for newly-inserted utility/remap/texture nodes not yet registered in _node_to_sgs:
-        # check if any active shadingEngine sits downstream and register the whole upstream chain immediately!
-        if ntype in _TOON_NODE_TYPES and _active_sgs:
+        # only walk future history on connections (never on slider drags of unassigned Hypershade nodes!).
+        if is_conn and ntype in _TOON_NODE_TYPES and _active_sgs:
             try:
                 fut = cmds.listHistory(nname, future=True) or []
                 hit_sgs = {fn_d for fn_d in fut if fn_d in _active_sgs}
@@ -1268,8 +1341,8 @@ def _start_scene_callbacks():
     _callbacks.append(om.MSceneMessage.addCallback(om.MSceneMessage.kBeforeNew, release_gpu))
     _callbacks.append(om.MSceneMessage.addCallback(om.MSceneMessage.kAfterOpen, _scene_reset))
     _callbacks.append(om.MSceneMessage.addCallback(om.MSceneMessage.kAfterNew, _scene_reset))
-    _callbacks.append(om.MEventMessage.addEventCallback('Undo', _invalidate_shadows))
-    _callbacks.append(om.MEventMessage.addEventCallback('Redo', _invalidate_shadows))
+    _callbacks.append(om.MEventMessage.addEventCallback('Undo', _invalidate_lights_only))
+    _callbacks.append(om.MEventMessage.addEventCallback('Redo', _invalidate_lights_only))
     _callbacks.append(om.MEventMessage.addEventCallback('timeChanged', _on_time_changed))
     try:
         _callbacks.append(om.MConditionMessage.addConditionCallback('playingBack', _on_playback_mode_changed))
@@ -1544,6 +1617,9 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_rtx_proxy_end'):
         lib.rp_toon_rtx_proxy_end.argtypes = []
         lib.rp_toon_rtx_proxy_end.restype = None
+    if hasattr(lib, 'rp_toon_invalidate_lights'):
+        lib.rp_toon_invalidate_lights.argtypes = []
+        lib.rp_toon_invalidate_lights.restype = None
     if hasattr(lib, 'rp_toon_set_rtx_dynamic_res'):
         lib.rp_toon_set_rtx_dynamic_res.argtypes = [c.c_int]
         lib.rp_toon_set_rtx_dynamic_res.restype = None
@@ -8535,21 +8611,25 @@ def _patch_pbr_scalar_spec(spec):
 def sync(force=False):
     """Scan scene shadingEngines and meshes, and upload aiToon buckets to reaPencilToon.mll."""
     global _dirty, _last_summary, _all_sgs_dirty, _in_sync_eval, _geom_dirty, _last_include_maya_std, _sync_acescg, _sky_dirty
+    global _last_proxy_sig, _scene_extras_synced
     if _watchers_stale:
         _watch_toon_nodes()
     if not force and not _dirty:
         return _last_summary
 
-    # ULTRA-FAST SKYDOME HDRI / LIGHT-TEX ONLY PATH (~15ms):
-    # Connecting a file/aiImage node to aiSkyDomeLight.color or changing its fileTextureName/colorSpace
-    # reloads ONLY the SkyDome IBL + light gobos without touching scene meshes or BLAS!
+    sky_was_dirty = _sky_dirty
+    # ULTRA-FAST SKYDOME HDRI / LIGHT-TEX ONLY PATH (~2-15ms):
+    # Adding/deleting Arnold lights or editing SkyDome HDRI reloads ONLY SkyDome IBL + light gobos
+    # without touching scene meshes, buckets, or BLAS!
     if (not force and _sky_dirty and not _geom_dirty and not _all_sgs_dirty and not _dirty_sgs
             and _library is not None):
         _sky_dirty = False
         _sync_sky_dome_ibl()
         _sync_light_gobos()
-        if hasattr(_library, 'rp_toon_rtx_reset'):
-            _library.rp_toon_rtx_reset()
+        if hasattr(_library, 'rp_toon_invalidate_lights'):
+            _library.rp_toon_invalidate_lights()
+        elif hasattr(_library, 'rp_toon_rtx_reset_samples'):
+            _library.rp_toon_rtx_reset_samples()
         _dirty = False
         return _last_summary
     _sky_dirty = False
@@ -8858,16 +8938,29 @@ def sync(force=False):
             if has_non_toon_face:
                 non_toon_meshes.append(mesh_name)
 
-    # Preserve stable bucket slot ordering across syncs so adding 1 new SG appends at the end
-    # instead of shifting existing bucket indices 0..N-1 (enables instant Overlay BLAS & triMat patch!).
+    # Preserve stable bucket slot ordering across syncs (including empty tombstone slots for SGs
+    # that temporarily lost all meshes after shader reassignment!) so existing bucket indices 0..N-1
+    # NEVER shift — keeping single-mesh shader assignment at patches=1 with zero multi-shader retirement!
     active_sg_set = {sg for sg in sg_specs if bucket_targets.get(sg)}
-    ordered_sgs = [sg for sg in _sg_order if sg in active_sg_set]
+    if force:
+        ordered_sgs = [sg for sg in _sg_order if sg in active_sg_set]
+    else:
+        ordered_sgs = list(_sg_order)
     seen_ordered = set(ordered_sgs)
     for sg in sorted(active_sg_set):
         if sg not in seen_ordered:
             ordered_sgs.append(sg)
             seen_ordered.add(sg)
     _sg_order[:] = ordered_sgs
+    _tombstone_spec = dict(
+        toon_mode=2, base_weight=0.0, base_color=(0.5, 0.5, 0.5), indirect_diffuse=0.0,
+        shadow_color=(0.0, 0.0, 0.0), shadow_mix=0.0, shadow_invert=0,
+        spec_weight=0.0, spec_color=(1.0, 1.0, 1.0), spec_roughness=0.5,
+        highlight_mix=0.0, rim_weight=0.0, rim_color=(1.0, 1.0, 1.0), rim_width=0.2, rim_tint=0.0,
+        emission_weight=0.0, emission_color=(0.0, 0.0, 0.0), clamp_output=0,
+        base_tex_id=-1, shadow_tex_id=-1, base_ramp_id=-1, spec_ramp_id=-1,
+        source_kind='tombstone', source_node='',
+    )
     global _last_cpp_sync_sig
     try:
         from . import rtx_proxy_loader as _rpl_sig
@@ -8876,7 +8969,7 @@ def sync(force=False):
         proxy_sig = ()
     cur_cpp_sig = (
         tuple(non_toon_meshes),
-        tuple((sg, tuple(bucket_targets.get(sg) or ()), _spec_sig(sg_specs[sg])) for sg in ordered_sgs),
+        tuple((sg, tuple(bucket_targets.get(sg) or ()), _spec_sig(sg_specs[sg]) if sg in sg_specs else ('tombstone',)) for sg in ordered_sgs),
         proxy_sig,
     )
     if (not force) and (_library is not None) and (cur_cpp_sig == _last_cpp_sync_sig):
@@ -8892,9 +8985,13 @@ def sync(force=False):
 
     bucket_slot_idx = 0
     for sg in ordered_sgs:
-        spec = sg_specs[sg]
         targets = bucket_targets.get(sg) or []
-        if not targets:
+        spec = sg_specs.get(sg)
+        if not targets or spec is None:
+            if _library is not None:
+                if _push_bucket_to_cpp(sg, _tombstone_spec, '__TOMBSTONE__'):
+                    _sg_to_bucket_idx[sg] = bucket_slot_idx
+                    bucket_slot_idx += 1
             continue
         if _library is not None:
             if not _push_bucket_to_cpp(sg, spec, '\n'.join(targets)):
@@ -8922,21 +9019,25 @@ def sync(force=False):
     proxy_count = 0
     if _library is not None:
         global _last_proxy_sync_time
-        try:
-            from . import rtx_proxy_loader
-            proxy_count = int(rtx_proxy_loader.sync_proxies_to_cpp(_library))
-            _last_proxy_sync_time = cmds.currentTime(q=True)
-        except Exception as _exc:
+        if force or _last_proxy_sig is None or proxy_sig != _last_proxy_sig:
             try:
-                om.MGlobal.displayWarning(f'ReaPencil proxy sync warning: {_exc}')
-            except Exception:
-                pass
-            proxy_count = 0
-        has_instancers = bool(cmds.ls(type='instancer'))
-        if has_pbr or proxy_count > 0 or has_instancers:
-            _sync_sky_dome_ibl()
-        _sync_light_gobos()
-        _sync_arnold_imagers()
+                from . import rtx_proxy_loader
+                proxy_count = int(rtx_proxy_loader.sync_proxies_to_cpp(_library))
+                _last_proxy_sync_time = cmds.currentTime(q=True)
+                _last_proxy_sig = proxy_sig
+            except Exception as _exc:
+                try:
+                    om.MGlobal.displayWarning(f'ReaPencil proxy sync warning: {_exc}')
+                except Exception:
+                    pass
+                proxy_count = 0
+        if force or sky_was_dirty or not _scene_extras_synced:
+            has_instancers = bool(cmds.ls(type='instancer'))
+            if has_pbr or proxy_count > 0 or has_instancers:
+                _sync_sky_dome_ibl()
+            _sync_light_gobos()
+            _sync_arnold_imagers()
+            _scene_extras_synced = True
         _library.rp_toon_end()
         _last_cpp_sync_sig = cur_cpp_sig
 
