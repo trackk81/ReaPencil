@@ -264,12 +264,12 @@ def show():
     cmds.checkBox('reaPencilPreviewRtxControl',label=label('Hardware RTX raytracing for aiStandardSurface (DXR 1.1)','하드웨어 RTX 레이트레이싱 사용 (aiStandardSurface, DXR 1.1)'),value=toon_viewport.rtx_enabled(),changeCommand=lambda v:set_option(toon_viewport.RTX_OPTION,v))
     cmds.checkBox('reaPencilPreviewDofControl',label=label('Camera Depth of Field (Auto-sync Maya / Arnold Camera DOF)','카메라 심도 (DOF: Maya · Arnold 카메라 자동 연동)'),value=toon_viewport.dof_enabled(),changeCommand=lambda v:set_option(toon_viewport.DOF_ENABLED_OPTION,v))
     lights_off_items = (
-        (1, label('Instant Resume (Switch to VP2 + Keep RTX Cache · Recommended)', '즉시 복귀 (순정 VP2 전환 + RTX 캐시 유지 · 권장)')),
-        (0, label('Free VRAM (Switch to VP2 + Release GPU Memory · Low VRAM)', 'VRAM 해제 (순정 VP2 전환 + GPU 메모리 해제 · VRAM 절약용)')),
+        (1, label('Instant Resume (VP2 Shading + Lines · Keep RTX Cache, Recommended)', '즉시 복귀 (VP2 쉐이딩 + 라인 유지 · RTX 캐시 보관, 권장)')),
+        (0, label('Free VRAM (VP2 Shading + Lines · Release RTX Memory, Low VRAM)', 'VRAM 해제 (VP2 쉐이딩 + 라인 유지 · RTX 메모리 해제, VRAM 절약용)')),
     )
     rtx_lights_off = cmds.optionMenuGrp(
         'reaPencilPreviewLightsOffModeControl',
-        label=label('Use All Lights OFF (7) mode', '모든 라이트 끄기(7) 전환 모드'),
+        label=label('Use All Lights OFF (7) mode', '모든 라이트 끄기(7) 동작 모드'),
     )
     for _, item_label in lights_off_items:
         cmds.menuItem(label=item_label)
@@ -284,8 +284,8 @@ def show():
     cmds.optionMenuGrp(rtx_lights_off, e=True, changeCommand=_on_rtx_lights_off)
     cmds.text(
         label=label(
-            'Turning Use All Lights OFF switches to genuine native Viewport 2.0 (turning it back ON resumes ReaPencil). Instant Resume keeps RTX caches hot for <1s toggle; Free VRAM releases GPU memory when editing heavy scenes on tight VRAM.',
-            '모든 라이트 사용(7)을 끄면 순정 Viewport 2.0으로 자동 전환되고 다시 켜면 ReaPencil로 복귀합니다. 즉시 복귀는 RTX 캐시를 유지해 1초 이내로 전환되며, VRAM 해제는 메모리가 부족한 대형 씬에서 GPU 메모리를 비웁니다.',
+            'Turning Use All Lights OFF keeps Renderer on ReaPencil Preview with fast Viewport 2.0 shading + Line Preview (turning it back ON resumes RTX/aiToon). Instant Resume keeps RTX caches hot; Free VRAM releases RTX GPU memory on heavy scenes.',
+            '모든 라이트 사용(7)을 꺼도 렌더러는 ReaPencil Preview에 그대로 유지되며, 쉐이딩만 고속 Viewport 2.0으로 표시되고 라인 프리뷰는 계속 보입니다(다시 켜면 RTX·aiToon 즉시 복귀). 즉시 복귀는 RTX 캐시를 보관하며, VRAM 해제는 대형 씬에서 RTX GPU 메모리를 비웁니다.',
         ),
         align='left', wordWrap=True, height=34,
     )

@@ -4068,13 +4068,13 @@ static void onToolChangedCallback(void*) {
 
 // Per-panel ReaPencil Preview <-> Use All Lights UX state:
 //   - Switching a viewport into ReaPencil Preview automatically enables "Use All Lights" (displayLights="all").
-//   - Turning "Use All Lights" OFF while in ReaPencil Preview automatically switches that panel to genuine
-//     native Viewport 2.0 (rendererOverrideName="") so artists get full VP2 speed & Cached Playback,
-//     and remembers the panel in gSuspendedReaPencilPanels so turning "Use All Lights" back ON
-//     automatically switches right back to ReaPencil Preview!
+//   - Turning "Use All Lights" OFF keeps the viewport's Renderer on "ReaPencil Preview" while switching the
+//     shading pass to fast native Viewport 2.0 (stdScene) and keeping ReaPencil Line Preview outlines visible!
+//     Panels in this paused-lighting state are tracked in gSuspendedReaPencilPanels so RTX timers/FG stay idle
+//     and turning "Use All Lights" back ON immediately resumes RTX / aiToon shading.
 //   - gLightsOffMode:
-//       0 = Full VP2 Speed (switch to native VP2 + release ReaPencil GPU VRAM when no panel needs it)
-//       1 = Instant Resume (switch to native VP2 + keep ReaPencil GPU cache hot for instant resume)
+//       0 = Free VRAM (VP2 shading + Line Preview + release RTX/aiToon GPU VRAM when no lit panel needs it)
+//       1 = Instant Resume (VP2 shading + Line Preview + keep RTX/aiToon GPU cache hot for instant resume)
 struct PanelWatchCallbacks {
     MCallbackId overrideChanged = 0;
     MCallbackId destroyed = 0;
@@ -4196,62 +4196,62 @@ static void onPanelOverrideChanged(
     }
 }
 
+static bool anyLitReaPencilPanel() {
+    if (MGlobal::mayaState() != MGlobal::kInteractive) return false;
+    MStringArray panels;
+    if (!MGlobal::executeCommand("getPanel -type modelPanel", panels, false, false)) return false;
+    for (unsigned i = 0; i < panels.length(); ++i) {
+        if (panels[i].length() == 0) continue;
+        const std::string p(panels[i].asChar());
+        if (queryPanelOverrideName(p) == kOverrideName &&
+            gSuspendedReaPencilPanels.find(p) == gSuspendedReaPencilPanels.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void onModelEditorChangedCallback(void*) {
     if (gInAutoToggleSwitch || gInAutoLightCmd || MGlobal::mayaState() != MGlobal::kInteractive) return;
     if (gAutoLitPanels.empty() && gSuspendedReaPencilPanels.empty()) return;
 
-    // 1) Panels currently in ReaPencil Preview -> if Use All Lights turned OFF, switch to genuine native VP2!
-    if (!gAutoLitPanels.empty()) {
-        std::vector<std::string> activeList(gAutoLitPanels.begin(), gAutoLitPanels.end());
-        bool suspendedAny = false;
-        for (const std::string& p : activeList) {
-            if (gAutoLitPendingPanels.find(p) != gAutoLitPendingPanels.end()) continue;
-            M3dView view;
-            M3dView::LightingMode lm = M3dView::kLightDefault;
-            if (!M3dView::getM3dViewFromModelPanel(MString(p.c_str()), view) || !view.getLightingMode(lm)) {
-                continue;
-            }
-            if (lm != M3dView::kLightAll) {
-                const std::string curOv = queryPanelOverrideName(p);
-                if (curOv == kOverrideName) {
-                    gAutoLitPanels.erase(p);
-                    gAutoLitPendingPanels.erase(p);
-                    gSuspendedReaPencilPanels.insert(p);
-                    switchPanelOverrideNow(p, "");
-                    suspendedAny = true;
-                }
-            }
+    // Keep Maya's Renderer dropdown on "ReaPencil Preview" when Use All Lights (7) is toggled OFF!
+    // Track paused-lighting panels in gSuspendedReaPencilPanels so shading falls back to fast VP2 + Line Preview
+    // inside PreviewToonOverride::setup(), while RTX/aiToon timers pause and optionally release RTX VRAM.
+    std::unordered_set<std::string> watched = gAutoLitPanels;
+    watched.insert(gSuspendedReaPencilPanels.begin(), gSuspendedReaPencilPanels.end());
+
+    bool newlySuspended = false;
+    for (const std::string& p : watched) {
+        if (gAutoLitPendingPanels.find(p) != gAutoLitPendingPanels.end()) continue;
+        const std::string curOv = queryPanelOverrideName(p);
+        if (curOv != kOverrideName) {
+            gAutoLitPanels.erase(p);
+            gAutoLitPendingPanels.erase(p);
+            gSuspendedReaPencilPanels.erase(p);
+            continue;
         }
-        if (suspendedAny && gLightsOffMode == 0 && !anyPanelUsesReaPencil()) {
-            MGlobal::executePythonCommand(
-                "import reatoon.toon_viewport as _tv; _tv.release_gpu(keep_cpu_cache=True)",
-                false, false
-            );
+        M3dView view;
+        M3dView::LightingMode lm = M3dView::kLightDefault;
+        if (!M3dView::getM3dViewFromModelPanel(MString(p.c_str()), view) || !view.getLightingMode(lm)) {
+            continue;
+        }
+        if (lm != M3dView::kLightAll) {
+            if (gSuspendedReaPencilPanels.insert(p).second) {
+                newlySuspended = true;
+            }
+        } else {
+            if (gSuspendedReaPencilPanels.erase(p) > 0) {
+                gPythonNeedsSetup = true;
+            }
         }
     }
 
-    // 2) Panels suspended in native VP2 -> if Use All Lights turned back ON, switch right back to ReaPencil Preview!
-    if (!gSuspendedReaPencilPanels.empty()) {
-        std::vector<std::string> suspList(gSuspendedReaPencilPanels.begin(), gSuspendedReaPencilPanels.end());
-        for (const std::string& p : suspList) {
-            M3dView view;
-            M3dView::LightingMode lm = M3dView::kLightDefault;
-            if (!M3dView::getM3dViewFromModelPanel(MString(p.c_str()), view) || !view.getLightingMode(lm)) {
-                continue;
-            }
-            if (lm == M3dView::kLightAll) {
-                const std::string curOv = queryPanelOverrideName(p);
-                if (curOv.empty()) {
-                    gSuspendedReaPencilPanels.erase(p);
-                    gAutoLitPanels.insert(p);
-                    gAutoLitPendingPanels.erase(p);
-                    switchPanelOverrideNow(p, kOverrideName);
-                } else if (curOv != kOverrideName) {
-                    // User switched this panel to some other renderer override; stop auto-resuming ReaPencil.
-                    gSuspendedReaPencilPanels.erase(p);
-                }
-            }
-        }
+    if (newlySuspended && gLightsOffMode == 0 && !anyLitReaPencilPanel()) {
+        MGlobal::executePythonCommand(
+            "import reatoon.toon_viewport as _tv; _tv.release_gpu(keep_cpu_cache=True)",
+            false, false
+        );
     }
 }
 
@@ -12781,7 +12781,12 @@ public:
             }
         }
         if (!(lightingIsAll || pendingAutoLit)) {
-            if (auto fn = resolveOverridePanel()) fn("");
+            if (!panelStr.empty()) {
+                gSuspendedReaPencilPanels.insert(panelStr);
+            }
+            // Keep ReaPencil Line Preview outlines visible on top of fast native VP2 shading (stdScene),
+            // while skipping RTX/aiToon/PostProcess passes and keeping Renderer on "ReaPencil Preview"!
+            if (auto fn = resolveOverridePanel()) fn(destination.asChar());
             gRtxActiveThisFrame = false;
             if (gRtxFgBurst.hasPending()) {
                 clearFgPlaybackState();
@@ -12792,6 +12797,9 @@ public:
             ops.push_back(&hud);
             ops.push_back(&present);
             return MS::kSuccess;
+        }
+        if (!panelStr.empty()) {
+            gSuspendedReaPencilPanels.erase(panelStr);
         }
 
         if (auto fn = resolveOverridePanel()) fn(destination.asChar());

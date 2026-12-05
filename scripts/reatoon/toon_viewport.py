@@ -495,6 +495,16 @@ def create_arnold_atmosphere_volume():
     return node
 
 
+def is_panel_suspended(panel):
+    """Return True when ``panel`` was auto-switched to native VP2 by Use All Lights (7) OFF."""
+    if not panel or _library is None or not hasattr(_library, 'rp_toon_is_panel_suspended'):
+        return False
+    try:
+        return bool(_library.rp_toon_is_panel_suspended(str(panel).encode('utf-8')))
+    except Exception:
+        return False
+
+
 def rtx_lights_off_mode():
     """Return Use-All-Lights-OFF VP2 toggle mode: 1=Instant Resume (switch to VP2 + keep cache, default), 0=Free VRAM (switch to VP2 + release GPU)."""
     if cmds.optionVar(exists=RTX_LIGHTS_OFF_MODE_OPTION):
@@ -512,7 +522,7 @@ def set_rtx_lights_off_mode(mode):
     if m == 0:
         try:
             from . import preview_renderers
-            if not preview_renderers.any_active():
+            if not preview_renderers.any_override_active():
                 release_gpu(keep_cpu_cache=True)
         except Exception:
             pass
@@ -640,7 +650,7 @@ def _fg_pump_tick():
         else:
             return
         from . import preview_renderers
-        if not preview_renderers.any_active():
+        if not preview_renderers.any_override_active():
             return
         # Maya's Real-Time playback idle loop sleeps on the main thread between frames without
         # dispatching additional Qt timer ticks until the next timeline frame (e.g. 41.67ms).
@@ -774,7 +784,7 @@ def _schedule_rtx_refine(delay_ms=16):
             except Exception:
                 pass
             from . import preview_renderers
-            if not preview_renderers.any_active():
+            if not preview_renderers.any_override_active():
                 return
             if not _library.rp_toon_rtx_needs_refine():
                 return
@@ -820,7 +830,7 @@ def _schedule_vp_refresh(delay_ms=25):
         _vp_refresh_pending = False
         try:
             from . import preview_renderers
-            if not preview_renderers.any_active():
+            if not preview_renderers.any_override_active():
                 return
             cmds.refresh(currentView=True, force=True)
         except Exception:
@@ -923,7 +933,7 @@ def _on_playback_mode_changed(state=None, *_):
         _rtx_refine_pending = False
         try:
             from . import preview_renderers
-            if not preview_renderers.any_active():
+            if not preview_renderers.any_override_active():
                 return
         except Exception:
             pass
@@ -935,7 +945,7 @@ def _on_playback_mode_changed(state=None, *_):
             _library.rp_toon_rtx_fg_on_playback_stop()
         try:
             from . import preview_renderers
-            if not preview_renderers.any_active():
+            if not preview_renderers.any_override_active():
                 return
         except Exception:
             pass
@@ -947,7 +957,7 @@ def _on_time_changed(*_):
     global _last_proxy_sync_time
     try:
         from . import preview_renderers
-        if not preview_renderers.any_active():
+        if not preview_renderers.any_override_active():
             return
     except Exception:
         pass

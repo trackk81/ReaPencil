@@ -103,11 +103,32 @@ def register():
 
 _release_pending=False
 
+def is_suspended(panel):
+    if not panel:
+        return False
+    try:
+        from . import toon_viewport
+        return bool(toon_viewport.is_panel_suspended(panel))
+    except Exception:
+        return False
+
 def allowed(panel):
     if _override is None:return True
     return bool(cmds.modelPanel(panel,exists=True) and cmds.modelEditor(panel,q=True,rendererOverrideName=True)==NAME)
 
+def any_override_active():
+    """Return True when at least one ReaPencil Preview panel has Use All Lights ON (RTX/aiToon active)."""
+    if _override is None:return True
+    for panel in cmds.getPanel(type='modelPanel') or []:
+        try:
+            if cmds.modelEditor(panel,q=True,rendererOverrideName=True)==NAME and not is_suspended(panel):
+                return True
+        except RuntimeError:
+            continue
+    return False
+
 def any_active():
+    """Return True when any panel is using ReaPencil Preview (including Use-All-Lights-OFF VP2+Lines mode)."""
     if _override is None:return True
     for panel in cmds.getPanel(type='modelPanel') or []:
         try:

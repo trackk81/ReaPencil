@@ -18,6 +18,7 @@ import re
 from pathlib import Path
 
 WINDOW = 'reaPencilPostProcessWindow'
+WORKSPACE_CONTROL = 'reaPencilPostProcessWorkspaceControl'
 NODE_NAME = 'reaPencilPostProcess'
 ATTR_NAME = 'rpPostProcessJson'
 SCHEMA_VERSION = 1
@@ -1315,10 +1316,34 @@ def _maya_main_window():
     return None
 
 
+def _is_qt_valid(obj):
+    if obj is None:
+        return False
+    try:
+        _, _, _, shiboken = _import_qt()
+        return bool(shiboken.isValid(obj))
+    except Exception:
+        return True
+
+
+def _workspace_control_widget(ctrl_name=WORKSPACE_CONTROL):
+    """Return the Maya workspaceControl container as a QWidget, or None."""
+    try:
+        from maya import OpenMayaUI as omui
+        _, _, QtWidgets, shiboken = _import_qt()
+        ptr = omui.MQtUtil.findControl(ctrl_name)
+        if ptr is not None:
+            return shiboken.wrapInstance(int(ptr), QtWidgets.QWidget)
+    except Exception:
+        pass
+    return None
+
+
 def refresh_ui():
-    """Sync the open PySide6 Post-Processing window to ``_current_settings`` & active camera."""
+    """Sync the open PySide6 Post-Processing panel to ``_current_settings`` & active camera."""
     global _qt_window_ref
-    if _qt_window_ref is None:
+    if not _is_qt_valid(_qt_window_ref):
+        _qt_window_ref = None
         return
     try:
         _qt_window_ref.sync_from_state()
@@ -1326,23 +1351,12 @@ def refresh_ui():
         _qt_window_ref = None
 
 
-def show():
-    """Open (or focus) the DaVinci-style PySide6 ReaPencil Post-Processing & Camera DOF Studio window."""
-    global _qt_window_ref
+def _build_post_process_widget(parent=None):
+    """Build and return a fresh DaVinci-style PySide6 ReaPencil Post-Processing widget."""
     QtCore, QtGui, QtWidgets, _ = _import_qt()
-    sync_from_scene(refresh_window=False)
-
-    # Close any prior instance cleanly
-    if _qt_window_ref is not None:
-        try:
-            _qt_window_ref.close()
-            _qt_window_ref.deleteLater()
-        except Exception:
-            pass
-        _qt_window_ref = None
 
     _STYLESHEET = """
-    QDialog#reaPencilPostProcessWindow {
+    QWidget#reaPencilPostProcessWindow, QDialog#reaPencilPostProcessWindow {
         background-color: #1D1F23;
         color: #E2E5EA;
         font-family: "Malgun Gothic", "Segoe UI", sans-serif;
@@ -2126,14 +2140,14 @@ def show():
             self._collapsed = not self._collapsed
             self._apply_state()
 
-    class _PostProcessDialog(QtWidgets.QDialog):
+    class _PostProcessWidget(QtWidgets.QWidget):
         def __init__(self, parent=None):
             super().__init__(parent)
             self.setObjectName(WINDOW)
             self.setWindowTitle(_lbl('ReaPencil Post-Processing · DOF · Fog', 'ReaPencil 포스트 프로세싱 · DOF · 볼륨 포그'))
-            self.setWindowFlags(self.windowFlags() | QtCore.Qt.Window)
-            self.resize(508, 840)
-            self.setMinimumWidth(494)
+            self.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+            self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
+            self.setMinimumWidth(468)
             self.setStyleSheet(_STYLESHEET)
 
             self._syncing = False
@@ -3033,9 +3047,138 @@ def show():
             except Exception:
                 pass
 
-    dlg = _PostProcessDialog(parent=_maya_main_window())
-    _qt_window_ref = dlg
-    dlg.show()
-    dlg.raise_()
-    dlg.activateWindow()
-    return dlg
+    return _PostProcessWidget(parent=parent)
+
+
+def _attach_to_workspace_control(ctrl_name=WORKSPACE_CONTROL):
+    """Idempotently attach the Post-Processing widget into Maya's native dockable workspaceControl."""
+    global _qt_window_ref
+    QtCore, _, QtWidgets, _ = _import_qt()
+    host = _workspace_control_widget(ctrl_name)
+    if host is None:
+        return None
+
+    # Reuse live widget if already attached to this workspaceControl
+    if _is_qt_valid(_qt_window_ref) and _qt_window_ref.parent() is host:
+        _qt_window_ref._install_selection_job()
+        _qt_window_ref.sync_from_state()
+        return _qt_window_ref
+
+    layout = host.layout()
+    if layout is None:
+        layout = QtWidgets.QVBoxLayout(host)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+
+    # Clear any stale child widgets inside the workspaceControl
+    while layout.count():
+        item = layout.takeAt(0)
+        child = item.widget()
+        if child is not None:
+            try:
+                if hasattr(child, '_remove_selection_job'):
+                    child._remove_selection_job()
+                child.setParent(None)
+                child.deleteLater()
+            except Exception:
+                pass
+
+    widget = _build_post_process_widget(parent=host)
+    layout.addWidget(widget)
+    _qt_window_ref = widget
+
+    def _on_destroyed(_obj=None, w=widget):
+        global _qt_window_ref
+        try:
+            w._remove_selection_job()
+        except Exception:
+            pass
+        if _qt_window_ref is w:
+            _qt_window_ref = None
+
+    widget.destroyed.connect(_on_destroyed)
+    return widget
+
+
+def _restore_workspace_control():
+    """Maya workspaceControl uiScript callback: restore docked panel across Maya restarts."""
+    try:
+        sync_from_scene(refresh_window=False)
+        _attach_to_workspace_control(WORKSPACE_CONTROL)
+    except Exception:
+        pass
+
+
+def _on_workspace_control_closed():
+    """Maya workspaceControl closeCommand callback: release selection listener while hidden."""
+    if _is_qt_valid(_qt_window_ref):
+        try:
+            _qt_window_ref._remove_selection_job()
+        except Exception:
+            pass
+
+
+def show():
+    """Open (or raise) the dockable ReaPencil Post-Processing & Camera DOF Studio workspace panel."""
+    global _qt_window_ref
+    QtCore, _, _, _ = _import_qt()
+    sync_from_scene(refresh_window=False)
+
+    # Primary path: native Maya dockable workspaceControl (drags & docks anywhere like Attribute Editor / Outliner)
+    try:
+        cmds = _maya_cmds()
+        title = _lbl('ReaPencil Post-Processing', 'ReaPencil 포스트 프로세싱')
+        ui_script = 'import reatoon.post_process as _rpp; _rpp._restore_workspace_control()'
+        close_cmd = 'import reatoon.post_process as _rpp; _rpp._on_workspace_control_closed()'
+        if cmds.workspaceControl(WORKSPACE_CONTROL, query=True, exists=True):
+            widget = _attach_to_workspace_control(WORKSPACE_CONTROL)
+            cmds.workspaceControl(
+                WORKSPACE_CONTROL,
+                edit=True,
+                label=title,
+                uiScript=ui_script,
+                closeCommand=close_cmd,
+                visible=True,
+                restore=True,
+            )
+            if widget is not None:
+                widget._install_selection_job()
+                widget.sync_from_state()
+                return widget
+        else:
+            cmds.workspaceControl(
+                WORKSPACE_CONTROL,
+                label=title,
+                retain=True,
+                floating=True,
+                initialWidth=508,
+                initialHeight=840,
+                minimumWidth=468,
+                widthProperty='free',
+                heightProperty='free',
+                uiScript=ui_script,
+                closeCommand=close_cmd,
+            )
+            widget = _attach_to_workspace_control(WORKSPACE_CONTROL)
+            if widget is not None:
+                return widget
+    except Exception:
+        pass
+
+    # Fallback: standalone top-level window if workspaceControl is unavailable
+    if _is_qt_valid(_qt_window_ref):
+        try:
+            _qt_window_ref.close()
+            _qt_window_ref.deleteLater()
+        except Exception:
+            pass
+        _qt_window_ref = None
+
+    widget = _build_post_process_widget(parent=_maya_main_window())
+    widget.setWindowFlags(widget.windowFlags() | QtCore.Qt.Window)
+    widget.resize(508, 840)
+    _qt_window_ref = widget
+    widget.show()
+    widget.raise_()
+    widget.activateWindow()
+    return widget
