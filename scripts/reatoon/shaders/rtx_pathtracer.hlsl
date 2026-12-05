@@ -684,7 +684,13 @@ float4 evalWorldProjLayer(
 ) {
     float4 pCol = float4(1.0f, 1.0f, 1.0f, 1.0f);
     float pVal = 1.0f;
-    if ((pl.flags & 131072u) != 0u) {
+    if ((pl.flags & 262144u) != 0u) {
+        // Real-time samplerInfo.pointWorld / pointObj linear coordinate LUT (dot(worldPos, v0.xyz) + v0.w)
+        float4 v0 = projParamVec(pl.worldToProjUv, 0u);
+        float coord = dot(worldPos, v0.xyz) + v0.w;
+        pCol = sampleLut1D(pl.projTexIdx, saturate(coord));
+        pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    } else if ((pl.flags & 131072u) != 0u) {
         // Real-time aiDot(aiStateVector.N, targetDir) world-space normal directional mask
         float4 v0 = projParamVec(pl.worldToProjUv, 0u);
         float nd = dot(normalize(N), v0.xyz);
@@ -788,16 +794,26 @@ float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary) {
 
 // --- Shadow Ray with Colored Transmissive Attenuation, Glass & Alpha Cutout ---
 float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
-    float3 transmittance = float3(1.0f, 1.0f, 1.0f);
-    float3 curOrig = origin;
     float remT = max(tMax - 2e-3f, 2e-3f);
     const bool opaqueOnly = ((gSceneFlags & 1u) == 0u);
-    const uint rayFlags = opaqueOnly
-        ? (RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER)
-        : RAY_FLAG_NONE;
+    if (opaqueOnly) {
+        RayDesc ray;
+        ray.Origin = origin;
+        ray.Direction = dir;
+        ray.TMin = 1e-3f;
+        ray.TMax = remT;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+        q.TraceRayInline(gScene, RAY_FLAG_NONE, 0x02u, ray);
+        q.Proceed();
+        return (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? float3(0.0f, 0.0f, 0.0f) : float3(1.0f, 1.0f, 1.0f);
+    }
+
+    float3 transmittance = float3(1.0f, 1.0f, 1.0f);
+    float3 curOrig = origin;
+    const uint maxSteps = ((gSceneFlags & 2u) != 0u) ? 3u : 6u;
 
     [loop]
-    for (uint step = 0u; step < 6u; ++step) {
+    for (uint step = 0u; step < maxSteps; ++step) {
         if (remT <= 2e-3f) break;
         RayDesc ray;
         ray.Origin = curOrig;
@@ -805,13 +821,8 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
         ray.TMin = 1e-3f;
         ray.TMax = remT;
 
-        RayQuery<RAY_FLAG_NONE> q;
-        q.TraceRayInline(gScene, rayFlags, 0x02u, ray);
-
-        if (opaqueOnly) {
-            q.Proceed();
-            return (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? float3(0.0f, 0.0f, 0.0f) : float3(1.0f, 1.0f, 1.0f);
-        }
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+        q.TraceRayInline(gScene, RAY_FLAG_NONE, 0x02u, ray);
 
         while (q.Proceed()) {
             if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
@@ -1014,7 +1025,7 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
 
     const bool opaqueOnly = ((gSceneFlags & 1u) == 0u);
     const uint rayFlags = opaqueOnly ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
-    RayQuery<RAY_FLAG_NONE> q;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(gScene, rayFlags, mask, ray);
 
     if (opaqueOnly) {
@@ -1194,7 +1205,7 @@ EvalMat evaluateMaterial(
         coatW = saturate(coatW * sampleMatTex(m.coatTexIdx, baseUv).r);
     }
     if (m.projLayerCount > 0u) {
-        const uint kDynMask = (2048u | 4096u | 8192u | 16384u | 32768u | 65536u | 131072u);
+        const uint kDynMask = (2048u | 4096u | 8192u | 16384u | 32768u | 65536u | 131072u | 262144u);
         [loop]
         for (uint pi = 0u; pi < m.projLayerCount; ++pi) {
             RtxWorldProjLayer pl = gProjLayers[m.projLayerStart + pi];
@@ -1828,21 +1839,83 @@ void evalAnalyticalLightsSplit(
     outSpec = float3(0, 0, 0);
     if (gLightCount == 0u) return;
 
+    // Zero-spill Weighted Reservoir Importance Sampling (RIS) for indirect bounces when >2 lights exist:
+    // Evaluates power * 1/d^2 * facing weight in pure ALU and traces ONLY 1 unbiased shadow ray instead of 4!
+    bool useIndirectRis = (!evalAllPrimary && gLightCount > 2u);
+    uint risWinner = 0u;
+    float risWeightScale = 1.0f;
+    if (useIndirectRis) {
+        float wSum = 0.0f;
+        float wPicked = 0.0f;
+        bool hasWinner = false;
+        [loop]
+        for (uint li = 0u; li < gLightCount; ++li) {
+            if (!isLightLinked(objId, li)) continue;
+            RtxLight cand = gLights[li];
+            if (cand.indirectScale <= 1e-5f) continue;
+            float ds = ((cand.flags & 1u) != 0u) ? cand.diffScale : 0.0f;
+            float ss = ((cand.flags & 2u) != 0u) ? cand.specScale : 0.0f;
+            if (ds <= 1e-5f && ss <= 1e-5f) continue;
+            float basePower = luminance(cand.colorInt) * cand.indirectScale * max(ds, ss);
+            if (basePower <= 1e-7f) continue;
+            float w = 0.0f;
+            if (cand.type == 0u) {
+                float nd = dot(N, normalize(cand.dir));
+                if (nd > 0.0f) w = basePower * nd;
+            } else {
+                float3 toC = cand.pos - pos;
+                float d2 = max(dot(toC, toC), 1e-3f);
+                if (cand.decay.w > cand.decay.z + 1e-5f) {
+                    float farB = cand.decay.w + ((cand.type == 3u) ? (cand.extra.x + cand.extra.y) : 0.0f);
+                    if (d2 >= farB * farB) continue;
+                }
+                float invD = rsqrt(d2);
+                float3 lDirApprox = toC * invD;
+                float nd = dot(N, lDirApprox);
+                if (cand.type == 3u) {
+                    float3 qN = normalize(cand.dir);
+                    float h = dot(pos - cand.pos, qN);
+                    if (h <= 1e-4f) continue;
+                    nd = max(nd, 0.1f); // Large quad can straddle horizon
+                    bool isNorm = ((cand.flags & 4u) != 0u);
+                    float areaMul = isNorm ? 1.0f : max(cand.extra.w, 1e-4f);
+                    w = basePower * areaMul * nd / max(d2, max(cand.extra.w, 1e-2f));
+                } else {
+                    if (nd <= 0.0f) continue;
+                    if (cand.type == 2u && dot(-lDirApprox, normalize(cand.dir)) <= cand.extra.x) continue;
+                    w = basePower * nd / max(d2, cand.radius * cand.radius + 1e-3f);
+                }
+            }
+            if (w > 1e-8f) {
+                wSum += w;
+                if (rand01(rng) * wSum < w) {
+                    risWinner = li;
+                    wPicked = w;
+                    hasWinner = true;
+                }
+            }
+        }
+        if (!hasWinner || wPicked <= 1e-8f) return;
+        risWeightScale = wSum / wPicked;
+    }
+
     uint maxEval = evalAllPrimary
         ? (((gSceneFlags & 2u) != 0u) ? 4u : ((gSppThisFrame >= 4u) ? 6u : 8u))
-        : 4u;
+        : 2u;
     uint nEval = min(gLightCount, maxEval);
-    bool stratified = (gLightCount > maxEval);
+    bool stratified = (!useIndirectRis) && (gLightCount > maxEval);
     uint ringOffset = stratified ? min((uint)(rand01(rng) * float(gLightCount)), gLightCount - 1u) : 0u;
     float basePickScale = stratified ? (float(gLightCount) / float(nEval)) : 1.0f;
 
     float3 shadowOrig = pos + geomN * 2e-3f;
+    uint loopStart = useIndirectRis ? risWinner : 0u;
+    uint loopEnd = useIndirectRis ? (risWinner + 1u) : gLightCount;
 
     [loop]
-    for (uint i = 0u; i < gLightCount; ++i) {
+    for (uint i = loopStart; i < loopEnd; ++i) {
         RtxLight lt = gLights[i];
-        bool isBoundedLocal = ((lt.type == 1u || lt.type == 2u) && (lt.decay.w > lt.decay.z + 1e-5f));
-        float lightPickScale = 1.0f;
+        bool isBoundedLocal = (!useIndirectRis) && ((lt.type == 1u || lt.type == 2u) && (lt.decay.w > lt.decay.z + 1e-5f));
+        float lightPickScale = useIndirectRis ? risWeightScale : 1.0f;
         if (isBoundedLocal) {
             float3 dpChk = lt.pos - pos;
             if (dot(dpChk, dpChk) >= lt.decay.w * lt.decay.w) continue;
@@ -1902,7 +1975,7 @@ void evalAnalyticalLightsSplit(
             float su, sv;
             float3 sp;
 
-            bool nearQuad = (dCenterSq < 9.0f * area) || (h < 2.0f * max(lt.extra.x, lt.extra.y));
+            bool nearQuad = ((gSceneFlags & 2u) == 0u) && ((dCenterSq < 9.0f * area) || (h < 2.0f * max(lt.extra.x, lt.extra.y)));
             if (spreadP < 12.0f && nearQuad) {
                 SphQuad sq = initSphQuad(pos, lt.pos, lt.axisU, lt.axisV, lt.extra.x, lt.extra.y);
                 if (sq.S > 1e-4f) {
@@ -2985,8 +3058,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 exitHit.outGeomN = hit.geomN;
                 exitHit.outShadN = N;
 
+                const uint maxSssSteps = ((gSceneFlags & 2u) != 0u) ? 16u : 64u;
+                const uint sssRrStart = ((gSceneFlags & 2u) != 0u) ? 6u : 16u;
                 [loop]
-                for (uint wStep = 0u; wStep < 64u; ++wStep) {
+                for (uint wStep = 0u; wStep < maxSssSteps; ++wStep) {
                     float tScat = -log(max(1.0f - rand01(rng), 1e-6f)) / max(sigC, 1e-4f);
                     exitHit = traceSssBoundary(walkPos, walkDir, tScat);
                     if (exitHit.valid) {
@@ -2996,7 +3071,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     walkPos = walkPos + walkDir * tScat;
                     walkScalar *= albC;
                     walkDir = sampleHenyeyGreenstein(walkDir, em.sssAniso, rand2(rng));
-                    if (wStep >= 16u) {
+                    if (wStep >= sssRrStart) {
                         float pSurv = clamp(walkScalar, 0.08f, 0.96f);
                         if (rand01(rng) > pSurv) break;
                         walkScalar /= pSurv;

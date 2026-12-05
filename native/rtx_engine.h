@@ -23,8 +23,10 @@ inline uint32_t packOctNormal(float nx, float ny, float nz) {
             oy = ty;
         }
     }
-    int ix = std::clamp(static_cast<int>(std::round(ox * 32767.0f)), -32767, 32767);
-    int iy = std::clamp(static_cast<int>(std::round(oy * 32767.0f)), -32767, 32767);
+    int ix = static_cast<int>(ox * 32767.0f + (ox >= 0.0f ? 0.5f : -0.5f));
+    int iy = static_cast<int>(oy * 32767.0f + (oy >= 0.0f ? 0.5f : -0.5f));
+    if (ix < -32767) ix = -32767; else if (ix > 32767) ix = 32767;
+    if (iy < -32767) iy = -32767; else if (iy > 32767) iy = 32767;
     return (static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int16_t>(ix)))) |
            (static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int16_t>(iy))) << 16u);
 }
@@ -371,6 +373,10 @@ public:
     // When dirtyCount > 0, only [dirtyStart .. dirtyStart+dirtyCount) is copied to GPU!
     // When uvOnly == true, skips BLAS refit & TLAS rebuild completely (zero BVH cost for UV editing!).
     bool updateDynamicVertices(const RtxVertex* dynVerts, uint32_t dynVertCount, uint32_t dirtyStart = 0u, uint32_t dirtyCount = 0u, bool uvOnly = false);
+    // Direct L1-hot parallel worker staging: returns mapped GPU UPLOAD staging pointer (seeded on first use)
+    // so worker threads can scatter dirty 4K-vert chunks straight into staging with zero extra main-thread memcpy!
+    RtxVertex* beginDynamicStaging(const RtxVertex* seedVerts, uint32_t expectedCount);
+    bool commitDynamicStaging(uint32_t expectedCount, uint32_t dirtyStart, uint32_t dirtyCount, bool uvOnly = false);
     bool updateOverlayVertices(const RtxVertex* ovVerts, uint32_t ovVertCount, uint32_t dirtyStart = 0u, uint32_t dirtyCount = 0u, bool uvOnly = false);
     // Zero-BLAS-refit in-place static VB range update (e.g. UV editing on a static mesh without promoting or retiring it!)
     bool updateStaticVerticesRange(uint32_t firstVert, const RtxVertex* verts, uint32_t vertCount);

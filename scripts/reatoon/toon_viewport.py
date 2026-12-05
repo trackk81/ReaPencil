@@ -1577,6 +1577,16 @@ def _bind_abi(lib):
             c.c_void_p, c.c_void_p, c.c_void_p,
         ]
         lib.rp_toon_remap_hsv_rgba.restype = None
+    if hasattr(lib, 'rp_toon_remap_hsv_rgb'):
+        lib.rp_toon_remap_hsv_rgb.argtypes = [
+            c.c_void_p, c.c_void_p, c.c_int,
+            c.c_float, c.c_float, c.c_float, c.c_float,
+            c.c_void_p, c.c_void_p, c.c_void_p,
+        ]
+        lib.rp_toon_remap_hsv_rgb.restype = None
+    if hasattr(lib, 'rp_toon_scan_scene_meshes'):
+        lib.rp_toon_scan_scene_meshes.argtypes = []
+        lib.rp_toon_scan_scene_meshes.restype = c.c_char_p
     if hasattr(lib, 'rp_toon_remap_value_rgba'):
         lib.rp_toon_remap_value_rgba.argtypes = [
             c.c_void_p, c.c_void_p, c.c_int,
@@ -2504,8 +2514,24 @@ def _scalar_curve_lut(node, attr):
 
 
 def _apply_remap_hsv_fast(rgb, imin, imax, omin, omax, h_lut, h_id, s_lut, s_id, v_lut, v_id):
-    """Pure-NumPy (GIL-releasing) remapHsv; 15x faster value-only fast path when hue & sat are identity."""
-    arr = np.asarray(rgb, dtype=np.float32)
+    """Multi-threaded native C++ remapHsv fast path (with pure-NumPy fallback)."""
+    arr = np.ascontiguousarray(rgb, dtype=np.float32)
+    lib = _library
+    if lib is not None and hasattr(lib, 'rp_toon_remap_hsv_rgb') and arr.ndim >= 2 and arr.shape[-1] == 3:
+        n_px = int(arr.size // 3)
+        if n_px >= 1024:
+            out = np.empty_like(arr)
+            hl = np.ascontiguousarray(h_lut, dtype=np.float32) if (not h_id and h_lut is not None) else None
+            sl = np.ascontiguousarray(s_lut, dtype=np.float32) if (not s_id and s_lut is not None) else None
+            vl = np.ascontiguousarray(v_lut, dtype=np.float32) if (not v_id and v_lut is not None) else None
+            lib.rp_toon_remap_hsv_rgb(
+                arr.ctypes.data, out.ctypes.data, n_px,
+                float(imin), float(imax), float(omin), float(omax),
+                hl.ctypes.data if hl is not None else 0,
+                sl.ctypes.data if sl is not None else 0,
+                vl.ctypes.data if vl is not None else 0,
+            )
+            return out
     span = max(imax - imin, 1e-6)
     if h_id and s_id:
         v = np.maximum(np.maximum(arr[..., 0], arr[..., 1]), arr[..., 2])
@@ -2514,9 +2540,13 @@ def _apply_remap_hsv_fast(rgb, imin, imax, omin, omax, h_lut, h_id, s_lut, s_id,
             v_mapped = v_lut[np.clip(v_norm * 511.0, 0.0, 511.0).astype(np.int32)]
         else:
             v_mapped = v_norm
-        v_new = omin + v_mapped * (omax - omin)
-        scale = np.where(v > 1e-7, v_new / np.maximum(v, 1e-7), 0.0).astype(np.float32)
-        return (arr * scale[..., None]).astype(np.float32)
+        v_new = (omin + v_mapped * (omax - omin)).astype(np.float32)
+        zero_mask = (v <= 1e-7)
+        scale = np.where(zero_mask, 0.0, v_new / np.maximum(v, 1e-7)).astype(np.float32)
+        out_rgb = (arr * scale[..., None]).astype(np.float32)
+        if np.any(zero_mask):
+            out_rgb[zero_mask] = v_new[zero_mask, None]
+        return out_rgb
     h, s, v = _rgb_to_hsv_np(arr)
     v_norm = np.clip((v - imin) / span, 0.0, 1.0)
     if not h_id and h_lut is not None:
@@ -6561,6 +6591,93 @@ def _eval_facing_ramp_1d_rgba(ramp_node):
     return rgba, sig
 
 
+def _extract_world_proj_rgb_input(node, compound_attr, ch_suffixes, default_rgb, depth):
+    """Resolve either compound input (e.g. .color) OR per-channel inputs (.colorR/.colorG/.colorB)
+    into a world-proj / dynamic-DXR chain dict."""
+    src_n, src_p = _source_node(node, compound_attr)
+    if src_n:
+        return _extract_world_proj_chain(src_n, depth + 1, out_plug=src_p)
+    ch_srcs = [_source_node(node, f'{compound_attr}{s}') for s in ch_suffixes]
+    if not any(s for s, _ in ch_srcs):
+        return None
+    # Fast path: all 3 channels connected to the exact same source plug (e.g. samplerInfo.facingRatio -> colorR/G/B)
+    s0, p0 = ch_srcs[0]
+    if s0 and all(sn == s0 and sp == p0 for sn, sp in ch_srcs):
+        sub = _extract_world_proj_chain(s0, depth + 1, out_plug=p0)
+        if sub is None:
+            return None
+        # Broadcast the selected scalar channel to all 3 RGB channels if p0 selects a single channel
+        if p0 and (p0.endswith(('R', 'G', 'B', 'X', 'Y', 'Z')) or 'Alpha' in p0):
+            arr = sub['arr'].copy()
+            if 'Alpha' in p0:
+                ch = arr[..., 3]
+                oc = float(0.2126 * sub['outside_rgb'][0] + 0.7152 * sub['outside_rgb'][1] + 0.0722 * sub['outside_rgb'][2])
+            elif p0.endswith(('G', 'Y')):
+                ch = arr[..., 1]
+                oc = float(sub['outside_rgb'][1])
+            elif p0.endswith(('B', 'Z')):
+                ch = arr[..., 2]
+                oc = float(sub['outside_rgb'][2])
+            else:
+                ch = arr[..., 0]
+                oc = float(sub['outside_rgb'][0])
+            arr[..., 0] = arr[..., 1] = arr[..., 2] = ch
+            sub = dict(sub)
+            sub['arr'] = arr
+            sub['outside_rgb'] = (oc, oc, oc)
+            sub['sig'] = ('wproj_ch3', sub['sig'], p0)
+        return sub
+    # Mixed channels: combine dynamic channel(s) with static constant values on unconnected channels
+    base_c = list(_get_rgb(node, compound_attr, default_rgb))
+    ch_subs = [None, None, None]
+    ref_sub = None
+    for ci, (sn, sp) in enumerate(ch_srcs):
+        if sn:
+            csub = _extract_world_proj_chain(sn, depth + 1, out_plug=sp)
+            if csub is not None:
+                ch_subs[ci] = (csub, sp)
+                if ref_sub is None:
+                    ref_sub = csub
+            else:
+                cc, ca, _ = _evaluate_color_source(sn, depth + 1, out_plug=sp)
+                sv, _ = _extract_plug_scalar(ca, cc, sn, sp, depth + 1)
+                base_c[ci] = float(sv)
+    if ref_sub is None:
+        return None
+    arr = np.ones_like(ref_sub['arr'], dtype=np.float32)
+    out_rgb = [base_c[0], base_c[1], base_c[2]]
+    ch_sigs = []
+    for ci in range(3):
+        if ch_subs[ci] is not None:
+            csub, sp = ch_subs[ci]
+            if csub['arr'].shape != arr.shape:
+                ch_sigs.append(('const', round(base_c[ci], 4)))
+                arr[..., ci] = np.float32(base_c[ci])
+                continue
+            sp_s = sp or ''
+            if 'Alpha' in sp_s:
+                arr[..., ci] = csub['arr'][..., 3]
+                out_rgb[ci] = float(0.2126 * csub['outside_rgb'][0] + 0.7152 * csub['outside_rgb'][1] + 0.0722 * csub['outside_rgb'][2])
+            elif sp_s.endswith(('G', 'Y')):
+                arr[..., ci] = csub['arr'][..., 1]
+                out_rgb[ci] = float(csub['outside_rgb'][1])
+            elif sp_s.endswith(('B', 'Z')):
+                arr[..., ci] = csub['arr'][..., 2]
+                out_rgb[ci] = float(csub['outside_rgb'][2])
+            else:
+                arr[..., ci] = csub['arr'][..., 0]
+                out_rgb[ci] = float(csub['outside_rgb'][0])
+            ch_sigs.append((csub['sig'], sp_s))
+        else:
+            arr[..., ci] = np.float32(base_c[ci])
+            ch_sigs.append(('const', round(base_c[ci], 4)))
+    res = dict(ref_sub)
+    res['arr'] = arr
+    res['outside_rgb'] = (float(out_rgb[0]), float(out_rgb[1]), float(out_rgb[2]))
+    res['sig'] = ('wproj_chmix', tuple(ch_sigs))
+    return res
+
+
 def _extract_world_proj_chain(node, depth=0, out_plug=None):
     """Walk unary color/scalar wrappers (luminance/reverse/remapHsv/remapValue/remapColor/setRange/clamp),
     blendColors/aiMixRgba/condition, and layeredTexture(Multiply: proj * uv_mask) down to a 3D Maya projection node
@@ -6575,23 +6692,71 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
     nt = cmds.nodeType(node)
 
     if nt == 'samplerInfo':
-        is_flipped = bool(out_plug and 'flippedNormal' in out_plug)
-        t = np.linspace(0.0, 1.0, RAMP_WIDTH, dtype=np.float32)
-        rgba = np.ones((1, RAMP_WIDTH, 4), dtype=np.float32)
-        rgba[0, :, 0] = t
-        rgba[0, :, 1] = t
-        rgba[0, :, 2] = t
-        return dict(
-            mat16=_IDENTITY_MAT16,
-            arr=rgba,
-            sig=('fn_direct' if is_flipped else 'fr_direct', 'samplerInfo'),
-            clamp_outside=False,
-            outside_rgb=(0.0, 0.0, 0.0),
-            uv_mask_tex=-1,
-            uv_mask_is_alpha=False,
-            is_facing_ratio=(not is_flipped),
-            dyn_flags=(65536 if is_flipped else 0),
-        )
+        plug_s = str(out_plug or '')
+        if 'flippedNormal' in plug_s:
+            t = np.linspace(0.0, 1.0, RAMP_WIDTH, dtype=np.float32)
+            rgba = np.ones((1, RAMP_WIDTH, 4), dtype=np.float32)
+            rgba[0, :, 0] = t
+            rgba[0, :, 1] = t
+            rgba[0, :, 2] = t
+            return dict(
+                mat16=_IDENTITY_MAT16,
+                arr=rgba,
+                sig=('fn_direct', 'samplerInfo'),
+                clamp_outside=False,
+                outside_rgb=(0.0, 0.0, 0.0),
+                uv_mask_tex=-1,
+                uv_mask_is_alpha=False,
+                is_facing_ratio=False,
+                dyn_flags=65536,
+            )
+        if not plug_s or 'facingRatio' in plug_s:
+            t = np.linspace(0.0, 1.0, RAMP_WIDTH, dtype=np.float32)
+            rgba = np.ones((1, RAMP_WIDTH, 4), dtype=np.float32)
+            rgba[0, :, 0] = t
+            rgba[0, :, 1] = t
+            rgba[0, :, 2] = t
+            return dict(
+                mat16=_IDENTITY_MAT16,
+                arr=rgba,
+                sig=('fr_direct', 'samplerInfo'),
+                clamp_outside=False,
+                outside_rgb=(0.0, 0.0, 0.0),
+                uv_mask_tex=-1,
+                uv_mask_is_alpha=False,
+                is_facing_ratio=True,
+                dyn_flags=0,
+            )
+        _coord_axes = {
+            'pointWorldX': 0, 'pointWorldY': 1, 'pointWorldZ': 2,
+            'pointObjX': 0, 'pointObjY': 1, 'pointObjZ': 2,
+        }
+        if plug_s in _coord_axes:
+            ax = _coord_axes[plug_s]
+            t = np.linspace(0.0, 1.0, RAMP_WIDTH, dtype=np.float32)
+            rgba = np.ones((1, RAMP_WIDTH, 4), dtype=np.float32)
+            rgba[0, :, 0] = t
+            rgba[0, :, 1] = t
+            rgba[0, :, 2] = t
+            mat16 = (
+                1.0 if ax == 0 else 0.0, 1.0 if ax == 1 else 0.0, 1.0 if ax == 2 else 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            )
+            return dict(
+                mat16=mat16,
+                arr=rgba,
+                sig=('wcoord_direct', plug_s),
+                clamp_outside=False,
+                outside_rgb=(0.0, 0.0, 0.0),
+                uv_mask_tex=-1,
+                uv_mask_is_alpha=False,
+                is_facing_ratio=False,
+                dyn_flags=262144,
+                raw_coord_axis=ax,
+            )
+        return None
 
     if nt == 'aiAmbientOcclusion':
         far_clip = _get_float(node, 'farClip', 100.0)
@@ -6845,8 +7010,7 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
         )
 
     if nt == 'luminance':
-        src_n, src_p = _source_node(node, 'value')
-        sub = _extract_world_proj_chain(src_n, depth + 1, out_plug=src_p)
+        sub = _extract_world_proj_rgb_input(node, 'value', ('R', 'G', 'B'), (0.0, 0.0, 0.0), depth)
         if sub is None:
             return None
         arr = sub['arr']
@@ -6865,8 +7029,7 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
         return sub
 
     if nt == 'reverse':
-        src_n, src_p = _source_node(node, 'input', 'inputX')
-        sub = _extract_world_proj_chain(src_n, depth + 1, out_plug=src_p)
+        sub = _extract_world_proj_rgb_input(node, 'input', ('X', 'Y', 'Z'), (0.0, 0.0, 0.0), depth)
         if sub is None:
             return None
         arr = sub['arr'].copy()
@@ -6879,8 +7042,7 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
         return sub
 
     if nt == 'remapHsv':
-        src_n, src_p = _source_node(node, 'color')
-        sub = _extract_world_proj_chain(src_n, depth + 1, out_plug=src_p)
+        sub = _extract_world_proj_rgb_input(node, 'color', ('R', 'G', 'B'), (0.5, 0.5, 0.5), depth)
         if sub is None:
             return None
         arr = sub['arr'].copy()
@@ -6893,8 +7055,7 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
         return sub
 
     if nt == 'remapColor':
-        src_n, src_p = _source_node(node, 'color', 'colorR')
-        sub = _extract_world_proj_chain(src_n, depth + 1, out_plug=src_p)
+        sub = _extract_world_proj_rgb_input(node, 'color', ('R', 'G', 'B'), (0.0, 0.0, 0.0), depth)
         if sub is None:
             return None
         imin = _get_float(node, 'inputMin', 0.0)
@@ -6926,19 +7087,41 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
         return sub
 
     if nt in ('remapValue', 'aiRange', 'setRange', 'clamp'):
-        in_attr = 'inputValue' if nt == 'remapValue' else ('value' if nt == 'setRange' else 'input')
-        src_n, src_p = _source_node(node, in_attr)
-        sub = _extract_world_proj_chain(src_n, depth + 1, out_plug=src_p)
+        if nt == 'remapValue':
+            src_n, src_p = _source_node(node, 'inputValue')
+            sub = _extract_world_proj_chain(src_n, depth + 1, out_plug=src_p)
+        elif nt == 'setRange':
+            sub = _extract_world_proj_rgb_input(node, 'value', ('X', 'Y', 'Z'), (0.0, 0.0, 0.0), depth)
+        else:
+            sub = _extract_world_proj_rgb_input(node, 'input', ('R', 'G', 'B'), (0.0, 0.0, 0.0), depth)
         if sub is None:
             return None
         arr = sub['arr'].copy()
         out_rgb = np.array(list(sub['outside_rgb']), dtype=np.float32)
+        raw_ax = sub.get('raw_coord_axis', None)
+        new_mat16 = sub['mat16']
         if nt == 'remapValue':
             imin, imax = _get_float(node, 'inputMin', 0.0), _get_float(node, 'inputMax', 1.0)
             omin, omax = _get_float(node, 'outputMin', 0.0), _get_float(node, 'outputMax', 1.0)
             v_lut, v_id = _scalar_curve_lut(node, 'value')
-            lum = (0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]).astype(np.float32)
-            t = np.clip((lum - imin) / max(imax - imin, 1e-6), 0.0, 1.0)
+            if raw_ax is not None:
+                # Fold world-coordinate [imin, imax] range directly into mat16 row 0; LUT spans normalized t in [0, 1]
+                denom = (imax - imin) if abs(imax - imin) > 1e-6 else 1.0
+                inv_d = 1.0 / denom
+                new_mat16 = (
+                    inv_d if raw_ax == 0 else 0.0,
+                    inv_d if raw_ax == 1 else 0.0,
+                    inv_d if raw_ax == 2 else 0.0,
+                    -imin * inv_d,
+                    0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 1.0,
+                )
+                t = np.clip(arr[..., 0], 0.0, 1.0).astype(np.float32)
+                raw_ax = None
+            else:
+                lum = (0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]).astype(np.float32)
+                t = np.clip((lum - imin) / max(imax - imin, 1e-6), 0.0, 1.0)
             cv = v_lut[np.clip(t * 511.0, 0.0, 511.0).astype(np.int32)] if (not v_id and v_lut is not None) else t
             ov = (omin + cv * (omax - omin)).astype(np.float32)
             arr[..., 0] = arr[..., 1] = arr[..., 2] = ov
@@ -6952,18 +7135,50 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
         elif nt == 'aiRange':
             imin, imax = _get_float(node, 'inputMin', 0.0), _get_float(node, 'inputMax', 1.0)
             omin, omax = _get_float(node, 'outputMin', 0.0), _get_float(node, 'outputMax', 1.0)
-            span = max(imax - imin, 1e-6)
-            arr[..., :3] = (omin + np.clip((arr[..., :3] - imin) / span, 0.0, 1.0) * (omax - omin)).astype(np.float32)
-            out_rgb = (omin + np.clip((out_rgb - imin) / span, 0.0, 1.0) * (omax - omin)).astype(np.float32)
+            if raw_ax is not None:
+                denom = (imax - imin) if abs(imax - imin) > 1e-6 else 1.0
+                inv_d = 1.0 / denom
+                new_mat16 = (
+                    inv_d if raw_ax == 0 else 0.0,
+                    inv_d if raw_ax == 1 else 0.0,
+                    inv_d if raw_ax == 2 else 0.0,
+                    -imin * inv_d,
+                    0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 1.0,
+                )
+                arr[..., :3] = (omin + np.clip(arr[..., :3], 0.0, 1.0) * (omax - omin)).astype(np.float32)
+                raw_ax = None
+            else:
+                span = max(imax - imin, 1e-6)
+                arr[..., :3] = (omin + np.clip((arr[..., :3] - imin) / span, 0.0, 1.0) * (omax - omin)).astype(np.float32)
+                out_rgb = (omin + np.clip((out_rgb - imin) / span, 0.0, 1.0) * (omax - omin)).astype(np.float32)
             wsig = ('wproj_airng', sub['sig'], round(imin, 4), round(imax, 4), round(omin, 4), round(omax, 4))
         elif nt == 'setRange':
             omin = np.array(_get_rgb(node, 'min', (0.0, 0.0, 0.0)), dtype=np.float32)
             omax = np.array(_get_rgb(node, 'max', (1.0, 1.0, 1.0)), dtype=np.float32)
             old_min = np.array(_get_rgb(node, 'oldMin', (0.0, 0.0, 0.0)), dtype=np.float32)
             old_max = np.array(_get_rgb(node, 'oldMax', (1.0, 1.0, 1.0)), dtype=np.float32)
-            denom = np.where(np.abs(old_max - old_min) > 1e-6, old_max - old_min, np.float32(1.0))
-            arr[..., :3] = (omin + np.clip((arr[..., :3] - old_min) / denom, 0.0, 1.0) * (omax - omin)).astype(np.float32)
-            out_rgb = (omin + np.clip((out_rgb - old_min) / denom, 0.0, 1.0) * (omax - omin)).astype(np.float32)
+            if raw_ax is not None:
+                imin_s = float(old_min[0])
+                imax_s = float(old_max[0])
+                denom_s = (imax_s - imin_s) if abs(imax_s - imin_s) > 1e-6 else 1.0
+                inv_d = 1.0 / denom_s
+                new_mat16 = (
+                    inv_d if raw_ax == 0 else 0.0,
+                    inv_d if raw_ax == 1 else 0.0,
+                    inv_d if raw_ax == 2 else 0.0,
+                    -imin_s * inv_d,
+                    0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 1.0,
+                )
+                arr[..., :3] = (omin + np.clip(arr[..., :3], 0.0, 1.0) * (omax - omin)).astype(np.float32)
+                raw_ax = None
+            else:
+                denom = np.where(np.abs(old_max - old_min) > 1e-6, old_max - old_min, np.float32(1.0))
+                arr[..., :3] = (omin + np.clip((arr[..., :3] - old_min) / denom, 0.0, 1.0) * (omax - omin)).astype(np.float32)
+                out_rgb = (omin + np.clip((out_rgb - old_min) / denom, 0.0, 1.0) * (omax - omin)).astype(np.float32)
             wsig = ('wproj_srng', sub['sig'], tuple(round(float(x), 4) for x in omin), tuple(round(float(x), 4) for x in omax))
         else:
             cmin = np.array(_get_rgb(node, 'min', (0.0, 0.0, 0.0)), dtype=np.float32)
@@ -6972,10 +7187,75 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
             out_rgb = np.clip(out_rgb, cmin, cmax).astype(np.float32)
             wsig = ('wproj_clmp', sub['sig'], tuple(round(float(x), 4) for x in cmin), tuple(round(float(x), 4) for x in cmax))
         sub = dict(sub)
+        sub['mat16'] = new_mat16
         sub['arr'] = arr
         sub['outside_rgb'] = (float(out_rgb[0]), float(out_rgb[1]), float(out_rgb[2]))
         sub['sig'] = wsig
+        sub['raw_coord_axis'] = raw_ax
         return sub
+
+    if nt == 'gammaCorrect':
+        sub = _extract_world_proj_rgb_input(node, 'value', ('R', 'G', 'B'), (0.0, 0.0, 0.0), depth)
+        if sub is None:
+            return None
+        gv = np.array(_get_rgb(node, 'gamma', (1.0, 1.0, 1.0)), dtype=np.float32)
+        inv_g = 1.0 / np.maximum(gv, np.float32(1e-4))
+        arr = sub['arr'].copy()
+        arr[..., :3] = np.power(np.clip(arr[..., :3], 0.0, 1.0), inv_g).astype(np.float32)
+        out_c = np.power(np.clip(np.array(list(sub['outside_rgb']), dtype=np.float32), 0.0, 1.0), inv_g)
+        sub = dict(sub)
+        sub['arr'] = arr
+        sub['outside_rgb'] = (float(out_c[0]), float(out_c[1]), float(out_c[2]))
+        sub['sig'] = ('wproj_gamma', sub['sig'], tuple(round(float(x), 4) for x in gv))
+        return sub
+
+    if nt == 'multiplyDivide':
+        sub1 = _extract_world_proj_rgb_input(node, 'input1', ('X', 'Y', 'Z'), (1.0, 1.0, 1.0), depth)
+        sub2 = _extract_world_proj_rgb_input(node, 'input2', ('X', 'Y', 'Z'), (1.0, 1.0, 1.0), depth)
+        if (sub1 is not None) != (sub2 is not None):
+            op = int(_get_float(node, 'operation', 1.0))
+            if sub1 is not None:
+                c2, a2, s2 = _eval_color_input(node, 'input2', (1.0, 1.0, 1.0), depth + 1)
+                if a2 is None:
+                    v2 = np.asarray(c2, dtype=np.float32)
+                    arr = sub1['arr'].copy()
+                    oc = np.array(list(sub1['outside_rgb']), dtype=np.float32)
+                    if op == 1:
+                        arr[..., :3] = arr[..., :3] * v2
+                        oc = oc * v2
+                    elif op == 2:
+                        den = np.where(np.abs(v2) > 1e-6, v2, np.float32(1.0))
+                        arr[..., :3] = arr[..., :3] / den
+                        oc = oc / den
+                    elif op == 3:
+                        arr[..., :3] = np.power(np.maximum(arr[..., :3], 0.0), v2)
+                        oc = np.power(np.maximum(oc, 0.0), v2)
+                    sub = dict(sub1)
+                    sub['arr'] = np.clip(arr, 0.0, 4.0).astype(np.float32)
+                    sub['outside_rgb'] = (float(oc[0]), float(oc[1]), float(oc[2]))
+                    sub['sig'] = ('wproj_md1', op, sub1['sig'], s2)
+                    return sub
+            else:
+                c1, a1, s1 = _eval_color_input(node, 'input1', (1.0, 1.0, 1.0), depth + 1)
+                if a1 is None:
+                    v1 = np.asarray(c1, dtype=np.float32)
+                    arr = sub2['arr'].copy()
+                    oc = np.array(list(sub2['outside_rgb']), dtype=np.float32)
+                    if op == 1:
+                        arr[..., :3] = v1 * arr[..., :3]
+                        oc = v1 * oc
+                    elif op == 2:
+                        den = np.where(np.abs(arr[..., :3]) > 1e-6, arr[..., :3], np.float32(1.0))
+                        arr[..., :3] = v1 / den
+                        oc = v1 / np.where(np.abs(oc) > 1e-6, oc, np.float32(1.0))
+                    elif op == 3:
+                        arr[..., :3] = np.power(np.maximum(v1, 0.0), arr[..., :3])
+                        oc = np.power(np.maximum(v1, 0.0), oc)
+                    sub = dict(sub2)
+                    sub['arr'] = np.clip(arr, 0.0, 4.0).astype(np.float32)
+                    sub['outside_rgb'] = (float(oc[0]), float(oc[1]), float(oc[2]))
+                    sub['sig'] = ('wproj_md2', op, s1, sub2['sig'])
+                    return sub
 
     if nt in ('blendColors', 'aiMixRgba', 'condition'):
         # Bake 1D dynamic selector (flippedNormal, facingRatio, aiAO, aiCurvature, aiNoise) with constant colors into 1D LUT!
@@ -8343,51 +8623,106 @@ def sync(force=False):
                     _dirty = False
                     return _last_summary
 
-    # Scan scene meshes first via MItDag so we only decode/extract shadingEngines actually assigned to geometry.
+    # Scan scene meshes first (native C++ MItDag + face-range scanner when available, ~20-40x faster than Python!)
     mesh_records = []
+    native_mesh_records = None
     used_sgs = set()
     sg_uv1_nodes = {}
-    it = om.MItDag(om.MItDag.kDepthFirst, om.MFn.kMesh)
-    while not it.isDone():
+    if _library is not None and hasattr(_library, 'rp_toon_scan_scene_meshes'):
         try:
-            path = it.getPath()
-            if not om.MFnDagNode(path).isIntermediateObject:
-                fn = om.MFnMesh(path)
-                n_poly = fn.numPolygons
-                if n_poly > 0:
-                    engines, face_sg_ids = fn.getConnectedShaders(path.instanceNumber())
-                    sg_names = [om.MFnDependencyNode(e).name() for e in engines]
-                    used_sgs.update(sg_names)
-                    fp_name = path.fullPathName()
-                    mesh_records.append((fp_name, n_poly, sg_names, face_sg_ids))
-                    # Record uvLink texture nodes bound to the 2nd non-empty UV set (uv1) for dual-UV shaders!
-                    uv_names = fn.getUVSetNames()
-                    if len(uv_names) > 1:
-                        uv_cache_key = (fp_name, tuple(uv_names))
+            raw_scan = _library.rp_toon_scan_scene_meshes()
+            if raw_scan is not None:
+                native_mesh_records = []
+                scan_text = raw_scan.decode('utf-8', errors='replace')
+                for line in scan_text.splitlines():
+                    if not line:
+                        continue
+                    parts = line.split('\t')
+                    kind = parts[0]
+                    fp_name = parts[1]
+                    uv1_idx = int(parts[3])
+                    if kind == 'S':
+                        sgn = parts[4]
+                        used_sgs.add(sgn)
+                        native_mesh_records.append(('S', fp_name, sgn, None, False))
+                        mesh_sgs_for_uv = (sgn,)
+                    elif kind == 'N':
+                        native_mesh_records.append(('N', fp_name, None, None, True))
+                        mesh_sgs_for_uv = ()
+                    else:
+                        has_unassigned = (parts[4] == '1')
+                        slot_entries = []
+                        mesh_sgs_for_uv = []
+                        for tok in parts[5:]:
+                            sep = tok.find('|')
+                            if sep < 0:
+                                continue
+                            sgn = tok[:sep]
+                            rng = tok[sep + 1:]
+                            used_sgs.add(sgn)
+                            mesh_sgs_for_uv.append(sgn)
+                            slot_entries.append((sgn, rng))
+                        native_mesh_records.append(('M', fp_name, None, slot_entries, has_unassigned))
+                    if uv1_idx >= 0 and mesh_sgs_for_uv:
+                        uv_cache_key = (fp_name, uv1_idx)
                         cached_links = _mesh_uv1_cache.get(uv_cache_key)
                         if cached_links is None:
-                            links_list = []
-                            non_empty = []
-                            for ui, un in enumerate(uv_names):
-                                try:
-                                    if fn.numUVs(un) > 0:
-                                        non_empty.append((ui, un))
-                                except Exception:
-                                    pass
-                            if len(non_empty) >= 2:
-                                uv1_idx = non_empty[1][0]
-                                try:
-                                    links_list = cmds.uvLink(uvSet=f'{fp_name}.uvSet[{uv1_idx}].uvSetName', q=True) or []
-                                except Exception:
-                                    links_list = []
+                            try:
+                                links_list = cmds.uvLink(uvSet=f'{fp_name}.uvSet[{uv1_idx}].uvSetName', q=True) or []
+                            except Exception:
+                                links_list = []
                             cached_links = tuple(links_list)
                             _mesh_uv1_cache[uv_cache_key] = cached_links
                         if cached_links:
-                            for sgn in sg_names:
+                            for sgn in mesh_sgs_for_uv:
                                 sg_uv1_nodes.setdefault(sgn, set()).update(cached_links)
         except Exception:
-            pass
-        it.next()
+            native_mesh_records = None
+            used_sgs.clear()
+            sg_uv1_nodes.clear()
+
+    if native_mesh_records is None:
+        it = om.MItDag(om.MItDag.kDepthFirst, om.MFn.kMesh)
+        while not it.isDone():
+            try:
+                path = it.getPath()
+                if not om.MFnDagNode(path).isIntermediateObject:
+                    fn = om.MFnMesh(path)
+                    n_poly = fn.numPolygons
+                    if n_poly > 0:
+                        engines, face_sg_ids = fn.getConnectedShaders(path.instanceNumber())
+                        sg_names = [om.MFnDependencyNode(e).name() for e in engines]
+                        used_sgs.update(sg_names)
+                        fp_name = path.fullPathName()
+                        mesh_records.append((fp_name, n_poly, sg_names, face_sg_ids))
+                        # Record uvLink texture nodes bound to the 2nd non-empty UV set (uv1) for dual-UV shaders!
+                        uv_names = fn.getUVSetNames()
+                        if len(uv_names) > 1:
+                            uv_cache_key = (fp_name, tuple(uv_names))
+                            cached_links = _mesh_uv1_cache.get(uv_cache_key)
+                            if cached_links is None:
+                                links_list = []
+                                non_empty = []
+                                for ui, un in enumerate(uv_names):
+                                    try:
+                                        if fn.numUVs(un) > 0:
+                                            non_empty.append((ui, un))
+                                    except Exception:
+                                        pass
+                                if len(non_empty) >= 2:
+                                    uv1_idx = non_empty[1][0]
+                                    try:
+                                        links_list = cmds.uvLink(uvSet=f'{fp_name}.uvSet[{uv1_idx}].uvSetName', q=True) or []
+                                    except Exception:
+                                        links_list = []
+                                cached_links = tuple(links_list)
+                                _mesh_uv1_cache[uv_cache_key] = cached_links
+                            if cached_links:
+                                for sgn in sg_names:
+                                    sg_uv1_nodes.setdefault(sgn, set()).update(cached_links)
+            except Exception:
+                pass
+            it.next()
 
     # Enable Maya standard shaders (lambert/blinn/phong/surfaceShader) in the PBR/RTX path whenever
     # the scene uses Arnold lights (aiAreaLight/aiSkyDomeLight/etc.) or aiStandardSurface/standardSurface,
@@ -8456,40 +8791,72 @@ def sync(force=False):
     toon_mesh_count = 0
     mixed_mesh_count = 0
 
-    for mesh_name, n_poly, sg_names, face_sg_ids in mesh_records:
-        toon_slot_indices = [i for i, name in enumerate(sg_names) if name in sg_specs]
+    if native_mesh_records is not None:
+        for kind, mesh_name, single_sg, slot_entries, has_unassigned in native_mesh_records:
+            if kind == 'S':
+                if single_sg in sg_specs:
+                    toon_mesh_count += 1
+                    bucket_targets[single_sg].append(mesh_name)
+                else:
+                    non_toon_meshes.append(mesh_name)
+            elif kind == 'N':
+                non_toon_meshes.append(mesh_name)
+            else:
+                any_toon = False
+                any_non_toon = has_unassigned
+                for sgn, rng_str in slot_entries:
+                    if sgn in sg_specs:
+                        any_toon = True
+                        if rng_str == '*':
+                            bucket_targets[sgn].append(mesh_name)
+                        else:
+                            mixed_mesh_count += 1
+                            bt = bucket_targets[sgn]
+                            for seg in rng_str.split(','):
+                                bt.append(f'{mesh_name}.f[{seg}]')
+                    else:
+                        any_non_toon = True
+                if any_toon:
+                    toon_mesh_count += 1
+                    if any_non_toon:
+                        non_toon_meshes.append(mesh_name)
+                else:
+                    non_toon_meshes.append(mesh_name)
+    else:
+        for mesh_name, n_poly, sg_names, face_sg_ids in mesh_records:
+            toon_slot_indices = [i for i, name in enumerate(sg_names) if name in sg_specs]
 
-        if not toon_slot_indices:
-            non_toon_meshes.append(mesh_name)
-            continue
+            if not toon_slot_indices:
+                non_toon_meshes.append(mesh_name)
+                continue
 
-        toon_mesh_count += 1
+            toon_mesh_count += 1
 
-        # Single toon shader covers the entire mesh -> fast full-mesh assignment
-        if len(sg_names) == 1 and len(toon_slot_indices) == 1:
-            bucket_targets[sg_names[0]].append(mesh_name)
-            continue
+            # Single toon shader covers the entire mesh -> fast full-mesh assignment
+            if len(sg_names) == 1 and len(toon_slot_indices) == 1:
+                bucket_targets[sg_names[0]].append(mesh_name)
+                continue
 
-        face_arr = np.asarray(face_sg_ids, dtype=np.int32)
+            face_arr = np.asarray(face_sg_ids, dtype=np.int32)
 
-        # Multi-shader mesh: assign per-face ranges to each toon SG, and route non-toon faces to Pass 0
-        has_non_toon_face = False
-        assigned_mask = np.zeros(n_poly, dtype=bool)
-        for slot_idx in toon_slot_indices:
-            sg_name = sg_names[slot_idx]
-            faces = np.flatnonzero(face_arr == slot_idx)
-            if len(faces) == n_poly:
-                bucket_targets[sg_name].append(mesh_name)
-                assigned_mask[:] = True
-            elif len(faces) > 0:
-                mixed_mesh_count += 1
-                bucket_targets[sg_name].extend(_face_ranges(mesh_name, faces))
-                assigned_mask[faces] = True
+            # Multi-shader mesh: assign per-face ranges to each toon SG, and route non-toon faces to Pass 0
+            has_non_toon_face = False
+            assigned_mask = np.zeros(n_poly, dtype=bool)
+            for slot_idx in toon_slot_indices:
+                sg_name = sg_names[slot_idx]
+                faces = np.flatnonzero(face_arr == slot_idx)
+                if len(faces) == n_poly:
+                    bucket_targets[sg_name].append(mesh_name)
+                    assigned_mask[:] = True
+                elif len(faces) > 0:
+                    mixed_mesh_count += 1
+                    bucket_targets[sg_name].extend(_face_ranges(mesh_name, faces))
+                    assigned_mask[faces] = True
 
-        if not np.all(assigned_mask):
-            has_non_toon_face = True
-        if has_non_toon_face:
-            non_toon_meshes.append(mesh_name)
+            if not np.all(assigned_mask):
+                has_non_toon_face = True
+            if has_non_toon_face:
+                non_toon_meshes.append(mesh_name)
 
     # Preserve stable bucket slot ordering across syncs so adding 1 new SG appends at the end
     # instead of shifting existing bucket indices 0..N-1 (enables instant Overlay BLAS & triMat patch!).

@@ -665,6 +665,8 @@ struct RtxDynMeshBinding {
     uint32_t globalDynVertOffset = 0; // offset within gRtxDynVerts / gRtxOverlayDynVerts
     uint32_t vertCount = 0;
     uint64_t lastPoseHash = 0;
+    uint64_t lastQuickPoseHash = 0;
+    bool hasQuickPoseHash = false;
     uint64_t lastUvHash = 0;
     uint8_t rawNormMode = 0;         // 0=fallback getNormals, 1=zero-copy getRawNormals (face-vertex order)
     uint32_t rawNormCount = 0;
@@ -691,7 +693,10 @@ static MSelectionList gOverlayNonMeshCache;
 static MSelectionList gOverlayImagePlaneCache;
 static MSelectionList gOverlayFrameSet;
 static bool gUseOverlayObjectSet = false;
+static bool gOverlayUseDirectCache = false;
 static bool gHasOverlayImagePlanes = false;
+static unsigned gImagePlaneCacheRev = ~0u;
+static unsigned gImagePlaneCacheFrame = ~0u;
 static unsigned gOverlayCacheRev = ~0u;
 static unsigned gOverlayCacheGeomGen = ~0u;
 static unsigned gOverlayCacheFrame = ~0u;
@@ -699,6 +704,7 @@ static unsigned gOverlayCacheFrame = ~0u;
 // Persistent lightweight CPU thread pool for parallel vertex/normal/UV scatter (pure CPU math only, zero Maya API calls on workers)
 class RtxWorkerPool {
     std::vector<std::thread> workers;
+    std::mutex callMtx;
     std::mutex mtx;
     std::condition_variable cvWork;
     std::condition_variable cvDone;
@@ -714,7 +720,7 @@ class RtxWorkerPool {
         if (initialized) return;
         initialized = true;
         unsigned hw = std::thread::hardware_concurrency();
-        unsigned nThreads = (hw >= 4u) ? std::min<unsigned>(hw - 1u, 7u) : 1u;
+        unsigned nThreads = (hw >= 4u) ? std::min<unsigned>(hw - 1u, 15u) : 1u;
         workers.reserve(nThreads);
         for (unsigned t = 0; t < nThreads; ++t) {
             workers.emplace_back([this]() {
@@ -750,13 +756,19 @@ class RtxWorkerPool {
 public:
     uint32_t workerCount() const {
         unsigned hw = std::thread::hardware_concurrency();
-        return (hw >= 4u) ? std::min<unsigned>(hw, 8u) : 2u;
+        return (hw >= 4u) ? std::min<unsigned>(hw, 16u) : 2u;
     }
 
     void parallelFor(uint32_t count, const std::function<void(uint32_t)>& fn) {
         if (count == 0u) return;
         if (count == 1u) {
             fn(0u);
+            return;
+        }
+        // Try-lock prevents races/deadlocks if called concurrently from Python ThreadPoolExecutor threads!
+        std::unique_lock<std::mutex> callLk(callMtx, std::try_to_lock);
+        if (!callLk.owns_lock()) {
+            for (uint32_t i = 0; i < count; ++i) fn(i);
             return;
         }
         ensureInit();
@@ -2029,7 +2041,8 @@ static void updatePbrLightsAndSky() {
     gSkyVolumeScale = 0.0f;
 
     MStatus status;
-    bool needRescan = (gCachedPbrLightRev != gBucketRevision) || ((gFrameCounter - gCachedPbrLightFrame) >= 30u);
+    const bool playingLights = isPlaybackActive();
+    bool needRescan = (gCachedPbrLightRev != gBucketRevision) || (!playingLights && (gFrameCounter - gCachedPbrLightFrame) >= 30u);
     if (!needRescan) {
         for (const auto& p : gCachedPbrLightPaths) {
             if (!p.isValid()) { needRescan = true; break; }
@@ -4340,7 +4353,8 @@ public:
     const MSelectionList* objectSetOverride() override {
         // Restrict VP2 OverlayPass to non-mesh UI objects (+ any component-selected mesh) when RTX owns rendering:
         // prevents Maya VP2 from traversing 100s of meshes and re-evaluating dirty VP2 shader swatches/ramps!
-        return gUseOverlayObjectSet ? &gOverlayFrameSet : nullptr;
+        if (!gUseOverlayObjectSet) return nullptr;
+        return gOverlayUseDirectCache ? &gOverlayNonMeshCache : &gOverlayFrameSet;
     }
     MSceneFilterOption renderFilterOverride() override { return kRenderNonShadedItems; }
     MDisplayMode displayModeOverride() override {
@@ -4348,7 +4362,8 @@ public:
         return gUseOverlayObjectSet ? kWireFrame : kNoDisplayModeOverride;
     }
     MUint64 getObjectTypeExclusions() override {
-        if (gUseOverlayObjectSet && gOverlayFrameSet.length() == 0) {
+        const MSelectionList& activeOv = gOverlayUseDirectCache ? gOverlayNonMeshCache : gOverlayFrameSet;
+        if (gUseOverlayObjectSet && activeOv.length() == 0) {
             return MFrameContext::kExcludeAll;
         }
         if (gUseOverlayObjectSet && !gHasSelectedMeshComponents) {
@@ -6019,7 +6034,8 @@ static int updateMeshBindingsCpu(
     bool& outPosChanged,
     bool& outUvChanged,
     uint32_t& outDirtyStart,
-    uint32_t& outDirtyCount
+    uint32_t& outDirtyCount,
+    reatoon_rtx::RtxVertex* directStaging = nullptr
 ) {
     outPosChanged = false;
     outUvChanged = false;
@@ -6031,7 +6047,9 @@ static int updateMeshBindingsCpu(
         RtxDynMeshBinding* bind = nullptr;
         bool posDirty = false;
         bool uvDirty = false;
+        bool hasFullPoseHash = false;
         uint64_t nextPoseHash = 0;
+        uint64_t nextQuickPoseHash = 0;
         uint64_t nextUvHash = 0;
         const float* rawPts = nullptr;
         uint32_t nPts = 0;
@@ -6067,17 +6085,23 @@ static int updateMeshBindingsCpu(
     uint32_t dirtyMin = UINT32_MAX;
     uint32_t dirtyMax = 0u;
     const unsigned frameMod4 = gFrameCounter & 3u;
+    const bool playingNow = isPlaybackActive();
     uint32_t bIdx = 0u;
 
-    // Phase A (Main thread): Maya API reads + pose/UV fingerprinting
+    // Phase A (Main thread): Maya API reads + O(1) strided playback pose fingerprinting
     for (auto& b : bindings) {
         const uint32_t myIdx = bIdx++;
         if (!b.dagPath.isValid()) return -1;
         MStatus st;
         MFnMesh fnMesh(b.dagPath, &st);
         if (!st) return -1;
-        const int curSmSig = readMeshSmoothSig(b.dagPath.node());
-        if (curSmSig != b.smoothSig) return -1;
+        const bool isSel = (selectedKeys.count(b.key) > 0);
+        // Smooth Mesh Preview (3-key) rarely toggles mid-playback -> skip 1000+ findPlug() lookups/frame during Play!
+        int curSmSig = b.smoothSig;
+        if (!playingNow || isSel || (((myIdx + gFrameCounter) & 15u) == 0u)) {
+            curSmSig = readMeshSmoothSig(b.dagPath.node());
+            if (curSmSig != b.smoothSig) return -1;
+        }
         const uint32_t nPts = static_cast<uint32_t>(std::max(fnMesh.numVertices(&st), 0));
         const uint32_t nPolys = static_cast<uint32_t>(std::max(fnMesh.numPolygons(&st), 0));
         if (!st || nPts != b.numPts || nPolys != b.numPolys || nPts == 0) return -1;
@@ -6088,20 +6112,75 @@ static int updateMeshBindingsCpu(
         const float* rawPts = fnMesh.getRawPoints(&st);
         if (!st || !rawPts) return -1;
 
-        uint64_t curHash = rtxHashMix64(static_cast<uint64_t>(nPts), static_cast<uint64_t>(nPolys));
+        uint64_t baseHash = rtxHashMix64(static_cast<uint64_t>(nPts), static_cast<uint64_t>(nPolys));
         const double* wm = &worldMat.matrix[0][0];
         for (int i = 0; i < 16; ++i) {
             float f = static_cast<float>(wm[i]);
             if (f == 0.0f) f = 0.0f;
             uint32_t bits = 0;
             std::memcpy(&bits, &f, 4);
-            curHash = rtxHashMix64(curHash, (static_cast<uint64_t>(bits) << 16) ^ static_cast<uint64_t>(i));
+            baseHash = rtxHashMix64(baseHash, (static_cast<uint64_t>(bits) << 16) ^ static_cast<uint64_t>(i));
         }
+
+        // Fast O(1) 64-vertex strided fingerprint: instantly flags moving meshes during playback
+        // without scanning 400K+ vertex floats sequentially on the main thread!
+        uint64_t quickHash = baseHash;
         {
+            const uint32_t stride = (nPts > 64u) ? (nPts / 64u) : 1u;
+            for (uint32_t vi = 0u; vi < nPts; vi += stride) {
+                const float* p = rawPts + static_cast<size_t>(vi) * 3u;
+                uint64_t xy = 0;
+                uint32_t z = 0;
+                std::memcpy(&xy, p, 8);
+                std::memcpy(&z, p + 2, 4);
+                quickHash ^= xy + 0x9e3779b97f4a7c15ULL + (quickHash << 6) + (quickHash >> 2);
+                quickHash ^= static_cast<uint64_t>(z) + 0xbf58476d1ce4e5b9ULL + (quickHash << 6) + (quickHash >> 2);
+            }
+            if (nPts > 1u) {
+                const float* pLast = rawPts + static_cast<size_t>(nPts - 1u) * 3u;
+                uint64_t xy = 0;
+                uint32_t z = 0;
+                std::memcpy(&xy, pLast, 8);
+                std::memcpy(&z, pLast + 2, 4);
+                quickHash ^= xy + 0x94d049bb133111ebULL + (quickHash << 6) + (quickHash >> 2);
+                quickHash ^= static_cast<uint64_t>(z) + 0x9e3779b97f4a7c15ULL + (quickHash << 6) + (quickHash >> 2);
+            }
+            if (curSmSig != 0) {
+                quickHash = rtxHashMix64(quickHash, static_cast<uint64_t>(curSmSig) * 0xbf58476d1ce4e5b9ULL);
+            }
+        }
+
+        bool posDirty = false;
+        bool hasFullHash = false;
+        uint64_t curHash = b.lastPoseHash;
+        if (playingNow && !isSel) {
+            if (!b.hasQuickPoseHash || quickHash != b.lastQuickPoseHash) {
+                posDirty = true;
+            } else if (((myIdx + gFrameCounter) & 7u) == 0u) {
+                const size_t nFloats = static_cast<size_t>(nPts) * 3u;
+                const size_t n64 = nFloats / 2u;
+                const uint64_t* p64 = reinterpret_cast<const uint64_t*>(rawPts);
+                uint64_t vh = baseHash;
+                for (size_t i = 0; i < n64; ++i) {
+                    vh ^= p64[i] + 0x9e3779b97f4a7c15ULL + (vh << 6) + (vh >> 2);
+                }
+                if (nFloats & 1u) {
+                    uint32_t tail = 0;
+                    std::memcpy(&tail, rawPts + (nFloats - 1u), 4);
+                    vh ^= static_cast<uint64_t>(tail) + 0x9e3779b97f4a7c15ULL + (vh << 6) + (vh >> 2);
+                }
+                if (curSmSig != 0) {
+                    vh = rtxHashMix64(vh, static_cast<uint64_t>(curSmSig) * 0xbf58476d1ce4e5b9ULL);
+                }
+                curHash = vh;
+                hasFullHash = true;
+                posDirty = (curHash != b.lastPoseHash);
+            }
+        } else {
             const size_t nFloats = static_cast<size_t>(nPts) * 3u;
             const size_t n64 = nFloats / 2u;
             const uint64_t* p64 = reinterpret_cast<const uint64_t*>(rawPts);
-            uint64_t vh = curHash;
+            uint64_t vh = baseHash;
             for (size_t i = 0; i < n64; ++i) {
                 vh ^= p64[i] + 0x9e3779b97f4a7c15ULL + (vh << 6) + (vh >> 2);
             }
@@ -6110,16 +6189,17 @@ static int updateMeshBindingsCpu(
                 std::memcpy(&tail, rawPts + (nFloats - 1u), 4);
                 vh ^= static_cast<uint64_t>(tail) + 0x9e3779b97f4a7c15ULL + (vh << 6) + (vh >> 2);
             }
+            if (curSmSig != 0) {
+                vh = rtxHashMix64(vh, static_cast<uint64_t>(curSmSig) * 0xbf58476d1ce4e5b9ULL);
+            }
             curHash = vh;
-        }
-        if (curSmSig != 0) {
-            curHash = rtxHashMix64(curHash, static_cast<uint64_t>(curSmSig) * 0xbf58476d1ce4e5b9ULL);
+            hasFullHash = true;
+            posDirty = (curHash != b.lastPoseHash);
         }
 
-        const bool posDirty = (curHash != b.lastPoseHash);
-        const bool isSel = (selectedKeys.count(b.key) > 0);
         const bool hasUvTrack = b.isSmoothMesh ? !b.uvSet0.empty() : !b.cornerUvIds.empty();
-        const bool checkUv = hasUvTrack && (alwaysCheckUv || isSel || ((myIdx & 3u) == frameMod4));
+        // Skip per-frame getUVs() Maya API calls on unselected meshes during timeline playback!
+        const bool checkUv = hasUvTrack && (alwaysCheckUv || isSel || (!playingNow && ((myIdx & 3u) == frameMod4)));
         MFloatArray u0, v0, u1, v1;
         uint64_t curUvHash = b.lastUvHash;
         bool uvDirty = false;
@@ -6127,13 +6207,19 @@ static int updateMeshBindingsCpu(
             curUvHash = computeMeshUvHash(fnMesh, b.uvSet0, b.uvSet1, &u0, &v0, &u1, &v1);
             uvDirty = (curUvHash != b.lastUvHash);
         }
-        if (!posDirty && !uvDirty) continue;
+        if (!posDirty && !uvDirty) {
+            b.lastQuickPoseHash = quickHash;
+            b.hasQuickPoseHash = true;
+            continue;
+        }
 
         MeshJob job;
         job.bind = &b;
         job.posDirty = posDirty;
         job.uvDirty = uvDirty;
+        job.hasFullPoseHash = hasFullHash;
         job.nextPoseHash = curHash;
+        job.nextQuickPoseHash = quickHash;
         job.nextUvHash = curUvHash;
         job.rawPts = rawPts;
         job.nPts = nPts;
@@ -6332,6 +6418,13 @@ static int updateMeshBindingsCpu(
                     dst[k].setUv1(pUv1 ? pUv1[k * 2 + 0] : u0, pUv1 ? pUv1[k * 2 + 1] : v0);
                 }
             }
+            if (directStaging) {
+                std::memcpy(
+                    directStaging + b.globalDynVertOffset + kStart,
+                    dst + kStart,
+                    static_cast<size_t>(kEnd - kStart) * sizeof(reatoon_rtx::RtxVertex)
+                );
+            }
             return;
         }
         if (job.posDirty) {
@@ -6465,6 +6558,13 @@ static int updateMeshBindingsCpu(
                 }
             }
         }
+        if (directStaging) {
+            std::memcpy(
+                directStaging + b.globalDynVertOffset + kStart,
+                dst + kStart,
+                static_cast<size_t>(kEnd - kStart) * sizeof(reatoon_rtx::RtxVertex)
+            );
+        }
     };
 
     // Phase B (Worker Pool): build fine-grained vertex chunks across all changed meshes (~4K verts/chunk)
@@ -6493,7 +6593,12 @@ static int updateMeshBindingsCpu(
     }
 
     for (auto& job : jobs) {
-        if (job.posDirty) job.bind->lastPoseHash = job.nextPoseHash;
+        if (job.posDirty) {
+            if (job.hasFullPoseHash) job.bind->lastPoseHash = job.nextPoseHash;
+            else job.bind->lastPoseHash ^= (job.nextQuickPoseHash ^ 0x9e3779b97f4a7c15ULL);
+            job.bind->lastQuickPoseHash = job.nextQuickPoseHash;
+            job.bind->hasQuickPoseHash = true;
+        }
         if (job.uvDirty) job.bind->lastUvHash = job.nextUvHash;
     }
     if (dirtyMin < dirtyMax) {
@@ -6520,7 +6625,7 @@ static uint64_t hashDxr3x4(uint64_t h, const float t[12]) {
 }
 
 static bool hasAnyVisibleInstancer() {
-    if (gCachedInstRev == gBucketRevision && (gFrameCounter - gCachedInstFrame) < 30u) {
+    if (gCachedInstRev == gBucketRevision && (isPlaybackActive() || (gFrameCounter - gCachedInstFrame) < 30u)) {
         return gCachedHasInstancers;
     }
     MStatus st;
@@ -7212,9 +7317,12 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         bool ovPosChanged = false, ovUvChanged = false;
         uint32_t ovStart = 0u, ovCount = 0u;
         auto tRefitStart = std::chrono::steady_clock::now();
-        int dynRes = updateMeshBindingsCpu(gRtxDynBindings, gRtxDynVerts, selectedStaticKeys, false, dynPosChanged, dynUvChanged, dirtyStart, dirtyCount);
+        reatoon_rtx::RtxVertex* directDynStage = (!gRtxAsync.isBusy() && !gRtxDynVerts.empty())
+            ? gRtxEngine.beginDynamicStaging(gRtxDynVerts.data(), static_cast<uint32_t>(gRtxDynVerts.size()))
+            : nullptr;
+        int dynRes = updateMeshBindingsCpu(gRtxDynBindings, gRtxDynVerts, selectedStaticKeys, false, dynPosChanged, dynUvChanged, dirtyStart, dirtyCount, directDynStage);
         int ovRes = (dynRes >= 0)
-            ? updateMeshBindingsCpu(gRtxOverlayDynBindings, gRtxOverlayDynVerts, selectedStaticKeys, true, ovPosChanged, ovUvChanged, ovStart, ovCount)
+            ? updateMeshBindingsCpu(gRtxOverlayDynBindings, gRtxOverlayDynVerts, selectedStaticKeys, true, ovPosChanged, ovUvChanged, ovStart, ovCount, nullptr)
             : 0;
         auto tDynCpuEnd = std::chrono::steady_clock::now();
         gFrameProf.dynCpuMs = std::chrono::duration<double, std::milli>(tDynCpuEnd - tRefitStart).count();
@@ -7223,7 +7331,10 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         } else {
             if (dynRes == 1 && (dynPosChanged || dynUvChanged)) {
                 gRtxAsync.waitIdle();
-                if (gRtxEngine.updateDynamicVertices(gRtxDynVerts.data(), static_cast<uint32_t>(gRtxDynVerts.size()), dirtyStart, dirtyCount, !dynPosChanged)) {
+                bool okDyn = directDynStage
+                    ? gRtxEngine.commitDynamicStaging(static_cast<uint32_t>(gRtxDynVerts.size()), dirtyStart, dirtyCount, !dynPosChanged)
+                    : gRtxEngine.updateDynamicVertices(gRtxDynVerts.data(), static_cast<uint32_t>(gRtxDynVerts.size()), dirtyStart, dirtyCount, !dynPosChanged);
+                if (okDyn) {
                     gRtxDeformedThisFrame = true;
                 } else {
                     fullRebuildNeeded = true;
@@ -9918,6 +10029,7 @@ public:
         gInInteractionThisFrame = inInteraction;
         gWireOnShadedThisFrame = ((dispStyle & MFrameContext::kWireFrame) != 0);
         gHasSelectedMeshComponents = false;
+        bool hasActiveSelection = false;
         MSelectionList compSelMeshes;
         {
             auto addMeshAndShapes = [&](const MDagPath& dp) {
@@ -9944,6 +10056,7 @@ public:
             // 1) Active component selections (or active object selections while in a modeling/cut tool)
             MSelectionList selCheck;
             if (MGlobal::getActiveSelectionList(selCheck) && selCheck.length() > 0) {
+                hasActiveSelection = true;
                 for (unsigned si = 0; si < selCheck.length(); ++si) {
                     MDagPath sp;
                     MObject comp;
@@ -9960,6 +10073,7 @@ public:
             //    even when ZERO vertices/edges/faces are currently selected!
             MSelectionList hiliteCheck;
             if (MGlobal::getHiliteList(hiliteCheck) && hiliteCheck.length() > 0) {
+                hasActiveSelection = true;
                 for (unsigned hi = 0; hi < hiliteCheck.length(); ++hi) {
                     MDagPath hp;
                     if (hiliteCheck.getDagPath(hi, hp) && hp.isValid()) {
@@ -9970,6 +10084,7 @@ public:
             }
         }
         gUseOverlayObjectSet = false;
+        gOverlayUseDirectCache = false;
         if (inSelection) {
             applyBackgroundClear(stdScene);
             ops.push_back(&stdScene);
@@ -10089,11 +10204,14 @@ public:
                 if (gVolFogResolved.mode != 0u) ops.push_back(&rtxVolFog);
                 if (gAlphaMode) ops.push_back(&alphaDepth);
                 if (gHasOverlayImagePlanes) ops.push_back(&imagePlanePass);
-                ops.push_back(&rtxSelectionWire);
+                if (hasActiveSelection) ops.push_back(&rtxSelectionWire);
                 if (!gWireOnShadedThisFrame && gRtxSelectionHighlight && !(gModelingToolActive && !gHasSelectedMeshComponents)) {
                     gUseOverlayObjectSet = true;
+                    gOverlayUseDirectCache = (!gFrameIsoActive && !gHasSelectedMeshComponents);
                 }
-                ops.push_back(&overlay);
+                const bool skipEmptyOv = gUseOverlayObjectSet && !gHasSelectedMeshComponents &&
+                    ((gOverlayUseDirectCache ? gOverlayNonMeshCache.length() : gOverlayFrameSet.length()) == 0u);
+                if (!skipEmptyOv) ops.push_back(&overlay);
                 ops.push_back(&hud);
                 ops.push_back(&present);
                 gFrameProf.setupTotalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tSetupStart).count();
@@ -10252,21 +10370,24 @@ public:
 
             if (gRtxActiveThisFrame && volFogActive) ops.push_back(&rtxVolFog);
             if (gAlphaMode) ops.push_back(&alphaDepth);
-            // Detect active viewport imagePlanes (camera-attached or free) in O(#imagePlanes) (~0.001ms)
-            gHasOverlayImagePlanes = false;
-            {
+            // Cached viewport imagePlane detection (zero per-frame MItDependencyNodes during playback!)
+            if (gImagePlaneCacheRev != gBucketRevision ||
+                (!isPlaybackActive() && (gFrameCounter - gImagePlaneCacheFrame) >= 30u)) {
+                gHasOverlayImagePlanes = false;
                 MStatus ipSt;
                 MItDependencyNodes itIp(MFn::kImagePlane, &ipSt);
                 if (ipSt && !itIp.isDone()) {
                     gHasOverlayImagePlanes = true;
                 }
+                gImagePlaneCacheRev = gBucketRevision;
+                gImagePlaneCacheFrame = gFrameCounter;
             }
             if (gHasOverlayImagePlanes) {
                 ops.push_back(&imagePlanePass);
             }
 
             if (gRtxActiveThisFrame) {
-                ops.push_back(&rtxSelectionWire);
+                if (hasActiveSelection) ops.push_back(&rtxSelectionWire);
                 // Restrict OverlayPass to non-mesh UI items (+ component-selected meshes) so VP2 skips
                 // traversing 100s of meshes and re-evaluating dirty VP2 shader swatches/ramps!
                 if (!gWireOnShadedThisFrame && gRtxSelectionHighlight && !(gModelingToolActive && !gHasSelectedMeshComponents)) {
@@ -10291,7 +10412,11 @@ public:
                         gOverlayCacheGeomGen = gSceneGeomGeneration;
                         gOverlayCacheFrame = gFrameCounter;
                     }
-                    if (gFrameIsoActive) {
+                    if (!gFrameIsoActive && !gHasSelectedMeshComponents) {
+                        // Zero-copy fast path: bind gOverlayNonMeshCache directly without cloning 1000s of rig items/frame!
+                        gOverlayUseDirectCache = true;
+                    } else if (gFrameIsoActive) {
+                        gOverlayUseDirectCache = false;
                         filterSelectionListByIso(gOverlayNonMeshCache, gOverlayFrameSet, gFrameIsoKeys);
                         if (gHasSelectedMeshComponents) {
                             for (unsigned ci = 0; ci < compSelMeshes.length(); ++ci) {
@@ -10302,6 +10427,7 @@ public:
                             }
                         }
                     } else {
+                        gOverlayUseDirectCache = false;
                         gOverlayFrameSet = gOverlayNonMeshCache;
                         if (gHasSelectedMeshComponents) {
                             for (unsigned ci = 0; ci < compSelMeshes.length(); ++ci) {
@@ -10313,7 +10439,11 @@ public:
                     gUseOverlayObjectSet = true;
                 }
             }
-            ops.push_back(&overlay);
+            {
+                const bool skipEmptyOv = gUseOverlayObjectSet && !gHasSelectedMeshComponents &&
+                    ((gOverlayUseDirectCache ? gOverlayNonMeshCache.length() : gOverlayFrameSet.length()) == 0u);
+                if (!skipEmptyOv) ops.push_back(&overlay);
+            }
             ops.push_back(&hud);
             ops.push_back(&present);
         } else if (gToonEnabled && gRtxEnabled && !gShaderPath.empty() && (hasProxyOrInstancer || volFogActive)) {
@@ -10491,7 +10621,18 @@ extern "C" __declspec(dllexport) void rp_toon_set_texture(unsigned id, const flo
     slot.revision = rev;
     const size_t totalFloats = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
     slot.rtxRgba16f.resize(totalFloats);
-    convertFloatToHalfVp(rgba, slot.rtxRgba16f.data(), totalFloats);
+    if (totalFloats >= 131072u) {
+        constexpr size_t kChunk = 65536u;
+        const uint32_t nChunks = static_cast<uint32_t>((totalFloats + kChunk - 1u) / kChunk);
+        uint16_t* dstHalf = slot.rtxRgba16f.data();
+        gWorkerPool.parallelFor(nChunks, [&](uint32_t ci) {
+            const size_t off = static_cast<size_t>(ci) * kChunk;
+            const size_t cnt = std::min(kChunk, totalFloats - off);
+            convertFloatToHalfVp(rgba + off, dstHalf + off, cnt);
+        });
+    } else {
+        convertFloatToHalfVp(rgba, slot.rtxRgba16f.data(), totalFloats);
+    }
     // Keep float32 copy ONLY for 1D ramps (h == 1, tiny 4 KB); 2D textures use rtxRgba16f for BOTH DXR and VP2!
     if (h <= 1) {
         slot.rgba.assign(rgba, rgba + totalFloats);
@@ -11782,26 +11923,38 @@ extern "C" __declspec(dllexport) void rp_toon_resample_place2d(
                 }
                 return std::clamp(x, 0, srcW - 1);
             };
-            for (int y = 0; y < srcH; ++y) {
-                const float* sRow = curIn + static_cast<size_t>(y) * static_cast<size_t>(srcW) * 4u;
-                float* dRow = tmpX.data() + static_cast<size_t>(y) * static_cast<size_t>(srcW) * 4u;
-                double acc[4] = {0.0, 0.0, 0.0, 0.0};
-                for (int k = -halfL; k <= halfR; ++k) {
-                    const float* p = sRow + static_cast<size_t>(idxX(k)) * 4u;
-                    acc[0] += p[0]; acc[1] += p[1]; acc[2] += p[2]; acc[3] += p[3];
+            auto runRowsX = [&](int y0, int y1) {
+                for (int y = y0; y < y1; ++y) {
+                    const float* sRow = curIn + static_cast<size_t>(y) * static_cast<size_t>(srcW) * 4u;
+                    float* dRow = tmpX.data() + static_cast<size_t>(y) * static_cast<size_t>(srcW) * 4u;
+                    double acc[4] = {0.0, 0.0, 0.0, 0.0};
+                    for (int k = -halfL; k <= halfR; ++k) {
+                        const float* p = sRow + static_cast<size_t>(idxX(k)) * 4u;
+                        acc[0] += p[0]; acc[1] += p[1]; acc[2] += p[2]; acc[3] += p[3];
+                    }
+                    for (int x = 0; x < srcW; ++x) {
+                        dRow[x * 4 + 0] = static_cast<float>(acc[0] * invKw);
+                        dRow[x * 4 + 1] = static_cast<float>(acc[1] * invKw);
+                        dRow[x * 4 + 2] = static_cast<float>(acc[2] * invKw);
+                        dRow[x * 4 + 3] = static_cast<float>(acc[3] * invKw);
+                        const float* pOut = sRow + static_cast<size_t>(idxX(x - halfL)) * 4u;
+                        const float* pIn  = sRow + static_cast<size_t>(idxX(x + halfR + 1)) * 4u;
+                        acc[0] += pIn[0] - pOut[0];
+                        acc[1] += pIn[1] - pOut[1];
+                        acc[2] += pIn[2] - pOut[2];
+                        acc[3] += pIn[3] - pOut[3];
+                    }
                 }
-                for (int x = 0; x < srcW; ++x) {
-                    dRow[x * 4 + 0] = static_cast<float>(acc[0] * invKw);
-                    dRow[x * 4 + 1] = static_cast<float>(acc[1] * invKw);
-                    dRow[x * 4 + 2] = static_cast<float>(acc[2] * invKw);
-                    dRow[x * 4 + 3] = static_cast<float>(acc[3] * invKw);
-                    const float* pOut = sRow + static_cast<size_t>(idxX(x - halfL)) * 4u;
-                    const float* pIn  = sRow + static_cast<size_t>(idxX(x + halfR + 1)) * 4u;
-                    acc[0] += pIn[0] - pOut[0];
-                    acc[1] += pIn[1] - pOut[1];
-                    acc[2] += pIn[2] - pOut[2];
-                    acc[3] += pIn[3] - pOut[3];
-                }
+            };
+            if (static_cast<size_t>(srcW) * static_cast<size_t>(srcH) >= 65536u && srcH >= 32) {
+                constexpr int kBand = 32;
+                const uint32_t nBands = static_cast<uint32_t>((srcH + kBand - 1) / kBand);
+                gWorkerPool.parallelFor(nBands, [&](uint32_t bi) {
+                    const int y0 = static_cast<int>(bi) * kBand;
+                    runRowsX(y0, std::min(y0 + kBand, srcH));
+                });
+            } else {
+                runRowsX(0, srcH);
             }
             curIn = tmpX.data();
         }
@@ -11865,35 +12018,47 @@ extern "C" __declspec(dllexport) void rp_toon_resample_place2d(
             x1Arr[x] = wu ? ((x0 + 1) % srcW) : std::min(x0 + 1, srcW - 1);
             wxArr[x] = fx - static_cast<float>(x0);
         }
-        for (int y = 0; y < outH; ++y) {
-            float v = wrapClamp(((static_cast<float>(y) + 0.5f) * invH) * rv + ov, wv);
-            float fy = v * scaleY;
-            int y0 = static_cast<int>(std::floor(fy));
-            if (y0 < 0) y0 = 0;
-            else if (y0 >= srcH) y0 = srcH - 1;
-            int y1 = wv ? ((y0 + 1) % srcH) : std::min(y0 + 1, srcH - 1);
-            float wy = fy - static_cast<float>(y0);
-            float iwy = 1.0f - wy;
-            const float* row0 = src + static_cast<size_t>(y0) * static_cast<size_t>(srcW) * 4u;
-            const float* row1 = src + static_cast<size_t>(y1) * static_cast<size_t>(srcW) * 4u;
-            float* outRow = dst + static_cast<size_t>(y) * static_cast<size_t>(outW) * 4u;
-            for (int x = 0; x < outW; ++x) {
-                const float* c00 = row0 + static_cast<size_t>(x0Arr[x]) * 4u;
-                const float* c10 = row0 + static_cast<size_t>(x1Arr[x]) * 4u;
-                const float* c01 = row1 + static_cast<size_t>(x0Arr[x]) * 4u;
-                const float* c11 = row1 + static_cast<size_t>(x1Arr[x]) * 4u;
-                float wx = wxArr[x];
-                float iwx = 1.0f - wx;
-                float w00 = iwx * iwy;
-                float w10 = wx * iwy;
-                float w01 = iwx * wy;
-                float w11 = wx * wy;
-                float* d = outRow + static_cast<size_t>(x) * 4u;
-                d[0] = c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11;
-                d[1] = c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11;
-                d[2] = c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11;
-                d[3] = c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11;
+        auto runSepBand = [&](int yStart, int yEnd) {
+            for (int y = yStart; y < yEnd; ++y) {
+                float v = wrapClamp(((static_cast<float>(y) + 0.5f) * invH) * rv + ov, wv);
+                float fy = v * scaleY;
+                int y0 = static_cast<int>(std::floor(fy));
+                if (y0 < 0) y0 = 0;
+                else if (y0 >= srcH) y0 = srcH - 1;
+                int y1 = wv ? ((y0 + 1) % srcH) : std::min(y0 + 1, srcH - 1);
+                float wy = fy - static_cast<float>(y0);
+                float iwy = 1.0f - wy;
+                const float* row0 = src + static_cast<size_t>(y0) * static_cast<size_t>(srcW) * 4u;
+                const float* row1 = src + static_cast<size_t>(y1) * static_cast<size_t>(srcW) * 4u;
+                float* outRow = dst + static_cast<size_t>(y) * static_cast<size_t>(outW) * 4u;
+                for (int x = 0; x < outW; ++x) {
+                    const float* c00 = row0 + static_cast<size_t>(x0Arr[x]) * 4u;
+                    const float* c10 = row0 + static_cast<size_t>(x1Arr[x]) * 4u;
+                    const float* c01 = row1 + static_cast<size_t>(x0Arr[x]) * 4u;
+                    const float* c11 = row1 + static_cast<size_t>(x1Arr[x]) * 4u;
+                    float wx = wxArr[x];
+                    float iwx = 1.0f - wx;
+                    float w00 = iwx * iwy;
+                    float w10 = wx * iwy;
+                    float w01 = iwx * wy;
+                    float w11 = wx * wy;
+                    float* d = outRow + static_cast<size_t>(x) * 4u;
+                    d[0] = c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11;
+                    d[1] = c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11;
+                    d[2] = c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11;
+                    d[3] = c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11;
+                }
             }
+        };
+        if (static_cast<size_t>(outW) * static_cast<size_t>(outH) >= 65536u && outH >= 32) {
+            constexpr int kBand = 32;
+            const uint32_t nBands = static_cast<uint32_t>((outH + kBand - 1) / kBand);
+            gWorkerPool.parallelFor(nBands, [&](uint32_t bi) {
+                const int y0 = static_cast<int>(bi) * kBand;
+                runSepBand(y0, std::min(y0 + kBand, outH));
+            });
+        } else {
+            runSepBand(0, outH);
         }
         return;
     }
@@ -11907,50 +12072,62 @@ extern "C" __declspec(dllexport) void rp_toon_resample_place2d(
     const float sa = hasRot ? std::sin(rotDeg * kDeg2Rad) : 0.0f;
     const size_t rowStride = static_cast<size_t>(srcW) * 4u;
 
-    for (int y = 0; y < outH; ++y) {
-        float vBase = (static_cast<float>(y) + 0.5f) * invH;
-        float* outRow = dst + static_cast<size_t>(y) * static_cast<size_t>(outW) * 4u;
-        for (int x = 0; x < outW; ++x) {
-            float u = (static_cast<float>(x) + 0.5f) * invW;
-            float v = vBase;
-            if (hasRotF) {
-                float du = u - 0.5f, dv = v - 0.5f;
-                u = du * cf - dv * sf + 0.5f;
-                v = du * sf + dv * cf + 0.5f;
+    auto runRotBand = [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            float vBase = (static_cast<float>(y) + 0.5f) * invH;
+            float* outRow = dst + static_cast<size_t>(y) * static_cast<size_t>(outW) * 4u;
+            for (int x = 0; x < outW; ++x) {
+                float u = (static_cast<float>(x) + 0.5f) * invW;
+                float v = vBase;
+                if (hasRotF) {
+                    float du = u - 0.5f, dv = v - 0.5f;
+                    u = du * cf - dv * sf + 0.5f;
+                    v = du * sf + dv * cf + 0.5f;
+                }
+                u = u * ru + ou;
+                v = v * rv + ov;
+                if (hasRot) {
+                    float du = u - 0.5f, dv = v - 0.5f;
+                    u = du * ca - dv * sa + 0.5f;
+                    v = du * sa + dv * ca + 0.5f;
+                }
+                u = wrapClamp(u, wu);
+                v = wrapClamp(v, wv);
+                float fx = u * scaleX;
+                float fy = v * scaleY;
+                int x0 = static_cast<int>(std::floor(fx));
+                int y0 = static_cast<int>(std::floor(fy));
+                if (x0 < 0) x0 = 0; else if (x0 >= srcW) x0 = srcW - 1;
+                if (y0 < 0) y0 = 0; else if (y0 >= srcH) y0 = srcH - 1;
+                int x1 = wu ? ((x0 + 1) % srcW) : std::min(x0 + 1, srcW - 1);
+                int y1 = wv ? ((y0 + 1) % srcH) : std::min(y0 + 1, srcH - 1);
+                float wx = fx - static_cast<float>(x0);
+                float wy = fy - static_cast<float>(y0);
+                float iwx = 1.0f - wx, iwy = 1.0f - wy;
+                float w00 = iwx * iwy, w10 = wx * iwy, w01 = iwx * wy, w11 = wx * wy;
+                const float* row0 = src + static_cast<size_t>(y0) * rowStride;
+                const float* row1 = src + static_cast<size_t>(y1) * rowStride;
+                const float* c00 = row0 + static_cast<size_t>(x0) * 4u;
+                const float* c10 = row0 + static_cast<size_t>(x1) * 4u;
+                const float* c01 = row1 + static_cast<size_t>(x0) * 4u;
+                const float* c11 = row1 + static_cast<size_t>(x1) * 4u;
+                float* d = outRow + static_cast<size_t>(x) * 4u;
+                d[0] = c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11;
+                d[1] = c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11;
+                d[2] = c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11;
+                d[3] = c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11;
             }
-            u = u * ru + ou;
-            v = v * rv + ov;
-            if (hasRot) {
-                float du = u - 0.5f, dv = v - 0.5f;
-                u = du * ca - dv * sa + 0.5f;
-                v = du * sa + dv * ca + 0.5f;
-            }
-            u = wrapClamp(u, wu);
-            v = wrapClamp(v, wv);
-            float fx = u * scaleX;
-            float fy = v * scaleY;
-            int x0 = static_cast<int>(std::floor(fx));
-            int y0 = static_cast<int>(std::floor(fy));
-            if (x0 < 0) x0 = 0; else if (x0 >= srcW) x0 = srcW - 1;
-            if (y0 < 0) y0 = 0; else if (y0 >= srcH) y0 = srcH - 1;
-            int x1 = wu ? ((x0 + 1) % srcW) : std::min(x0 + 1, srcW - 1);
-            int y1 = wv ? ((y0 + 1) % srcH) : std::min(y0 + 1, srcH - 1);
-            float wx = fx - static_cast<float>(x0);
-            float wy = fy - static_cast<float>(y0);
-            float iwx = 1.0f - wx, iwy = 1.0f - wy;
-            float w00 = iwx * iwy, w10 = wx * iwy, w01 = iwx * wy, w11 = wx * wy;
-            const float* row0 = src + static_cast<size_t>(y0) * rowStride;
-            const float* row1 = src + static_cast<size_t>(y1) * rowStride;
-            const float* c00 = row0 + static_cast<size_t>(x0) * 4u;
-            const float* c10 = row0 + static_cast<size_t>(x1) * 4u;
-            const float* c01 = row1 + static_cast<size_t>(x0) * 4u;
-            const float* c11 = row1 + static_cast<size_t>(x1) * 4u;
-            float* d = outRow + static_cast<size_t>(x) * 4u;
-            d[0] = c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11;
-            d[1] = c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11;
-            d[2] = c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11;
-            d[3] = c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11;
         }
+    };
+    if (static_cast<size_t>(outW) * static_cast<size_t>(outH) >= 65536u && outH >= 32) {
+        constexpr int kBand = 32;
+        const uint32_t nBands = static_cast<uint32_t>((outH + kBand - 1) / kBand);
+        gWorkerPool.parallelFor(nBands, [&](uint32_t bi) {
+            const int y0 = static_cast<int>(bi) * kBand;
+            runRotBand(y0, std::min(y0 + kBand, outH));
+        });
+    } else {
+        runRotBand(0, outH);
     }
 }
 
@@ -12199,11 +12376,11 @@ extern "C" __declspec(dllexport) void rp_toon_blend_layer(
     }
 }
 
-extern "C" __declspec(dllexport) void rp_toon_remap_hsv_rgba(
-    const float* srcRgba, float* dstRgba, int numPixels,
+static void remapHsvKernel(
+    const float* src, float* dst, int numPixels, int stride,
     float imin, float imax, float omin, float omax,
     const float* hLut512, const float* sLut512, const float* vLut512) {
-    if (!srcRgba || !dstRgba || numPixels <= 0) return;
+    if (!src || !dst || numPixels <= 0) return;
     const float invSpan = 1.0f / std::max(imax - imin, 1e-6f);
     const float outSpan = omax - omin;
     auto lutLookup = [](const float* lut, float t) -> float {
@@ -12211,62 +12388,95 @@ extern "C" __declspec(dllexport) void rp_toon_remap_hsv_rgba(
         if (idx < 0) idx = 0; else if (idx > 511) idx = 511;
         return lut[idx];
     };
-    if (!hLut512 && !sLut512) {
-        for (int i = 0; i < numPixels; ++i) {
-            const float* s = srcRgba + static_cast<size_t>(i) * 4u;
-            float* d = dstRgba + static_cast<size_t>(i) * 4u;
-            float r = s[0], g = s[1], b = s[2];
-            float v = std::max(r, std::max(g, b));
+    const bool valOnly = (!hLut512 && !sLut512);
+    auto runRange = [&](int iStart, int iEnd) {
+        if (valOnly) {
+            for (int i = iStart; i < iEnd; ++i) {
+                const float* s = src + static_cast<size_t>(i) * static_cast<size_t>(stride);
+                float* d = dst + static_cast<size_t>(i) * static_cast<size_t>(stride);
+                float r = s[0], g = s[1], b = s[2];
+                float v = std::max(r, std::max(g, b));
+                float vn = (v - imin) * invSpan;
+                if (vn < 0.0f) vn = 0.0f; else if (vn > 1.0f) vn = 1.0f;
+                float vm = vLut512 ? lutLookup(vLut512, vn) : vn;
+                float vNew = omin + vm * outSpan;
+                if (v > 1e-7f) {
+                    float sc = vNew / v;
+                    d[0] = r * sc;
+                    d[1] = g * sc;
+                    d[2] = b * sc;
+                } else {
+                    d[0] = vNew;
+                    d[1] = vNew;
+                    d[2] = vNew;
+                }
+                if (stride == 4) d[3] = s[3];
+            }
+            return;
+        }
+        for (int i = iStart; i < iEnd; ++i) {
+            const float* sp = src + static_cast<size_t>(i) * static_cast<size_t>(stride);
+            float* dp = dst + static_cast<size_t>(i) * static_cast<size_t>(stride);
+            float r = sp[0], g = sp[1], b = sp[2];
+            float mx = std::max(r, std::max(g, b));
+            float mn = std::min(r, std::min(g, b));
+            float df = mx - mn;
+            float h = 0.0f;
+            if (df > 1e-7f) {
+                if (mx == r) h = std::fmod((g - b) / df, 6.0f) / 6.0f;
+                else if (mx == g) h = ((b - r) / df + 2.0f) / 6.0f;
+                else h = ((r - g) / df + 4.0f) / 6.0f;
+                if (h < 0.0f) h += 1.0f;
+            }
+            float sat = (mx > 1e-7f) ? (df / mx) : 0.0f;
+            float v = mx;
             float vn = (v - imin) * invSpan;
             if (vn < 0.0f) vn = 0.0f; else if (vn > 1.0f) vn = 1.0f;
+            if (hLut512) h = lutLookup(hLut512, h);
+            if (sLut512) sat = lutLookup(sLut512, sat);
             float vm = vLut512 ? lutLookup(vLut512, vn) : vn;
-            float vNew = omin + vm * outSpan;
-            float sc = (v > 1e-7f) ? (vNew / v) : 0.0f;
-            d[0] = r * sc;
-            d[1] = g * sc;
-            d[2] = b * sc;
-            d[3] = s[3];
+            v = omin + vm * outSpan;
+            float h6 = (h - std::floor(h)) * 6.0f;
+            int hi = static_cast<int>(h6) % 6;
+            float f = h6 - std::floor(h6);
+            float p = v * (1.0f - sat);
+            float q = v * (1.0f - f * sat);
+            float t = v * (1.0f - (1.0f - f) * sat);
+            switch (hi) {
+                case 0: dp[0] = v; dp[1] = t; dp[2] = p; break;
+                case 1: dp[0] = q; dp[1] = v; dp[2] = p; break;
+                case 2: dp[0] = p; dp[1] = v; dp[2] = t; break;
+                case 3: dp[0] = p; dp[1] = q; dp[2] = v; break;
+                case 4: dp[0] = t; dp[1] = p; dp[2] = v; break;
+                default: dp[0] = v; dp[1] = p; dp[2] = q; break;
+            }
+            if (stride == 4) dp[3] = sp[3];
         }
-        return;
+    };
+    if (numPixels >= 32768) {
+        constexpr int kChunk = 16384;
+        const uint32_t nChunks = static_cast<uint32_t>((numPixels + kChunk - 1) / kChunk);
+        gWorkerPool.parallelFor(nChunks, [&](uint32_t ci) {
+            const int i0 = static_cast<int>(ci) * kChunk;
+            runRange(i0, std::min(i0 + kChunk, numPixels));
+        });
+    } else {
+        runRange(0, numPixels);
     }
-    for (int i = 0; i < numPixels; ++i) {
-        const float* sp = srcRgba + static_cast<size_t>(i) * 4u;
-        float* dp = dstRgba + static_cast<size_t>(i) * 4u;
-        float r = sp[0], g = sp[1], b = sp[2];
-        float mx = std::max(r, std::max(g, b));
-        float mn = std::min(r, std::min(g, b));
-        float df = mx - mn;
-        float h = 0.0f;
-        if (df > 1e-7f) {
-            if (mx == r) h = std::fmod((g - b) / df, 6.0f) / 6.0f;
-            else if (mx == g) h = ((b - r) / df + 2.0f) / 6.0f;
-            else h = ((r - g) / df + 4.0f) / 6.0f;
-            if (h < 0.0f) h += 1.0f;
-        }
-        float sat = (mx > 1e-7f) ? (df / mx) : 0.0f;
-        float v = mx;
-        float vn = (v - imin) * invSpan;
-        if (vn < 0.0f) vn = 0.0f; else if (vn > 1.0f) vn = 1.0f;
-        if (hLut512) h = lutLookup(hLut512, h);
-        if (sLut512) sat = lutLookup(sLut512, sat);
-        float vm = vLut512 ? lutLookup(vLut512, vn) : vn;
-        v = omin + vm * outSpan;
-        float h6 = (h - std::floor(h)) * 6.0f;
-        int hi = static_cast<int>(h6) % 6;
-        float f = h6 - std::floor(h6);
-        float p = v * (1.0f - sat);
-        float q = v * (1.0f - f * sat);
-        float t = v * (1.0f - (1.0f - f) * sat);
-        switch (hi) {
-            case 0: dp[0] = v; dp[1] = t; dp[2] = p; break;
-            case 1: dp[0] = q; dp[1] = v; dp[2] = p; break;
-            case 2: dp[0] = p; dp[1] = v; dp[2] = t; break;
-            case 3: dp[0] = p; dp[1] = q; dp[2] = v; break;
-            case 4: dp[0] = t; dp[1] = p; dp[2] = v; break;
-            default: dp[0] = v; dp[1] = p; dp[2] = q; break;
-        }
-        dp[3] = sp[3];
-    }
+}
+
+extern "C" __declspec(dllexport) void rp_toon_remap_hsv_rgba(
+    const float* srcRgba, float* dstRgba, int numPixels,
+    float imin, float imax, float omin, float omax,
+    const float* hLut512, const float* sLut512, const float* vLut512) {
+    remapHsvKernel(srcRgba, dstRgba, numPixels, 4, imin, imax, omin, omax, hLut512, sLut512, vLut512);
+}
+
+extern "C" __declspec(dllexport) void rp_toon_remap_hsv_rgb(
+    const float* srcRgb, float* dstRgb, int numPixels,
+    float imin, float imax, float omin, float omax,
+    const float* hLut512, const float* sLut512, const float* vLut512) {
+    remapHsvKernel(srcRgb, dstRgb, numPixels, 3, imin, imax, omin, omax, hLut512, sLut512, vLut512);
 }
 
 extern "C" __declspec(dllexport) void rp_toon_remap_value_rgba(
@@ -12280,39 +12490,51 @@ extern "C" __declspec(dllexport) void rp_toon_remap_value_rgba(
     const float outSpan = omax - omin;
     const bool hasGain = std::fabs(ag - 1.0f) > 1e-5f;
     const bool hasOff = std::fabs(ao) > 1e-5f;
-    for (int i = 0; i < numPixels; ++i) {
-        const float* s = srcRgba + static_cast<size_t>(i) * 4u;
-        float ch = 0.0f;
-        if (chMode == 3) {
-            ch = alphaIsLum ? (0.2126f * s[0] + 0.7152f * s[1] + 0.0722f * s[2]) : s[3];
-            if (hasGain) ch *= ag;
-            if (hasOff) ch += ao;
-            if (ch < 0.0f) ch = 0.0f; else if (ch > 1.0f) ch = 1.0f;
-        } else if (chMode == 4) {
-            ch = 0.2126f * s[0] + 0.7152f * s[1] + 0.0722f * s[2];
-            if (ch < 0.0f) ch = 0.0f; else if (ch > 1.0f) ch = 1.0f;
-        } else if (chMode == 1) {
-            ch = s[1];
-        } else if (chMode == 2) {
-            ch = s[2];
-        } else {
-            ch = s[0];
+    auto runRange = [&](int iStart, int iEnd) {
+        for (int i = iStart; i < iEnd; ++i) {
+            const float* s = srcRgba + static_cast<size_t>(i) * 4u;
+            float ch = 0.0f;
+            if (chMode == 3) {
+                ch = alphaIsLum ? (0.2126f * s[0] + 0.7152f * s[1] + 0.0722f * s[2]) : s[3];
+                if (hasGain) ch *= ag;
+                if (hasOff) ch += ao;
+                if (ch < 0.0f) ch = 0.0f; else if (ch > 1.0f) ch = 1.0f;
+            } else if (chMode == 4) {
+                ch = 0.2126f * s[0] + 0.7152f * s[1] + 0.0722f * s[2];
+                if (ch < 0.0f) ch = 0.0f; else if (ch > 1.0f) ch = 1.0f;
+            } else if (chMode == 1) {
+                ch = s[1];
+            } else if (chMode == 2) {
+                ch = s[2];
+            } else {
+                ch = s[0];
+            }
+            float t = (ch - imin) * invSpan;
+            if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+            float cv = t;
+            if (vLut512) {
+                int idx = static_cast<int>(t * 511.0f);
+                if (idx < 0) idx = 0; else if (idx > 511) idx = 511;
+                cv = vLut512[idx];
+            }
+            float ov = omin + cv * outSpan;
+            float oa = ov < 0.0f ? 0.0f : (ov > 1.0f ? 1.0f : ov);
+            float* d = dstRgba + static_cast<size_t>(i) * 4u;
+            d[0] = ov;
+            d[1] = ov;
+            d[2] = ov;
+            d[3] = oa;
         }
-        float t = (ch - imin) * invSpan;
-        if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
-        float cv = t;
-        if (vLut512) {
-            int idx = static_cast<int>(t * 511.0f);
-            if (idx < 0) idx = 0; else if (idx > 511) idx = 511;
-            cv = vLut512[idx];
-        }
-        float ov = omin + cv * outSpan;
-        float oa = ov < 0.0f ? 0.0f : (ov > 1.0f ? 1.0f : ov);
-        float* d = dstRgba + static_cast<size_t>(i) * 4u;
-        d[0] = ov;
-        d[1] = ov;
-        d[2] = ov;
-        d[3] = oa;
+    };
+    if (numPixels >= 32768) {
+        constexpr int kChunk = 16384;
+        const uint32_t nChunks = static_cast<uint32_t>((numPixels + kChunk - 1) / kChunk);
+        gWorkerPool.parallelFor(nChunks, [&](uint32_t ci) {
+            const int i0 = static_cast<int>(ci) * kChunk;
+            runRange(i0, std::min(i0 + kChunk, numPixels));
+        });
+    } else {
+        runRange(0, numPixels);
     }
 }
 
@@ -12332,29 +12554,190 @@ extern "C" __declspec(dllexport) void rp_toon_decode_u8_rgba(
     }();
     (void)lutInit;
     const float* lut = isSrgb ? srgbLut : linLut;
-    for (int y = 0; y < h; ++y) {
-        const uint8_t* sRow = srcTopDown + static_cast<size_t>(h - 1 - y) * static_cast<size_t>(rowStrideBytes);
-        float* dRow = dstBottomUpF32 + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
-        if (isSrgb && toAcescg) {
-            for (int x = 0; x < w; ++x) {
-                float r = lut[sRow[x * 4 + 0]];
-                float g = lut[sRow[x * 4 + 1]];
-                float b = lut[sRow[x * 4 + 2]];
-                float a = linLut[sRow[x * 4 + 3]];
-                dRow[x * 4 + 0] = 0.6130974024f * r + 0.3395231462f * g + 0.0473794514f * b;
-                dRow[x * 4 + 1] = 0.0701937225f * r + 0.9163538791f * g + 0.0134523985f * b;
-                dRow[x * 4 + 2] = 0.0206155929f * r + 0.1095697729f * g + 0.8698146342f * b;
-                dRow[x * 4 + 3] = a;
-            }
-        } else {
-            for (int x = 0; x < w; ++x) {
-                dRow[x * 4 + 0] = lut[sRow[x * 4 + 0]];
-                dRow[x * 4 + 1] = lut[sRow[x * 4 + 1]];
-                dRow[x * 4 + 2] = lut[sRow[x * 4 + 2]];
-                dRow[x * 4 + 3] = linLut[sRow[x * 4 + 3]];
+    auto runRows = [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            const uint8_t* sRow = srcTopDown + static_cast<size_t>(h - 1 - y) * static_cast<size_t>(rowStrideBytes);
+            float* dRow = dstBottomUpF32 + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+            if (isSrgb && toAcescg) {
+                for (int x = 0; x < w; ++x) {
+                    float r = lut[sRow[x * 4 + 0]];
+                    float g = lut[sRow[x * 4 + 1]];
+                    float b = lut[sRow[x * 4 + 2]];
+                    float a = linLut[sRow[x * 4 + 3]];
+                    dRow[x * 4 + 0] = 0.6130974024f * r + 0.3395231462f * g + 0.0473794514f * b;
+                    dRow[x * 4 + 1] = 0.0701937225f * r + 0.9163538791f * g + 0.0134523985f * b;
+                    dRow[x * 4 + 2] = 0.0206155929f * r + 0.1095697729f * g + 0.8698146342f * b;
+                    dRow[x * 4 + 3] = a;
+                }
+            } else {
+                for (int x = 0; x < w; ++x) {
+                    dRow[x * 4 + 0] = lut[sRow[x * 4 + 0]];
+                    dRow[x * 4 + 1] = lut[sRow[x * 4 + 1]];
+                    dRow[x * 4 + 2] = lut[sRow[x * 4 + 2]];
+                    dRow[x * 4 + 3] = linLut[sRow[x * 4 + 3]];
+                }
             }
         }
+    };
+    if (static_cast<size_t>(w) * static_cast<size_t>(h) >= 65536u && h >= 32) {
+        constexpr int kBand = 32;
+        const uint32_t nBands = static_cast<uint32_t>((h + kBand - 1) / kBand);
+        gWorkerPool.parallelFor(nBands, [&](uint32_t bi) {
+            const int y0 = static_cast<int>(bi) * kBand;
+            runRows(y0, std::min(y0 + kBand, h));
+        });
+    } else {
+        runRows(0, h);
     }
+}
+
+// Native C++ Maya scene mesh + shadingEngine + face-range + dual-UV scanner (~20-40x faster than Python MItDag/NumPy!)
+// Format per line:
+//   Single-SG mesh:  S\t<fullPath>\t<nPoly>\t<uv1Idx>\t<sgName>
+//   No-SG mesh:      N\t<fullPath>\t<nPoly>\t<uv1Idx>
+//   Multi-SG mesh:   M\t<fullPath>\t<nPoly>\t<uv1Idx>\t<hasUnassigned>\t<sg0>|<r0,r1,...>\t<sg1>|...
+//   where ranges are compact "a" or "a:b" or "*" (all faces of mesh).
+static std::string gSceneMeshScanBuf;
+extern "C" __declspec(dllexport) const char* rp_toon_scan_scene_meshes() {
+    gSceneMeshScanBuf.clear();
+    gSceneMeshScanBuf.reserve(65536u);
+    MStatus st;
+    MItDag it(MItDag::kDepthFirst, MFn::kMesh, &st);
+    if (!st) return "";
+
+    std::string tmpNum;
+    auto appendInt = [&](int v) {
+        char nb[24];
+        int len = std::snprintf(nb, sizeof(nb), "%d", v);
+        if (len > 0) gSceneMeshScanBuf.append(nb, static_cast<size_t>(len));
+    };
+
+    for (; !it.isDone(); it.next()) {
+        MDagPath path;
+        if (!it.getPath(path) || !path.isValid()) continue;
+        MFnDagNode fnDag(path, &st);
+        if (!st || fnDag.isIntermediateObject()) continue;
+        MFnMesh fn(path, &st);
+        if (!st) continue;
+        const int nPoly = fn.numPolygons(&st);
+        if (!st || nPoly <= 0) continue;
+
+        MObjectArray engines;
+        MIntArray faceSgIds;
+        if (!fn.getConnectedShaders(path.instanceNumber(), engines, faceSgIds)) continue;
+
+        // Detect 2nd non-empty UV set natively in C++ (avoids 1,356+ Python getUVSetNames/numUVs calls!)
+        int uv1Idx = -1;
+        MStringArray uvNames;
+        if (fn.getUVSetNames(uvNames) && uvNames.length() > 1u) {
+            int nonEmptyCount = 0;
+            for (unsigned ui = 0; ui < uvNames.length(); ++ui) {
+                MStatus uSt;
+                if (fn.numUVs(uvNames[ui], &uSt) > 0 && uSt) {
+                    ++nonEmptyCount;
+                    if (nonEmptyCount == 2) {
+                        uv1Idx = static_cast<int>(ui);
+                        break;
+                    }
+                }
+            }
+        }
+
+        const MString fpM = path.fullPathName(&st);
+        const char* fp = fpM.asChar();
+        const unsigned nEng = engines.length();
+        if (nEng == 0u) {
+            gSceneMeshScanBuf.append("N\t");
+            gSceneMeshScanBuf.append(fp);
+            gSceneMeshScanBuf.push_back('\t');
+            appendInt(nPoly);
+            gSceneMeshScanBuf.push_back('\t');
+            appendInt(uv1Idx);
+            gSceneMeshScanBuf.push_back('\n');
+            continue;
+        }
+        if (nEng == 1u) {
+            MFnDependencyNode fnSg(engines[0], &st);
+            const char* sgName = st ? fnSg.name().asChar() : "";
+            // Verify all faces belong to slot 0 (fast C++ scan over MIntArray)
+            bool hasUnassigned = false;
+            const unsigned nF = faceSgIds.length();
+            for (unsigned fi = 0; fi < nF; ++fi) {
+                if (faceSgIds[fi] != 0) { hasUnassigned = true; break; }
+            }
+            if (!hasUnassigned) {
+                gSceneMeshScanBuf.append("S\t");
+                gSceneMeshScanBuf.append(fp);
+                gSceneMeshScanBuf.push_back('\t');
+                appendInt(nPoly);
+                gSceneMeshScanBuf.push_back('\t');
+                appendInt(uv1Idx);
+                gSceneMeshScanBuf.push_back('\t');
+                gSceneMeshScanBuf.append(sgName);
+                gSceneMeshScanBuf.push_back('\n');
+                continue;
+            }
+        }
+
+        // Multi-SG or partially assigned mesh: build compact face runs per slot in O(nPoly) C++!
+        std::vector<std::vector<std::pair<int, int>>> slotRuns(nEng);
+        std::vector<int> slotFaceCounts(nEng, 0);
+        bool hasUnassigned = false;
+        const int nF = static_cast<int>(std::min<unsigned>(faceSgIds.length(), static_cast<unsigned>(nPoly)));
+        int curSlot = -2;
+        int runStart = 0;
+        for (int fi = 0; fi < nF; ++fi) {
+            int s = faceSgIds[fi];
+            if (s < 0 || s >= static_cast<int>(nEng)) {
+                hasUnassigned = true;
+                s = -1;
+            }
+            if (s != curSlot) {
+                if (curSlot >= 0) {
+                    slotRuns[static_cast<size_t>(curSlot)].emplace_back(runStart, fi - 1);
+                }
+                curSlot = s;
+                runStart = fi;
+            }
+            if (s >= 0) ++slotFaceCounts[static_cast<size_t>(s)];
+        }
+        if (curSlot >= 0) {
+            slotRuns[static_cast<size_t>(curSlot)].emplace_back(runStart, nF - 1);
+        }
+        if (nF < nPoly) hasUnassigned = true;
+
+        gSceneMeshScanBuf.append("M\t");
+        gSceneMeshScanBuf.append(fp);
+        gSceneMeshScanBuf.push_back('\t');
+        appendInt(nPoly);
+        gSceneMeshScanBuf.push_back('\t');
+        appendInt(uv1Idx);
+        gSceneMeshScanBuf.push_back('\t');
+        gSceneMeshScanBuf.push_back(hasUnassigned ? '1' : '0');
+        for (unsigned si = 0; si < nEng; ++si) {
+            if (slotFaceCounts[si] <= 0) continue;
+            MFnDependencyNode fnSg(engines[si], &st);
+            const char* sgName = st ? fnSg.name().asChar() : "";
+            gSceneMeshScanBuf.push_back('\t');
+            gSceneMeshScanBuf.append(sgName);
+            gSceneMeshScanBuf.push_back('|');
+            if (slotFaceCounts[si] == nPoly) {
+                gSceneMeshScanBuf.push_back('*');
+            } else {
+                const auto& runs = slotRuns[si];
+                for (size_t ri = 0; ri < runs.size(); ++ri) {
+                    if (ri > 0) gSceneMeshScanBuf.push_back(',');
+                    appendInt(runs[ri].first);
+                    if (runs[ri].second != runs[ri].first) {
+                        gSceneMeshScanBuf.push_back(':');
+                        appendInt(runs[ri].second);
+                    }
+                }
+            }
+        }
+        gSceneMeshScanBuf.push_back('\n');
+    }
+    return gSceneMeshScanBuf.c_str();
 }
 
 MStatus initializePlugin(MObject object) {

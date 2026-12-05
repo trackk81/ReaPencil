@@ -2165,6 +2165,9 @@ struct RtxEngine::Impl {
     uint32_t tlasInstCapacity = 0;
     uint64_t tlasBufCapacity = 0;
     uint64_t tlasScratchCapacity = 0;
+    bool tlasSupportsRefit = false;
+    uint32_t tlasRefitCount = 0;
+    bool dynStagingSeeded = false;
     ComPtr<ID3D12Resource> tlasBuf;
     std::vector<D3D12_RAYTRACING_INSTANCE_DESC> baseTlasInstances;
     std::vector<uint32_t> baseTlasFirstTri;
@@ -3204,6 +3207,9 @@ struct RtxEngine::Impl {
         if (instanceFirstTriBuf && instanceFirstTriPtr) { instanceFirstTriBuf->Unmap(0, nullptr); instanceFirstTriPtr = nullptr; }
         dynVbStaging.Reset();
         dynVbStagingCap = 0;
+        dynStagingSeeded = false;
+        tlasSupportsRefit = false;
+        tlasRefitCount = 0;
         dynBlasRecords.clear();
         dynBlasScratch.Reset();
         dynBlasScratchCap = 0;
@@ -3870,7 +3876,8 @@ struct RtxEngine::Impl {
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlasIn = {};
         tlasIn.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-        tlasIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+        tlasIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+                     | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
         tlasIn.NumDescs = tlasInstanceCount;
         tlasIn.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         tlasIn.InstanceDescs = tlasInstUpload->GetGPUVirtualAddress();
@@ -3878,7 +3885,7 @@ struct RtxEngine::Impl {
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO tlasInfo = {};
         device->GetRaytracingAccelerationStructurePrebuildInfo(&tlasIn, &tlasInfo);
 
-        tlasScratchCapacity = std::max<uint64_t>(tlasInfo.ScratchDataSizeInBytes, 4096u);
+        tlasScratchCapacity = std::max<uint64_t>(std::max(tlasInfo.ScratchDataSizeInBytes, tlasInfo.UpdateScratchDataSizeInBytes), 4096u);
         tlasBufCapacity = std::max<uint64_t>(tlasInfo.ResultDataMaxSizeInBytes, 4096u);
         auto rdTS = makeBufferDesc(tlasScratchCapacity, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         auto rdTR = makeBufferDesc(tlasBufCapacity, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -3896,6 +3903,8 @@ struct RtxEngine::Impl {
         cmdList->BuildRaytracingAccelerationStructure(&tlasBuild, 0, nullptr);
         auto tlasBar = makeUavBarrier(tlasBuf.Get());
         cmdList->ResourceBarrier(1, &tlasBar);
+        tlasSupportsRefit = true;
+        tlasRefitCount = 0u;
 
         cmdList->Close();
         ID3D12CommandList* lists[] = { cmdList.Get() };
@@ -4262,15 +4271,17 @@ struct RtxEngine::Impl {
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlasIn = {};
         tlasIn.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-        tlasIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+        tlasIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+                     | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
         tlasIn.NumDescs = tlasInstanceCount;
         tlasIn.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         tlasIn.InstanceDescs = tlasInstUpload->GetGPUVirtualAddress();
 
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO tlasInfo = {};
         device->GetRaytracingAccelerationStructurePrebuildInfo(&tlasIn, &tlasInfo);
-        if (tlasInfo.ScratchDataSizeInBytes > tlasScratchCapacity) {
-            tlasScratchCapacity = std::max<uint64_t>(tlasInfo.ScratchDataSizeInBytes * 2u, 4096u);
+        const uint64_t needTlasScratch = std::max(tlasInfo.ScratchDataSizeInBytes, tlasInfo.UpdateScratchDataSizeInBytes);
+        if (needTlasScratch > tlasScratchCapacity) {
+            tlasScratchCapacity = std::max<uint64_t>(needTlasScratch * 2u, 4096u);
             auto rdTS = makeBufferDesc(tlasScratchCapacity, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdTS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&tlasScratch)))) {
                 cmdList->Close(); return false;
@@ -4292,6 +4303,8 @@ struct RtxEngine::Impl {
         cmdList->BuildRaytracingAccelerationStructure(&tlasBuild, 0, nullptr);
         auto tlasBar = makeUavBarrier(tlasBuf.Get());
         cmdList->ResourceBarrier(1, &tlasBar);
+        tlasSupportsRefit = true;
+        tlasRefitCount = 0u;
 
         cmdList->Close();
         ID3D12CommandList* lists[] = { cmdList.Get() };
@@ -4435,6 +4448,7 @@ struct RtxEngine::Impl {
             pendingDynRefit = false;
             pendingDynUvOnly = false;
             pendingDynStart = pendingDynCount = 0;
+            dynStagingSeeded = false;
         }
         pendingOvRefit = false;
         pendingOvUvOnly = false;
@@ -4820,15 +4834,17 @@ struct RtxEngine::Impl {
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlasIn = {};
         tlasIn.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-        tlasIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+        tlasIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+                     | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
         tlasIn.NumDescs = tlasInstanceCount;
         tlasIn.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         tlasIn.InstanceDescs = tlasInstUpload->GetGPUVirtualAddress();
 
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO tlasInfo = {};
         device->GetRaytracingAccelerationStructurePrebuildInfo(&tlasIn, &tlasInfo);
-        if (tlasInfo.ScratchDataSizeInBytes > tlasScratchCapacity) {
-            tlasScratchCapacity = std::max<uint64_t>(tlasInfo.ScratchDataSizeInBytes * 2u, 4096u);
+        const uint64_t needTlasScratch = std::max(tlasInfo.ScratchDataSizeInBytes, tlasInfo.UpdateScratchDataSizeInBytes);
+        if (needTlasScratch > tlasScratchCapacity) {
+            tlasScratchCapacity = std::max<uint64_t>(needTlasScratch * 2u, 4096u);
             auto rdTS = makeBufferDesc(tlasScratchCapacity, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdTS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&tlasScratch)))) {
                 cmdList->Close(); return false;
@@ -4850,6 +4866,8 @@ struct RtxEngine::Impl {
         cmdList->BuildRaytracingAccelerationStructure(&tlasBuild, 0, nullptr);
         auto tlasBar = makeUavBarrier(tlasBuf.Get());
         cmdList->ResourceBarrier(1, &tlasBar);
+        tlasSupportsRefit = true;
+        tlasRefitCount = 0u;
 
         cmdList->Close();
         ID3D12CommandList* lists[] = { cmdList.Get() };
@@ -4875,6 +4893,48 @@ struct RtxEngine::Impl {
         oidnAuxDirty = true;
         nextCpuOidnTarget = 16u;
         dlssResetPending = true;
+        return true;
+    }
+
+    RtxVertex* beginDynamicStaging(const RtxVertex* seedVerts, uint32_t expectedCount) {
+        if (!available || !hasScene || expectedCount == 0 || expectedCount != dynVertCount) return nullptr;
+        if (!dynVbStaging || !dynVbStagingPtr || expectedCount > dynVbStagingCap || !dynBlasScratch || dynBlasRecords.empty() || !tlasBuf || !tlasScratch || !tlasInstUpload) {
+            return nullptr;
+        }
+        if (!dynStagingSeeded && seedVerts) {
+            std::memcpy(dynVbStagingPtr, seedVerts, static_cast<size_t>(expectedCount) * sizeof(RtxVertex));
+            dynStagingSeeded = true;
+        }
+        return reinterpret_cast<RtxVertex*>(dynVbStagingPtr);
+    }
+
+    bool commitDynamicStaging(uint32_t expectedCount, uint32_t dirtyStart, uint32_t dirtyCount, bool uvOnly = false) {
+        if (!available || !hasScene || expectedCount == 0 || expectedCount != dynVertCount) return false;
+        if (!dynVbStaging || !dynVbStagingPtr || expectedCount > dynVbStagingCap || !dynBlasScratch || dynBlasRecords.empty() || !tlasBuf || !tlasScratch || !tlasInstUpload) {
+            return false;
+        }
+        uint32_t sStart = 0u;
+        uint32_t sCount = expectedCount;
+        if (dirtyCount > 0u && dirtyStart + dirtyCount <= expectedCount) {
+            sStart = dirtyStart;
+            sCount = dirtyCount;
+        }
+        if (pendingDynRefit) {
+            uint32_t curEnd = pendingDynStart + pendingDynCount;
+            uint32_t newStart = std::min(pendingDynStart, sStart);
+            uint32_t newEnd = std::max(curEnd, sStart + sCount);
+            pendingDynStart = newStart;
+            pendingDynCount = newEnd - newStart;
+            pendingDynUvOnly = pendingDynUvOnly && uvOnly;
+        } else {
+            pendingDynRefit = true;
+            pendingDynUvOnly = uvOnly;
+            pendingDynStart = sStart;
+            pendingDynCount = sCount;
+        }
+        sampleIdx = 0;
+        oidnAuxDirty = true;
+        nextCpuOidnTarget = 16u;
         return true;
     }
 
@@ -5024,15 +5084,26 @@ struct RtxEngine::Impl {
     }
 
     void recordTlasRebuildInline(ID3D12GraphicsCommandList4* cl) {
+        const bool doRefit = tlasSupportsRefit && (tlasRefitCount < 64u);
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlasIn = {};
         tlasIn.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-        tlasIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+        tlasIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+                     | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE
+                     | (doRefit ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE
+                                : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE);
         tlasIn.NumDescs = tlasInstanceCount;
         tlasIn.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         tlasIn.InstanceDescs = tlasInstUpload->GetGPUVirtualAddress();
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tlasBuild = {};
         tlasBuild.Inputs = tlasIn;
+        if (doRefit) {
+            tlasBuild.SourceAccelerationStructureData = tlasBuf->GetGPUVirtualAddress();
+            ++tlasRefitCount;
+        } else {
+            tlasSupportsRefit = true;
+            tlasRefitCount = 0u;
+        }
         tlasBuild.ScratchAccelerationStructureData = tlasScratch->GetGPUVirtualAddress();
         tlasBuild.DestAccelerationStructureData = tlasBuf->GetGPUVirtualAddress();
         cl->BuildRaytracingAccelerationStructure(&tlasBuild, 0, nullptr);
@@ -5196,7 +5267,8 @@ struct RtxEngine::Impl {
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlasIn = {};
         tlasIn.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-        tlasIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+        tlasIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+                     | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
         tlasIn.NumDescs = tlasInstanceCount;
         tlasIn.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         tlasIn.InstanceDescs = tlasInstUpload->GetGPUVirtualAddress();
@@ -5206,10 +5278,11 @@ struct RtxEngine::Impl {
 
         auto hpDef = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
         bool tlasBufChanged = false;
-        if (tlasInfo.ScratchDataSizeInBytes > tlasScratchCapacity || !tlasScratch) {
+        const uint64_t needTlasScratch = std::max(tlasInfo.ScratchDataSizeInBytes, tlasInfo.UpdateScratchDataSizeInBytes);
+        if (needTlasScratch > tlasScratchCapacity || !tlasScratch) {
             waitGpu();
             tlasScratch.Reset();
-            tlasScratchCapacity = std::max<uint64_t>(tlasInfo.ScratchDataSizeInBytes * 2u, 4096u);
+            tlasScratchCapacity = std::max<uint64_t>(needTlasScratch * 2u, 4096u);
             auto rdTS = makeBufferDesc(tlasScratchCapacity, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdTS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&tlasScratch)))) {
                 return false;
@@ -5240,6 +5313,8 @@ struct RtxEngine::Impl {
         cmdList->BuildRaytracingAccelerationStructure(&tlasBuild, 0, nullptr);
         auto tlasBar = makeUavBarrier(tlasBuf.Get());
         cmdList->ResourceBarrier(1, &tlasBar);
+        tlasSupportsRefit = true;
+        tlasRefitCount = 0u;
 
         cmdList->Close();
         ID3D12CommandList* lists[] = { cmdList.Get() };
@@ -6392,6 +6467,12 @@ bool RtxEngine::updateDynamicAndOverlay(
 }
 bool RtxEngine::updateDynamicVertices(const RtxVertex* dynVerts, uint32_t dynVertCount, uint32_t dirtyStart, uint32_t dirtyCount, bool uvOnly) {
     return m_impl->updateDynamicVertices(dynVerts, dynVertCount, dirtyStart, dirtyCount, uvOnly);
+}
+RtxVertex* RtxEngine::beginDynamicStaging(const RtxVertex* seedVerts, uint32_t expectedCount) {
+    return m_impl->beginDynamicStaging(seedVerts, expectedCount);
+}
+bool RtxEngine::commitDynamicStaging(uint32_t expectedCount, uint32_t dirtyStart, uint32_t dirtyCount, bool uvOnly) {
+    return m_impl->commitDynamicStaging(expectedCount, dirtyStart, dirtyCount, uvOnly);
 }
 bool RtxEngine::updateOverlayVertices(const RtxVertex* ovVerts, uint32_t ovVertCount, uint32_t dirtyStart, uint32_t dirtyCount, bool uvOnly) {
     return m_impl->updateOverlayVertices(ovVerts, ovVertCount, dirtyStart, dirtyCount, uvOnly);
