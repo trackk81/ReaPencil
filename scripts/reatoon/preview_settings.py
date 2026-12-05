@@ -100,7 +100,7 @@ def set_option(name,enabled):
         viewport_alpha.OPTION,viewport_alpha_gpu.OPTION,
         toon_viewport.OPTION,toon_viewport.SHADOW_OPTION,
         toon_viewport.RTX_OPTION,toon_viewport.RTX_DENOISE_OPTION,toon_viewport.RTX_DENOISE_MODE_OPTION,
-        toon_viewport.RTX_DLSS_MODE_OPTION,toon_viewport.RTX_DLSS_FG_MODE_OPTION,toon_viewport.RTX_ORBIT_BOOST_OPTION,toon_viewport.RTX_LIGHTS_OFF_MODE_OPTION,toon_viewport.RTX_DYNAMIC_RES_OPTION,toon_viewport.RTX_SMOOTH_MESH_OPTION,toon_viewport.RTX_SEL_HIGHLIGHT_OPTION,
+        toon_viewport.RTX_DLSS_MODE_OPTION,toon_viewport.RTX_DLSS_FG_MODE_OPTION,toon_viewport.RTX_ORBIT_BOOST_OPTION,toon_viewport.RTX_LIGHTS_OFF_MODE_OPTION,toon_viewport.RTX_DYNAMIC_RES_OPTION,toon_viewport.RTX_SMOOTH_MESH_OPTION,toon_viewport.RTX_SEL_HIGHLIGHT_OPTION,toon_viewport.DOF_ENABLED_OPTION,
     )
     if name not in valid:raise ValueError('Unknown viewport preference')
     if name==LINES_ENABLED:
@@ -166,6 +166,10 @@ def set_option(name,enabled):
         return
     if name==toon_viewport.RTX_SMOOTH_MESH_OPTION:
         toon_viewport.set_rtx_smooth_mesh_enabled(enabled)
+        cmds.refresh(force=True)
+        return
+    if name==toon_viewport.DOF_ENABLED_OPTION:
+        toon_viewport.set_dof_enabled(enabled)
         cmds.refresh(force=True)
         return
     if name==toon_viewport.RTX_SEL_HIGHLIGHT_OPTION:
@@ -258,6 +262,7 @@ def show():
     cmds.columnLayout(adjustableColumn=True,rowSpacing=6)
     cmds.checkBox('reaPencilPreviewAiToonControl',label=label('Arnold real-time surface shading (aiToon / aiStandardSurface)','Arnold 리얼타임 면 쉐이딩 (aiToon · aiStandardSurface)'),value=toon_viewport.enabled(),changeCommand=lambda v:set_option(toon_viewport.OPTION,v))
     cmds.checkBox('reaPencilPreviewRtxControl',label=label('Hardware RTX raytracing for aiStandardSurface (DXR 1.1)','하드웨어 RTX 레이트레이싱 사용 (aiStandardSurface, DXR 1.1)'),value=toon_viewport.rtx_enabled(),changeCommand=lambda v:set_option(toon_viewport.RTX_OPTION,v))
+    cmds.checkBox('reaPencilPreviewDofControl',label=label('Camera Depth of Field (Auto-sync Maya / Arnold Camera DOF)','카메라 심도 (DOF: Maya · Arnold 카메라 자동 연동)'),value=toon_viewport.dof_enabled(),changeCommand=lambda v:set_option(toon_viewport.DOF_ENABLED_OPTION,v))
     lights_off_items = (
         (1, label('Instant Resume (Switch to VP2 + Keep RTX Cache · Recommended)', '즉시 복귀 (순정 VP2 전환 + RTX 캐시 유지 · 권장)')),
         (0, label('Free VRAM (Switch to VP2 + Release GPU Memory · Low VRAM)', 'VRAM 해제 (순정 VP2 전환 + GPU 메모리 해제 · VRAM 절약용)')),

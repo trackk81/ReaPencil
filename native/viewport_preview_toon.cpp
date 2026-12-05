@@ -173,6 +173,7 @@ struct MaterialParams {
     float pbrSssAniso = 0.0f;
     int pbrSssType = 1;
     bool pbrThinWalled = false;
+    bool pbrIsVolume = false;
     float pbrThinFilmThickness = 0.0f;
     float pbrThinFilmIOR = 1.5f;
     float pbrTransDispersion = 0.0f;
@@ -292,6 +293,8 @@ struct MeshMaterialLookup {
 #ifndef GL_RGBA16F
 #define GL_RGBA16F 0x881A
 #define GL_RGB32F 0x8815
+#define GL_RG16F 0x822F
+#define GL_RG 0x8227
 #define GL_R32F 0x822E
 #define GL_HALF_FLOAT 0x140B
 #define GL_RED 0x1903
@@ -1089,6 +1092,134 @@ static float gRtxCamFovY = 0.6f;
 static bool gRtxCamIsOrtho = false;
 static double gRtxSetupCamWorld[16] = {};
 static bool gRtxSetupCamWorldValid = false;
+
+// Camera Depth of Field (DOF: Arnold persp_camera & Maya native Camera DOF auto-sync)
+struct CameraDofState {
+    bool enabled = false;
+    float focusDist = 5.0f;       // world-space flat focus plane distance along camFwd
+    float apertureRadius = 0.0f;  // world-space thin-lens aperture radius
+    uint32_t blades = 0u;         // 0..2 = circular, 3..40 = N-sided polygon
+    float rotationRad = 0.0f;     // aperture blade rotation in radians
+    float curvature = 0.0f;       // blade curvature (-20..20, 0 = straight)
+    float aspectRatio = 1.0f;     // anamorphic aspect ratio (>0, default 1.0)
+};
+static bool gDofSettingEnabled = true;          // ReaPencil Preview Settings master toggle
+static CameraDofState gFrameDof;                // Resolved active camera DOF state for current frame
+static bool gUseRaytracedDofThisFrame = false;  // Pure RTX stationary thin-lens physical DOF
+static bool gUsePostDofThisFrame = false;       // GPU Bokeh CameraDofPass (aiToon / hybrid / VP2 / orbit / playback)
+static double gDofPrevCamWorld[16] = {};
+static bool gDofHasPrevCamWorld = false;
+static std::string gDofDiagStr;                 // Lightweight per-frame DOF execution diagnostics
+static int gDofPureFlags = 0;                   // bitmask: 1=rtx 2=aiToon 4=nonToon 8=alpha 16=interMove 32=play
+
+// OpenGL GPU resources for CameraDofPass (zero CPU readback, full MSAA support)
+static GLuint gDofCocProg = 0;
+static GLint gDofCocLocDepth = -1;
+static GLint gDofCocLocProjZ = -1;
+static GLint gDofCocLocDofParams = -1;
+static GLint gDofCocLocTexelSize = -1;
+static GLuint gDofGatherProg = 0;
+static GLint gDofLocColor = -1;
+static GLint gDofLocDepth = -1;
+static GLint gDofLocCoc = -1;
+static GLint gDofLocProjZ = -1;
+static GLint gDofLocDofParams = -1;
+static GLint gDofLocBokehShape = -1;
+static GLint gDofLocTexelSize = -1;
+static GLuint gDofSrcFbo = 0;
+static GLuint gDofSrcColorTex = 0;
+static GLuint gDofSrcDepthTex = 0;
+static uint32_t gDofSrcW = 0;
+static uint32_t gDofSrcH = 0;
+static GLint gDofSrcDepthFmt = 0;
+static GLuint gDofCocFbo = 0;
+static GLuint gDofCocTex = 0;
+static uint32_t gDofCocW = 0;
+static uint32_t gDofCocH = 0;
+
+// Game-Engine Real-Time HDR Post-Processing (Bloom, Color Grading, Tone Mapping, Vignette, Chromatic Aberration, CAS Sharpen, Film Grain)
+struct PostProcessParams {
+    int enabled = 0;
+    int bloomEnabled = 1;
+    float bloomThreshold = 1.0f;
+    float bloomSoftKnee = 0.5f;
+    float bloomIntensity = 0.35f;
+    float bloomRadius = 1.0f;
+    float bloomTint[3] = { 1.0f, 1.0f, 1.0f };
+    int colorEnabled = 1;
+    int toneMapMode = 0;          // 0=Off, 1=ACES, 2=AgX, 3=Filmic
+    float exposure = 0.0f;        // EV stops
+    float contrast = 1.0f;
+    float saturation = 1.0f;
+    float temperature = 0.0f;     // -1..+1
+    float tint = 0.0f;            // -1..+1
+    float lift[3] = { 0.0f, 0.0f, 0.0f };
+    float gamma[3] = { 1.0f, 1.0f, 1.0f };
+    float gain[3] = { 1.0f, 1.0f, 1.0f };
+    int vignetteEnabled = 0;
+    float vignetteIntensity = 0.35f;
+    float vignetteSmoothness = 0.5f;
+    float vignetteRoundness = 1.0f;
+    float vignetteColor[3] = { 0.0f, 0.0f, 0.0f };
+    float chromaticAberration = 0.0f;
+    float sharpen = 0.0f;
+    float grainIntensity = 0.0f;
+    float grainSize = 1.0f;
+    int fogEnabled = 0;
+    float fogDensity = 0.15f;
+    float fogStart = 10.0f;
+    float fogMaxOpacity = 0.85f;
+    float fogHeight = 0.0f;
+    float fogHeightFalloff = 0.0f;
+    float fogColor[3] = { 0.62f, 0.76f, 0.94f };
+    float fogAffectBackground = 0.0f;
+};
+static PostProcessParams gPostProcess;
+static std::string gPostDiagStr;
+
+static constexpr int kPostBloomMips = 5;
+static GLuint gPostPrefilterProg = 0;
+static GLint gPostPreLocTex = -1;
+static GLint gPostPreLocTexel = -1;
+static GLint gPostPreLocThresh = -1;
+static GLuint gPostDownProg = 0;
+static GLint gPostDownLocTex = -1;
+static GLint gPostDownLocTexel = -1;
+static GLuint gPostUpProg = 0;
+static GLint gPostUpLocTex = -1;
+static GLint gPostUpLocTexel = -1;
+static GLint gPostUpLocRadius = -1;
+static GLuint gPostFinalProg = 0;
+static GLint gPostFinLocColor = -1;
+static GLint gPostFinLocBloom = -1;
+static GLint gPostFinLocDepth = -1;
+static GLint gPostFinLocTexel = -1;
+static GLint gPostFinLocBloomParams = -1; // xyz=tint*intensity, w=bloomActive
+static GLint gPostFinLocColorParams = -1; // x=colorActive, y=toneMapMode, z=exposureMul, w=contrast
+static GLint gPostFinLocSatTemp = -1;     // x=saturation, y=temperature, z=tint, w=0
+static GLint gPostFinLocLift = -1;
+static GLint gPostFinLocGamma = -1;
+static GLint gPostFinLocGain = -1;
+static GLint gPostFinLocVigParams = -1;   // x=vigActive, y=intensity, z=smoothness, w=roundness
+static GLint gPostFinLocVigColor = -1;
+static GLint gPostFinLocLensParams = -1;  // x=chromAb, y=sharpen, z=grainInt, w=grainSize
+static GLint gPostFinLocTimeSeed = -1;
+static GLint gPostFinLocFogParams0 = -1;  // x=fogActive, y=density, z=start, w=maxOpacity
+static GLint gPostFinLocFogParams1 = -1;  // x=baseHeight, y=heightFalloff, z=0, w=0
+static GLint gPostFinLocFogColor = -1;    // rgb=fogColor, a=affectBackground
+static GLint gPostFinLocInvViewProj = -1;
+static GLint gPostFinLocCamPos = -1;
+
+static GLuint gPostSrcFbo = 0;
+static GLuint gPostSrcColorTex = 0;
+static GLuint gPostSrcDepthTex = 0;
+static GLint gPostSrcDepthFmt = 0;
+static uint32_t gPostSrcW = 0;
+static uint32_t gPostSrcH = 0;
+static GLuint gPostBloomFbo[kPostBloomMips] = {};
+static GLuint gPostBloomTex[kPostBloomMips] = {};
+static uint32_t gPostBloomW[kPostBloomMips] = {};
+static uint32_t gPostBloomH[kPostBloomMips] = {};
 
 static bool isPlaybackActive() {
     if (gRtxForcePlaybackMode >= 0) return gRtxForcePlaybackMode != 0;
@@ -4950,6 +5081,15 @@ static void releaseRtxGlResources() {
     if (gFullFgDepthTex) { glDeleteTextures(1, &gFullFgDepthTex); gFullFgDepthTex = 0; }
     if (gFullFgResolveColorTex) { glDeleteTextures(1, &gFullFgResolveColorTex); gFullFgResolveColorTex = 0; }
     if (gFullFgResolveDepthTex) { glDeleteTextures(1, &gFullFgResolveDepthTex); gFullFgResolveDepthTex = 0; }
+    if (gDofSrcColorTex) { glDeleteTextures(1, &gDofSrcColorTex); gDofSrcColorTex = 0; }
+    if (gDofSrcDepthTex) { glDeleteTextures(1, &gDofSrcDepthTex); gDofSrcDepthTex = 0; }
+    if (gDofCocTex) { glDeleteTextures(1, &gDofCocTex); gDofCocTex = 0; }
+    if (gPostSrcColorTex) { glDeleteTextures(1, &gPostSrcColorTex); gPostSrcColorTex = 0; }
+    if (gPostSrcDepthTex) { glDeleteTextures(1, &gPostSrcDepthTex); gPostSrcDepthTex = 0; }
+    for (int mi = 0; mi < kPostBloomMips; ++mi) {
+        if (gPostBloomTex[mi]) { glDeleteTextures(1, &gPostBloomTex[mi]); gPostBloomTex[mi] = 0; }
+        gPostBloomW[mi] = gPostBloomH[mi] = 0;
+    }
     if (gGl.loaded) {
         if (gRtxGlVao) { gGl.deleteVertexArrays(1, &gRtxGlVao); gRtxGlVao = 0; }
         if (gRtxGlProg) { gGl.deleteProgram(gRtxGlProg); gRtxGlProg = 0; }
@@ -4958,6 +5098,18 @@ static void releaseRtxGlResources() {
         if (gRtxSelWireProg) { gGl.deleteProgram(gRtxSelWireProg); gRtxSelWireProg = 0; }
         if (gFullFgProg) { gGl.deleteProgram(gFullFgProg); gFullFgProg = 0; }
         if (gFullFgResolveFbo && gGl.deleteFramebuffers) { gGl.deleteFramebuffers(1, &gFullFgResolveFbo); gFullFgResolveFbo = 0; }
+        if (gDofCocProg) { gGl.deleteProgram(gDofCocProg); gDofCocProg = 0; }
+        if (gDofGatherProg) { gGl.deleteProgram(gDofGatherProg); gDofGatherProg = 0; }
+        if (gDofSrcFbo && gGl.deleteFramebuffers) { gGl.deleteFramebuffers(1, &gDofSrcFbo); gDofSrcFbo = 0; }
+        if (gDofCocFbo && gGl.deleteFramebuffers) { gGl.deleteFramebuffers(1, &gDofCocFbo); gDofCocFbo = 0; }
+        if (gPostPrefilterProg) { gGl.deleteProgram(gPostPrefilterProg); gPostPrefilterProg = 0; }
+        if (gPostDownProg) { gGl.deleteProgram(gPostDownProg); gPostDownProg = 0; }
+        if (gPostUpProg) { gGl.deleteProgram(gPostUpProg); gPostUpProg = 0; }
+        if (gPostFinalProg) { gGl.deleteProgram(gPostFinalProg); gPostFinalProg = 0; }
+        if (gPostSrcFbo && gGl.deleteFramebuffers) { gGl.deleteFramebuffers(1, &gPostSrcFbo); gPostSrcFbo = 0; }
+        for (int mi = 0; mi < kPostBloomMips; ++mi) {
+            if (gPostBloomFbo[mi] && gGl.deleteFramebuffers) { gGl.deleteFramebuffers(1, &gPostBloomFbo[mi]); gPostBloomFbo[mi] = 0; }
+        }
         for (auto& kv : gRtxSelWireCache) {
             if (kv.second.ebo) gGl.deleteBuffers(1, &kv.second.ebo);
             if (kv.second.vbo) gGl.deleteBuffers(1, &kv.second.vbo);
@@ -4971,7 +5123,22 @@ static void releaseRtxGlResources() {
         gRtxSelWireProg = 0;
         gFullFgProg = 0;
         gFullFgResolveFbo = 0;
+        gDofCocProg = 0;
+        gDofGatherProg = 0;
+        gDofSrcFbo = 0;
+        gDofCocFbo = 0;
+        gPostPrefilterProg = 0;
+        gPostDownProg = 0;
+        gPostUpProg = 0;
+        gPostFinalProg = 0;
+        gPostSrcFbo = 0;
+        for (int mi = 0; mi < kPostBloomMips; ++mi) gPostBloomFbo[mi] = 0;
     }
+    gPostSrcW = gPostSrcH = 0;
+    gPostSrcDepthFmt = 0;
+    gDofSrcW = gDofSrcH = 0;
+    gDofSrcDepthFmt = 0;
+    gDofCocW = gDofCocH = 0;
     gFullFgColorW = gFullFgColorH = 0;
     gFullFgDepthW = gFullFgDepthH = 0;
     gFullFgResolveW = gFullFgResolveH = 0;
@@ -5070,7 +5237,9 @@ static bool ensureRtxGlPipeline() {
         "    } else {\n"
         "        c = texture(uColorTex, vUv);\n"
         "    }\n"
-        "    if (uAlphaFromDepth > 1.5) {\n"
+        "    if (uAlphaFromDepth < -0.5) {\n"
+        "        if (c.a < 0.002) discard;\n"
+        "    } else if (uAlphaFromDepth > 1.5) {\n"
         "        // Sky visible & RTX owns all pixels -> never discard\n"
         "    } else if (uAlphaFromDepth > 0.5) {\n"
         "        if (dC >= 2.5) discard;\n"
@@ -5101,6 +5270,10 @@ static bool ensureRtxGlPipeline() {
         "        gl_FragDepth = min(dC + bias, 0.999998);\n"
         "    }\n"
         "    vec3 rgb = c.rgb;\n"
+        "    float softA = clamp(c.a, 0.0, 1.0);\n"
+        "    if (uAlphaFromDepth < -0.5 && uImagerEnable > 0.5 && softA > 1e-4) {\n"
+        "        rgb /= softA;\n"
+        "    }\n"
         "    if (uImagerEnable > 0.5) {\n"
         "        rgb *= uImagerExposure;\n"
         "        if (abs(uImagerParams.y - 1.0) > 1e-4) {\n"
@@ -5119,7 +5292,12 @@ static bool ensureRtxGlPipeline() {
         "        float cb = texture(uImagerLutTex, vec2((cl.b * 255.0 + 0.5) / 256.0, 0.5)).b;\n"
         "        rgb = vec3(cr, cg, cb) + hdr;\n"
         "    }\n"
-        "    outColor = vec4(rgb, 1.0);\n"
+        "    if (uAlphaFromDepth < -0.5) {\n"
+        "        if (uImagerEnable > 0.5) rgb *= softA;\n"
+        "        outColor = vec4(rgb, softA);\n"
+        "    } else {\n"
+        "        outColor = vec4(rgb, 1.0);\n"
+        "    }\n"
         "}\n";
 
     auto compile = [](GLenum type, const char* src) -> GLuint {
@@ -5242,6 +5420,615 @@ static bool ensureFullFgGlPipeline() {
     gFullFgLocColor = gGl.getUniformLocation(prog, "uColorTex");
     gFullFgLocDepth = gGl.getUniformLocation(prog, "uDepthTex");
     gFullFgLocWriteDepth = gGl.getUniformLocation(prog, "uWriteDepth");
+    return true;
+}
+
+static bool ensureCameraDofGlPipeline() {
+    if (!ensureRtxGlPipeline()) return false;
+    if (gDofCocProg && gDofGatherProg) return true;
+
+    const char* vsSrc =
+        "#version 330 core\n"
+        "out vec2 vUv;\n"
+        "void main() {\n"
+        "    vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);\n"
+        "    vUv = p * 0.5 + 0.5;\n"
+        "    gl_Position = vec4(p, 0.0, 1.0);\n"
+        "}\n";
+
+    // Pass 1: Half-res signed CoC + dilated foreground (near-field) max CoC envelope
+    const char* cocFsSrc =
+        "#version 330 core\n"
+        "in vec2 vUv;\n"
+        "uniform sampler2D uDepthTex;\n"
+        "uniform vec2 uProjZ;\n"
+        "uniform vec4 uDofParams;\n"   // x=focusDist, y=cocScalePx, z=maxCocPx, w=aspectRatio
+        "uniform vec2 uTexelSize;\n"
+        "out vec4 outCoc;\n"
+        "float linearDepth(float d) {\n"
+        "    if (d >= 0.999999) return 1e6;\n"
+        "    float denom = (d * 2.0 - 1.0) + uProjZ.x;\n"
+        "    if (abs(denom) < 1e-6) return 1e6;\n"
+        "    float z = uProjZ.y / denom;\n"
+        "    return (z > 1e-4) ? min(z, 1e6) : 1e6;\n"
+        "}\n"
+        "float signedCoc(float z) {\n"
+        "    float c = uDofParams.y * (1.0 / uDofParams.x - 1.0 / max(z, 1e-4));\n"
+        "    return clamp(c, -uDofParams.z, uDofParams.z);\n"
+        "}\n"
+        "void main() {\n"
+        "    float c0 = signedCoc(linearDepth(texture(uDepthTex, vUv).r));\n"
+        "    float maxNear = max(-c0, 0.0);\n"
+        "    float stepPx = max(uDofParams.z * 0.35, 2.0);\n"
+        "    float ar = clamp(uDofParams.w, 0.25, 4.0);\n"
+        "    float sx = stepPx * inversesqrt(ar);\n"
+        "    float sy = stepPx / inversesqrt(ar);\n"
+        "    for (int dy = -2; dy <= 2; ++dy) {\n"
+        "        for (int dx = -2; dx <= 2; ++dx) {\n"
+        "            if (dx == 0 && dy == 0) continue;\n"
+        "            vec2 uvS = clamp(vUv + vec2(float(dx) * sx, float(dy) * sy) * uTexelSize, vec2(0.0005), vec2(0.9995));\n"
+        "            float cs = signedCoc(linearDepth(texture(uDepthTex, uvS).r));\n"
+        "            float nearR = max(-cs, 0.0);\n"
+        "            float distPx = length(vec2(float(dx) * sx, float(dy) * sy));\n"
+        "            if (nearR > distPx - stepPx) {\n"
+        "                maxNear = max(maxNear, nearR);\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    outCoc = vec4(c0, maxNear, 0.0, 1.0);\n"
+        "}\n";
+
+    // Pass 2: Full-res Physically-Based Polygonal / Circular Bokeh Gather with Foreground/Background separation
+    const char* gatherFsSrc =
+        "#version 330 core\n"
+        "in vec2 vUv;\n"
+        "uniform sampler2D uColorTex;\n"
+        "uniform sampler2D uDepthTex;\n"
+        "uniform sampler2D uCocTex;\n"
+        "uniform vec2 uProjZ;\n"
+        "uniform vec4 uDofParams;\n"   // x=focusDist, y=cocScalePx, z=maxCocPx, w=aspectRatio
+        "uniform vec4 uBokehShape;\n"  // x=blades, y=rotationRad, z=curvature, w=0
+        "uniform vec2 uTexelSize;\n"
+        "out vec4 outColor;\n"
+        "const float PI = 3.14159265359;\n"
+        "const float TWO_PI = 6.28318530718;\n"
+        "const float GOLDEN_ANGLE = 2.39996322973;\n"
+        "float linearDepth(float d) {\n"
+        "    if (d >= 0.999999) return 1e6;\n"
+        "    float denom = (d * 2.0 - 1.0) + uProjZ.x;\n"
+        "    if (abs(denom) < 1e-6) return 1e6;\n"
+        "    float z = uProjZ.y / denom;\n"
+        "    return (z > 1e-4) ? min(z, 1e6) : 1e6;\n"
+        "}\n"
+        "float signedCoc(float z) {\n"
+        "    float c = uDofParams.y * (1.0 / uDofParams.x - 1.0 / max(z, 1e-4));\n"
+        "    return clamp(c, -uDofParams.z, uDofParams.z);\n"
+        "}\n"
+        "float bokehPolygonRadius(float theta, float blades, float curvature) {\n"
+        "    if (blades < 2.5) return 1.0;\n"
+        "    float n = clamp(blades, 3.0, 40.0);\n"
+        "    float sector = TWO_PI / n;\n"
+        "    float a = mod(theta, sector) - sector * 0.5;\n"
+        "    float rEdge = cos(sector * 0.5) / max(cos(a), 0.15);\n"
+        "    float curv = clamp(curvature, -1.0, 1.0);\n"
+        "    if (curv >= 0.0) return mix(rEdge, 1.0, curv);\n"
+        "    return rEdge * (1.0 + curv * 0.35 * (1.0 - rEdge));\n"
+        "}\n"
+        "void main() {\n"
+        "    vec4 centerCol = texture(uColorTex, vUv);\n"
+        "    float centerCoc = signedCoc(linearDepth(texture(uDepthTex, vUv).r));\n"
+        "    float nearEnv = texture(uCocTex, vUv).g;\n"
+        "    float gatherR = max(abs(centerCoc), nearEnv);\n"
+        "    if (gatherR < 0.75) {\n"
+        "        outColor = centerCol;\n"
+        "        return;\n"
+        "    }\n"
+        "    int numTaps = (gatherR > 20.0) ? 80 : ((gatherR > 8.0) ? 56 : 32);\n"
+        "    float fTaps = float(numTaps);\n"
+        "    float blades = uBokehShape.x;\n"
+        "    float rotRad = uBokehShape.y;\n"
+        "    float curv = uBokehShape.z;\n"
+        "    float ar = clamp(uDofParams.w, 0.1, 10.0);\n"
+        "    float invSqrtAr = inversesqrt(ar);\n"
+        "    float sqrtAr = 1.0 / invSqrtAr;\n"
+        "    float cRot = cos(rotRad);\n"
+        "    float sRot = sin(rotRad);\n"
+        "    // Interleaved gradient noise per-pixel phase + subtle radial dither hides spiral ringing cleanly\n"
+        "    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));\n"
+        "    float ign2 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));\n"
+        "    float baseAngle = ign * TWO_PI;\n"
+        "    float centerW = (centerCoc < -0.5) ? 0.0 : (1.0 / (max(centerCoc, 0.0) * 0.35 + 1.0));\n"
+        "    vec4 bgCol = centerCol * centerW;\n"
+        "    float bgW = centerW;\n"
+        "    vec4 fgCol = vec4(0.0);\n"
+        "    float fgW = 0.0;\n"
+        "    float fgCovSum = 0.0;\n"
+        "    if (centerCoc < -0.5) {\n"
+        "        float wC = 1.0 / (abs(centerCoc) * abs(centerCoc) * 0.015 + 1.0);\n"
+        "        fgCol = centerCol * wC;\n"
+        "        fgW = wC;\n"
+        "        fgCovSum = 1.0;\n"
+        "    }\n"
+        "    float centerBgRad = max(centerCoc, 0.0);\n"
+        "    for (int i = 0; i < 80; ++i) {\n"
+        "        if (i >= numTaps) break;\n"
+        "        float fi = float(i);\n"
+        "        float rUnit = sqrt((fi + 0.25 + 0.5 * ign2) / fTaps);\n"
+        "        float theta = fi * GOLDEN_ANGLE + baseAngle;\n"
+        "        float polyScale = bokehPolygonRadius(theta, blades, curv);\n"
+        "        vec2 dLocal = vec2(cos(theta), sin(theta)) * (rUnit * polyScale);\n"
+        "        vec2 dRot = vec2(dLocal.x * cRot - dLocal.y * sRot, dLocal.x * sRot + dLocal.y * cRot);\n"
+        "        vec2 offsetPx = vec2(dRot.x * invSqrtAr, dRot.y * sqrtAr) * gatherR;\n"
+        "        float sampleR = rUnit * gatherR;\n"
+        "        vec2 uvS = clamp(vUv + offsetPx * uTexelSize, vec2(0.0005), vec2(0.9995));\n"
+        "        vec4 colS = texture(uColorTex, uvS);\n"
+        "        float cocS = signedCoc(linearDepth(texture(uDepthTex, uvS).r));\n"
+        "        if (cocS < -0.5) {\n"
+        "            float fgRad = -cocS;\n"
+        "            float cov = smoothstep(sampleR - 1.35, sampleR + 1.35, fgRad);\n"
+        "            if (cov > 1e-4) {\n"
+        "                float wF = cov / (fgRad * fgRad * 0.015 + 1.0);\n"
+        "                fgCol += colS * wF;\n"
+        "                fgW += wF;\n"
+        "                fgCovSum += cov;\n"
+        "            }\n"
+        "        } else if (centerBgRad > 0.5) {\n"
+        "            // Background sample: occlude sharp foreground & prevent sharp edges leaking into blur\n"
+        "            float effBg = min(cocS, centerBgRad);\n"
+        "            if (cocS >= centerBgRad - 1.0) effBg = centerBgRad;\n"
+        "            float cov = smoothstep(sampleR - 1.25, sampleR + 1.25, effBg);\n"
+        "            if (cov > 1e-4) {\n"
+        "                float wB = cov;\n"
+        "                bgCol += colS * wB;\n"
+        "                bgW += wB;\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    vec4 bgRes = (bgW > 1e-5) ? (bgCol / bgW) : centerCol;\n"
+        "    float fgAlpha = clamp((fgCovSum / (fTaps + 1.0)) * 1.45, 0.0, 1.0);\n"
+        "    if (centerCoc < -1.5 && fgW > 1e-5) {\n"
+        "        // Inside a blurry foreground object: smoothly converge to full foreground bokeh\n"
+        "        fgAlpha = max(fgAlpha, smoothstep(1.5, 4.0, -centerCoc));\n"
+        "    }\n"
+        "    vec4 fgRes = (fgW > 1e-5) ? (fgCol / fgW) : bgRes;\n"
+        "    outColor = mix(bgRes, fgRes, fgAlpha);\n"
+        "}\n";
+
+    auto compileAndLink = [&](const char* fsCode) -> GLuint {
+        auto compile = [](GLenum type, const char* src) -> GLuint {
+            GLuint s = gGl.createShader(type);
+            gGl.shaderSource(s, 1, &src, nullptr);
+            gGl.compileShader(s);
+            GLint ok = 0;
+            gGl.getShaderiv(s, GL_COMPILE_STATUS, &ok);
+            if (!ok) {
+                if (gGl.getShaderInfoLog) {
+                    char logBuf[1024] = {};
+                    GLsizei len = 0;
+                    gGl.getShaderInfoLog(s, sizeof(logBuf) - 1, &len, logBuf);
+                    gLastError = std::string("CameraDof GL shader error: ") + logBuf;
+                }
+                gGl.deleteShader(s);
+                return 0;
+            }
+            return s;
+        };
+        GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
+        GLuint fs = compile(GL_FRAGMENT_SHADER, fsCode);
+        if (!vs || !fs) {
+            if (vs) gGl.deleteShader(vs);
+            if (fs) gGl.deleteShader(fs);
+            return 0;
+        }
+        GLuint prog = gGl.createProgram();
+        gGl.attachShader(prog, vs);
+        gGl.attachShader(prog, fs);
+        gGl.linkProgram(prog);
+        gGl.deleteShader(vs);
+        gGl.deleteShader(fs);
+        GLint linked = 0;
+        gGl.getProgramiv(prog, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            gGl.deleteProgram(prog);
+            return 0;
+        }
+        return prog;
+    };
+
+    GLuint cocP = compileAndLink(cocFsSrc);
+    GLuint gathP = cocP ? compileAndLink(gatherFsSrc) : 0;
+    if (!cocP || !gathP) {
+        if (cocP) gGl.deleteProgram(cocP);
+        if (gathP) gGl.deleteProgram(gathP);
+        return false;
+    }
+    gDofCocProg = cocP;
+    gDofCocLocDepth = gGl.getUniformLocation(cocP, "uDepthTex");
+    gDofCocLocProjZ = gGl.getUniformLocation(cocP, "uProjZ");
+    gDofCocLocDofParams = gGl.getUniformLocation(cocP, "uDofParams");
+    gDofCocLocTexelSize = gGl.getUniformLocation(cocP, "uTexelSize");
+
+    gDofGatherProg = gathP;
+    gDofLocColor = gGl.getUniformLocation(gathP, "uColorTex");
+    gDofLocDepth = gGl.getUniformLocation(gathP, "uDepthTex");
+    gDofLocCoc = gGl.getUniformLocation(gathP, "uCocTex");
+    gDofLocProjZ = gGl.getUniformLocation(gathP, "uProjZ");
+    gDofLocDofParams = gGl.getUniformLocation(gathP, "uDofParams");
+    gDofLocBokehShape = gGl.getUniformLocation(gathP, "uBokehShape");
+    gDofLocTexelSize = gGl.getUniformLocation(gathP, "uTexelSize");
+    return true;
+}
+
+static bool ensurePostProcessGlPipeline() {
+    if (!ensureRtxGlPipeline()) return false;
+    if (gPostPrefilterProg && gPostDownProg && gPostUpProg && gPostFinalProg) return true;
+
+    const char* vsSrc =
+        "#version 330 core\n"
+        "out vec2 vUv;\n"
+        "void main() {\n"
+        "    vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);\n"
+        "    vUv = p * 0.5 + 0.5;\n"
+        "    gl_Position = vec4(p, 0.0, 1.0);\n"
+        "}\n";
+
+    // Bloom Mip 0: Karis-averaged 5-tap prefilter with smooth soft-knee HDR bright pass
+    const char* preFsSrc =
+        "#version 330 core\n"
+        "in vec2 vUv;\n"
+        "uniform sampler2D uSrcTex;\n"
+        "uniform vec2 uTexelSize;\n"
+        "uniform vec4 uThreshParams;\n" // x=threshold, y=knee, z=fireflyClamp, w=0
+        "out vec4 outColor;\n"
+        "vec3 softThreshold(vec3 c, float thresh, float knee) {\n"
+        "    c = clamp(c, vec3(0.0), vec3(uThreshParams.z));\n"
+        "    float br = max(c.r, max(c.g, c.b));\n"
+        "    float soft = clamp(br - thresh + knee, 0.0, 2.0 * knee);\n"
+        "    soft = (soft * soft) / (4.0 * knee + 1e-5);\n"
+        "    float contrib = max(soft, br - thresh) / max(br, 1e-5);\n"
+        "    return c * max(contrib, 0.0);\n"
+        "}\n"
+        "float karisW(vec3 c) {\n"
+        "    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+        "    return 1.0 / (1.0 + max(l, 0.0));\n"
+        "}\n"
+        "void main() {\n"
+        "    vec2 t = uTexelSize;\n"
+        "    float th = uThreshParams.x;\n"
+        "    float kn = max(uThreshParams.y, 1e-4);\n"
+        "    vec3 c0 = softThreshold(texture(uSrcTex, vUv).rgb, th, kn);\n"
+        "    vec3 c1 = softThreshold(texture(uSrcTex, vUv + vec2(-t.x, -t.y)).rgb, th, kn);\n"
+        "    vec3 c2 = softThreshold(texture(uSrcTex, vUv + vec2( t.x, -t.y)).rgb, th, kn);\n"
+        "    vec3 c3 = softThreshold(texture(uSrcTex, vUv + vec2(-t.x,  t.y)).rgb, th, kn);\n"
+        "    vec3 c4 = softThreshold(texture(uSrcTex, vUv + vec2( t.x,  t.y)).rgb, th, kn);\n"
+        "    float w0 = karisW(c0) * 0.5;\n"
+        "    float w1 = karisW(c1) * 0.125;\n"
+        "    float w2 = karisW(c2) * 0.125;\n"
+        "    float w3 = karisW(c3) * 0.125;\n"
+        "    float w4 = karisW(c4) * 0.125;\n"
+        "    vec3 res = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);\n"
+        "    outColor = vec4(res, 1.0);\n"
+        "}\n";
+
+    // Bloom Mips 1..4: Jimenez 13-tap progressive downsample (zero firefly shimmer / zero pixelation)
+    const char* downFsSrc =
+        "#version 330 core\n"
+        "in vec2 vUv;\n"
+        "uniform sampler2D uSrcTex;\n"
+        "uniform vec2 uTexelSize;\n"
+        "out vec4 outColor;\n"
+        "void main() {\n"
+        "    float x = uTexelSize.x;\n"
+        "    float y = uTexelSize.y;\n"
+        "    vec3 a = texture(uSrcTex, vUv + vec2(-2.0*x,  2.0*y)).rgb;\n"
+        "    vec3 b = texture(uSrcTex, vUv + vec2( 0.0,    2.0*y)).rgb;\n"
+        "    vec3 c = texture(uSrcTex, vUv + vec2( 2.0*x,  2.0*y)).rgb;\n"
+        "    vec3 d = texture(uSrcTex, vUv + vec2(-2.0*x,  0.0  )).rgb;\n"
+        "    vec3 e = texture(uSrcTex, vUv).rgb;\n"
+        "    vec3 f = texture(uSrcTex, vUv + vec2( 2.0*x,  0.0  )).rgb;\n"
+        "    vec3 g = texture(uSrcTex, vUv + vec2(-2.0*x, -2.0*y)).rgb;\n"
+        "    vec3 h = texture(uSrcTex, vUv + vec2( 0.0,   -2.0*y)).rgb;\n"
+        "    vec3 i = texture(uSrcTex, vUv + vec2( 2.0*x, -2.0*y)).rgb;\n"
+        "    vec3 j = texture(uSrcTex, vUv + vec2(-x,  y)).rgb;\n"
+        "    vec3 k = texture(uSrcTex, vUv + vec2( x,  y)).rgb;\n"
+        "    vec3 l = texture(uSrcTex, vUv + vec2(-x, -y)).rgb;\n"
+        "    vec3 m = texture(uSrcTex, vUv + vec2( x, -y)).rgb;\n"
+        "    vec3 col = e * 0.125;\n"
+        "    col += (a + c + g + i) * 0.03125;\n"
+        "    col += (b + d + f + h) * 0.0625;\n"
+        "    col += (j + k + l + m) * 0.125;\n"
+        "    outColor = vec4(max(col, vec3(0.0)), 1.0);\n"
+        "}\n";
+
+    // Bloom Upsample: 9-tap tent filter (accumulated additively with GL_ONE, GL_ONE)
+    const char* upFsSrc =
+        "#version 330 core\n"
+        "in vec2 vUv;\n"
+        "uniform sampler2D uSrcTex;\n"
+        "uniform vec2 uTexelSize;\n"
+        "uniform float uRadius;\n"
+        "out vec4 outColor;\n"
+        "void main() {\n"
+        "    float x = uTexelSize.x * uRadius;\n"
+        "    float y = uTexelSize.y * uRadius;\n"
+        "    vec3 col = texture(uSrcTex, vUv).rgb * 4.0;\n"
+        "    col += texture(uSrcTex, vUv + vec2(-x,  0.0)).rgb * 2.0;\n"
+        "    col += texture(uSrcTex, vUv + vec2( x,  0.0)).rgb * 2.0;\n"
+        "    col += texture(uSrcTex, vUv + vec2( 0.0, -y)).rgb * 2.0;\n"
+        "    col += texture(uSrcTex, vUv + vec2( 0.0,  y)).rgb * 2.0;\n"
+        "    col += texture(uSrcTex, vUv + vec2(-x, -y)).rgb;\n"
+        "    col += texture(uSrcTex, vUv + vec2( x, -y)).rgb;\n"
+        "    col += texture(uSrcTex, vUv + vec2(-x,  y)).rgb;\n"
+        "    col += texture(uSrcTex, vUv + vec2( x,  y)).rgb;\n"
+        "    outColor = vec4(col * (1.0 / 16.0), 1.0);\n"
+        "}\n";
+
+    // Final Unified Post-Process Composite: Chromatic Aberration -> CAS Sharpen -> Depth/Height Fog -> HDR Bloom -> Color Grading -> Tone Map -> Vignette -> Film Grain
+    const char* finalFsSrc =
+        "#version 330 core\n"
+        "in vec2 vUv;\n"
+        "uniform sampler2D uColorTex;\n"
+        "uniform sampler2D uBloomTex;\n"
+        "uniform sampler2D uDepthTex;\n"
+        "uniform vec2 uTexelSize;\n"
+        "uniform vec4 uBloomParams;\n"  // xyz=tint*intensity, w=bloomActive
+        "uniform vec4 uColorParams;\n"  // x=colorActive, y=toneMapMode, z=exposureMul, w=contrast
+        "uniform vec4 uSatTemp;\n"      // x=saturation, y=temperature, z=tint, w=0
+        "uniform vec4 uLift;\n"         // xyz=lift
+        "uniform vec4 uGamma;\n"        // xyz=gamma
+        "uniform vec4 uGain;\n"         // xyz=gain
+        "uniform vec4 uVigParams;\n"    // x=vigActive, y=intensity, z=smoothness, w=roundness
+        "uniform vec4 uVigColor;\n"     // xyz=color
+        "uniform vec4 uLensParams;\n"   // x=chromAb, y=sharpen, z=grainInt, w=grainSize
+        "uniform float uTimeSeed;\n"
+        "uniform vec4 uFogParams0;\n"   // x=fogActive, y=density, z=start, w=maxOpacity
+        "uniform vec4 uFogParams1;\n"   // x=baseHeight, y=heightFalloff, z=0, w=0
+        "uniform vec4 uFogColor;\n"     // rgb=color, a=affectBackground
+        "uniform mat4 uInvViewProj;\n"
+        "uniform vec4 uCamPos;\n"
+        "out vec4 outColor;\n"
+        "vec3 acesTonemap(vec3 x) {\n"
+        "    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;\n"
+        "    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3(0.0), vec3(1.0));\n"
+        "}\n"
+        "vec3 agxTonemap(vec3 val) {\n"
+        "    val = max(val, vec3(1e-6));\n"
+        "    const mat3 agxMat = mat3(\n"
+        "        0.84247906, 0.04232824, 0.04237565,\n"
+        "        0.07843360, 0.87846864, 0.07843360,\n"
+        "        0.07922375, 0.07916613, 0.87914297);\n"
+        "    const mat3 agxInv = mat3(\n"
+        "         1.19687900, -0.05289685, -0.05297163,\n"
+        "        -0.09802088,  1.15190313, -0.09804345,\n"
+        "        -0.09902974, -0.09896118,  1.15107367);\n"
+        "    vec3 v = agxMat * val;\n"
+        "    v = clamp((log2(max(v, vec3(1e-6))) - (-12.47393)) / (4.026069 - (-12.47393)), vec3(0.0), vec3(1.0));\n"
+        "    vec3 v2 = v * v, v4 = v2 * v2;\n"
+        "    vec3 x = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;\n"
+        "    return pow(clamp(agxInv * x, vec3(0.0), vec3(1.0)), vec3(2.2));\n"
+        "}\n"
+        "vec3 hableCurve(vec3 x) {\n"
+        "    const float A = 0.15, B = 0.50, C = 0.10, D = 0.20, E = 0.02, F = 0.30;\n"
+        "    return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;\n"
+        "}\n"
+        "vec3 filmicTonemap(vec3 x) {\n"
+        "    vec3 curr = hableCurve(max(x * 2.0, vec3(0.0)));\n"
+        "    vec3 wScale = vec3(1.0) / hableCurve(vec3(11.2));\n"
+        "    return clamp(curr * wScale, vec3(0.0), vec3(1.0));\n"
+        "}\n"
+        "void main() {\n"
+        "    vec4 baseSample = texture(uColorTex, vUv);\n"
+        "    vec3 rgb = baseSample.rgb;\n"
+        "    float outA = baseSample.a;\n"
+        "    // 1. Chromatic Aberration (radial lens dispersion)\n"
+        "    if (uLensParams.x > 1e-4) {\n"
+        "        vec2 d = vUv - vec2(0.5);\n"
+        "        vec2 off = d * dot(d, d) * (uLensParams.x * 0.032);\n"
+        "        rgb.r = texture(uColorTex, clamp(vUv + off, vec2(0.0005), vec2(0.9995))).r;\n"
+        "        rgb.b = texture(uColorTex, clamp(vUv - off, vec2(0.0005), vec2(0.9995))).b;\n"
+        "    }\n"
+        "    // 2. AMD FidelityFX CAS-style Contrast-Adaptive Sharpen\n"
+        "    if (uLensParams.y > 1e-4) {\n"
+        "        vec3 n = texture(uColorTex, vUv + vec2(0.0, uTexelSize.y)).rgb;\n"
+        "        vec3 s = texture(uColorTex, vUv - vec2(0.0, uTexelSize.y)).rgb;\n"
+        "        vec3 e = texture(uColorTex, vUv + vec2(uTexelSize.x, 0.0)).rgb;\n"
+        "        vec3 w = texture(uColorTex, vUv - vec2(uTexelSize.x, 0.0)).rgb;\n"
+        "        vec3 mn = min(rgb, min(min(n, s), min(e, w)));\n"
+        "        vec3 mx = max(rgb, max(max(n, s), max(e, w)));\n"
+        "        vec3 amp = clamp(min(mn, 2.0 - mx) / max(mx, vec3(1e-4)), vec3(0.0), vec3(1.0));\n"
+        "        amp = sqrt(amp);\n"
+        "        vec3 wCas = amp * (-0.18 * uLensParams.y);\n"
+        "        rgb = clamp((rgb + (n + s + e + w) * wCas) / max(vec3(1.0) + 4.0 * wCas, vec3(1e-4)), vec3(0.0), vec3(100.0));\n"
+        "    }\n"
+        "    // 2.5. Atmospheric Depth & Exponential Height Fog (works on aiToon, RTX, hybrid & MSAA)\n"
+        "    if (uFogParams0.x > 0.5 && (uFogParams0.y > 1e-5 || uFogColor.a > 1e-4)) {\n"
+        "        float rawD = texture(uDepthTex, vUv).r;\n"
+        "        float maxOp = clamp(uFogParams0.w, 0.0, 1.0);\n"
+        "        float fogFactor = 0.0;\n"
+        "        if (rawD >= 0.99999) {\n"
+        "            fogFactor = clamp(uFogColor.a, 0.0, 1.0) * maxOp;\n"
+        "        } else if (uFogParams0.y > 1e-5) {\n"
+        "            vec4 clipP = vec4(vUv * 2.0 - 1.0, rawD * 2.0 - 1.0, 1.0);\n"
+        "            vec4 worldH = uInvViewProj * clipP;\n"
+        "            if (abs(worldH.w) > 1e-6) {\n"
+        "                vec3 worldP = worldH.xyz / worldH.w;\n"
+        "                vec3 toP = worldP - uCamPos.xyz;\n"
+        "                float dist = length(toP);\n"
+        "                float dEff = max(dist - uFogParams0.z, 0.0);\n"
+        "                if (dEff > 1e-4) {\n"
+        "                    float hScale = 1.0;\n"
+        "                    if (uFogParams1.y > 1e-4) {\n"
+        "                        vec3 rayDir = toP / max(dist, 1e-5);\n"
+        "                        vec3 p0 = uCamPos.xyz + rayDir * min(uFogParams0.z, dist);\n"
+        "                        float k = uFogParams1.y * 0.1;\n"
+        "                        float t0 = clamp(k * (p0.y - uFogParams1.x), -2.5, 40.0);\n"
+        "                        float t1 = clamp(k * (worldP.y - uFogParams1.x), -2.5, 40.0);\n"
+        "                        float dt = t1 - t0;\n"
+        "                        if (abs(dt) < 1e-3) {\n"
+        "                            hScale = exp(-0.5 * (t0 + t1));\n"
+        "                        } else {\n"
+        "                            hScale = (exp(-t0) - exp(-t1)) / dt;\n"
+        "                        }\n"
+        "                        hScale = clamp(hScale, 0.0, 12.0);\n"
+        "                    }\n"
+        "                    float opticalDepth = dEff * uFogParams0.y * 0.02 * hScale;\n"
+        "                    fogFactor = clamp(1.0 - exp(-opticalDepth), 0.0, maxOp);\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        rgb = mix(rgb, uFogColor.rgb, fogFactor);\n"
+        "        if (rawD >= 0.99999 && fogFactor > 1e-4) {\n"
+        "            outA = max(outA, fogFactor);\n"
+        "        }\n"
+        "    }\n"
+        "    // 3. Multi-Mip HDR Bloom\n"
+        "    if (uBloomParams.w > 0.5) {\n"
+        "        vec3 bloom = texture(uBloomTex, vUv).rgb * uBloomParams.rgb;\n"
+        "        rgb += bloom;\n"
+        "        float bLuma = dot(bloom, vec3(0.2126, 0.7152, 0.0722));\n"
+        "        outA = max(outA, clamp(bLuma * 1.8, 0.0, 1.0));\n"
+        "    }\n"
+        "    // 4. Color Grading & Optional Tone Mapping\n"
+        "    if (uColorParams.x > 0.5) {\n"
+        "        rgb *= uColorParams.z;\n"
+        "        // White balance (temperature & tint)\n"
+        "        float temp = uSatTemp.y;\n"
+        "        float tnt = uSatTemp.z;\n"
+        "        if (abs(temp) > 1e-4 || abs(tnt) > 1e-4) {\n"
+        "            vec3 wb = vec3(1.0 + temp * 0.22 + tnt * 0.08, 1.0 - tnt * 0.16, 1.0 - temp * 0.22 + tnt * 0.08);\n"
+        "            rgb *= max(wb, vec3(0.2));\n"
+        "        }\n"
+        "        // 3-Way Lift / Gamma / Gain\n"
+        "        rgb = max(rgb * uGain.rgb + uLift.rgb, vec3(0.0));\n"
+        "        vec3 invGamma = vec3(1.0) / max(uGamma.rgb, vec3(0.05));\n"
+        "        if (any(greaterThan(abs(invGamma - vec3(1.0)), vec3(1e-4)))) {\n"
+        "            rgb = pow(max(rgb, vec3(0.0)), invGamma);\n"
+        "        }\n"
+        "        // Contrast around linear mid-grey (0.18)\n"
+        "        if (abs(uColorParams.w - 1.0) > 1e-4) {\n"
+        "            rgb = max((rgb - vec3(0.18)) * uColorParams.w + vec3(0.18), vec3(0.0));\n"
+        "        }\n"
+        "        // Saturation\n"
+        "        if (abs(uSatTemp.x - 1.0) > 1e-4) {\n"
+        "            float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n"
+        "            rgb = max(mix(vec3(luma), rgb, uSatTemp.x), vec3(0.0));\n"
+        "        }\n"
+        "        // Optional Tone Mapping (0=Off keeps Maya OCIO view transform untouched)\n"
+        "        int tm = int(uColorParams.y + 0.5);\n"
+        "        if (tm == 1) rgb = acesTonemap(rgb);\n"
+        "        else if (tm == 2) rgb = agxTonemap(rgb);\n"
+        "        else if (tm == 3) rgb = filmicTonemap(rgb);\n"
+        "    }\n"
+        "    // 5. Vignette\n"
+        "    if (uVigParams.x > 0.5 && uVigParams.y > 1e-4) {\n"
+        "        vec2 d = (vUv - vec2(0.5)) * 2.0;\n"
+        "        float aspect = (uTexelSize.y > 1e-7) ? (uTexelSize.x / uTexelSize.y) : 1.0;\n"
+        "        d.x /= mix(1.0, max(aspect, 0.1), 1.0 - clamp(uVigParams.w, 0.0, 1.0));\n"
+        "        float dist = length(d);\n"
+        "        float smoothW = max(uVigParams.z, 0.05);\n"
+        "        float vig = smoothstep(1.35, max(1.35 - smoothW * 1.15, 0.05), dist);\n"
+        "        float factor = mix(1.0, vig, clamp(uVigParams.y, 0.0, 1.0));\n"
+        "        rgb = mix(uVigColor.rgb, rgb, factor);\n"
+        "    }\n"
+        "    // 6. Organic Film Grain\n"
+        "    if (uLensParams.z > 1e-4) {\n"
+        "        vec2 gCell = floor(gl_FragCoord.xy / max(uLensParams.w, 0.5));\n"
+        "        float h = fract(sin(dot(gCell + vec2(uTimeSeed, uTimeSeed * 1.37), vec2(12.9898, 78.233))) * 43758.5453);\n"
+        "        float gNoise = (h - 0.5) * 2.0;\n"
+        "        float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n"
+        "        float weight = clamp(1.0 - luma * 0.5, 0.2, 1.0);\n"
+        "        rgb = max(rgb + vec3(gNoise * uLensParams.z * 0.25 * weight), vec3(0.0));\n"
+        "    }\n"
+        "    outColor = vec4(rgb, outA);\n"
+        "}\n";
+
+    auto compileAndLink = [&](const char* fsCode, const char* tag) -> GLuint {
+        auto compile = [&](GLenum type, const char* src) -> GLuint {
+            GLuint s = gGl.createShader(type);
+            gGl.shaderSource(s, 1, &src, nullptr);
+            gGl.compileShader(s);
+            GLint ok = 0;
+            gGl.getShaderiv(s, GL_COMPILE_STATUS, &ok);
+            if (!ok) {
+                if (gGl.getShaderInfoLog) {
+                    char logBuf[1024] = {};
+                    GLsizei len = 0;
+                    gGl.getShaderInfoLog(s, sizeof(logBuf) - 1, &len, logBuf);
+                    gLastError = std::string("PostProcess GL ") + tag + " error: " + logBuf;
+                }
+                gGl.deleteShader(s);
+                return 0;
+            }
+            return s;
+        };
+        GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
+        GLuint fs = compile(GL_FRAGMENT_SHADER, fsCode);
+        if (!vs || !fs) {
+            if (vs) gGl.deleteShader(vs);
+            if (fs) gGl.deleteShader(fs);
+            return 0;
+        }
+        GLuint prog = gGl.createProgram();
+        gGl.attachShader(prog, vs);
+        gGl.attachShader(prog, fs);
+        gGl.linkProgram(prog);
+        gGl.deleteShader(vs);
+        gGl.deleteShader(fs);
+        GLint linked = 0;
+        gGl.getProgramiv(prog, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            gGl.deleteProgram(prog);
+            return 0;
+        }
+        return prog;
+    };
+
+    GLuint pPre = compileAndLink(preFsSrc, "prefilter");
+    GLuint pDown = pPre ? compileAndLink(downFsSrc, "down") : 0;
+    GLuint pUp = pDown ? compileAndLink(upFsSrc, "up") : 0;
+    GLuint pFin = pUp ? compileAndLink(finalFsSrc, "final") : 0;
+    if (!pPre || !pDown || !pUp || !pFin) {
+        if (pPre) gGl.deleteProgram(pPre);
+        if (pDown) gGl.deleteProgram(pDown);
+        if (pUp) gGl.deleteProgram(pUp);
+        if (pFin) gGl.deleteProgram(pFin);
+        return false;
+    }
+
+    gPostPrefilterProg = pPre;
+    gPostPreLocTex = gGl.getUniformLocation(pPre, "uSrcTex");
+    gPostPreLocTexel = gGl.getUniformLocation(pPre, "uTexelSize");
+    gPostPreLocThresh = gGl.getUniformLocation(pPre, "uThreshParams");
+
+    gPostDownProg = pDown;
+    gPostDownLocTex = gGl.getUniformLocation(pDown, "uSrcTex");
+    gPostDownLocTexel = gGl.getUniformLocation(pDown, "uTexelSize");
+
+    gPostUpProg = pUp;
+    gPostUpLocTex = gGl.getUniformLocation(pUp, "uSrcTex");
+    gPostUpLocTexel = gGl.getUniformLocation(pUp, "uTexelSize");
+    gPostUpLocRadius = gGl.getUniformLocation(pUp, "uRadius");
+
+    gPostFinalProg = pFin;
+    gPostFinLocColor = gGl.getUniformLocation(pFin, "uColorTex");
+    gPostFinLocBloom = gGl.getUniformLocation(pFin, "uBloomTex");
+    gPostFinLocDepth = gGl.getUniformLocation(pFin, "uDepthTex");
+    gPostFinLocTexel = gGl.getUniformLocation(pFin, "uTexelSize");
+    gPostFinLocBloomParams = gGl.getUniformLocation(pFin, "uBloomParams");
+    gPostFinLocColorParams = gGl.getUniformLocation(pFin, "uColorParams");
+    gPostFinLocSatTemp = gGl.getUniformLocation(pFin, "uSatTemp");
+    gPostFinLocLift = gGl.getUniformLocation(pFin, "uLift");
+    gPostFinLocGamma = gGl.getUniformLocation(pFin, "uGamma");
+    gPostFinLocGain = gGl.getUniformLocation(pFin, "uGain");
+    gPostFinLocVigParams = gGl.getUniformLocation(pFin, "uVigParams");
+    gPostFinLocVigColor = gGl.getUniformLocation(pFin, "uVigColor");
+    gPostFinLocLensParams = gGl.getUniformLocation(pFin, "uLensParams");
+    gPostFinLocTimeSeed = gGl.getUniformLocation(pFin, "uTimeSeed");
+    gPostFinLocFogParams0 = gGl.getUniformLocation(pFin, "uFogParams0");
+    gPostFinLocFogParams1 = gGl.getUniformLocation(pFin, "uFogParams1");
+    gPostFinLocFogColor = gGl.getUniformLocation(pFin, "uFogColor");
+    gPostFinLocInvViewProj = gGl.getUniformLocation(pFin, "uInvViewProj");
+    gPostFinLocCamPos = gGl.getUniformLocation(pFin, "uCamPos");
     return true;
 }
 
@@ -7513,8 +8300,8 @@ static void buildRtxMaterialsAndTextures(
         m.emissionTexIdx = p.highlightTexId;
         m.flags = (p.pbrAlphaCutout ? 1u : 0u) | (p.toonMode == 2 ? 2u : 0u) | (p.normalTexId >= 0 ? 4u : 0u)
                 | (p.rtxBaseUvSet != 0 ? 16u : 0u) | (p.rtxDetailUvSet != 0 ? 32u : 0u)
-                | (p.pbrThinWalled ? 64u : 0u);
-        if (p.baseWeight <= 1e-4f && p.specWeight <= 1e-4f && p.pbrMetalness <= 1e-4f && p.pbrTransmission <= 1e-4f && p.pbrSubsurface <= 1e-4f && p.emissionWeight > 0.0f) {
+                | (p.pbrThinWalled ? 64u : 0u) | (p.pbrIsVolume ? 128u : 0u);
+        if (!p.pbrIsVolume && p.baseWeight <= 1e-4f && p.specWeight <= 1e-4f && p.pbrMetalness <= 1e-4f && p.pbrTransmission <= 1e-4f && p.pbrSubsurface <= 1e-4f && p.emissionWeight > 0.0f) {
             m.flags |= 8u;
         }
         m.normalStrength = p.normalStrength;
@@ -9717,6 +10504,16 @@ public:
                 fp.camFovY = gRtxCamFovY;
                 fp.camIsOrtho = gRtxCamIsOrtho;
             }
+            if (gUseRaytracedDofThisFrame && gFrameDof.enabled && !gRtxCamIsOrtho) {
+                fp.dofFocusDist = gFrameDof.focusDist;
+                fp.dofApertureRadius = gFrameDof.apertureRadius;
+                fp.dofBlades = gFrameDof.blades;
+                fp.dofRotationRad = gFrameDof.rotationRad;
+                fp.dofCurvature = gFrameDof.curvature;
+                fp.dofAspectRatio = gFrameDof.aspectRatio;
+            } else {
+                fp.dofApertureRadius = 0.0f;
+            }
             fp.skyColorTint[0] = gSkyColorTint[0];
             fp.skyColorTint[1] = gSkyColorTint[1];
             fp.skyColorTint[2] = gSkyColorTint[2];
@@ -9862,7 +10659,8 @@ public:
             }
 
             // Dynamic Resolution (50% during drag when DLSS & DLSS-FG are off; 40% when Orbit Boost is active & DLSS is off)
-            bool dlssActive = (((gRtxDlssMode >= 1u && gRtxDlssMode <= 5u && gRtxEngine.isDlssAvailable()) ||
+            bool dlssActive = (!gUseRaytracedDofThisFrame) &&
+                              (((gRtxDlssMode >= 1u && gRtxDlssMode <= 5u && gRtxEngine.isDlssAvailable()) ||
                                 (gRtxDenoise && gRtxDenoiseMode == 3u && gRtxEngine.isDlssRrAvailable())) &&
                                vw >= 64 && vh >= 64);
             useHalfRes = (!dlssActive) && (!dlssFgActive) && isInteractive && (gRtxDynamicResEnabled || gRtxOrbitBoostMode >= 1u) && inFastMotion && vw >= 256 && vh >= 256;
@@ -10200,7 +10998,17 @@ public:
             }
         }
 
-        glDisable(GL_BLEND);
+        GLint prevBlendSrcRgb = GL_SRC_ALPHA, prevBlendDstRgb = GL_ONE_MINUS_SRC_ALPHA;
+        glGetIntegerv(GL_BLEND_SRC_RGB, &prevBlendSrcRgb);
+        glGetIntegerv(GL_BLEND_DST_RGB, &prevBlendDstRgb);
+
+        const bool softDofAlpha = gUseRaytracedDofThisFrame && !presentingGenFrameNow && !effDlssAlpha;
+        if (softDofAlpha) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        } else {
+            glDisable(GL_BLEND);
+        }
         glDisable(GL_CULL_FACE);
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(rtxOwnsAllShaded ? GL_ALWAYS : GL_LEQUAL);
@@ -10219,9 +11027,11 @@ public:
             (gRtxGlDepthH > 0u) ? (1.0f / static_cast<float>(gRtxGlDepthH)) : 0.0f
         );
         gGl.uniform1f(gRtxGlLocMixedDepth, rtxOwnsAllShaded ? 0.0f : 1.0f);
-        const float alphaFromDepthMode = (presentingGenFrameNow && bakedBgThisDraw)
-            ? 2.0f
-            : (effDlssAlpha ? 1.0f : 0.0f);
+        const float alphaFromDepthMode = softDofAlpha
+            ? -1.0f
+            : ((presentingGenFrameNow && bakedBgThisDraw)
+                ? 2.0f
+                : (effDlssAlpha ? 1.0f : 0.0f));
         gGl.uniform1f(gRtxGlLocAlphaFromDepth, alphaFromDepthMode);
         if (gRtxGlLocReprojEnable >= 0) {
             gGl.uniform1f(gRtxGlLocReprojEnable, doReproject ? 1.0f : 0.0f);
@@ -10245,6 +11055,7 @@ public:
         gGl.activeTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex0));
         gGl.activeTexture(static_cast<GLenum>(prevActiveTex));
+        glBlendFunc(static_cast<GLenum>(prevBlendSrcRgb), static_cast<GLenum>(prevBlendDstRgb));
         if (prevBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
         if (prevDepth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
         if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
@@ -10338,6 +11149,675 @@ public:
         if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
         glDepthMask(prevDepthMask);
         glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+        return MS::kSuccess;
+    }
+};
+
+// Physically-Based GPU Bokeh Camera Depth of Field Pass (zero CPU readback, full MSAA support):
+// Runs AFTER all 3D shaded passes (RTX + aiToon + non-toon + VolFog + AlphaDepth) and BEFORE
+// FullViewportFgPass / ImagePlane / SelectionWire / Overlay / HUD so toon characters, RTX backgrounds,
+// and standard VP2 meshes share unified physically-matched Bokeh DOF while UI/HUD remain razor-sharp!
+class CameraDofPass : public MUserRenderOperation {
+public:
+    CameraDofPass() : MUserRenderOperation("ReaPencil_camera_dof") {}
+    const MCameraOverride* cameraOverride() override {
+        return gHasMainCam ? &gMainCam : nullptr;
+    }
+
+    MStatus execute(const MDrawContext& context) override {
+        if (context.getSelectionInfo() != nullptr) return MS::kSuccess;
+        if (!gUsePostDofThisFrame || !gFrameDof.enabled || gRtxCamIsOrtho) return MS::kSuccess;
+        if (gFrameDof.apertureRadius <= 1e-5f || gFrameDof.focusDist <= 1e-4f) return MS::kSuccess;
+        if (!ensureCameraDofGlPipeline()) {
+            gDofDiagStr = "pipeFail:" + gLastError;
+            return MS::kSuccess;
+        }
+        if (!gGl.genFramebuffers || !gGl.bindFramebuffer || !gGl.framebufferTexture2D || !gGl.blitFramebuffer) {
+            gDofDiagStr = "noFboApi";
+            return MS::kSuccess;
+        }
+
+        int ox = 0, oy = 0, vw = 0, vh = 0;
+        context.getViewportDimensions(ox, oy, vw, vh);
+        if (vw < 32 || vh < 32) return MS::kSuccess;
+        const uint32_t uw = static_cast<uint32_t>(vw);
+        const uint32_t uh = static_cast<uint32_t>(vh);
+
+        MStatus stProj;
+        MMatrix projMtx = context.getMatrix(MFrameContext::kProjectionMtx, &stProj);
+        if (!stProj) return MS::kSuccess;
+        const float proj22 = static_cast<float>(projMtx(2, 2));
+        const float proj32 = static_cast<float>(projMtx(3, 2));
+        const float tanHalfFovY = std::tan(std::clamp(gRtxCamFovY, 0.02f, 3.0f) * 0.5f);
+        if (tanHalfFovY <= 1e-5f) return MS::kSuccess;
+
+        // Exact physical thin-lens CoC scale in pixels (matches rtx_pathtracer.hlsl thin-lens ray jitter!):
+        //   cocPx = (vh / (2 * tan(fovY / 2))) * apertureRadius * (1/focusDist - 1/z)
+        const float cocScalePx = (static_cast<float>(vh) / (2.0f * tanHalfFovY)) * gFrameDof.apertureRadius;
+        const float maxCocPx = std::clamp(static_cast<float>(vh) * 0.045f, 16.0f, 44.0f);
+
+        // Save OpenGL state cleanly
+        GLint prevProg = 0, prevVao = 0, prevActiveTex = 0, prevTex0 = 0, prevTex1 = 0, prevTex2 = 0;
+        GLint prevReadFbo = 0, prevDrawFbo = 0;
+        GLint prevViewport[4] = { 0, 0, vw, vh };
+        GLboolean prevBlend = glIsEnabled(GL_BLEND);
+        GLboolean prevDepth = glIsEnabled(GL_DEPTH_TEST);
+        GLboolean prevCull = glIsEnabled(GL_CULL_FACE);
+        GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+        GLboolean prevSrgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+        GLboolean prevDepthMask = GL_TRUE;
+        GLboolean prevColorMask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
+        glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
+        glGetIntegerv(GL_VIEWPORT, prevViewport);
+        glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
+        glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
+
+        auto restoreAll = [&]() {
+            gGl.bindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+            gGl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+            glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+            gGl.bindVertexArray(static_cast<GLuint>(prevVao));
+            gGl.useProgram(static_cast<GLuint>(prevProg));
+            gGl.activeTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2));
+            gGl.activeTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex1));
+            gGl.activeTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex0));
+            gGl.activeTexture(static_cast<GLenum>(prevActiveTex));
+            if (prevSrgb) glEnable(GL_FRAMEBUFFER_SRGB); else glDisable(GL_FRAMEBUFFER_SRGB);
+            if (prevScissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+            if (prevBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+            if (prevDepth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+            if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+            glDepthMask(prevDepthMask);
+            glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+        };
+
+        gGl.activeTexture(GL_TEXTURE0);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex0);
+        gGl.activeTexture(GL_TEXTURE1);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex1);
+        gGl.activeTexture(GL_TEXTURE2);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2);
+
+        // Query exact source depth internal format so glBlitFramebuffer(DEPTH) succeeds on both MSAA and non-MSAA FBOs!
+        GLint srcDepthFmt = GL_DEPTH24_STENCIL8;
+        if (prevReadFbo != 0 && gGl.getFramebufferAttachmentParameteriv) {
+            while (glGetError() != GL_NO_ERROR) {}
+            GLint objType = 0, objName = 0;
+            gGl.getFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &objType);
+            gGl.getFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &objName);
+            if (objType == GL_RENDERBUFFER && objName != 0 && gGl.bindRenderbuffer && gGl.getRenderbufferParameteriv) {
+                GLint prevRbo = 0;
+                glGetIntegerv(GL_RENDERBUFFER_BINDING, &prevRbo);
+                gGl.bindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(objName));
+                GLint qFmt = 0;
+                gGl.getRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_INTERNAL_FORMAT, &qFmt);
+                gGl.bindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(prevRbo));
+                if (qFmt != 0) srcDepthFmt = qFmt;
+            } else if (objType == GL_TEXTURE && objName != 0) {
+                GLint sampleBufs = 0;
+                glGetIntegerv(GL_SAMPLE_BUFFERS, &sampleBufs);
+                GLint qFmt = 0;
+                if (sampleBufs > 0) {
+                    GLint prevTexMs = 0;
+                    glGetIntegerv(GL_TEXTURE_BINDING_2D_MULTISAMPLE, &prevTexMs);
+                    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, static_cast<GLuint>(objName));
+                    glGetTexLevelParameteriv(GL_TEXTURE_2D_MULTISAMPLE, 0, GL_TEXTURE_INTERNAL_FORMAT, &qFmt);
+                    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, static_cast<GLuint>(prevTexMs));
+                } else {
+                    gGl.activeTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(objName));
+                    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &qFmt);
+                    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex0));
+                }
+                if (qFmt != 0) srcDepthFmt = qFmt;
+            }
+            while (glGetError() != GL_NO_ERROR) {}
+        }
+
+        auto ensureSrcFbo = [&](GLint depthFmt) {
+            if (!gDofSrcFbo) gGl.genFramebuffers(1, &gDofSrcFbo);
+            if (!gDofSrcColorTex) glGenTextures(1, &gDofSrcColorTex);
+            if (!gDofSrcDepthTex) glGenTextures(1, &gDofSrcDepthTex);
+            if (gDofSrcW == uw && gDofSrcH == uh && gDofSrcDepthFmt == depthFmt) return;
+            gGl.activeTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, gDofSrcColorTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, vw, vh, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
+
+            glBindTexture(GL_TEXTURE_2D, gDofSrcDepthTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            GLenum depthAttach = GL_DEPTH_ATTACHMENT;
+            if (depthFmt == GL_DEPTH24_STENCIL8) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, vw, vh, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+                depthAttach = GL_DEPTH_STENCIL_ATTACHMENT;
+            } else if (depthFmt == GL_DEPTH32F_STENCIL8) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH32F_STENCIL8, vw, vh, 0, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, nullptr);
+                depthAttach = GL_DEPTH_STENCIL_ATTACHMENT;
+            } else {
+                glTexImage2D(GL_TEXTURE_2D, 0, depthFmt, vw, vh, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+                depthAttach = GL_DEPTH_ATTACHMENT;
+            }
+            gGl.bindFramebuffer(GL_FRAMEBUFFER, gDofSrcFbo);
+            gGl.framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gDofSrcColorTex, 0);
+            gGl.framebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+            gGl.framebufferTexture2D(GL_FRAMEBUFFER, depthAttach, GL_TEXTURE_2D, gDofSrcDepthTex, 0);
+            gDofSrcW = uw;
+            gDofSrcH = uh;
+            gDofSrcDepthFmt = depthFmt;
+        };
+
+        ensureSrcFbo(srcDepthFmt);
+
+        const uint32_t cocW = std::max(uw / 2u, 16u);
+        const uint32_t cocH = std::max(uh / 2u, 16u);
+        if (!gDofCocFbo) gGl.genFramebuffers(1, &gDofCocFbo);
+        if (!gDofCocTex) glGenTextures(1, &gDofCocTex);
+        if (gDofCocW != cocW || gDofCocH != cocH) {
+            gGl.activeTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, gDofCocTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RG16F, static_cast<GLsizei>(cocW), static_cast<GLsizei>(cocH), 0, GL_RG, GL_HALF_FLOAT, nullptr);
+            gGl.bindFramebuffer(GL_FRAMEBUFFER, gDofCocFbo);
+            gGl.framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gDofCocTex, 0);
+            gDofCocW = cocW;
+            gDofCocH = cocH;
+        }
+
+        if (prevScissor) glDisable(GL_SCISSOR_TEST);
+        if (prevSrgb) glDisable(GL_FRAMEBUFFER_SRGB);
+
+        // GPU-only copy/resolve active viewport color & depth into gDofSrcFbo (zero CPU readback!)
+        while (glGetError() != GL_NO_ERROR) {}
+        gGl.bindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+        gGl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, gDofSrcFbo);
+        gGl.blitFramebuffer(ox, oy, ox + vw, oy + vh, 0, 0, vw, vh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        GLenum colErr = glGetError();
+        gGl.blitFramebuffer(ox, oy, ox + vw, oy + vh, 0, 0, vw, vh, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+        GLenum depErr = glGetError();
+        if (depErr != GL_NO_ERROR && srcDepthFmt != GL_DEPTH_COMPONENT32F) {
+            ensureSrcFbo(GL_DEPTH_COMPONENT32F);
+            gGl.bindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+            gGl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, gDofSrcFbo);
+            gGl.blitFramebuffer(ox, oy, ox + vw, oy + vh, 0, 0, vw, vh, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+            depErr = glGetError();
+        }
+        if (colErr != GL_NO_ERROR || depErr != GL_NO_ERROR) {
+            char db[160] = {};
+            snprintf(db, sizeof(db), "blitFail rfbo=%d dfmt=0x%X cerr=%u derr=%u",
+                     static_cast<int>(prevReadFbo), static_cast<unsigned>(srcDepthFmt),
+                     static_cast<unsigned>(colErr), static_cast<unsigned>(depErr));
+            gDofDiagStr = db;
+            restoreAll();
+            return MS::kSuccess;
+        }
+
+        glDisable(GL_BLEND);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glDepthMask(GL_FALSE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+        const float texelX = 1.0f / static_cast<float>(vw);
+        const float texelY = 1.0f / static_cast<float>(vh);
+
+        // Pass 1: Half-res CoC + foreground near-field dilation envelope
+        gGl.bindFramebuffer(GL_FRAMEBUFFER, gDofCocFbo);
+        glViewport(0, 0, static_cast<GLsizei>(cocW), static_cast<GLsizei>(cocH));
+        gGl.activeTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, gDofSrcDepthTex);
+        gGl.useProgram(gDofCocProg);
+        gGl.uniform1i(gDofCocLocDepth, 0);
+        gGl.uniform2f(gDofCocLocProjZ, proj22, proj32);
+        gGl.uniform4f(gDofCocLocDofParams, gFrameDof.focusDist, cocScalePx, maxCocPx, gFrameDof.aspectRatio);
+        gGl.uniform2f(gDofCocLocTexelSize, texelX, texelY);
+        gGl.bindVertexArray(gRtxGlVao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        // Pass 2: Full-res Physically-Based Bokeh Gather directly back into Maya's active viewport FBO!
+        gGl.bindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+        gGl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+        glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        gGl.activeTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, gDofSrcColorTex);
+        gGl.activeTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, gDofSrcDepthTex);
+        gGl.activeTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, gDofCocTex);
+        gGl.useProgram(gDofGatherProg);
+        gGl.uniform1i(gDofLocColor, 0);
+        gGl.uniform1i(gDofLocDepth, 1);
+        gGl.uniform1i(gDofLocCoc, 2);
+        gGl.uniform2f(gDofLocProjZ, proj22, proj32);
+        gGl.uniform4f(gDofLocDofParams, gFrameDof.focusDist, cocScalePx, maxCocPx, gFrameDof.aspectRatio);
+        gGl.uniform4f(gDofLocBokehShape, static_cast<float>(gFrameDof.blades), gFrameDof.rotationRad, gFrameDof.curvature, 0.0f);
+        gGl.uniform2f(gDofLocTexelSize, texelX, texelY);
+        gGl.bindVertexArray(gRtxGlVao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        {
+            char db[192] = {};
+            snprintf(db, sizeof(db), "ok %dx%d rfbo=%d dfmt=0x%X p22=%.4f p32=%.4f cocS=%.1f maxC=%.1f",
+                     vw, vh, static_cast<int>(prevReadFbo), static_cast<unsigned>(srcDepthFmt),
+                     proj22, proj32, cocScalePx, maxCocPx);
+            gDofDiagStr = db;
+        }
+
+        restoreAll();
+        return MS::kSuccess;
+    }
+};
+
+// Game-Engine Real-Time HDR Post-Processing Pass (Zero CPU readback, Full MSAA & HDR RGBA16F support):
+// Runs AFTER all 3D shaded passes + CameraDofPass and BEFORE FullViewportFgPass / ImagePlane / SelectionWire / Overlay / HUD!
+class PostProcessPass : public MUserRenderOperation {
+public:
+    PostProcessPass() : MUserRenderOperation("ReaPencil_post_process") {}
+    const MCameraOverride* cameraOverride() override {
+        return gHasMainCam ? &gMainCam : nullptr;
+    }
+
+    MStatus execute(const MDrawContext& context) override {
+        if (context.getSelectionInfo() != nullptr) return MS::kSuccess;
+        if (!gPostProcess.enabled) return MS::kSuccess;
+        if (!ensurePostProcessGlPipeline()) {
+            gPostDiagStr = "pipeFail:" + gLastError;
+            return MS::kSuccess;
+        }
+        if (!gGl.genFramebuffers || !gGl.bindFramebuffer || !gGl.framebufferTexture2D || !gGl.blitFramebuffer) {
+            gPostDiagStr = "noFboApi";
+            return MS::kSuccess;
+        }
+
+        int ox = 0, oy = 0, vw = 0, vh = 0;
+        context.getViewportDimensions(ox, oy, vw, vh);
+        if (vw < 32 || vh < 32) return MS::kSuccess;
+        const uint32_t uw = static_cast<uint32_t>(vw);
+        const uint32_t uh = static_cast<uint32_t>(vh);
+
+        // Save OpenGL state cleanly
+        GLint prevProg = 0, prevVao = 0, prevActiveTex = 0, prevTex0 = 0, prevTex1 = 0, prevTex2 = 0;
+        GLint prevReadFbo = 0, prevDrawFbo = 0;
+        GLint prevViewport[4] = { 0, 0, vw, vh };
+        GLint prevBlendSrcRgb = GL_SRC_ALPHA, prevBlendDstRgb = GL_ONE_MINUS_SRC_ALPHA;
+        GLboolean prevBlend = glIsEnabled(GL_BLEND);
+        GLboolean prevDepth = glIsEnabled(GL_DEPTH_TEST);
+        GLboolean prevCull = glIsEnabled(GL_CULL_FACE);
+        GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+        GLboolean prevSrgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+        GLboolean prevDepthMask = GL_TRUE;
+        GLboolean prevColorMask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
+        glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
+        glGetIntegerv(GL_VIEWPORT, prevViewport);
+        glGetIntegerv(GL_BLEND_SRC_RGB, &prevBlendSrcRgb);
+        glGetIntegerv(GL_BLEND_DST_RGB, &prevBlendDstRgb);
+        glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
+        glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
+
+        gGl.activeTexture(GL_TEXTURE0);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex0);
+        gGl.activeTexture(GL_TEXTURE1);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex1);
+        gGl.activeTexture(GL_TEXTURE2);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2);
+
+        auto restoreAll = [&]() {
+            gGl.bindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+            gGl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+            glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+            gGl.bindVertexArray(static_cast<GLuint>(prevVao));
+            gGl.useProgram(static_cast<GLuint>(prevProg));
+            gGl.activeTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2));
+            gGl.activeTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex1));
+            gGl.activeTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex0));
+            gGl.activeTexture(static_cast<GLenum>(prevActiveTex));
+            glBlendFunc(static_cast<GLenum>(prevBlendSrcRgb), static_cast<GLenum>(prevBlendDstRgb));
+            if (prevSrgb) glEnable(GL_FRAMEBUFFER_SRGB); else glDisable(GL_FRAMEBUFFER_SRGB);
+            if (prevScissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+            if (prevBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+            if (prevDepth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+            if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+            glDepthMask(prevDepthMask);
+            glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+        };
+
+        bool fogActive = (gPostProcess.fogEnabled != 0) &&
+                         (gPostProcess.fogDensity > 1e-5f || gPostProcess.fogAffectBackground > 1e-4f);
+
+        // Query exact source depth internal format when depth fog is enabled (supports both non-MSAA & MSAA 8x!)
+        GLint srcDepthFmt = GL_DEPTH24_STENCIL8;
+        if (fogActive && prevReadFbo != 0 && gGl.getFramebufferAttachmentParameteriv) {
+            while (glGetError() != GL_NO_ERROR) {}
+            GLint objType = 0, objName = 0;
+            gGl.getFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &objType);
+            gGl.getFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &objName);
+            if (objType == GL_RENDERBUFFER && objName != 0 && gGl.bindRenderbuffer && gGl.getRenderbufferParameteriv) {
+                GLint prevRbo = 0;
+                glGetIntegerv(GL_RENDERBUFFER_BINDING, &prevRbo);
+                gGl.bindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(objName));
+                GLint qFmt = 0;
+                gGl.getRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_INTERNAL_FORMAT, &qFmt);
+                gGl.bindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(prevRbo));
+                if (qFmt != 0) srcDepthFmt = qFmt;
+            } else if (objType == GL_TEXTURE && objName != 0) {
+                GLint sampleBufs = 0;
+                glGetIntegerv(GL_SAMPLE_BUFFERS, &sampleBufs);
+                GLint qFmt = 0;
+                if (sampleBufs > 0) {
+                    GLint prevTexMs = 0;
+                    glGetIntegerv(GL_TEXTURE_BINDING_2D_MULTISAMPLE, &prevTexMs);
+                    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, static_cast<GLuint>(objName));
+                    glGetTexLevelParameteriv(GL_TEXTURE_2D_MULTISAMPLE, 0, GL_TEXTURE_INTERNAL_FORMAT, &qFmt);
+                    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, static_cast<GLuint>(prevTexMs));
+                } else {
+                    gGl.activeTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(objName));
+                    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &qFmt);
+                    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex0));
+                }
+                if (qFmt != 0) srcDepthFmt = qFmt;
+            }
+            while (glGetError() != GL_NO_ERROR) {}
+        }
+
+        // Allocate/resize full-res HDR source resolve texture (+ depth texture when fog is active)
+        auto ensurePostSrcFbo = [&](bool needDepth, GLint depthFmt) {
+            if (!gPostSrcFbo) gGl.genFramebuffers(1, &gPostSrcFbo);
+            if (!gPostSrcColorTex) glGenTextures(1, &gPostSrcColorTex);
+            const bool sizeChanged = (gPostSrcW != uw || gPostSrcH != uh);
+            if (sizeChanged) {
+                gGl.activeTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, gPostSrcColorTex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, vw, vh, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
+                gGl.bindFramebuffer(GL_FRAMEBUFFER, gPostSrcFbo);
+                gGl.framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gPostSrcColorTex, 0);
+                gPostSrcW = uw;
+                gPostSrcH = uh;
+                gPostSrcDepthFmt = 0;
+            }
+            if (needDepth && (gPostSrcDepthFmt != depthFmt || !gPostSrcDepthTex)) {
+                if (!gPostSrcDepthTex) glGenTextures(1, &gPostSrcDepthTex);
+                gGl.activeTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, gPostSrcDepthTex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                GLenum depthAttach = GL_DEPTH_ATTACHMENT;
+                if (depthFmt == GL_DEPTH24_STENCIL8) {
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, vw, vh, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+                    depthAttach = GL_DEPTH_STENCIL_ATTACHMENT;
+                } else if (depthFmt == GL_DEPTH32F_STENCIL8) {
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH32F_STENCIL8, vw, vh, 0, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, nullptr);
+                    depthAttach = GL_DEPTH_STENCIL_ATTACHMENT;
+                } else {
+                    glTexImage2D(GL_TEXTURE_2D, 0, depthFmt, vw, vh, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+                    depthAttach = GL_DEPTH_ATTACHMENT;
+                }
+                gGl.bindFramebuffer(GL_FRAMEBUFFER, gPostSrcFbo);
+                gGl.framebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+                gGl.framebufferTexture2D(GL_FRAMEBUFFER, depthAttach, GL_TEXTURE_2D, gPostSrcDepthTex, 0);
+                gPostSrcDepthFmt = depthFmt;
+            }
+        };
+        ensurePostSrcFbo(fogActive, srcDepthFmt);
+
+        if (prevScissor) glDisable(GL_SCISSOR_TEST);
+        if (prevSrgb) glDisable(GL_FRAMEBUFFER_SRGB);
+
+        // GPU-only color (+ optional depth) resolve/copy from Maya viewport FBO (works identically on non-MSAA & MSAA 8x!)
+        while (glGetError() != GL_NO_ERROR) {}
+        gGl.bindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+        gGl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, gPostSrcFbo);
+        gGl.blitFramebuffer(ox, oy, ox + vw, oy + vh, 0, 0, vw, vh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        GLenum blitErr = glGetError();
+        if (blitErr != GL_NO_ERROR) {
+            char db[96] = {};
+            snprintf(db, sizeof(db), "blitFail cerr=%u", static_cast<unsigned>(blitErr));
+            gPostDiagStr = db;
+            restoreAll();
+            return MS::kSuccess;
+        }
+
+        float invVpMat[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f
+        };
+        float camPosW[3] = { 0.0f, 0.0f, 0.0f };
+        if (fogActive) {
+            gGl.blitFramebuffer(ox, oy, ox + vw, oy + vh, 0, 0, vw, vh, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+            GLenum depErr = glGetError();
+            if (depErr != GL_NO_ERROR && srcDepthFmt != GL_DEPTH_COMPONENT32F) {
+                ensurePostSrcFbo(true, GL_DEPTH_COMPONENT32F);
+                gGl.bindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+                gGl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, gPostSrcFbo);
+                gGl.blitFramebuffer(ox, oy, ox + vw, oy + vh, 0, 0, vw, vh, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+                depErr = glGetError();
+            }
+            if (depErr != GL_NO_ERROR) {
+                fogActive = false;
+            } else {
+                MStatus stVp, stV;
+                MMatrix vpMtx = context.getMatrix(MFrameContext::kViewProjMtx, &stVp);
+                MMatrix vMtx = context.getMatrix(MFrameContext::kViewMtx, &stV);
+                if (stVp && stV) {
+                    MMatrix invVp = vpMtx.inverse();
+                    MMatrix invV = vMtx.inverse();
+                    for (int r = 0; r < 4; ++r) {
+                        for (int c = 0; c < 4; ++c) {
+                            invVpMat[r * 4 + c] = static_cast<float>(invVp(r, c));
+                        }
+                    }
+                    camPosW[0] = static_cast<float>(invV(3, 0));
+                    camPosW[1] = static_cast<float>(invV(3, 1));
+                    camPosW[2] = static_cast<float>(invV(3, 2));
+                } else {
+                    fogActive = false;
+                }
+            }
+        }
+
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glDepthMask(GL_FALSE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+        const bool bloomActive = (gPostProcess.bloomEnabled != 0) && (gPostProcess.bloomIntensity > 1e-4f);
+        if (bloomActive) {
+            // Allocate/resize 5-level HDR Bloom pyramid (w/2 .. w/32)
+            uint32_t mw = std::max(uw / 2u, 4u);
+            uint32_t mh = std::max(uh / 2u, 4u);
+            for (int mi = 0; mi < kPostBloomMips; ++mi) {
+                if (!gPostBloomFbo[mi]) gGl.genFramebuffers(1, &gPostBloomFbo[mi]);
+                if (!gPostBloomTex[mi]) glGenTextures(1, &gPostBloomTex[mi]);
+                if (gPostBloomW[mi] != mw || gPostBloomH[mi] != mh) {
+                    gGl.activeTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, gPostBloomTex[mi]);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, static_cast<GLsizei>(mw), static_cast<GLsizei>(mh), 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
+                    gGl.bindFramebuffer(GL_FRAMEBUFFER, gPostBloomFbo[mi]);
+                    gGl.framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gPostBloomTex[mi], 0);
+                    gPostBloomW[mi] = mw;
+                    gPostBloomH[mi] = mh;
+                }
+                mw = std::max(mw / 2u, 2u);
+                mh = std::max(mh / 2u, 2u);
+            }
+
+            // Pass A: Prefilter + Karis Downsample -> Mip 0
+            glDisable(GL_BLEND);
+            gGl.bindFramebuffer(GL_FRAMEBUFFER, gPostBloomFbo[0]);
+            glViewport(0, 0, static_cast<GLsizei>(gPostBloomW[0]), static_cast<GLsizei>(gPostBloomH[0]));
+            gGl.activeTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, gPostSrcColorTex);
+            gGl.useProgram(gPostPrefilterProg);
+            gGl.uniform1i(gPostPreLocTex, 0);
+            gGl.uniform2f(gPostPreLocTexel, 1.0f / static_cast<float>(vw), 1.0f / static_cast<float>(vh));
+            const float thresh = std::max(gPostProcess.bloomThreshold, 0.0f);
+            const float knee = std::max(thresh * std::clamp(gPostProcess.bloomSoftKnee, 0.0f, 1.0f), 1e-4f);
+            gGl.uniform4f(gPostPreLocThresh, thresh, knee, 32.0f, 0.0f);
+            gGl.bindVertexArray(gRtxGlVao);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+
+            // Pass B: Progressive 13-tap Downsample Mip 0 -> 1 -> 2 -> 3 -> 4
+            gGl.useProgram(gPostDownProg);
+            gGl.uniform1i(gPostDownLocTex, 0);
+            for (int mi = 1; mi < kPostBloomMips; ++mi) {
+                gGl.bindFramebuffer(GL_FRAMEBUFFER, gPostBloomFbo[mi]);
+                glViewport(0, 0, static_cast<GLsizei>(gPostBloomW[mi]), static_cast<GLsizei>(gPostBloomH[mi]));
+                glBindTexture(GL_TEXTURE_2D, gPostBloomTex[mi - 1]);
+                gGl.uniform2f(gPostDownLocTexel, 1.0f / static_cast<float>(gPostBloomW[mi - 1]), 1.0f / static_cast<float>(gPostBloomH[mi - 1]));
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+            }
+
+            // Pass C: Additive 9-tap Tent Upsample Mip 4 -> 3 -> 2 -> 1 -> 0
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE);
+            gGl.useProgram(gPostUpProg);
+            gGl.uniform1i(gPostUpLocTex, 0);
+            gGl.uniform1f(gPostUpLocRadius, std::clamp(gPostProcess.bloomRadius, 0.1f, 3.5f));
+            for (int mi = kPostBloomMips - 1; mi > 0; --mi) {
+                gGl.bindFramebuffer(GL_FRAMEBUFFER, gPostBloomFbo[mi - 1]);
+                glViewport(0, 0, static_cast<GLsizei>(gPostBloomW[mi - 1]), static_cast<GLsizei>(gPostBloomH[mi - 1]));
+                glBindTexture(GL_TEXTURE_2D, gPostBloomTex[mi]);
+                gGl.uniform2f(gPostUpLocTexel, 1.0f / static_cast<float>(gPostBloomW[mi]), 1.0f / static_cast<float>(gPostBloomH[mi]));
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+            }
+        }
+
+        // Pass D: Final Unified Post-Process Composite directly back into Maya's active viewport FBO!
+        glDisable(GL_BLEND);
+        gGl.bindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+        gGl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+        glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+
+        gGl.activeTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, gPostSrcColorTex);
+        gGl.activeTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, bloomActive ? gPostBloomTex[0] : gPostSrcColorTex);
+        gGl.activeTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, (fogActive && gPostSrcDepthTex) ? gPostSrcDepthTex : gPostSrcColorTex);
+
+        gGl.useProgram(gPostFinalProg);
+        gGl.uniform1i(gPostFinLocColor, 0);
+        gGl.uniform1i(gPostFinLocBloom, 1);
+        gGl.uniform1i(gPostFinLocDepth, 2);
+        gGl.uniform2f(gPostFinLocTexel, 1.0f / static_cast<float>(vw), 1.0f / static_cast<float>(vh));
+        // Normalize 5-mip additive energy by 0.25 so bloomIntensity=0.35..1.0 feels natural like Unreal!
+        const float bloomScale = bloomActive ? (std::max(gPostProcess.bloomIntensity, 0.0f) * 0.25f) : 0.0f;
+        gGl.uniform4f(
+            gPostFinLocBloomParams,
+            gPostProcess.bloomTint[0] * bloomScale,
+            gPostProcess.bloomTint[1] * bloomScale,
+            gPostProcess.bloomTint[2] * bloomScale,
+            bloomActive ? 1.0f : 0.0f
+        );
+        const float expMul = std::pow(2.0f, std::clamp(gPostProcess.exposure, -6.0f, 6.0f));
+        gGl.uniform4f(
+            gPostFinLocColorParams,
+            gPostProcess.colorEnabled ? 1.0f : 0.0f,
+            static_cast<float>(std::clamp(gPostProcess.toneMapMode, 0, 3)),
+            expMul,
+            std::clamp(gPostProcess.contrast, 0.1f, 3.0f)
+        );
+        gGl.uniform4f(
+            gPostFinLocSatTemp,
+            std::clamp(gPostProcess.saturation, 0.0f, 3.0f),
+            std::clamp(gPostProcess.temperature, -1.0f, 1.0f),
+            std::clamp(gPostProcess.tint, -1.0f, 1.0f),
+            0.0f
+        );
+        gGl.uniform4f(gPostFinLocLift, gPostProcess.lift[0], gPostProcess.lift[1], gPostProcess.lift[2], 0.0f);
+        gGl.uniform4f(gPostFinLocGamma, gPostProcess.gamma[0], gPostProcess.gamma[1], gPostProcess.gamma[2], 0.0f);
+        gGl.uniform4f(gPostFinLocGain, gPostProcess.gain[0], gPostProcess.gain[1], gPostProcess.gain[2], 0.0f);
+        gGl.uniform4f(
+            gPostFinLocVigParams,
+            gPostProcess.vignetteEnabled ? 1.0f : 0.0f,
+            std::clamp(gPostProcess.vignetteIntensity, 0.0f, 1.0f),
+            std::clamp(gPostProcess.vignetteSmoothness, 0.05f, 1.0f),
+            std::clamp(gPostProcess.vignetteRoundness, 0.1f, 1.0f)
+        );
+        gGl.uniform4f(gPostFinLocVigColor, gPostProcess.vignetteColor[0], gPostProcess.vignetteColor[1], gPostProcess.vignetteColor[2], 0.0f);
+        gGl.uniform4f(
+            gPostFinLocLensParams,
+            std::clamp(gPostProcess.chromaticAberration, 0.0f, 2.0f),
+            std::clamp(gPostProcess.sharpen, 0.0f, 2.0f),
+            std::clamp(gPostProcess.grainIntensity, 0.0f, 1.0f),
+            std::clamp(gPostProcess.grainSize, 0.5f, 4.0f)
+        );
+        const float tSeed = static_cast<float>(isPlaybackActive() ? (gFrameCounter % 1024u) : 1u);
+        gGl.uniform1f(gPostFinLocTimeSeed, tSeed);
+        gGl.uniform4f(
+            gPostFinLocFogParams0,
+            fogActive ? 1.0f : 0.0f,
+            std::clamp(gPostProcess.fogDensity, 0.0f, 5.0f),
+            std::max(gPostProcess.fogStart, 0.0f),
+            std::clamp(gPostProcess.fogMaxOpacity, 0.0f, 1.0f)
+        );
+        gGl.uniform4f(
+            gPostFinLocFogParams1,
+            gPostProcess.fogHeight,
+            std::clamp(gPostProcess.fogHeightFalloff, 0.0f, 5.0f),
+            0.0f,
+            0.0f
+        );
+        gGl.uniform4f(
+            gPostFinLocFogColor,
+            std::clamp(gPostProcess.fogColor[0], 0.0f, 4.0f),
+            std::clamp(gPostProcess.fogColor[1], 0.0f, 4.0f),
+            std::clamp(gPostProcess.fogColor[2], 0.0f, 4.0f),
+            std::clamp(gPostProcess.fogAffectBackground, 0.0f, 1.0f)
+        );
+        if (gPostFinLocInvViewProj >= 0 && gGl.uniformMatrix4fv) {
+            gGl.uniformMatrix4fv(gPostFinLocInvViewProj, 1, GL_FALSE, invVpMat);
+        }
+        gGl.uniform4f(gPostFinLocCamPos, camPosW[0], camPosW[1], camPosW[2], 1.0f);
+
+        gGl.bindVertexArray(gRtxGlVao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        {
+            char db[200] = {};
+            snprintf(db, sizeof(db), "ok %dx%d bloom=%d(%.2f) color=%d(tm=%d) fog=%d(%.2f) vig=%d(%.2f)",
+                     vw, vh, bloomActive ? 1 : 0, gPostProcess.bloomIntensity,
+                     gPostProcess.colorEnabled, gPostProcess.toneMapMode,
+                     fogActive ? 1 : 0, gPostProcess.fogDensity,
+                     gPostProcess.vignetteEnabled, gPostProcess.vignetteIntensity);
+            gPostDiagStr = db;
+        }
+
+        restoreAll();
         return MS::kSuccess;
     }
 };
@@ -11144,6 +12624,8 @@ class PreviewToonOverride : public MRenderOverride {
     ClearBackgroundPass clearBgPass;
     RtxCompositePass rtxComposite;
     RtxVolFogPass rtxVolFog;
+    CameraDofPass cameraDof;
+    PostProcessPass postProcess;
     FullViewportFgPass fullViewportFg;
     ToonSinglePass toonSingle;
     MultiShaderToonPass multiShaderOpaque{"ReaPencil_toon_multi_opaque", false};
@@ -11387,6 +12869,84 @@ public:
                     bool isOrtho = fnCam.isOrtho(&camStatus);
                     gRtxCamIsOrtho = (camStatus && isOrtho);
                     gRtxCamBasisValid = true;
+
+                    // Extract active Camera Depth of Field parameters (Arnold aiEnableDOF priority, fallback Maya native depthOfField)
+                    gFrameDof = CameraDofState();
+                    if (gDofSettingEnabled && !gRtxCamIsOrtho) {
+                        const double camWorldScale = std::sqrt(
+                            camWorld(2, 0) * camWorld(2, 0) +
+                            camWorld(2, 1) * camWorld(2, 1) +
+                            camWorld(2, 2) * camWorld(2, 2)
+                        );
+                        const float ws = (camWorldScale > 1e-6) ? static_cast<float>(camWorldScale) : 1.0f;
+
+                        bool aiDofOn = false;
+                        float aiFocus = 5.0f;
+                        float aiAperSize = 0.0f;
+                        int aiBlades = 0;
+                        float aiRotDeg = 0.0f;
+                        float aiCurv = 0.0f;
+                        float aiAspect = 1.0f;
+                        {
+                            MStatus dnSt;
+                            MFnDependencyNode fnCamNode(camPath.node(), &dnSt);
+                            if (dnSt) {
+                                MStatus pSt;
+                                MPlug pEn = fnCamNode.findPlug("aiEnableDOF", true, &pSt);
+                                if (pSt) aiDofOn = pEn.asBool();
+                                MPlug pFd = fnCamNode.findPlug("aiFocusDistance", true, &pSt);
+                                if (pSt) aiFocus = static_cast<float>(pFd.asDouble());
+                                MPlug pAs = fnCamNode.findPlug("aiApertureSize", true, &pSt);
+                                if (pSt) aiAperSize = static_cast<float>(pAs.asDouble());
+                                MPlug pBl = fnCamNode.findPlug("aiApertureBlades", true, &pSt);
+                                if (pSt) aiBlades = pBl.asInt();
+                                MPlug pRt = fnCamNode.findPlug("aiApertureRotation", true, &pSt);
+                                if (pSt) aiRotDeg = static_cast<float>(pRt.asDouble());
+                                MPlug pCv = fnCamNode.findPlug("aiApertureBladeCurvature", true, &pSt);
+                                if (pSt) aiCurv = static_cast<float>(pCv.asDouble());
+                                MPlug pAr = fnCamNode.findPlug("aiApertureAspectRatio", true, &pSt);
+                                if (pSt) aiAspect = static_cast<float>(pAr.asDouble());
+                            }
+                        }
+
+                        if (aiDofOn && aiAperSize > 1e-5f) {
+                            gFrameDof.enabled = true;
+                            gFrameDof.focusDist = std::max(aiFocus * ws, gRtxCamNear * 1.05f);
+                            gFrameDof.apertureRadius = aiAperSize * ws;
+                        } else {
+                            MStatus dSt;
+                            bool mayaDofOn = fnCam.isDepthOfField(&dSt) && dSt;
+                            if (mayaDofOn) {
+                                double fd = fnCam.focusDistance(&dSt);
+                                double fstop = fnCam.fStop(&dSt);
+                                double flMm = fnCam.focalLength(&dSt);
+                                double camSc = fnCam.cameraScale(&dSt);
+                                double frScale = 1.0;
+                                {
+                                    MStatus dnSt2, pSt2;
+                                    MFnDependencyNode fnCamNode2(camPath.node(), &dnSt2);
+                                    if (dnSt2) {
+                                        MPlug pFrs = fnCamNode2.findPlug("focusRegionScale", true, &pSt2);
+                                        if (pSt2) frScale = pFrs.asDouble();
+                                    }
+                                }
+                                // Maya focalLength is in mm -> internal cm = flMm * 0.1; entrance pupil radius = 0.5 * f / fStop
+                                double flCm = std::max(flMm, 0.1) * 0.1 * std::max(camSc, 1e-4);
+                                double aperR = (0.5 * flCm) / (std::max(fstop, 0.05) * std::max(frScale, 1e-4));
+                                if (aperR > 1e-5 && fd > 1e-4) {
+                                    gFrameDof.enabled = true;
+                                    gFrameDof.focusDist = std::max(static_cast<float>(fd) * ws, gRtxCamNear * 1.05f);
+                                    gFrameDof.apertureRadius = static_cast<float>(aperR) * ws;
+                                }
+                            }
+                        }
+                        if (gFrameDof.enabled) {
+                            gFrameDof.blades = static_cast<uint32_t>(std::clamp(aiBlades, 0, 40));
+                            gFrameDof.rotationRad = aiRotDeg * (3.14159265359f / 180.0f);
+                            gFrameDof.curvature = std::clamp(aiCurv, -20.0f, 20.0f);
+                            gFrameDof.aspectRatio = std::clamp(aiAspect, 0.1f, 10.0f);
+                        }
+                    }
                     if (camStatus && isOrtho) {
                         // Maya camera looks along local -Z, so local +Z points toward the orthographic camera
                         MVector toCam(camWorld(2, 0), camWorld(2, 1), camWorld(2, 2));
@@ -11648,6 +13208,8 @@ public:
         }
 
         gRtxActiveThisFrame = false;
+        gUseRaytracedDofThisFrame = false;
+        gUsePostDofThisFrame = false;
         if (useToon) {
             if (gFrameIsoActive) {
                 filterSelectionListByIso(gNonToonObjects, gIsoNonToonObjects, gFrameIsoKeys);
@@ -11668,12 +13230,43 @@ public:
             if ((gHasPbrBuckets || hasProxyOrInstancer || volFogActive) && gRtxEnabled) {
                 gRtxActiveThisFrame = syncRtxSceneFromMaya(panelDest);
             }
+            // Decide physical Ray-Traced Thin-Lens DOF vs GPU Bokeh Post-DOF:
+            //   - Stationary pure RTX PBR scenes -> true physical thin-lens ray-traced DOF in DXR!
+            //   - Interactive orbit / playback / aiToon / Hybrid / VolFog / Alpha -> noise-free GPU Bokeh CameraDofPass!
+            if (gFrameDof.enabled && !gRtxCamIsOrtho) {
+                bool camMovedDof = false;
+                if (gRtxSetupCamWorldValid) {
+                    if (gDofHasPrevCamWorld) {
+                        for (int ci = 0; ci < 16; ++ci) {
+                            if (std::fabs(gRtxSetupCamWorld[ci] - gDofPrevCamWorld[ci]) > 1e-5) {
+                                camMovedDof = true;
+                                break;
+                            }
+                        }
+                    }
+                    std::memcpy(gDofPrevCamWorld, gRtxSetupCamWorld, sizeof(gDofPrevCamWorld));
+                    gDofHasPrevCamWorld = true;
+                }
+                const bool activeDragMotion = (inInteraction && (camMovedDof || gRtxDeformedThisFrame));
+                gDofPureFlags = (gRtxActiveThisFrame ? 1 : 0)
+                              | (gHasAiToonBuckets ? 2 : 0)
+                              | (gHasNonToonObjects ? 4 : 0)
+                              | (gAlphaMode ? 8 : 0)
+                              | (activeDragMotion ? 16 : 0)
+                              | (isPlayingNow ? 32 : 0);
+                // Stationary pure RTX PBR scenes -> true physical thin-lens ray-traced DOF!
+                // Active camera drag / playback / aiToon / hybrid -> noise-free GPU Bokeh CameraDofPass!
+                const bool pureRtxStationary = gRtxActiveThisFrame && !gHasAiToonBuckets && !gHasNonToonObjects &&
+                                               !activeDragMotion && !isPlayingNow;
+                gUseRaytracedDofThisFrame = pureRtxStationary;
+                gUsePostDofThisFrame = !pureRtxStationary;
+            }
             // Enable full-viewport post-composite DLSS-FG whenever playback is active with FG enabled
-            // and the frame includes aiToon, non-toon, volumetric fog, or alpha outlines (so toon characters
-            // and hybrid scenes interpolate seamlessly alongside RTX PBR!). Pure PBR-only scenes keep the
-            // zero-readback internal DX12 FG path inside RtxCompositePass.
+            // and the frame includes aiToon, non-toon, volumetric fog, alpha outlines, or post-DOF (so
+            // toon characters, hybrid scenes, and DOF bokeh interpolate seamlessly together!). Pure PBR-only
+            // scenes without post-DOF keep the zero-readback internal DX12 FG path inside RtxCompositePass.
             if (isPlayingNow && isInteractiveSetup && gRtxDlssFgMode != 0u &&
-                (!gRtxActiveThisFrame || gHasAiToonBuckets || gHasNonToonObjects || volFogActive || gAlphaMode)) {
+                (!gRtxActiveThisFrame || gHasAiToonBuckets || gHasNonToonObjects || volFogActive || gAlphaMode || gUsePostDofThisFrame || gPostProcess.enabled != 0)) {
                 if (ensureRtxEngineInitialized() && gRtxEngine.isDlssFgAvailable() && gRtxEngine.dlssFgMaxMultiplier() >= 2) {
                     gUseFullViewportFgThisFrame = true;
                 }
@@ -11784,6 +13377,8 @@ public:
 
             if (gRtxActiveThisFrame && volFogActive) ops.push_back(&rtxVolFog);
             if (gAlphaMode) ops.push_back(&alphaDepth);
+            if (gUsePostDofThisFrame) ops.push_back(&cameraDof);
+            if (gPostProcess.enabled != 0) ops.push_back(&postProcess);
             if (gUseFullViewportFgThisFrame) ops.push_back(&fullViewportFg);
             // Cached viewport imagePlane detection & selection list (avoids 120ms full-scene VP2 traversal!):
             // - Free image planes live in the DAG (MItDag MFn::kImagePlane).
@@ -11893,6 +13488,9 @@ public:
             // Proxy-only / MASH-Instancer-only / Plain-Lambert Volumetric Fog scene
             updatePbrLightsAndSky();
             gRtxActiveThisFrame = syncRtxSceneFromMaya(panelDest);
+            if (gFrameDof.enabled && !gRtxCamIsOrtho) {
+                gUsePostDofThisFrame = true;
+            }
             if (isPlayingNow && isInteractiveSetup && gRtxDlssFgMode != 0u) {
                 if (ensureRtxEngineInitialized() && gRtxEngine.isDlssFgAvailable() && gRtxEngine.dlssFgMaxMultiplier() >= 2) {
                     gUseFullViewportFgThisFrame = true;
@@ -11905,6 +13503,8 @@ public:
                 if (volFogActive) ops.push_back(&rtxVolFog);
             }
             if (gAlphaMode) ops.push_back(&alphaDepth);
+            if (gUsePostDofThisFrame) ops.push_back(&cameraDof);
+            if (gPostProcess.enabled != 0) ops.push_back(&postProcess);
             if (gUseFullViewportFgThisFrame) ops.push_back(&fullViewportFg);
             gHasOverlayImagePlanes = false;
             {
@@ -11918,6 +13518,9 @@ public:
             ops.push_back(&hud);
             ops.push_back(&present);
         } else if (gAlphaMode) {
+            if (gFrameDof.enabled && !gRtxCamIsOrtho) {
+                gUsePostDofThisFrame = true;
+            }
             if (isPlayingNow && isInteractiveSetup && gRtxDlssFgMode != 0u) {
                 if (ensureRtxEngineInitialized() && gRtxEngine.isDlssFgAvailable() && gRtxEngine.dlssFgMaxMultiplier() >= 2) {
                     gUseFullViewportFgThisFrame = true;
@@ -11926,11 +13529,16 @@ public:
             applyBackgroundClear(alphaSurface);
             ops.push_back(&alphaSurface);
             ops.push_back(&alphaDepth);
+            if (gUsePostDofThisFrame) ops.push_back(&cameraDof);
+            if (gPostProcess.enabled != 0) ops.push_back(&postProcess);
             if (gUseFullViewportFgThisFrame) ops.push_back(&fullViewportFg);
             ops.push_back(&overlay);
             ops.push_back(&hud);
             ops.push_back(&present);
         } else {
+            if (gFrameDof.enabled && !gRtxCamIsOrtho) {
+                gUsePostDofThisFrame = true;
+            }
             if (isPlayingNow && isInteractiveSetup && gRtxDlssFgMode != 0u) {
                 if (ensureRtxEngineInitialized() && gRtxEngine.isDlssFgAvailable() && gRtxEngine.dlssFgMaxMultiplier() >= 2) {
                     gUseFullViewportFgThisFrame = true;
@@ -11938,6 +13546,8 @@ public:
             }
             applyBackgroundClear(stdScene);
             ops.push_back(&stdScene);
+            if (gUsePostDofThisFrame) ops.push_back(&cameraDof);
+            if (gPostProcess.enabled != 0) ops.push_back(&postProcess);
             if (gUseFullViewportFgThisFrame) ops.push_back(&fullViewportFg);
             ops.push_back(&hud);
             ops.push_back(&present);
@@ -11966,6 +13576,104 @@ extern "C" __declspec(dllexport) void rp_toon_set_shader(const char* path) {
 
 extern "C" __declspec(dllexport) void rp_toon_set_enabled(int enabled) {
     gToonEnabled = (enabled != 0);
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_dof_enabled(int enabled) {
+    bool next = (enabled != 0);
+    if (gDofSettingEnabled != next) {
+        gDofSettingEnabled = next;
+        gRtxEngine.resetAccumulation();
+    }
+}
+
+extern "C" __declspec(dllexport) int rp_toon_get_dof_enabled() {
+    return gDofSettingEnabled ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_post_process(const float* p, int count) {
+    if (!p || count <= 0) {
+        gPostProcess = PostProcessParams();
+        return;
+    }
+    auto at = [&](int idx, float defVal) -> float {
+        return (idx < count && std::isfinite(p[idx])) ? p[idx] : defVal;
+    };
+    gPostProcess.enabled = (at(0, 0.0f) >= 0.5f) ? 1 : 0;
+    gPostProcess.bloomEnabled = (at(1, 1.0f) >= 0.5f) ? 1 : 0;
+    gPostProcess.bloomThreshold = std::clamp(at(2, 1.0f), 0.0f, 20.0f);
+    gPostProcess.bloomSoftKnee = std::clamp(at(3, 0.5f), 0.0f, 1.0f);
+    gPostProcess.bloomIntensity = std::clamp(at(4, 0.35f), 0.0f, 8.0f);
+    gPostProcess.bloomRadius = std::clamp(at(5, 1.0f), 0.1f, 3.5f);
+    gPostProcess.bloomTint[0] = std::clamp(at(6, 1.0f), 0.0f, 4.0f);
+    gPostProcess.bloomTint[1] = std::clamp(at(7, 1.0f), 0.0f, 4.0f);
+    gPostProcess.bloomTint[2] = std::clamp(at(8, 1.0f), 0.0f, 4.0f);
+    gPostProcess.colorEnabled = (at(9, 1.0f) >= 0.5f) ? 1 : 0;
+    gPostProcess.toneMapMode = std::clamp(static_cast<int>(std::round(at(10, 0.0f))), 0, 3);
+    gPostProcess.exposure = std::clamp(at(11, 0.0f), -6.0f, 6.0f);
+    gPostProcess.contrast = std::clamp(at(12, 1.0f), 0.1f, 3.0f);
+    gPostProcess.saturation = std::clamp(at(13, 1.0f), 0.0f, 3.0f);
+    gPostProcess.temperature = std::clamp(at(14, 0.0f), -1.0f, 1.0f);
+    gPostProcess.tint = std::clamp(at(15, 0.0f), -1.0f, 1.0f);
+    gPostProcess.lift[0] = std::clamp(at(16, 0.0f), -0.5f, 0.5f);
+    gPostProcess.lift[1] = std::clamp(at(17, 0.0f), -0.5f, 0.5f);
+    gPostProcess.lift[2] = std::clamp(at(18, 0.0f), -0.5f, 0.5f);
+    gPostProcess.gamma[0] = std::clamp(at(19, 1.0f), 0.1f, 3.0f);
+    gPostProcess.gamma[1] = std::clamp(at(20, 1.0f), 0.1f, 3.0f);
+    gPostProcess.gamma[2] = std::clamp(at(21, 1.0f), 0.1f, 3.0f);
+    gPostProcess.gain[0] = std::clamp(at(22, 1.0f), 0.0f, 4.0f);
+    gPostProcess.gain[1] = std::clamp(at(23, 1.0f), 0.0f, 4.0f);
+    gPostProcess.gain[2] = std::clamp(at(24, 1.0f), 0.0f, 4.0f);
+    gPostProcess.vignetteEnabled = (at(25, 0.0f) >= 0.5f) ? 1 : 0;
+    gPostProcess.vignetteIntensity = std::clamp(at(26, 0.35f), 0.0f, 1.0f);
+    gPostProcess.vignetteSmoothness = std::clamp(at(27, 0.5f), 0.05f, 1.0f);
+    gPostProcess.vignetteRoundness = std::clamp(at(28, 1.0f), 0.1f, 1.0f);
+    gPostProcess.vignetteColor[0] = std::clamp(at(29, 0.0f), 0.0f, 2.0f);
+    gPostProcess.vignetteColor[1] = std::clamp(at(30, 0.0f), 0.0f, 2.0f);
+    gPostProcess.vignetteColor[2] = std::clamp(at(31, 0.0f), 0.0f, 2.0f);
+    gPostProcess.chromaticAberration = std::clamp(at(32, 0.0f), 0.0f, 2.0f);
+    gPostProcess.sharpen = std::clamp(at(33, 0.0f), 0.0f, 2.0f);
+    gPostProcess.grainIntensity = std::clamp(at(34, 0.0f), 0.0f, 1.0f);
+    gPostProcess.grainSize = std::clamp(at(35, 1.0f), 0.5f, 4.0f);
+    gPostProcess.fogEnabled = (at(36, 0.0f) >= 0.5f) ? 1 : 0;
+    gPostProcess.fogDensity = std::clamp(at(37, 0.15f), 0.0f, 5.0f);
+    gPostProcess.fogStart = std::clamp(at(38, 10.0f), 0.0f, 100000.0f);
+    gPostProcess.fogMaxOpacity = std::clamp(at(39, 0.85f), 0.0f, 1.0f);
+    gPostProcess.fogHeight = std::clamp(at(40, 0.0f), -100000.0f, 100000.0f);
+    gPostProcess.fogHeightFalloff = std::clamp(at(41, 0.0f), 0.0f, 5.0f);
+    gPostProcess.fogColor[0] = std::clamp(at(42, 0.62f), 0.0f, 4.0f);
+    gPostProcess.fogColor[1] = std::clamp(at(43, 0.76f), 0.0f, 4.0f);
+    gPostProcess.fogColor[2] = std::clamp(at(44, 0.94f), 0.0f, 4.0f);
+    gPostProcess.fogAffectBackground = std::clamp(at(45, 0.0f), 0.0f, 1.0f);
+}
+
+extern "C" __declspec(dllexport) const char* rp_toon_get_post_process_status() {
+    static std::string sBuf;
+    char buf[256] = {};
+    snprintf(buf, sizeof(buf), "enabled=%d diag=%s", gPostProcess.enabled, gPostDiagStr.c_str());
+    sBuf = buf;
+    return sBuf.c_str();
+}
+
+extern "C" __declspec(dllexport) const char* rp_toon_get_dof_status() {
+    static std::string sBuf;
+    char buf[384] = {};
+    snprintf(
+        buf, sizeof(buf),
+        "setting=%d active=%d mode=%s flags=0x%X focus=%.3f aperR=%.4f blades=%u rot=%.1f curv=%.2f aspect=%.2f diag=%s",
+        gDofSettingEnabled ? 1 : 0,
+        gFrameDof.enabled ? 1 : 0,
+        gUseRaytracedDofThisFrame ? "raytraced" : (gUsePostDofThisFrame ? "gpu_bokeh" : "off"),
+        gDofPureFlags,
+        gFrameDof.focusDist,
+        gFrameDof.apertureRadius,
+        gFrameDof.blades,
+        gFrameDof.rotationRad * (180.0f / 3.14159265359f),
+        gFrameDof.curvature,
+        gFrameDof.aspectRatio,
+        gDofDiagStr.c_str()
+    );
+    sBuf = buf;
+    return sBuf.c_str();
 }
 
 extern "C" __declspec(dllexport) int rp_toon_get_enabled() {
@@ -12583,7 +14291,8 @@ extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_pbr_trans_sss(
     p.pbrSssScale = std::max(0.0f, sssScale);
     p.pbrSssAniso = std::clamp(sssAniso, -0.95f, 0.95f);
     p.pbrSssType = sssType;
-    p.pbrThinWalled = (thinWalled != 0);
+    p.pbrThinWalled = ((thinWalled & 1) != 0);
+    p.pbrIsVolume = ((thinWalled & 2) != 0);
 }
 
 extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_pbr_optics(

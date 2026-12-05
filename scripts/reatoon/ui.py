@@ -56,6 +56,8 @@ def install_menu(_attempt=0):
     remove_menu()
     cmds.menu(MENU, label=tr("ReaPencil"), parent=parent, tearOff=True)
     cmds.menuItem(label=tr("Open Line Window"), command=lambda *_: show())
+    from . import post_process
+    cmds.menuItem(label=tr("Post-Processing…"), command=lambda *_: _safe(post_process.show))
     from . import menu_actions
     cmds.menuItem(label=tr("Pencil+ 장면 가져오기 / 이전"),command=lambda *_:_safe(menu_actions.import_pencil_scene))
     cmds.menuItem(label=tr("Add Selected Edges Node"), command=lambda *_: _safe(menu_actions.add_selected_edges))

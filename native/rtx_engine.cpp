@@ -156,6 +156,17 @@ struct alignas(256) FrameCBData {
     uint32_t lightLinkObjCount;
     uint32_t lightBlockerCount;
     uint32_t sceneFlags; // bit0=hasNonOpaqueOrTransmissive, bit1=inInteraction
+    // Physical Thin-Lens Camera Depth of Field
+    float camRight[3];
+    float dofApertureRadius;
+    float camUp[3];
+    float dofFocusDist;
+    float camFwd[3];
+    uint32_t dofBlades;
+    float dofRotationRad;
+    float dofCurvature;
+    float dofAspectRatio;
+    float camNear;
 };
 
 inline float haltonSeq(uint32_t index, uint32_t base) {
@@ -2509,6 +2520,7 @@ struct RtxEngine::Impl {
     uint8_t* staticUvStagingPtr = nullptr;
     uint32_t staticUvStagingCap = 0;
     bool hasAnyNonOpaqueOrTrans = true;
+    bool hasAnyVolumeMesh = false;
     struct InstMeshPart {
         uint64_t blasGpuVA = 0;
         uint32_t firstTri = 0;
@@ -2636,6 +2648,8 @@ struct RtxEngine::Impl {
     std::vector<RtxLight> lastLights;
     uint32_t lastVolFogMode = 0u;
     float lastVolFogSig[15] = {};
+    bool lastDofActive = false;
+    float lastDofSig[6] = {};
 
     D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle(uint32_t idx) const {
         D3D12_CPU_DESCRIPTOR_HANDLE h = descHeap->GetCPUDescriptorHandleForHeapStart();
@@ -4310,10 +4324,13 @@ struct RtxEngine::Impl {
         overlayVertCount = 0;
         overlayBlasRecords.clear();
         hasAnyNonOpaqueOrTrans = false;
+        hasAnyVolumeMesh = false;
         for (const auto& m : mats) {
-            if (m.opacity < 0.995f || m.opacityTexIdx >= 0 || m.transmission > 0.02f) {
+            if ((m.flags & 128u) != 0u) {
+                hasAnyVolumeMesh = true;
                 hasAnyNonOpaqueOrTrans = true;
-                break;
+            } else if (m.opacity < 0.995f || m.opacityTexIdx >= 0 || m.transmission > 0.02f) {
+                hasAnyNonOpaqueOrTrans = true;
             }
         }
         sampleIdx = 0;
@@ -4347,10 +4364,13 @@ struct RtxEngine::Impl {
         if (materials.empty() || materials.size() > matCapCount) return false;
 
         hasAnyNonOpaqueOrTrans = false;
+        hasAnyVolumeMesh = false;
         for (const auto& m : materials) {
-            if (m.opacity < 0.995f || m.opacityTexIdx >= 0 || m.transmission > 0.02f) {
+            if ((m.flags & 128u) != 0u) {
+                hasAnyVolumeMesh = true;
                 hasAnyNonOpaqueOrTrans = true;
-                break;
+            } else if (m.opacity < 0.995f || m.opacityTexIdx >= 0 || m.transmission > 0.02f) {
+                hasAnyNonOpaqueOrTrans = true;
             }
         }
 
@@ -4699,10 +4719,13 @@ struct RtxEngine::Impl {
         }
 
         hasAnyNonOpaqueOrTrans = false;
+        hasAnyVolumeMesh = false;
         for (const auto& m : materials) {
-            if (m.opacity < 0.995f || m.opacityTexIdx >= 0 || m.transmission > 0.001f || m.transTexIdx >= 0) {
+            if ((m.flags & 128u) != 0u) {
+                hasAnyVolumeMesh = true;
                 hasAnyNonOpaqueOrTrans = true;
-                break;
+            } else if (m.opacity < 0.995f || m.opacityTexIdx >= 0 || m.transmission > 0.001f || m.transTexIdx >= 0) {
+                hasAnyNonOpaqueOrTrans = true;
             }
         }
         sampleIdx = 0;
@@ -5307,10 +5330,13 @@ struct RtxEngine::Impl {
         }
 
         hasAnyNonOpaqueOrTrans = false;
+        hasAnyVolumeMesh = false;
         for (const auto& m : materials) {
-            if (m.opacity < 0.995f || m.opacityTexIdx >= 0 || m.transmission > 0.001f || m.transTexIdx >= 0) {
+            if ((m.flags & 128u) != 0u) {
+                hasAnyVolumeMesh = true;
                 hasAnyNonOpaqueOrTrans = true;
-                break;
+            } else if (m.opacity < 0.995f || m.opacityTexIdx >= 0 || m.transmission > 0.001f || m.transTexIdx >= 0) {
+                hasAnyNonOpaqueOrTrans = true;
             }
         }
         sampleIdx = 0;
@@ -5786,6 +5812,7 @@ struct RtxEngine::Impl {
         // Decide whether NVIDIA DLSS 4.5+ Ray Reconstruction (RR2), Super Resolution (SR), or Frame Generation (DLSS-G) is active.
         // Keep the single cached DLSS handle intact across orbit start/stop (zero extra VRAM, zero NGX stalls!).
         const bool fastOrbit = params.inInteraction && (params.orbitBoostMode >= 1u);
+        const bool raytracedDofActive = (!params.camIsOrtho) && (params.dofApertureRadius > 1e-5f) && (params.dofFocusDist > 1e-4f);
         const bool wantDlssFg = params.inPlayback && (params.dlssFgMultiplier >= 2u) && dlssFg.available &&
                                 displayWidth >= 64u && displayHeight >= 64u;
         uint32_t effMode = params.enableDenoise ? params.denoiseMode : 0u;
@@ -5794,7 +5821,9 @@ struct RtxEngine::Impl {
         uint32_t width = (renderWidthOverride > 0u) ? renderWidthOverride : displayWidth;
         uint32_t height = (renderHeightOverride > 0u) ? renderHeightOverride : displayHeight;
 
-        const bool wantDlssRr = (effMode == 3u) && dlss.rrAvailable && displayWidth >= 64u && displayHeight >= 64u;
+        // When physical ray-traced Thin-Lens DOF is active, bypass pinhole temporal DLSS-RR/DLSS-SR
+        // so optical bokeh converges cleanly via QMC accumulation + Intel OIDN AI denoising!
+        const bool wantDlssRr = (!raytracedDofActive) && (effMode == 3u) && dlss.rrAvailable && displayWidth >= 64u && displayHeight >= 64u;
         if (wantDlssRr) {
             uint32_t rrQualityMode = (params.dlssMode >= 1u && params.dlssMode <= 5u) ? params.dlssMode : 1u;
             uint32_t optW = displayWidth, optH = displayHeight;
@@ -5819,7 +5848,7 @@ struct RtxEngine::Impl {
         if (!useDlssRr && effMode == 3u) {
             effMode = 2u;
         }
-        if (!useDlssRr && params.dlssMode >= 1u && params.dlssMode <= 5u && dlss.available &&
+        if (!raytracedDofActive && !useDlssRr && params.dlssMode >= 1u && params.dlssMode <= 5u && dlss.available &&
             displayWidth >= 64u && displayHeight >= 64u) {
             uint32_t optW = displayWidth, optH = displayHeight;
             if (dlss.getOptimalRenderSize(displayWidth, displayHeight, params.dlssMode, false, optW, optH)) {
@@ -5865,6 +5894,11 @@ struct RtxEngine::Impl {
             params.volFogHeight, params.volFogAffectCam,
             params.volFogGroundPt[1], params.volFogGroundN[1], params.skyVolumeScale
         };
+        const float curDofSig[6] = {
+            params.dofFocusDist, params.dofApertureRadius,
+            static_cast<float>(params.dofBlades), params.dofRotationRad,
+            params.dofCurvature, params.dofAspectRatio
+        };
         if (!changed) {
             if (std::fabs(params.skyIntensity - lastSkyInt) > 1e-4f ||
                 std::fabs(params.skyColorTint[0] - lastSkyTint[0]) > 1e-4f ||
@@ -5872,11 +5906,17 @@ struct RtxEngine::Impl {
                 std::fabs(params.skyColorTint[2] - lastSkyTint[2]) > 1e-4f ||
                 params.onlyArnoldPrimary != lastOnlyArnold ||
                 params.volFogMode != lastVolFogMode ||
+                raytracedDofActive != lastDofActive ||
                 lights.size() != lastLights.size()) {
                 changed = true;
             } else if (params.volFogMode != 0u) {
                 for (int vi = 0; vi < 15; ++vi) {
                     if (std::fabs(curVolSig[vi] - lastVolFogSig[vi]) > 1e-5f) { changed = true; break; }
+                }
+            }
+            if (!changed && raytracedDofActive) {
+                for (int di = 0; di < 6; ++di) {
+                    if (std::fabs(curDofSig[di] - lastDofSig[di]) > 1e-5f) { changed = true; break; }
                 }
             }
             if (!changed && !lights.empty() && std::memcmp(lights.data(), lastLights.data(), lights.size() * sizeof(RtxLight)) != 0) {
@@ -5896,6 +5936,8 @@ struct RtxEngine::Impl {
             lastInInteraction = params.inInteraction;
             lastVolFogMode = params.volFogMode;
             std::memcpy(lastVolFogSig, curVolSig, sizeof(lastVolFogSig));
+            lastDofActive = raytracedDofActive;
+            std::memcpy(lastDofSig, curDofSig, sizeof(lastDofSig));
             lastLights = lights;
         }
 
@@ -5973,7 +6015,20 @@ struct RtxEngine::Impl {
         cb.skyVolumeScale = std::max(params.skyVolumeScale, 0.0f);
         cb.lightLinkObjCount = std::min(params.lightLinkObjCount, kMaxLightLinkObjs);
         cb.lightBlockerCount = std::min(params.lightBlockerCount, kMaxLightBlockers);
-        cb.sceneFlags = (hasAnyNonOpaqueOrTrans ? 1u : 0u) | (params.inInteraction ? 2u : 0u) | (fastOrbit ? 4u : 0u);
+        cb.sceneFlags = (hasAnyNonOpaqueOrTrans ? 1u : 0u)
+                      | (params.inInteraction ? 2u : 0u)
+                      | (fastOrbit ? 4u : 0u)
+                      | (hasAnyVolumeMesh ? 8u : 0u);
+        std::memcpy(cb.camRight, params.camRight, sizeof(cb.camRight));
+        cb.dofApertureRadius = raytracedDofActive ? std::max(params.dofApertureRadius, 0.0f) : 0.0f;
+        std::memcpy(cb.camUp, params.camUp, sizeof(cb.camUp));
+        cb.dofFocusDist = std::max(params.dofFocusDist, std::max(params.camNear, 1e-4f) * 1.05f);
+        std::memcpy(cb.camFwd, params.camFwd, sizeof(cb.camFwd));
+        cb.dofBlades = std::min(params.dofBlades, 40u);
+        cb.dofRotationRad = params.dofRotationRad;
+        cb.dofCurvature = std::clamp(params.dofCurvature, -20.0f, 20.0f);
+        cb.dofAspectRatio = std::clamp(params.dofAspectRatio, 0.1f, 10.0f);
+        cb.camNear = std::max(params.camNear, 1e-4f);
         std::memcpy(frameCbPtr, &cb, sizeof(cb));
 
         uint32_t newSampleCount = sampleIdx + spp;
@@ -6052,8 +6107,8 @@ struct RtxEngine::Impl {
                 }
             }
         }
-        const bool runGpuAtrous = (!useDlssRr) && (effMode >= 1u) && !useOidn;
-        const bool copyAuxForOidn = useOidn && (oidnAuxDirty || oidn.bufW != width || oidn.bufH != height);
+        const bool runGpuAtrous = (!useDlssRr) && (!raytracedDofActive) && (effMode >= 1u) && !useOidn;
+        const bool copyAuxForOidn = useOidn && (raytracedDofActive || oidnAuxDirty || oidn.bufW != width || oidn.bufH != height);
 
         // 2A. Multi-Pass Firefly-Clamped Specular A-Trous Denoiser (GPU A-Trous path only; skipped for OIDN so AI sees raw signal!)
         const uint32_t steps[5] = { 1u, 2u, 4u, 8u, 16u };

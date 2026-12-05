@@ -1,5 +1,6 @@
 """User-facing English / Korean UI catalog."""
 STRINGS = {'Open Line Window': '라인 창 열기',
+ 'Post-Processing…': '포스트 프로세싱…',
  'Show in Hypershade': '하이퍼셰이드로 보기',
  'Connect a map before showing it in Hypershade.': '하이퍼셰이드로 보려면 먼저 맵을 연결하세요.',
  'Could not open Hypershade.': '하이퍼셰이드를 열 수 없습니다.',

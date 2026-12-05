@@ -291,6 +291,13 @@ struct RtxFrameParams {
     bool fgBgGradient = false;
     float fgBgTop[3] = { 0.36f, 0.36f, 0.36f };
     float fgBgBot[3] = { 0.10f, 0.10f, 0.10f };
+    // Physical Thin-Lens Camera Depth of Field (Arnold persp_camera & Maya Camera DOF)
+    float dofFocusDist = 5.0f;        // world-space focus plane distance along camFwd
+    float dofApertureRadius = 0.0f;   // world-space thin-lens aperture radius (0 = pinhole / disabled)
+    uint32_t dofBlades = 0;           // 0..2 = circular, 3..40 = N-sided polygon
+    float dofRotationRad = 0.0f;      // aperture blade rotation in radians
+    float dofCurvature = 0.0f;        // blade curvature (-20..20, 0 = straight)
+    float dofAspectRatio = 1.0f;      // anamorphic aspect ratio (> 0, default 1.0)
 };
 
 struct RtxGpuInfo {

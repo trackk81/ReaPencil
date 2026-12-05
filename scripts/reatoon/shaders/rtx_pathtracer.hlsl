@@ -177,6 +177,17 @@ cbuffer FrameCB : register(b0) {
     uint gLightLinkObjCount;   // 0=off; >0=per-obj 256-bit light link mask count
     uint gLightBlockerCount;   // number of active aiLightBlocker entries (0..64)
     uint gSceneFlags;          // bit0=hasNonOpaqueOrTrans, bit1=inInteraction
+    // Physical Thin-Lens Camera Depth of Field (Arnold persp_camera & Maya Camera DOF)
+    float3 gCamRight;          // unit world right vector
+    float gDofApertureRadius;  // world-space thin-lens radius (0 = pinhole / disabled)
+    float3 gCamUp;             // unit world up vector
+    float gDofFocusDist;       // world-space focus plane distance along gCamFwd
+    float3 gCamFwd;            // unit world forward vector
+    uint gDofBlades;           // 0..2 = circular, 3..40 = N-sided polygon
+    float gDofRotation;        // aperture blade rotation in radians
+    float gDofCurvature;       // blade curvature (-20..20, 0 = straight)
+    float gDofAspectRatio;     // anamorphic aspect ratio (>0, default 1.0)
+    float gCamNear;            // camera near clip plane distance
 };
 
 RaytracingAccelerationStructure gScene : register(t0);
@@ -810,7 +821,11 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
 
     float3 transmittance = float3(1.0f, 1.0f, 1.0f);
     float3 curOrig = origin;
-    const uint maxSteps = ((gSceneFlags & 2u) != 0u) ? 3u : 6u;
+    const uint maxSteps = ((gSceneFlags & 2u) != 0u) ? 4u : 8u;
+    bool inShdVol = false;
+    float shdVolEntryT = 0.0f;
+    float shdTraveled = 0.0f;
+    RtxMaterial shdVolMat = (RtxMaterial)0;
 
     [loop]
     for (uint step = 0u; step < maxSteps; ++step) {
@@ -842,20 +857,68 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
         }
 
         if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
+            if (inShdVol) {
+                float seg = max(shdTraveled + remT - shdVolEntryT, 0.0f);
+                float d = max(shdVolMat.baseWeight, 0.0f);
+                float3 tColV = clamp(shdVolMat.transColor, float3(1e-4f, 1e-4f, 1e-4f), float3(1.0f, 1.0f, 1.0f));
+                float3 sigT = (-log(tColV) / max(shdVolMat.transDepth, 1e-4f)) * d;
+                float3 sigS = max(shdVolMat.baseColor * shdVolMat.specWeight, float3(0, 0, 0)) * d;
+                sigT = max(sigT, sigS);
+                transmittance *= exp(-sigT * min(seg, 500.0f));
+            }
             return transmittance;
         }
 
-        // Check if committed opaque hit is a transmissive dielectric (Glass / Honey / Jade)
+        // Check if committed opaque hit is an aiStandardVolume mesh (bit 7 = 128u) or transmissive dielectric
         uint triIdx = gInstanceFirstTri[q.CommittedInstanceID()] + q.CommittedPrimitiveIndex();
         uint contrib = q.CommittedInstanceContributionToHitGroupIndex();
         uint matId = (contrib > 0u) ? (contrib - 1u) : (gTriMat[triIdx] & 0xFFFFu);
         RtxMaterial m = gMaterials[matId];
+        float hitT = q.CommittedRayT();
+        if ((m.flags & 128u) != 0u) {
+            uint i0v = gIndices[triIdx * 3u + 0u];
+            uint i1v = gIndices[triIdx * 3u + 1u];
+            uint i2v = gIndices[triIdx * 3u + 2u];
+            float3x4 o2wv = q.CommittedObjectToWorld3x4();
+            float3 p0v = mul(o2wv, float4(gVertices[i0v].pos, 1.0f));
+            float3 p1v = mul(o2wv, float4(gVertices[i1v].pos, 1.0f));
+            float3 p2v = mul(o2wv, float4(gVertices[i2v].pos, 1.0f));
+            bool isFrontV = (dot(cross(p1v - p0v, p2v - p0v), dir) < 0.0f);
+            float absHitT = shdTraveled + hitT;
+            if (isFrontV) {
+                inShdVol = true;
+                shdVolEntryT = absHitT;
+                shdVolMat = m;
+            } else {
+                float seg = inShdVol ? max(absHitT - shdVolEntryT, 0.0f) : absHitT;
+                float d = max(m.baseWeight, 0.0f);
+                if (m.transProjLayer >= 0 && d > 1e-6f) {
+                    float3 midP = origin + dir * (absHitT - seg * 0.5f);
+                    float pVal;
+                    uint shdRngV = 0x9e3779b9u ^ triIdx ^ (gSampleIndex * 1664525u);
+                    evalWorldProjLayer(gProjLayers[m.transProjLayer], midP, float3(0, 1, 0), true, float2(0.5f, 0.5f), 1.0f, shdRngV, pVal);
+                    d *= saturate(pVal);
+                }
+                float3 tColV = clamp(m.transColor, float3(1e-4f, 1e-4f, 1e-4f), float3(1.0f, 1.0f, 1.0f));
+                float3 sigT = (-log(tColV) / max(m.transDepth, 1e-4f)) * d;
+                float3 sigS = max(m.baseColor * m.specWeight, float3(0, 0, 0)) * d;
+                sigT = max(sigT, sigS);
+                transmittance *= exp(-sigT * min(seg, 500.0f));
+                inShdVol = false;
+                if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.005f) {
+                    return float3(0.0f, 0.0f, 0.0f);
+                }
+            }
+            curOrig = curOrig + dir * (hitT + 2e-3f);
+            shdTraveled += (hitT + 2e-3f);
+            remT -= (hitT + 2e-3f);
+            continue;
+        }
         float trW = saturate(m.transmission) * (1.0f - saturate(m.metalness));
         if (trW <= 0.02f) {
             return float3(0.0f, 0.0f, 0.0f);
         }
 
-        float hitT = q.CommittedRayT();
         float f0 = (m.specIOR - 1.0f) / max(m.specIOR + 1.0f, 1e-4f);
         f0 = saturate(f0 * f0);
         // Compute exit vs entry face + UV/worldPos for textured/projected transmission shadows
@@ -916,6 +979,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
             return float3(0.0f, 0.0f, 0.0f);
         }
         curOrig = curOrig + dir * (hitT + 2e-3f);
+        shdTraveled += (hitT + 2e-3f);
         remT -= (hitT + 2e-3f);
     }
     return transmittance;
@@ -2241,6 +2305,203 @@ float3 evalVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout uint
     return accum;
 }
 
+// --- Real-Time Arnold aiStandardVolume Mesh Volumes (Homogeneous & 3D Procedural aiNoise Density) ---
+bool detectInitialMeshVolume(float3 origin, out uint outVolMatId) {
+    outVolMatId = 0u;
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = float3(0.0f, 1.0f, 0.0f);
+    ray.TMin = 1e-4f;
+    ray.TMax = 1e6f;
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(gScene, RAY_FLAG_FORCE_NON_OPAQUE, 0x01u, ray);
+    while (q.Proceed()) {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            uint triIdx = gInstanceFirstTri[q.CandidateInstanceID()] + q.CandidatePrimitiveIndex();
+            uint contrib = q.CandidateInstanceContributionToHitGroupIndex();
+            uint matId = (contrib > 0u) ? (contrib - 1u) : (gTriMat[triIdx] & 0xFFFFu);
+            if ((gMaterials[matId].flags & 128u) != 0u) {
+                q.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    uint triIdx = gInstanceFirstTri[q.CommittedInstanceID()] + q.CommittedPrimitiveIndex();
+    uint contrib = q.CommittedInstanceContributionToHitGroupIndex();
+    uint matId = (contrib > 0u) ? (contrib - 1u) : (gTriMat[triIdx] & 0xFFFFu);
+    uint i0 = gIndices[triIdx * 3u + 0u];
+    uint i1 = gIndices[triIdx * 3u + 1u];
+    uint i2 = gIndices[triIdx * 3u + 2u];
+    float3x4 o2w = q.CommittedObjectToWorld3x4();
+    float3 p0 = mul(o2w, float4(gVertices[i0].pos, 1.0f));
+    float3 p1 = mul(o2w, float4(gVertices[i1].pos, 1.0f));
+    float3 p2 = mul(o2w, float4(gVertices[i2].pos, 1.0f));
+    float3 gN = cross(p1 - p0, p2 - p0);
+    // Upward ray hitting the INSIDE (back face) of the nearest volume boundary means camera is inside it!
+    if (dot(gN, float3(0.0f, 1.0f, 0.0f)) > 0.0f) {
+        outVolMatId = matId;
+        return true;
+    }
+    return false;
+}
+
+float3 evalMeshVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout uint rng) {
+    float3 accum = float3(0, 0, 0);
+    if (gLightCount > 0u) {
+        uint startIdx = 0u;
+        uint endIdx = gLightCount;
+        float lightPickScale = 1.0f;
+        if (gLightCount > 4u) {
+            startIdx = min((uint)(rand01(rng) * float(gLightCount)), gLightCount - 1u);
+            endIdx = startIdx + 1u;
+            lightPickScale = float(gLightCount);
+        }
+        for (uint i = startIdx; i < endIdx; ++i) {
+            RtxLight lt = gLights[i];
+            if (lt.volumeScale <= 1e-5f) continue;
+            float3 L;
+            float dist = 1e15f;
+            float3 Li = lt.colorInt * lt.volumeScale;
+            if (lt.type == 0u) {
+                L = normalize(lt.dir);
+            } else if (lt.type == 1u || lt.type == 2u) {
+                float3 toL = lt.pos - pos;
+                float d2 = max(dot(toL, toL), 1e-4f);
+                dist = sqrt(d2);
+                L = toL / dist;
+                float dec = evalLightDecay(lt.decay, dist);
+                if (dec <= 1e-5f) continue;
+                Li *= dec / max(d2, lt.radius * lt.radius + 1e-4f);
+                if (lt.type == 2u) {
+                    float cosT = dot(-L, normalize(lt.dir));
+                    if (cosT <= lt.extra.x) continue;
+                    float atten = (lt.extra.y > lt.extra.x + 1e-5f) ? smoothstep(lt.extra.x, lt.extra.y, cosT) : 1.0f;
+                    if (lt.extra.z > 1e-4f) atten *= pow(max(cosT, 0.0f), lt.extra.z);
+                    Li *= atten * evalSpotGobo(lt, -L);
+                }
+            } else {
+                float2 xi = rand2(rng);
+                float3 sp = lt.pos + lt.axisU * ((xi.x * 2.0f - 1.0f) * lt.extra.x) + lt.axisV * ((xi.y * 2.0f - 1.0f) * lt.extra.y);
+                float3 toL = sp - pos;
+                float d2 = max(dot(toL, toL), 1e-4f);
+                dist = sqrt(d2);
+                L = toL / dist;
+                float cosL = dot(-L, normalize(lt.dir));
+                if (cosL <= 1e-5f) continue;
+                float dec = evalLightDecay(lt.decay, dist);
+                if (dec <= 1e-5f) continue;
+                float spread = clamp(lt.extra.z, 0.01f, 1.0f);
+                float spreadAtten = 1.0f;
+                if (spread < 0.999f) {
+                    float minCos = cos(spread * 0.5f * PI);
+                    spreadAtten = smoothstep(minCos, min(minCos + 0.15f, 1.0f), cosL);
+                }
+                float area = max(lt.extra.w, 1e-4f);
+                bool isNorm = ((lt.flags & 4u) != 0u);
+                Li *= (isNorm ? (cosL / d2) : (area * cosL / d2)) * dec * spreadAtten;
+            }
+            float blk = evalLightBlockers(lt, pos, pos + L * min(dist, 1e6f));
+            if (blk <= 1e-5f) continue;
+            Li *= blk;
+            float phase = evalHenyeyGreenstein(dot(rayDir, L), aniso);
+            bool castVolShd = ((lt.flags & 16u) != 0u);
+            float3 vis = castVolShd ? lerp(float3(1.0f, 1.0f, 1.0f), traceShadowTransmittanceRGB(pos, L, dist), saturate(lt.shadowDensity)) : float3(1.0f, 1.0f, 1.0f);
+            if (any(vis > 0.0f)) {
+                accum += Li * vis * (phase * lightPickScale);
+            }
+        }
+    }
+    if (gSkyIntensity > 0.0f && gSkyVolumeScale > 1e-5f) {
+        if (gSkyWidth > 0u && gSkyHeight > 0u) {
+            float3 skyRad;
+            float skyPdf;
+            float3 Lsky = sampleSkyDirection(rand2(rng), skyRad, skyPdf);
+            if (skyPdf > 1e-7f) {
+                float phase = evalHenyeyGreenstein(dot(rayDir, Lsky), aniso);
+                bool skyShd = ((gSkyCameraVis & 2u) != 0u);
+                float3 vis = skyShd ? traceShadowTransmittanceRGB(pos, Lsky, 1e15f) : float3(1.0f, 1.0f, 1.0f);
+                if (any(vis > 0.0f)) {
+                    accum += skyRad * gSkyVolumeScale * vis * (phase / skyPdf);
+                }
+            }
+        } else {
+            // Solid-color SkyDome ambient illumination for volume clouds/fog (exact Arnold aiSkyDomeLight.aiVolume parity)
+            float2 u = rand2(rng);
+            float z = 1.0f - 2.0f * u.x;
+            float r = sqrt(max(1.0f - z * z, 0.0f));
+            float phi = TWO_PI * u.y;
+            float3 Lsky = float3(r * cos(phi), z, r * sin(phi));
+            bool skyShd = ((gSkyCameraVis & 2u) != 0u);
+            float3 vis = skyShd ? traceShadowTransmittanceRGB(pos, Lsky, 1e15f) : float3(1.0f, 1.0f, 1.0f);
+            accum += (gSkyColorTint * gSkyIntensity * gSkyVolumeScale) * vis;
+        }
+    }
+    return accum;
+}
+
+void integrateMeshVolumeSegment(
+    float3 segOrig, float3 rayDir, float segLen, RtxMaterial vm, uint bounce,
+    inout uint rng, inout float3 throughput, inout float3 radOut, inout float hitAlpha, inout float sampleAlpha
+) {
+    float baseD = max(vm.baseWeight, 0.0f);
+    if (baseD <= 1e-7f || segLen <= 1e-4f) return;
+    float clampedLen = min(segLen, 1000.0f);
+    bool hasNoise = (vm.transProjLayer >= 0);
+    bool fastMode = ((gSceneFlags & 2u) != 0u);
+    uint steps = hasNoise ? (fastMode ? 6u : 12u) : (fastMode ? 2u : 4u);
+    if (bounce > 0u) steps = min(steps, 2u);
+    float stepLen = clampedLen / float(steps);
+    float3 transCol = clamp(vm.transColor, float3(1e-4f, 1e-4f, 1e-4f), float3(1.0f, 1.0f, 1.0f));
+    float3 unitSigT = -log(transCol) / max(vm.transDepth, 1e-4f);
+    float3 unitSigS = max(vm.baseColor * vm.specWeight, float3(0.0f, 0.0f, 0.0f));
+    unitSigT = max(unitSigT, unitSigS);
+    float3 unitEmit = max(vm.emissionColor * vm.emissionWeight, float3(0.0f, 0.0f, 0.0f));
+    float aniso = clamp(vm.transScatterAniso, -0.95f, 0.95f);
+
+    float3 curTr = float3(1.0f, 1.0f, 1.0f);
+    float3 inScatter = float3(0.0f, 0.0f, 0.0f);
+
+    [loop]
+    for (uint k = 0u; k < steps; ++k) {
+        float t = stepLen * (float(k) + rand01(rng));
+        float3 p = segOrig + rayDir * t;
+        float d = baseD;
+        if (hasNoise) {
+            float pVal;
+            evalWorldProjLayer(gProjLayers[vm.transProjLayer], p, float3(0.0f, 1.0f, 0.0f), true, float2(0.5f, 0.5f), 1.0f, rng, pVal);
+            d *= saturate(pVal);
+        }
+        if (d <= 1e-6f) continue;
+
+        float3 sigT = unitSigT * d;
+        float3 sigS = unitSigS * d;
+        float3 emV = unitEmit * d;
+        float3 stepTr = exp(-sigT * stepLen);
+        float3 wInt = float3(
+            (sigT.r > 1e-5f) ? ((1.0f - stepTr.r) / sigT.r) : stepLen,
+            (sigT.g > 1e-5f) ? ((1.0f - stepTr.g) / sigT.g) : stepLen,
+            (sigT.b > 1e-5f) ? ((1.0f - stepTr.b) / sigT.b) : stepLen
+        );
+        float3 directL = any(sigS > 1e-7f) ? evalMeshVolumeDirectLights(p, rayDir, aniso, rng) : float3(0.0f, 0.0f, 0.0f);
+        float3 stepRad = (sigS * directL + emV) * wInt;
+        float pk = max(stepRad.r, max(stepRad.g, stepRad.b));
+        if (pk > 20.0f) stepRad *= (20.0f / pk);
+        inScatter += curTr * stepRad;
+        curTr *= stepTr;
+        if (max(curTr.r, max(curTr.g, curTr.b)) < 0.005f) break;
+    }
+
+    radOut += throughput * inScatter;
+    throughput *= curTr;
+    if (bounce == 0u) {
+        float volAlpha = saturate(1.0f - luminance(curTr));
+        if (volAlpha > 0.005f) {
+            hitAlpha = max(hitAlpha, volAlpha);
+            sampleAlpha = max(sampleAlpha, volAlpha);
+        }
+    }
+}
+
 // --- Real-Time Atmospheric Volumetric Fog (Equi-Angular Spot/Point/Area + Stratified Dir + Analytic aiFog) ---
 bool clipRaySphereInterval(float3 ro, float3 rd, float3 center, float radius, inout float tMin, inout float tMax) {
     float3 oc = ro - center;
@@ -2595,13 +2856,76 @@ float3 envBRDFApprox(float3 F0, float roughness, float NdotV) {
     return saturate(F0 * AB.x + AB.y);
 }
 
+// Sample thin-lens aperture disk/polygon matching Arnold persp_camera DOF parameters:
+//   blades < 3: exact Shirley-Chiu concentric circular disk
+//   blades >= 3: exact uniform regular N-gon with optional blade curvature, rotation & aspect ratio
+float2 sampleThinLensAperture(float2 u, uint blades, float rotRad, float curvature, float aspect) {
+    float2 d;
+    if (blades < 3u) {
+        float2 o = 2.0f * u - 1.0f;
+        if (abs(o.x) < 1e-6f && abs(o.y) < 1e-6f) {
+            d = float2(0.0f, 0.0f);
+        } else {
+            float r, theta;
+            if (abs(o.x) > abs(o.y)) {
+                r = o.x;
+                theta = (PI * 0.25f) * (o.y / o.x);
+            } else {
+                r = o.y;
+                theta = (PI * 0.5f) - (PI * 0.25f) * (o.x / o.y);
+            }
+            d = float2(r * cos(theta), r * sin(theta));
+        }
+    } else {
+        float n = float(min(blades, 40u));
+        float sectorF = u.x * n;
+        float k = floor(min(sectorF, n - 1.0f));
+        float u0 = frac(sectorF);
+        float u1 = u.y;
+        float a0 = (k / n) * TWO_PI;
+        float a1 = ((k + 1.0f) / n) * TWO_PI;
+        float2 v0 = float2(cos(a0), sin(a0));
+        float2 v1 = float2(cos(a1), sin(a1));
+        float rTri = sqrt(max(u0, 0.0f));
+        float2 pPoly = rTri * lerp(v0, v1, u1);
+        if (abs(curvature) > 1e-4f) {
+            float rPoly = length(pPoly);
+            if (rPoly > 1e-6f) {
+                float2 dirP = pPoly / rPoly;
+                float edgeFactor = clamp(curvature, -1.0f, 1.0f);
+                float rTarget = (edgeFactor >= 0.0f)
+                    ? lerp(rPoly, rTri, edgeFactor)
+                    : rPoly * (1.0f + edgeFactor * 0.45f * sin(u1 * PI));
+                pPoly = dirP * max(rTarget, 0.0f);
+            }
+        }
+        d = pPoly;
+    }
+    if (abs(rotRad) > 1e-5f) {
+        float c = cos(rotRad);
+        float s = sin(rotRad);
+        d = float2(d.x * c - d.y * s, d.x * s + d.y * c);
+    }
+    float ar = clamp(aspect, 0.1f, 10.0f);
+    if (abs(ar - 1.0f) > 1e-4f) {
+        float invSqrtAr = rsqrt(ar);
+        d.x *= invSqrtAr;
+        d.y /= invSqrtAr;
+    }
+    return d;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= gWidth || tid.y >= gHeight) return;
 
+    const bool dofActive = (gDofApertureRadius > 1e-5f && gDofFocusDist > 1e-4f);
     float3 sumDiff = float3(0, 0, 0);
     float3 sumSpec = float3(0, 0, 0);
     float4 sumVolFog = float4(0, 0, 0, 0);
+    float sumAlpha = 0.0f;
+    float3 sumAlbedo = float3(0, 0, 0);
+    float3 sumNormal = float3(0, 0, 0);
     float3 firstAlbedo = float3(0, 0, 0);
     float3 firstRrDiffAlbedo = float3(0, 0, 0);
     float3 firstRrSpecAlbedo = float3(0, 0, 0);
@@ -2618,12 +2942,16 @@ void main(uint3 tid : SV_DispatchThreadID) {
     uint pxSeed = pcgHash(tid.x * 1664525u ^ (tid.y * 1013904223u + 374761393u));
     float2 cpSky = rand2(pxSeed);
     float2 cpArea = rand2(pxSeed);
+    float2 cpDof = rand2(pxSeed);
 
     uint spp = max(gSppThisFrame, 1u);
 
     for (uint s = 0u; s < spp; ++s) {
         uint sampleNum = gSampleIndex + s;
         uint rng = pcgHash(tid.x + tid.y * 1973u + sampleNum * 9277u + 17u);
+        float sampleAlpha = 0.0f;
+        float3 sampleAlbedo = float3(0, 0, 0);
+        float3 sampleNormal = float3(0, 0, 0);
 
         float2 qmcSkyXi = frac(cpSky + float(sampleNum + 1u) * float2(0.7548776662f, 0.5698402910f));
         float2 qmcAreaXi = frac(cpArea + float(sampleNum + 1u) * float2(0.6180339887f, 0.3247179572f));
@@ -2653,6 +2981,21 @@ void main(uint3 tid : SV_DispatchThreadID) {
         float3 rayOrig = pNear.xyz;
         float3 rayDir = normalize(pMid.xyz - pNear.xyz);
 
+        // Physical Thin-Lens Depth of Field (flat-field focus plane matching Arnold persp_camera)
+        if (dofActive) {
+            float cosPin = dot(rayDir, gCamFwd);
+            if (cosPin > 1e-4f) {
+                float2 qmcDofXi = frac(cpDof + float(sampleNum + 1u) * float2(0.7548776662f, 0.5698402910f));
+                float2 lensXY = sampleThinLensAperture(qmcDofXi, gDofBlades, gDofRotation, gDofCurvature, gDofAspectRatio) * gDofApertureRadius;
+                float3 focusPt = gCamPos + rayDir * (gDofFocusDist / cosPin);
+                float3 lensOrig = gCamPos + gCamRight * lensXY.x + gCamUp * lensXY.y;
+                float3 dofDir = normalize(focusPt - lensOrig);
+                float cosDof = max(dot(dofDir, gCamFwd), 1e-4f);
+                rayOrig = lensOrig + dofDir * (max(gCamNear, 1e-4f) / cosDof);
+                rayDir = dofDir;
+            }
+        }
+
         float3 radDiff = float3(0, 0, 0);
         float3 radSpec = float3(0, 0, 0);
         float3 throughput = float3(1, 1, 1);
@@ -2677,18 +3020,63 @@ void main(uint3 tid : SV_DispatchThreadID) {
         float3 medSigmaS = float3(0, 0, 0);
         float medAniso = 0.0f;
 
-        for (uint bounce = 0u; bounce < gMaxBounces; ++bounce) {
+        float3 camRayOrig = rayOrig;
+        uint bounce = 0u;
+        bool justCrossedVol = false;
+        bool inVolMesh = false;
+        uint volMeshMatId = 0u;
+        uint volCrossings = 0u;
+        bool didAtmoVol = false;
+        if ((gSceneFlags & 8u) != 0u) {
+            inVolMesh = detectInitialMeshVolume(rayOrig, volMeshMatId);
+        }
+
+        for (uint pathIter = 0u; pathIter < gMaxBounces + 10u; ++pathIter) {
+            if (pathIter > 0u && !justCrossedVol) {
+                ++bounce;
+                if (bounce >= gMaxBounces) break;
+            }
+            justCrossedVol = false;
+
             // 0x01=Camera/Primary, 0x02=Shadow (traceShadowTransmittanceRGB), 0x04=Secondary GI/Reflection/Transmission
             uint mask = (bounce == 0u) ? 0x01u : 0x04u;
             SurfaceHit hit = traceClosest(rayOrig, rayDir, mask, rng);
 
-            // Real-time Atmospheric Volumetric Fog along primary camera ray [0, hit.t] (covers Arnold + Toon + Sky!)
-            if (bounce == 0u && gVolFogMode != 0u) {
-                float tVolGeom = hit.valid ? hit.t : ((gVolFogMode == 1u) ? 1e6f : max(gVolFogMaxDist, 1.0f));
+            // Real-time Arnold aiStandardVolume mesh volume integration along [rayOrig, hit]
+            if (inVolMesh) {
+                float volSegLen = hit.valid ? hit.t : 250.0f;
+                if (pathIsPrimarySpec) {
+                    integrateMeshVolumeSegment(rayOrig, rayDir, volSegLen, gMaterials[volMeshMatId], bounce, rng, throughput, radSpec, hitAlpha, sampleAlpha);
+                } else {
+                    integrateMeshVolumeSegment(rayOrig, rayDir, volSegLen, gMaterials[volMeshMatId], bounce, rng, throughput, radDiff, hitAlpha, sampleAlpha);
+                }
+            }
+
+            // Crossing an aiStandardVolume mesh boundary (flags bit 7 = 128u): enter/exit volume seamlessly with zero solid wall!
+            if (hit.valid && ((gMaterials[hit.matId].flags & 128u) != 0u)) {
+                if (hit.frontFace) {
+                    inVolMesh = true;
+                    volMeshMatId = hit.matId;
+                } else {
+                    inVolMesh = false;
+                }
+                if (volCrossings < 8u) {
+                    ++volCrossings;
+                    rayOrig = hit.pos + rayDir * (hit.frontFace ? 1e-3f : 1e-4f);
+                    justCrossedVol = true;
+                    continue;
+                }
+                break;
+            }
+
+            // Real-time Atmospheric Volumetric Fog along primary camera ray [0, hitDistFromCam] (covers Arnold + Toon + Sky!)
+            if (!didAtmoVol && bounce == 0u && gVolFogMode != 0u) {
+                didAtmoVol = true;
+                float tVolGeom = hit.valid ? length(hit.pos - camRayOrig) : ((gVolFogMode == 1u) ? 1e6f : max(gVolFogMaxDist, 1.0f));
                 if (s == 0u) {
                     firstLinDepth = tVolGeom;
                 }
-                sumVolFog += evalAtmosphericVolume(rayOrig, rayDir, tVolGeom, hit.valid, rng);
+                sumVolFog += evalAtmosphericVolume(camRayOrig, rayDir, tVolGeom, hit.valid, rng);
             }
 
             // Effective indirect firefly clamp (preserves crisp mirror reflections on rough < 0.04 while
@@ -2778,6 +3166,11 @@ void main(uint3 tid : SV_DispatchThreadID) {
                             float3 skyCol = evalSkyRadiance(rayDir, skyPdf);
                             radDiff += throughput * skyCol;
                             hitAlpha = 1.0f;
+                            sampleAlpha = 1.0f;
+                            if (dofActive) {
+                                sampleAlbedo = max(skyCol, float3(0.05f, 0.05f, 0.05f));
+                                sampleNormal = -rayDir;
+                            }
                             if (s == 0u) {
                                 firstNdcDepth = 1.0f;  // True far-plane depth for DLSS / DLSS-RR
                                 firstCompDepth = 2.0f; // Unambiguous visible SkyDome sentinel (never collides with distant geometry!)
@@ -2884,7 +3277,14 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 }
                 if (bounce == 0u) {
                     hitAlpha = 1.0f;
+                    sampleAlpha = 1.0f;
                     primaryRough = em.unlit ? 1.0f : em.rough;
+                    if (dofActive) {
+                        float3 guideAlbDof = em.diffAlbedo + em.sssCol * em.sssWeight + em.transColor * em.transmission;
+                        if (em.metalness > 0.5f) guideAlbDof = lerp(guideAlbDof, em.baseCol, em.metalness);
+                        sampleAlbedo = em.unlit ? em.emission : max(guideAlbDof, float3(0.05f, 0.05f, 0.05f));
+                        sampleNormal = hit.shadN;
+                    }
                 }
                 // Preserve sharp refracted details (e.g. lantern bulbs / plastic wrap / outdoor views) through clear glass/plastic
                 float guideRough = ((em.transmission > 0.25f && em.specIOR <= 1.001f) || (em.transmission > 0.35f && em.transAlpha < 0.04f))
@@ -3191,16 +3591,22 @@ void main(uint3 tid : SV_DispatchThreadID) {
         if (sPeak > maxSpecPeak) radSpec *= (maxSpecPeak / sPeak);
         sumDiff += max(radDiff, float3(0, 0, 0));
         sumSpec += max(radSpec, float3(0, 0, 0));
+        sumAlpha += sampleAlpha;
+        if (dofActive) {
+            sumAlbedo += sampleAlbedo;
+            sumNormal += sampleNormal;
+        }
     }
 
     float3 batchDiff = sumDiff / float(spp);
     float3 batchSpec = sumSpec / float(spp);
+    float batchAlpha = dofActive ? (sumAlpha / float(spp)) : hitAlpha;
 
     if (gSampleIndex == 0u) {
-        gAccumColor[tid.xy] = float4(batchDiff, hitAlpha);
-        gAccumSpec[tid.xy] = float4(batchSpec, hitAlpha);
-        gAlbedoOut[tid.xy] = float4(firstAlbedo, firstRoughness);
-        gNormalDepthOut[tid.xy] = float4(firstNormal, firstLinDepth);
+        gAccumColor[tid.xy] = float4(batchDiff, batchAlpha);
+        gAccumSpec[tid.xy] = float4(batchSpec, batchAlpha);
+        gAlbedoOut[tid.xy] = float4(dofActive ? (sumAlbedo / float(spp)) : firstAlbedo, firstRoughness);
+        gNormalDepthOut[tid.xy] = float4(dofActive ? (sumNormal / float(spp)) : firstNormal, firstLinDepth);
         gNdcDepthOut[tid.xy] = firstNdcDepth;
         gCompDepthOut[tid.xy] = firstCompDepth;
         gMotionVecOut[tid.xy] = firstMotionVec;
@@ -3216,8 +3622,15 @@ void main(uint3 tid : SV_DispatchThreadID) {
         float4 prevS = gAccumSpec[tid.xy];
         float totalS = float(gSampleIndex + spp);
         float wNew = float(spp) / totalS;
-        gAccumColor[tid.xy] = float4(lerp(prevD.rgb, batchDiff, wNew), max(prevD.a, hitAlpha));
-        gAccumSpec[tid.xy] = float4(lerp(prevS.rgb, batchSpec, wNew), max(prevS.a, hitAlpha));
+        float outAlpha = dofActive ? lerp(prevD.a, batchAlpha, wNew) : max(prevD.a, hitAlpha);
+        gAccumColor[tid.xy] = float4(lerp(prevD.rgb, batchDiff, wNew), outAlpha);
+        gAccumSpec[tid.xy] = float4(lerp(prevS.rgb, batchSpec, wNew), outAlpha);
+        if (dofActive) {
+            float4 prevAlb = gAlbedoOut[tid.xy];
+            float4 prevND = gNormalDepthOut[tid.xy];
+            gAlbedoOut[tid.xy] = float4(lerp(prevAlb.rgb, sumAlbedo / float(spp), wNew), prevAlb.a);
+            gNormalDepthOut[tid.xy] = float4(lerp(prevND.xyz, sumNormal / float(spp), wNew), prevND.w);
+        }
         gMotionVecOut[tid.xy] = float2(0.0f, 0.0f);
         if (gVolFogMode != 0u) {
             float4 prevV = gAccumVolFog[tid.xy];

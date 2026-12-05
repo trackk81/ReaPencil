@@ -73,6 +73,9 @@ _SCALAR_PBR_ATTRS = frozenset((
     'coat', 'coatColor', 'coatColorR', 'coatColorG', 'coatColorB', 'coatRoughness', 'coatIOR',
     'sheen', 'sheenColor', 'sheenColorR', 'sheenColorG', 'sheenColorB', 'sheenRoughness',
     'emission', 'emissionColor', 'emissionColorR', 'emissionColorG', 'emissionColorB',
+    'density', 'scatter', 'scatterColor', 'scatterColorR', 'scatterColorG', 'scatterColorB',
+    'scatterAnisotropy', 'transparent', 'transparentR', 'transparentG', 'transparentB',
+    'transparentDepth', 'emissionMode',
 ))
 _watched_node_keys = set()  # MObjectHandle hashCodes already watched
 _next_tex_id = 0
@@ -86,7 +89,7 @@ _IGNORED_ATTRS = frozenset((
 ))
 
 _TOON_NODE_TYPES = (
-    'aiToon', 'aiStandardSurface', 'aiLayerRgba', 'aiLayerShader', 'aiLayerFloat', 'aiMatte',
+    'aiToon', 'aiStandardSurface', 'aiStandardVolume', 'aiLayerRgba', 'aiLayerShader', 'aiLayerFloat', 'aiMatte',
     'aiMixShader', 'aiFlat', 'aiRampRgb', 'aiRampFloat', 'aiSkyDomeLight',
     'lambert', 'blinn', 'phong', 'phongE', 'standardSurface', 'surfaceShader',
     'aiStandIn', 'gpuCache', 'mayaUsdProxyShape', 'instancer', 'MASH_Waiter', 'MASH_Repro',
@@ -117,6 +120,7 @@ RTX_LIGHTS_OFF_MODE_OPTION = 'reaPencilPreviewLightsOffMode'  # 0=Full VP2 Speed
 RTX_DYNAMIC_RES_OPTION = 'reaPencilPreviewRtxDynamicRes'    # True = 50% res during camera drag / live deformation
 RTX_SMOOTH_MESH_OPTION = 'reaPencilPreviewRtxSmoothMesh'    # True = reflect Maya viewport Smooth Mesh Preview (3 key / displaySmoothMesh) in RTX
 RTX_SEL_HIGHLIGHT_OPTION = 'reaPencilPreviewRtxSelHighlight'  # True = high-contrast halo + neon selection wireframe in RTX viewport
+DOF_ENABLED_OPTION = 'reaPencilPreviewDofEnabled'             # True = auto-sync Maya / Arnold camera Depth of Field (DOF)
 RTX_SAMPLES_OPTION = 'reaPencilPreviewRtxSamples'
 RTX_VOL_FOG_MODE_OPTION = 'reaPencilPreviewRtxVolFogMode'         # 0=Auto(Arnold), 1=On(Override), 2=Off
 RTX_VOL_FOG_DENSITY_OPTION = 'reaPencilPreviewRtxVolFogDensity'
@@ -359,6 +363,24 @@ def set_rtx_selection_highlight_enabled(value):
         _library.rp_toon_set_rtx_selection_highlight(int(bool(value)))
 
 
+def dof_enabled():
+    return bool(cmds.optionVar(q=DOF_ENABLED_OPTION)) if cmds.optionVar(exists=DOF_ENABLED_OPTION) else True
+
+
+def set_dof_enabled(value):
+    cmds.optionVar(intValue=(DOF_ENABLED_OPTION, int(bool(value))))
+    if _library is not None and hasattr(_library, 'rp_toon_set_dof_enabled'):
+        _library.rp_toon_set_dof_enabled(int(bool(value)))
+
+
+def dof_status():
+    if _library is not None and hasattr(_library, 'rp_toon_get_dof_status'):
+        raw = _library.rp_toon_get_dof_status()
+        if raw:
+            return raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else str(raw)
+    return ''
+
+
 def rtx_vol_fog_settings():
     mode = int(cmds.optionVar(q=RTX_VOL_FOG_MODE_OPTION)) if cmds.optionVar(exists=RTX_VOL_FOG_MODE_OPTION) else 0
     if mode not in (0, 1, 2):
@@ -524,6 +546,13 @@ def _apply_rtx_options():
         _library.rp_toon_set_rtx_orbit_boost(int(rtx_orbit_boost_mode()))
     if hasattr(_library, 'rp_toon_set_rtx_selection_highlight'):
         _library.rp_toon_set_rtx_selection_highlight(int(rtx_selection_highlight_enabled()))
+    if hasattr(_library, 'rp_toon_set_dof_enabled'):
+        _library.rp_toon_set_dof_enabled(int(dof_enabled()))
+    try:
+        from . import post_process
+        post_process.sync_from_scene(refresh_window=True)
+    except Exception:
+        pass
     _push_rtx_vol_fog()
 
 
@@ -977,6 +1006,11 @@ def _invalidate_lights_only(*_):
             _library.rp_toon_invalidate_shadows()
             if hasattr(_library, 'rp_toon_rtx_reset_samples'):
                 _library.rp_toon_rtx_reset_samples()
+        try:
+            from . import post_process
+            post_process.sync_from_scene(refresh_window=True)
+        except Exception:
+            pass
         _schedule_vp_refresh(25)
 
 
@@ -1028,6 +1062,11 @@ def release_gpu(*_, keep_cpu_cache=False):
 
 def _scene_reset(*_):
     release_gpu()
+    try:
+        from . import post_process
+        post_process.sync_from_scene(refresh_window=True)
+    except Exception:
+        pass
 
 
 def _watch_single_obj(obj):
@@ -1300,7 +1339,7 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             _dirty_sgs.update(sgs)
             is_scalar_pbr_edit = (
                 (not is_conn)
-                and ntype == 'aiStandardSurface'
+                and ntype in ('aiStandardSurface', 'aiStandardVolume')
                 and attr_name in _SCALAR_PBR_ATTRS
                 and (not plug.isDestination)
             )
@@ -1579,6 +1618,21 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_get_rtx_selection_highlight'):
         lib.rp_toon_get_rtx_selection_highlight.argtypes = []
         lib.rp_toon_get_rtx_selection_highlight.restype = c.c_int
+    if hasattr(lib, 'rp_toon_set_dof_enabled'):
+        lib.rp_toon_set_dof_enabled.argtypes = [c.c_int]
+        lib.rp_toon_set_dof_enabled.restype = None
+    if hasattr(lib, 'rp_toon_get_dof_enabled'):
+        lib.rp_toon_get_dof_enabled.argtypes = []
+        lib.rp_toon_get_dof_enabled.restype = c.c_int
+    if hasattr(lib, 'rp_toon_get_dof_status'):
+        lib.rp_toon_get_dof_status.argtypes = []
+        lib.rp_toon_get_dof_status.restype = c.c_char_p
+    if hasattr(lib, 'rp_toon_set_post_process'):
+        lib.rp_toon_set_post_process.argtypes = [c.POINTER(c.c_float), c.c_int]
+        lib.rp_toon_set_post_process.restype = None
+    if hasattr(lib, 'rp_toon_get_post_process_status'):
+        lib.rp_toon_get_post_process_status.argtypes = []
+        lib.rp_toon_get_post_process_status.restype = c.c_char_p
     if hasattr(lib, 'rp_toon_set_rtx_sky_env'):
         lib.rp_toon_set_rtx_sky_env.argtypes = [c.c_int, c.c_int, c.c_void_p]
         lib.rp_toon_set_rtx_sky_env.restype = None
@@ -7972,6 +8026,124 @@ def _extract_standard_surface(shader, uv1_nodes=None):
     )
 
 
+def _extract_standard_volume(shader):
+    """Extract Arnold aiStandardVolume into a real-time DXR 1.1 volumetric mesh bucket (flags bit 7 = 128)."""
+    density = max(0.0, _get_float(shader, 'density', 1.0))
+    scatter = max(0.0, _get_float(shader, 'scatter', 1.0))
+    scatter_col = _get_rgb(shader, 'scatterColor', (0.5, 0.5, 0.5))
+    aniso = max(-0.95, min(0.95, _get_float(shader, 'scatterAnisotropy', 0.0)))
+    transparent = _get_rgb(shader, 'transparent', (0.36787945, 0.36787945, 0.36787945))
+    trans_depth = max(1e-4, _get_float(shader, 'transparentDepth', 1.0))
+
+    # Arnold emissionMode: 0=none, 1=channel (VDB grid), 2=density (polygon mesh emits!), 3=blackbody (VDB temperature grid)
+    # On polygon meshes without OpenVDB heat/temperature grids, ONLY emissionMode == 2 ('density') emits!
+    em_mode = 0
+    try:
+        if cmds.attributeQuery('emissionMode', node=shader, exists=True):
+            em_mode = int(cmds.getAttr(f'{shader}.emissionMode'))
+    except Exception:
+        em_mode = 0
+    em_w = max(0.0, _get_float(shader, 'emission', 0.0)) if em_mode == 2 else 0.0
+    em_col = _get_rgb(shader, 'emissionColor', (1.0, 1.0, 1.0)) if em_w > 0.0 else (0.0, 0.0, 0.0)
+
+    # Optional 3D procedural density field (aiNoise / aiCellNoise / volumeNoise / ramp connected to density)
+    rtx_proj_layers = []
+    dens_src, dens_plug = _source_node(shader, 'density')
+    if dens_src and cmds.objExists(dens_src):
+        d_proj = _extract_world_proj_chain(dens_src, out_plug=dens_plug)
+        if d_proj is not None:
+            # In Arnold, a shader/noise plugged into density directly supplies the local density value!
+            density = 1.0
+            p_tex = _upload_texture_array(d_proj['arr'], ('wproj_vol_dens', d_proj['sig'], dens_plug))
+            rtx_proj_layers.append(_make_world_proj_layer_tuple(
+                mat16=d_proj['mat16'],
+                color3=(1.0, 1.0, 1.0),
+                alpha=1.0,
+                color_tex_id=-1,
+                proj_tex_id=p_tex,
+                uv_mask_tex_id=d_proj['uv_mask_tex'],
+                blend_mode=0,
+                proj_is_alpha=bool(d_proj.get('proj_is_alpha', False)),
+                clamp_outside=bool(d_proj.get('clamp_outside', False)),
+                invert_proj=False,
+                target_channel=2,  # transProjLayer -> evaluated in 3D world space by integrateMeshVolumeSegment!
+                uv_mask_is_alpha=bool(d_proj.get('uv_mask_is_alpha', False)),
+                outside_val=0.0,
+                is_facing_ratio=bool(d_proj.get('is_facing_ratio', False)),
+                dyn_flags=int(d_proj.get('dyn_flags', 0)),
+            ))
+
+    return dict(
+        toon_mode=2,
+        base_weight=density,
+        base_color=scatter_col,
+        indirect_diffuse=0.0,
+        shadow_color=(0.0, 0.0, 0.0),
+        shadow_mix=0.0,
+        shadow_invert=0,
+        spec_weight=scatter,
+        spec_color=(1.0, 1.0, 1.0),
+        spec_roughness=1.0,
+        spec_anisotropy=0.0,
+        spec_rotation=0.0,
+        highlight_mix=0.0,
+        rim_weight=0.0,
+        rim_color=(1.0, 1.0, 1.0),
+        rim_width=0.2,
+        rim_tint=0.0,
+        emission_weight=em_w,
+        emission_color=em_col,
+        clamp_output=0,
+        base_tex_id=-1,
+        shadow_tex_id=-1,
+        base_ramp_id=-1,
+        spec_ramp_id=-1,
+        highlight_tex_id=-1,
+        opacity_tex_id=-1,
+        opacity_source=0,
+        pbr_diffuse_roughness=0.0,
+        pbr_metalness=0.0,
+        pbr_spec_ior=1.0,
+        pbr_subsurface=0.0,
+        pbr_transmission=0.0,
+        pbr_trans_color=transparent,
+        pbr_trans_depth=trans_depth,
+        pbr_trans_scatter=(0.0, 0.0, 0.0),
+        pbr_trans_scatter_aniso=aniso,
+        pbr_trans_extra_rough=0.0,
+        pbr_trans_tex_id=-1,
+        pbr_sss_radius=(1.0, 1.0, 1.0),
+        pbr_sss_scale=1.0,
+        pbr_sss_aniso=0.0,
+        pbr_sss_type=1,
+        pbr_thin_walled=2,  # bit 1 = pbrIsVolume -> RtxMaterial::flags |= 128u!
+        pbr_thin_film_thickness=0.0,
+        pbr_thin_film_ior=1.5,
+        pbr_trans_dispersion=0.0,
+        pbr_coat_weight=0.0,
+        pbr_coat_roughness=0.1,
+        pbr_coat_ior=1.5,
+        pbr_coat_color=(1.0, 1.0, 1.0),
+        pbr_coat_tex_id=-1,
+        pbr_sheen_weight=0.0,
+        pbr_sheen_roughness=0.3,
+        pbr_sheen_color=(1.0, 1.0, 1.0),
+        pbr_scalar_opacity=1.0,
+        pbr_alpha_cutout=0,
+        normal_tex_id=-1,
+        normal_strength=1.0,
+        pbr_maps_tex_id=-1,
+        rtx_base_uv_set=0,
+        rtx_detail_tex_id=-1,
+        rtx_detail_uv_set=0,
+        rtx_detail_bm=1,
+        rtx_detail_alpha=1.0,
+        rtx_proj_layers=tuple(rtx_proj_layers),
+        source_kind='aiStandardVolume',
+        source_node=shader,
+    )
+
+
 def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
     """Extract Maya lambert/blinn/phong/phongE/surfaceShader into a real-time PBR/RTX bucket (toon_mode=2)."""
     if ntype == 'standardSurface':
@@ -8380,6 +8552,8 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
         return _extract_direct_aitoon(shader)
     if ntype == 'aiStandardSurface':
         return _extract_standard_surface(shader, uv1_nodes=uv1_nodes)
+    if ntype == 'aiStandardVolume':
+        return _extract_standard_volume(shader)
     if ntype == 'aiFlat':
         return _extract_ai_flat(shader, uv1_nodes=uv1_nodes)
     if ntype == 'aiMixShader':
@@ -8422,12 +8596,16 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
 
 
 def extract_shading_engine(sg, uv1_nodes=None, include_maya_standard=False):
-    """Inspect a shadingEngine and return a toon/PBR Arnold material spec dict, or None if non-Arnold."""
+    """Inspect a shadingEngine and return a toon/PBR/Volume Arnold material spec dict, or None if non-Arnold."""
+    # Check Arnold / Maya volume shader first (Maya Assign New Material -> aiStandardVolume connects SG.volumeShader!)
+    vol_shd, _ = _source_node(sg, 'aiVolumeShader', 'volumeShader')
+    if vol_shd and cmds.objExists(vol_shd) and cmds.nodeType(vol_shd) == 'aiStandardVolume':
+        return _extract_standard_volume(vol_shd)
     shader, _ = _source_node(sg, 'aiSurfaceShader', 'ai_surface_shader')
     if not shader:
         cand, _ = _source_node(sg, 'surfaceShader')
         allowed = (
-            'aiToon', 'aiStandardSurface', 'aiFlat', 'aiMixShader',
+            'aiToon', 'aiStandardSurface', 'aiStandardVolume', 'aiFlat', 'aiMixShader',
             'aiMatte', 'aiLayerRgba', 'aiLayerShader',
             'aiAmbientOcclusion', 'aiCurvature', 'aiTriplanar', 'aiNoise', 'aiCellNoise',
         )
@@ -8629,10 +8807,31 @@ def _patch_pbr_scalar_spec(spec):
 
     Returns True if patched cleanly, False if caller should fall back to full extract_shading_engine.
     """
-    if not spec or spec.get('toon_mode') != 2 or spec.get('source_kind') != 'aiStandardSurface':
+    if not spec or spec.get('toon_mode') != 2:
         return False
+    skind = spec.get('source_kind')
     shader = spec.get('source_node')
     if not shader or not cmds.objExists(shader):
+        return False
+    if skind == 'aiStandardVolume':
+        if not _source_node(shader, 'density')[0]:
+            spec['base_weight'] = max(0.0, _get_float(shader, 'density', 1.0))
+        spec['spec_weight'] = max(0.0, _get_float(shader, 'scatter', 1.0))
+        spec['base_color'] = _get_rgb(shader, 'scatterColor', (0.5, 0.5, 0.5))
+        spec['pbr_trans_scatter_aniso'] = max(-0.95, min(0.95, _get_float(shader, 'scatterAnisotropy', 0.0)))
+        spec['pbr_trans_color'] = _get_rgb(shader, 'transparent', (0.36787945, 0.36787945, 0.36787945))
+        spec['pbr_trans_depth'] = max(1e-4, _get_float(shader, 'transparentDepth', 1.0))
+        em_mode = 0
+        try:
+            if cmds.attributeQuery('emissionMode', node=shader, exists=True):
+                em_mode = int(cmds.getAttr(f'{shader}.emissionMode'))
+        except Exception:
+            em_mode = 0
+        em_w = max(0.0, _get_float(shader, 'emission', 0.0)) if em_mode == 2 else 0.0
+        spec['emission_weight'] = em_w
+        spec['emission_color'] = _get_rgb(shader, 'emissionColor', (1.0, 1.0, 1.0)) if em_w > 0.0 else (0.0, 0.0, 0.0)
+        return True
+    if skind != 'aiStandardSurface':
         return False
     # If transmission/subsurface/emission transitions from 0 -> >0 and has a connected color texture, fall back to full extract
     tw = max(0.0, min(1.0, _get_float(shader, 'transmission', 0.0)))
