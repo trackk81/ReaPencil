@@ -316,6 +316,7 @@ public:
     bool initialize(const std::string& shaderDir);
     void shutdown();
     bool isAvailable() const;
+    bool hasVolumeMesh() const;
     const std::string& lastError() const;
 
     // GPU model detection & RTX series classification

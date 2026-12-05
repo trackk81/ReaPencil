@@ -4932,11 +4932,12 @@ struct RtxEngine::Impl {
             cmdList->ResourceBarrier(3, toCopy);
 
             if (hasNan) {
-                // DXR 1.1 Inactive Primitives: setting vertex X=NaN hardware-deactivates triangles on PERFORM_UPDATE!
-                const float qnan = std::numeric_limits<float>::quiet_NaN();
-                RtxVertex nanV = {};
-                nanV.pos[0] = qnan; nanV.pos[1] = qnan; nanV.pos[2] = qnan;
-                std::vector<RtxVertex> nanBuf(totalNanVerts, nanV);
+                // Collapse retired static mesh vertices to finite zero-area degenerate triangles at (0,0,0).
+                // Unlike NaN inactive primitives (which are illegal to transition during DXR 1.1 PERFORM_UPDATE),
+                // finite zero-area triangles refit cleanly and reliably on every driver and never intersect rays.
+                RtxVertex zeroV = {};
+                zeroV.pos[0] = 0.0f; zeroV.pos[1] = 0.0f; zeroV.pos[2] = 0.0f;
+                std::vector<RtxVertex> nanBuf(totalNanVerts, zeroV);
                 ComPtr<ID3D12Resource> stNan;
                 if (!createUploadBuffer(nanBuf.data(), nanBuf.size() * sizeof(RtxVertex), stNan)) { cmdList->Close(); return false; }
                 keepAlive.push_back(stNan);
@@ -5995,7 +5996,7 @@ struct RtxEngine::Impl {
                 ? std::clamp(params.maxTransDepth, 0u, 4u)
                 : std::clamp(params.maxTransDepth, 0u, 12u));
         cb.maxVolumeDepth = std::clamp(params.maxVolumeDepth, 0u, 8u);
-        const bool volActive = (params.volFogMode != 0u);
+        const bool volActive = (params.volFogMode != 0u) || hasAnyVolumeMesh;
         cb.volFogMode = params.volFogMode;
         cb.volFogDensity = std::max(params.volFogDensity, 0.0f);
         cb.volFogAniso = std::clamp(params.volFogAniso, -0.95f, 0.95f);
@@ -6215,7 +6216,7 @@ struct RtxEngine::Impl {
         ID3D12Resource* finalVolTex = nullptr;
         uint32_t volPasses = 0u;
         if (volActive) {
-            bool doVolDenoise = (params.volFogMode == 1u) && (effMode != 0u) && (newSampleCount < 64u);
+            bool doVolDenoise = (params.volFogMode == 1u || hasAnyVolumeMesh) && (effMode != 0u) && (newSampleCount < 64u);
             volPasses = !doVolDenoise ? 1u : (params.inInteraction ? 2u : ((newSampleCount <= 16u) ? 3u : 2u));
             const uint32_t vSteps[3] = { 1u, 2u, 4u };
             for (uint32_t p = 0; p < volPasses; ++p) {
@@ -6961,6 +6962,7 @@ bool RtxEngine::updateStaticVerticesRange(uint32_t firstVert, const RtxVertex* v
 }
 uint32_t RtxEngine::dynamicVertexCount() const { return m_impl ? m_impl->dynVertCount : 0u; }
 uint32_t RtxEngine::overlayVertexCount() const { return m_impl ? m_impl->overlayVertCount : 0u; }
+bool RtxEngine::hasVolumeMesh() const { return m_impl ? m_impl->hasAnyVolumeMesh : false; }
 bool RtxEngine::updateInstances(const std::vector<RtxInstanceDesc>& newInstances) { return m_impl->updateInstances(newInstances); }
 bool RtxEngine::uploadSkyEnv(int width, int height, const float* rgba32f) { return m_impl->uploadSkyEnv(width, height, rgba32f); }
 void RtxEngine::uploadLightLinkMasks(const uint32_t* masks, uint32_t objCount) {

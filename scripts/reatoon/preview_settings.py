@@ -2,6 +2,7 @@
 from maya import cmds
 WINDOW='reaPencilPreviewPerformance'
 LINES_ENABLED='reaPencilPreviewLinesEnabled'
+LINES_BEFORE_EFFECTS='reaPencilPreviewLinesBeforeEffects'
 SMOOTH='reaPencilPreviewSmoothLines'
 INTERSECTIONS='reaPencilPreviewIntersections'
 INTERSECTIONS_DEFAULT_MIGRATED='reaPencilPreviewIntersectionsDefaultV2'
@@ -96,13 +97,17 @@ def _sync_line_controls_enabled(is_on):
 def set_option(name,enabled):
     from . import viewport_alpha,viewport_alpha_gpu,toon_viewport,viewport
     valid=(
-        LINES_ENABLED,SMOOTH,INTERSECTIONS,DEFER_DRAG_INTERSECTIONS,PROFILES,BRUSH_NAVIGATION,
+        LINES_ENABLED,LINES_BEFORE_EFFECTS,SMOOTH,INTERSECTIONS,DEFER_DRAG_INTERSECTIONS,PROFILES,BRUSH_NAVIGATION,
         viewport_alpha.OPTION,viewport_alpha_gpu.OPTION,
         toon_viewport.OPTION,toon_viewport.SHADOW_OPTION,
         toon_viewport.RTX_OPTION,toon_viewport.RTX_DENOISE_OPTION,toon_viewport.RTX_DENOISE_MODE_OPTION,
         toon_viewport.RTX_DLSS_MODE_OPTION,toon_viewport.RTX_DLSS_FG_MODE_OPTION,toon_viewport.RTX_ORBIT_BOOST_OPTION,toon_viewport.RTX_LIGHTS_OFF_MODE_OPTION,toon_viewport.RTX_DYNAMIC_RES_OPTION,toon_viewport.RTX_SMOOTH_MESH_OPTION,toon_viewport.RTX_SEL_HIGHLIGHT_OPTION,toon_viewport.DOF_ENABLED_OPTION,
     )
     if name not in valid:raise ValueError('Unknown viewport preference')
+    if name==LINES_BEFORE_EFFECTS:
+        toon_viewport.set_lines_before_effects(bool(enabled))
+        cmds.refresh(force=True)
+        return
     if name==LINES_ENABLED:
         flag=bool(enabled)
         cmds.optionVar(intValue=(LINES_ENABLED,int(flag)))
@@ -224,6 +229,13 @@ def show():
     )
     cmds.separator(height=4,style='in')
     cmds.columnLayout('reaPencilPreviewLineSubCol',adjustableColumn=True,rowSpacing=6,enable=lines_on)
+    cmds.checkBox(
+        'reaPencilPreviewLinesBeforeFxControl',
+        label=label('Composite lines before Fog / DOF / Post-Process / Frame Gen (Recommended)',
+                    '안개 · DOF · 포스트 프로세스 · 프레임 생성 전에 라인 합성 (권장)'),
+        value=toon_viewport.lines_before_effects(),
+        changeCommand=lambda v:set_option(LINES_BEFORE_EFFECTS,v)
+    )
     cmds.checkBox('reaPencilPreviewSmoothControl',label=label('Smooth line geometry with the viewport mesh','뷰포트 메시의 스무스를 선에도 적용'),value=load()['enabled_smooth_mesh'],changeCommand=lambda v:set_option(SMOOTH,v))
     cmds.checkBox('reaPencilPreviewIntersectionControl',label=label('Allow object/self intersections (slower)','교차선·자체 교차선 계산 허용 (속도 비용 있음)'),value=intersections_enabled(),changeCommand=lambda v:set_option(INTERSECTIONS,v))
     cmds.checkBox('reaPencilPreviewDeferDragIntersectionControl',label=label('Defer intersection updates while dragging objects (fast transform)','오브젝트 이동·회전·스케일 드래그 중 교차선 지연 갱신'),value=value(DEFER_DRAG_INTERSECTIONS,True),changeCommand=lambda v:set_option(DEFER_DRAG_INTERSECTIONS,v))

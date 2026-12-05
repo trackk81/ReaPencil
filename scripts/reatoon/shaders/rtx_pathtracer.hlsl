@@ -3027,6 +3027,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
         uint volMeshMatId = 0u;
         uint volCrossings = 0u;
         bool didAtmoVol = false;
+        bool crossedPrimaryVolMesh = false;
+        float4 sampleVolFog = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        bool sampleDidVolFog = false;
         if ((gSceneFlags & 8u) != 0u) {
             inVolMesh = detectInitialMeshVolume(rayOrig, volMeshMatId);
         }
@@ -3044,6 +3047,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
             // Real-time Arnold aiStandardVolume mesh volume integration along [rayOrig, hit]
             if (inVolMesh) {
+                if (bounce == 0u) crossedPrimaryVolMesh = true;
                 float volSegLen = hit.valid ? hit.t : 250.0f;
                 if (pathIsPrimarySpec) {
                     integrateMeshVolumeSegment(rayOrig, rayDir, volSegLen, gMaterials[volMeshMatId], bounce, rng, throughput, radSpec, hitAlpha, sampleAlpha);
@@ -3076,7 +3080,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 if (s == 0u) {
                     firstLinDepth = tVolGeom;
                 }
-                sumVolFog += evalAtmosphericVolume(camRayOrig, rayDir, tVolGeom, hit.valid, rng);
+                sampleVolFog = evalAtmosphericVolume(camRayOrig, rayDir, tVolGeom, hit.valid, rng);
+                sampleDidVolFog = true;
             }
 
             // Effective indirect firefly clamp (preserves crisp mirror reflections on rough < 0.04 while
@@ -3159,9 +3164,11 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     float2 prevNdc = prevClip.xy / max(abs(prevClip.w), 1e-6f);
                     firstMotionVec = (prevNdc - curNdc) * 0.5f * float2(float(gWidth), float(gHeight));
                 }
+                bool visibleSkyHit = false;
                 if (gSkyIntensity > 0.0f) {
                     if (bounce == 0u) {
                         if ((gSkyCameraVis & 1u) != 0u) {
+                            visibleSkyHit = true;
                             float skyPdf;
                             float3 skyCol = evalSkyRadiance(rayDir, skyPdf);
                             radDiff += throughput * skyCol;
@@ -3196,6 +3203,23 @@ void main(uint3 tid : SV_DispatchThreadID) {
                             else radDiff += contrib;
                         }
                     }
+                }
+                // Volume Box (aiStandardVolume) over empty viewport background or non-RTX (aiToon/Lambert) mesh:
+                // Route premultiplied volumetric scatter + Beer-Lambert transmittance into gAccumVolFog -> RtxVolFogPass
+                // so it blends smoothly across empty background & aiToon regardless of DLSS-RR / DLSS / OIDN / Denoise mode!
+                if (bounce == 0u && !visibleSkyHit && crossedPrimaryVolMesh) {
+                    float mTr = saturate(luminance(throughput));
+                    float3 combRad = max(radDiff, float3(0.0f, 0.0f, 0.0f)) + throughput * sampleVolFog.rgb;
+                    float combTr = mTr * sampleVolFog.a;
+                    sampleVolFog = float4(combRad, combTr);
+                    sampleDidVolFog = true;
+                    if (s == 0u && gVolFogMode == 0u) {
+                        firstLinDepth = 1e5f;
+                    }
+                    radDiff = float3(0.0f, 0.0f, 0.0f);
+                    radSpec = float3(0.0f, 0.0f, 0.0f);
+                    hitAlpha = 0.0f;
+                    sampleAlpha = 0.0f;
                 }
                 break;
             }
@@ -3592,6 +3616,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
         sumDiff += max(radDiff, float3(0, 0, 0));
         sumSpec += max(radSpec, float3(0, 0, 0));
         sumAlpha += sampleAlpha;
+        if (gVolFogMode != 0u || ((gSceneFlags & 8u) != 0u)) {
+            sumVolFog += sampleDidVolFog ? sampleVolFog : float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
         if (dofActive) {
             sumAlbedo += sampleAlbedo;
             sumNormal += sampleNormal;
@@ -3602,6 +3629,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 batchSpec = sumSpec / float(spp);
     float batchAlpha = dofActive ? (sumAlpha / float(spp)) : hitAlpha;
 
+    const bool writeVolFog = (gVolFogMode != 0u) || ((gSceneFlags & 8u) != 0u);
     if (gSampleIndex == 0u) {
         gAccumColor[tid.xy] = float4(batchDiff, batchAlpha);
         gAccumSpec[tid.xy] = float4(batchSpec, batchAlpha);
@@ -3614,7 +3642,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         gRrSpecAlbedoOut[tid.xy] = float4(firstRrSpecAlbedo, 1.0f);
         gRrNormRoughOut[tid.xy] = float4(firstNormal, firstRoughness);
         gRrSpecHitDistOut[tid.xy] = firstSpecHitDist;
-        if (gVolFogMode != 0u) {
+        if (writeVolFog) {
             gAccumVolFog[tid.xy] = sumVolFog / float(spp);
         }
     } else {
@@ -3632,7 +3660,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             gNormalDepthOut[tid.xy] = float4(lerp(prevND.xyz, sumNormal / float(spp), wNew), prevND.w);
         }
         gMotionVecOut[tid.xy] = float2(0.0f, 0.0f);
-        if (gVolFogMode != 0u) {
+        if (writeVolFog) {
             float4 prevV = gAccumVolFog[tid.xy];
             float4 batchV = sumVolFog / float(spp);
             gAccumVolFog[tid.xy] = lerp(prevV, batchV, wNew);

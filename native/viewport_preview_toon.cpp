@@ -1554,6 +1554,12 @@ private:
 
 static RtxAsyncRunner gRtxAsync;
 static GLuint gRtxSelWireProg = 0;
+struct RtxSelWireVolEdge {
+    uint32_t a = 0;
+    uint32_t b = 0;
+    int32_t f0 = -1;
+    int32_t f1 = -1; // -1 = boundary, -2 = non-manifold
+};
 struct RtxSelWireMeshGpu {
     GLuint vao = 0;
     GLuint vbo = 0;
@@ -1563,6 +1569,12 @@ struct RtxSelWireMeshGpu {
     uint32_t indexCount = 0;
     uint64_t objVertHash = 0;
     unsigned lastUsedFrame = 0;
+    bool isVolumeMode = false;
+    std::vector<RtxSelWireVolEdge> volEdges;
+    std::vector<int> volPolyCounts;
+    std::vector<int> volPolyVerts;
+    std::vector<float> volFaceNormals;
+    std::vector<float> volFaceCenters;
 };
 static std::unordered_map<unsigned long long, RtxSelWireMeshGpu> gRtxSelWireCache;
 static std::string gRtxPerfLog;
@@ -2047,6 +2059,13 @@ static OverridePanelFn resolveOverridePanel() {
     HMODULE mod = GetModuleHandleW(L"reaPencilDraw227.mll");
     if (!mod) return nullptr;
     return reinterpret_cast<OverridePanelFn>(GetProcAddress(mod, "rt_set_override_panel"));
+}
+
+typedef void (*RetainedDirtyFn)(int);
+static RetainedDirtyFn resolveRetainedSetDirty() {
+    HMODULE mod = GetModuleHandleW(L"reaPencilDraw227.mll");
+    if (!mod) return nullptr;
+    return reinterpret_cast<RetainedDirtyFn>(GetProcAddress(mod, "rt_set_dirty"));
 }
 
 static void releaseTextures() {
@@ -3702,6 +3721,9 @@ static bool syncBucketsToGpu() {
 // the active panel's filteredObjectList!
 static bool gFrameIsoActive = false;
 static std::unordered_set<unsigned long long> gFrameIsoKeys;
+static bool gPrevLinesIsoActive = false;
+static uint64_t gPrevLinesIsoHash = 0ull;
+static std::string gPrevLinesIsoPanel;
 static MSelectionList gIsoNonToonObjects;
 static MSelectionList gIsoToonObjects;
 static MSelectionList gIsoOpaqueToonObjects;
@@ -3711,6 +3733,103 @@ static MSelectionList gIsoAiToonOpaqueObjects;
 static MSelectionList gIsoAiToonTransparentObjects;
 static MSelectionList gIsoShadowCasterObjects;
 static std::vector<MSelectionList> gIsoBucketSelections;
+
+static uint64_t computeIsoKeyHash(bool isoActive, const std::unordered_set<unsigned long long>& isoKeys) {
+    if (!isoActive) return 0x517cc1b727220a95ULL;
+    auto mix = [](uint64_t h, uint64_t v) -> uint64_t {
+        v ^= v >> 33;
+        v *= 0xff51afd7ed558ccdULL;
+        v ^= v >> 33;
+        v *= 0xc4ceb9fe1a85ec53ULL;
+        v ^= v >> 33;
+        return h ^ v;
+    };
+    uint64_t h = mix(0x9e3779b97f4a7c15ULL, static_cast<uint64_t>(isoKeys.size()) + 1ULL);
+    uint64_t sum = 0ull;
+    uint64_t xsum = 0ull;
+    for (unsigned long long ik : isoKeys) {
+        uint64_t m = mix(0xbf58476d1ce4e5b9ULL, ik);
+        sum += m;
+        xsum ^= m;
+    }
+    h = mix(h, sum);
+    h = mix(h, xsum);
+    return h;
+}
+
+static bool isHypershadeOrSwatchPanelName(const MString& name) {
+    if (name.length() == 0) return false;
+    std::string s(name.asChar());
+    return (s.find("hyperShade") != std::string::npos)
+        || (s.find("HyperShade") != std::string::npos)
+        || (s.find("MaterialViewer") != std::string::npos)
+        || (s.find("shaderBall") != std::string::npos);
+}
+
+// Resolve the true scene M3dView for a render override invocation.
+// In Maya 2025, MFrameContext::renderingDestination() can sporadically report "hyperShadePanel1"
+// or an offscreen target even while rendering modelPanel4 (or during offscreen playblast).
+// Always prefer setup()'s explicit destination if it is a valid modelPanel, then try
+// frameCtx's destination, then modelEditor lookup (ignoring Hypershade), and finally active3dView().
+static bool resolveM3dViewForDestination(
+    const MString& setupDest,
+    const MFrameContext* frameCtx,
+    M3dView& outView,
+    MString& outPanelName,
+    bool& outIsModelPanel
+) {
+    outPanelName = setupDest;
+    outIsModelPanel = false;
+    if (setupDest.length() > 0 && !isHypershadeOrSwatchPanelName(setupDest)) {
+        if (M3dView::getM3dViewFromModelPanel(setupDest, outView)) {
+            outPanelName = setupDest;
+            outIsModelPanel = true;
+            return true;
+        }
+    }
+    MString ctxDest;
+    if (frameCtx) {
+        MString d;
+        if (frameCtx->renderingDestination(d) == MFrameContext::k3dViewport && d.length() > 0) {
+            ctxDest = d;
+            if (!isHypershadeOrSwatchPanelName(d) && M3dView::getM3dViewFromModelPanel(d, outView)) {
+                outPanelName = d;
+                outIsModelPanel = true;
+                return true;
+            }
+        }
+    }
+    if (setupDest.length() > 0 && !isHypershadeOrSwatchPanelName(setupDest)) {
+        if (M3dView::getM3dViewFromModelEditor(setupDest, outView)) {
+            outPanelName = setupDest;
+            return true;
+        }
+    }
+    if (ctxDest.length() > 0 && !isHypershadeOrSwatchPanelName(ctxDest)) {
+        if (M3dView::getM3dViewFromModelEditor(ctxDest, outView)) {
+            outPanelName = ctxDest;
+            return true;
+        }
+    }
+    MStatus st;
+    M3dView activeView = M3dView::active3dView(&st);
+    if (st) {
+        outView = activeView;
+        if (outPanelName.length() == 0 || isHypershadeOrSwatchPanelName(outPanelName)) {
+            MString focPanel;
+            if (MGlobal::executeCommand("getPanel -withFocus", focPanel, false, false) &&
+                focPanel.length() > 0 && !isHypershadeOrSwatchPanelName(focPanel)) {
+                M3dView fv;
+                if (M3dView::getM3dViewFromModelPanel(focPanel, fv)) {
+                    outPanelName = focPanel;
+                    outIsModelPanel = true;
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
 
 static void buildIsoKeySet(const MSelectionList& isoList, std::unordered_set<unsigned long long>& outKeys) {
     outKeys.clear();
@@ -4300,10 +4419,21 @@ static void onPanelsMayHaveChangedCallback(void*) {
     watchAllExistingModelPanels();
 }
 
+static bool gLinesBeforeEffects = true;
+static bool gPencilLinesDrawnThisFrame = false;
+static MSelectionList gPencilLineHelpersCache;
+static uint64_t gPencilLineHelpersRev = 0;
+static uint64_t gPencilLineHelpersFrame = 0;
+
 static void onScenePanelsResetCallback(void*) {
     gSuspendedReaPencilPanels.clear();
     gAutoLitPanels.clear();
     gAutoLitPendingPanels.clear();
+    gPencilLineHelpersCache.clear();
+    gPencilLineHelpersRev = 0;
+    gPrevLinesIsoActive = false;
+    gPrevLinesIsoHash = 0ull;
+    gPrevLinesIsoPanel.clear();
     watchAllExistingModelPanels();
 }
 
@@ -4502,9 +4632,8 @@ static void buildQuadDrawObjectSets(const MString& panelDest) {
     if (panelDest.length() > 0) {
         M3dView view;
         if (M3dView::getM3dViewFromModelPanel(panelDest, view) && view.viewIsFiltered()) {
-            if (view.filteredObjectList(isoList)) {
-                hasIsoFilter = true;
-            }
+            hasIsoFilter = true;
+            view.filteredObjectList(isoList);
         }
     }
 
@@ -4793,15 +4922,15 @@ public:
         if (!isShaded) return MS::kSuccess;
         if (context.objectTypeExclusions() & MFrameContext::kExcludeMeshes) return MS::kSuccess;
 
-        bool hasIsoFilter = false;
+        bool hasIsoFilter = gFrameIsoActive;
         MSelectionList isoList;
-        MString dest;
-        if (context.renderingDestination(dest) == MFrameContext::k3dViewport && dest.length() > 0) {
+        if (!hasIsoFilter) {
             M3dView view;
-            if (M3dView::getM3dViewFromModelPanel(dest, view) && view.viewIsFiltered()) {
-                if (view.filteredObjectList(isoList)) {
-                    hasIsoFilter = true;
-                }
+            MString resPanel;
+            bool isMp = false;
+            if (resolveM3dViewForDestination(MString(), &context, view, resPanel, isMp) && view.viewIsFiltered()) {
+                hasIsoFilter = true;
+                view.filteredObjectList(isoList);
             }
         }
 
@@ -4962,6 +5091,49 @@ public:
     }
 };
 
+static bool refreshPencilLineHelpersCache() {
+    if (gPencilLineHelpersRev != gBucketRevision ||
+        (!isPlaybackActive() && (gFrameCounter - gPencilLineHelpersFrame) >= 15u)) {
+        gPencilLineHelpersCache.clear();
+        MStatus itSt;
+        MItDag it(MItDag::kDepthFirst, MFn::kPluginLocatorNode, &itSt);
+        for (; itSt && !it.isDone(); it.next()) {
+            MObject obj = it.currentItem();
+            MFnDependencyNode fn(obj);
+            if (fn.typeName() != "reaToonViewport") continue;
+            MStatus pSt;
+            MPlug enPlug = fn.findPlug("linePreviewEnabled", true, &pSt);
+            if (pSt && !enPlug.asBool()) continue;
+            MDagPath path;
+            if (it.getPath(path) && path.isValid()) {
+                gPencilLineHelpersCache.add(path, MObject::kNullObj, true);
+            }
+        }
+        gPencilLineHelpersRev = gBucketRevision;
+        gPencilLineHelpersFrame = gFrameCounter;
+    }
+    return gPencilLineHelpersCache.length() > 0;
+}
+
+class PencilLinesPass : public MSceneRender {
+public:
+    PencilLinesPass() : MSceneRender("ReaPencil_pencil_lines") {}
+    const MCameraOverride* cameraOverride() override {
+        return gHasMainCam ? &gMainCam : nullptr;
+    }
+    void preRender() override {
+        if (auto fn = resolveAlphaPhase()) fn(0);
+    }
+    const MSelectionList* objectSetOverride() override {
+        return &gPencilLineHelpersCache;
+    }
+    MSceneFilterOption renderFilterOverride() override { return kRenderNonShadedItems; }
+    MClearOperation& clearOperation() override {
+        mClearOperation.setMask(MClearOperation::kClearNone);
+        return mClearOperation;
+    }
+};
+
 class AlphaDepthPass : public MSceneRender {
     MSelectionList helperSel;
 public:
@@ -5032,9 +5204,14 @@ public:
     }
     void preRender() override {
         gFrameProf.ovPre = std::chrono::steady_clock::now();
-        if (auto fn = resolveAlphaPhase()) fn(0);
+        if (auto fn = resolveAlphaPhase()) {
+            fn((gLinesBeforeEffects && gPencilLinesDrawnThisFrame) ? 2 : 0);
+        }
     }
     void postRender() override {
+        if (gLinesBeforeEffects && gPencilLinesDrawnThisFrame) {
+            if (auto fn = resolveAlphaPhase()) fn(0);
+        }
         gFrameProf.ovPassMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gFrameProf.ovPre).count();
     }
     const MSelectionList* objectSetOverride() override {
@@ -6261,10 +6438,17 @@ public:
     float c2[4] = {0.10f, 0.10f, 0.10f, 1.0f};
     bool gradient = false;
     ClearBackgroundPass() : MUserRenderOperation("ReaPencil_clear_bg") {}
-    MStatus execute(const MDrawContext&) override {
+    MStatus execute(const MDrawContext& context) override {
         auto t0 = std::chrono::steady_clock::now();
+        int ox = 0, oy = 0, vw = 0, vh = 0;
+        context.getViewportDimensions(ox, oy, vw, vh);
+        GLint prevViewport[4] = { 0, 0, vw, vh };
+        GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
         GLboolean prevDepthMask = GL_TRUE;
+        glGetIntegerv(GL_VIEWPORT, prevViewport);
         glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
+        if (prevScissor) glDisable(GL_SCISSOR_TEST);
+        if (vw > 0 && vh > 0) glViewport(ox, oy, vw, vh);
         glDepthMask(GL_TRUE);
         glClearColor(c1[0], c1[1], c1[2], c1[3]);
         glClearDepth(1.0);
@@ -6292,6 +6476,8 @@ public:
             if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
         }
         glDepthMask(prevDepthMask);
+        glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        if (prevScissor) glEnable(GL_SCISSOR_TEST);
         gFrameProf.basePassMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return MS::kSuccess;
     }
@@ -7452,6 +7638,8 @@ static int updateMeshBindingsCpu(
     bool& outUvChanged,
     uint32_t& outDirtyStart,
     uint32_t& outDirtyCount,
+    bool hasIsoFilter,
+    const std::unordered_set<unsigned long long>* isoKeys,
     reatoon_rtx::RtxVertex* directStaging = nullptr
 ) {
     outPosChanged = false;
@@ -7510,9 +7698,12 @@ static int updateMeshBindingsCpu(
     for (auto& b : bindings) {
         const uint32_t myIdx = bIdx++;
         if (!b.dagPath.isValid()) return -1;
-        // Handle live animated visibility toggling on dynamic meshes in 0.02ms via finite zero-area hiding
+        // Handle live animated visibility toggling & Isolate Select on dynamic meshes in 0.02ms via finite zero-area hiding
         // (avoids triggering a full 4M-tri dynamic BLAS rebuild when a prop/FX mesh hides/shows mid-playback!).
         bool visNow = b.dagPath.isVisible();
+        if (visNow && hasIsoFilter && (!isoKeys || !isPathInIsoKeys(b.dagPath, *isoKeys))) {
+            visNow = false;
+        }
         if (visNow) {
             auto itM = gActiveMeshMap.find(b.key);
             if (itM != gActiveMeshMap.end() && itM->second.visPlugsCached) {
@@ -8386,7 +8577,11 @@ static bool ensureRtxEngineInitialized() {
     return gRtxEngine.isAvailable();
 }
 
-static bool syncRtxSceneFromMaya(const MString& destination) {
+static bool syncRtxSceneFromMaya(
+    const MString& destination,
+    bool frameIsoActive,
+    const std::unordered_set<unsigned long long>& frameIsoKeys
+) {
     auto tStart = std::chrono::steady_clock::now();
     if (!ensureRtxEngineInitialized()) return false;
     auto tInit = std::chrono::steady_clock::now();
@@ -8398,19 +8593,10 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
     }
     auto tSky = std::chrono::steady_clock::now();
 
-    // Query active viewport panel's Isolate Select state (Shift+I / Show > Isolate Select)
-    bool hasIsoFilter = false;
-    MSelectionList isoList;
-    std::unordered_set<unsigned long long> isoKeys;
-    if (destination.length() > 0) {
-        M3dView view;
-        if (M3dView::getM3dViewFromModelPanel(destination, view) && view.viewIsFiltered()) {
-            if (view.filteredObjectList(isoList)) {
-                hasIsoFilter = true;
-                buildIsoKeySet(isoList, isoKeys);
-            }
-        }
-    }
+    // Use the exact Isolate Select state resolved in PreviewToonOverride::setup() so RTX and VP2
+    // always stay 100% synchronized even during offscreen playblast or when Hypershade is open.
+    const bool hasIsoFilter = frameIsoActive;
+    const std::unordered_set<unsigned long long>& isoKeys = frameIsoKeys;
 
     // Fast (<0.1ms) per-frame visibility + Display Layer + Isolate Select + Render Layer signature hash
     auto hashMix = [](uint64_t h, uint64_t v) -> uint64_t {
@@ -8591,8 +8777,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
 
     uint64_t visHash = gRtxUploadedVisHash;
     if (!fastMotionVisThrottle || forceExactVisHash) {
-        visHash = hasIsoFilter ? 0x9e3779b97f4a7c15ULL : 0x517cc1b727220a95ULL;
-        visHash = hashMix(visHash, static_cast<uint64_t>(isoList.length()) + 1ULL);
+        visHash = computeIsoKeyHash(hasIsoFilter, isoKeys);
         visHash = hashMix(visHash, gRtxSmoothMeshEnabled ? 0x13579bdfULL : 0x2468ace0ULL);
         unsigned visSliceIdx = 0u;
         const unsigned visFrameMod16 = gFrameCounter & 15u;
@@ -8870,9 +9055,9 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
         reatoon_rtx::RtxVertex* directDynStage = (!gRtxAsync.isBusy() && !gRtxDynVerts.empty())
             ? gRtxEngine.beginDynamicStaging(gRtxDynVerts.data(), static_cast<uint32_t>(gRtxDynVerts.size()))
             : nullptr;
-        int dynRes = updateMeshBindingsCpu(gRtxDynBindings, gRtxDynVerts, selectedStaticKeys, false, dynPosChanged, dynUvChanged, dirtyStart, dirtyCount, directDynStage);
+        int dynRes = updateMeshBindingsCpu(gRtxDynBindings, gRtxDynVerts, selectedStaticKeys, false, dynPosChanged, dynUvChanged, dirtyStart, dirtyCount, hasIsoFilter, &isoKeys, directDynStage);
         int ovRes = (dynRes >= 0)
-            ? updateMeshBindingsCpu(gRtxOverlayDynBindings, gRtxOverlayDynVerts, selectedStaticKeys, true, ovPosChanged, ovUvChanged, ovStart, ovCount, nullptr)
+            ? updateMeshBindingsCpu(gRtxOverlayDynBindings, gRtxOverlayDynVerts, selectedStaticKeys, true, ovPosChanged, ovUvChanged, ovStart, ovCount, hasIsoFilter, &isoKeys, nullptr)
             : 0;
         auto tDynCpuEnd = std::chrono::steady_clock::now();
         gFrameProf.dynCpuMs = std::chrono::duration<double, std::milli>(tDynCpuEnd - tRefitStart).count();
@@ -9168,7 +9353,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                     gRtxDynVerts.data(), static_cast<uint32_t>(gRtxDynVerts.size()));
                 int dRes = updateMeshBindingsCpu(
                     gRtxDynBindings, gRtxDynVerts, selectedStaticKeys, false,
-                    dynPosChg, dynUvChg, dStart, dCount, directStage);
+                    dynPosChg, dynUvChg, dStart, dCount, hasIsoFilter, &isoKeys, directStage);
                 if (dRes < 0) {
                     needDynRebuild = true;
                 } else if (dRes == 1 && (dynPosChg || dynUvChg)) {
@@ -9322,6 +9507,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 // Sync latest deformed vertices into gRtxDynGeomCache on-demand (zero per-frame drag cost!)
                 if (!reuseExistingDyn) {
                     for (const auto& prevB : gRtxDynBindings) {
+                        if (!prevB.wasVisible) continue;
                         auto itDC = gRtxDynGeomCache.find(prevB.key);
                         if (itDC != gRtxDynGeomCache.end() &&
                             (itDC->second.poseHash != prevB.lastPoseHash || itDC->second.uvHash != prevB.lastUvHash) &&
@@ -9335,6 +9521,7 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                     }
                 }
                 for (const auto& prevB : gRtxOverlayDynBindings) {
+                    if (!prevB.wasVisible) continue;
                     auto itDC = gRtxDynGeomCache.find(prevB.key);
                     if (itDC != gRtxDynGeomCache.end() &&
                         (itDC->second.poseHash != prevB.lastPoseHash || itDC->second.uvHash != prevB.lastUvHash) &&
@@ -9460,8 +9647,17 @@ static bool syncRtxSceneFromMaya(const MString& destination) {
                 // If Isolate Select / Hide retired EVERY base static mesh and left zero dynamic/overlay/instance geometry,
                 // fall through to full upload so visibleArnoldMeshes==0 disables RTX cleanly on this exact frame!
                 const bool allStaticRetired = (retiredStaticKeys.size() >= gRtxBaseStaticMeshes.size());
+                bool hasAnyVisibleReuseDyn = false;
+                if (reuseExistingDyn) {
+                    for (const auto& b : gRtxDynBindings) {
+                        if (b.wasVisible) {
+                            hasAnyVisibleReuseDyn = true;
+                            break;
+                        }
+                    }
+                }
                 const bool hasAnyDynNow = reuseExistingDyn
-                    ? !gRtxBaseDynKeys.empty()
+                    ? hasAnyVisibleReuseDyn
                     : (!dynBoth.vertices.empty() || !dynShadow.vertices.empty() || !dynPrimary.vertices.empty());
                 const bool hasAnyOvNow = (!ovBoth.vertices.empty() || !ovShadow.vertices.empty() || !ovPrimary.vertices.empty());
                 const bool emptyRtxAfterRetire = allStaticRetired && !hasAnyDynNow && !hasAnyOvNow && liveInsts.empty();
@@ -10928,14 +11124,17 @@ public:
 
         // Save OpenGL state
         GLint prevProg = 0, prevVao = 0, prevActiveTex = 0, prevTex0 = 0, prevTex1 = 0, prevTex2 = 0;
+        GLint prevViewport[4] = { ox, oy, vw, vh };
         GLboolean prevBlend = glIsEnabled(GL_BLEND);
         GLboolean prevDepth = glIsEnabled(GL_DEPTH_TEST);
         GLboolean prevCull = glIsEnabled(GL_CULL_FACE);
+        GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
         GLboolean prevDepthMask = GL_TRUE;
         GLint prevDepthFunc = GL_LESS;
         glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
         glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+        glGetIntegerv(GL_VIEWPORT, prevViewport);
         glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
         glGetIntegerv(GL_DEPTH_FUNC, &prevDepthFunc);
 
@@ -11042,10 +11241,14 @@ public:
                 gGl.uniformMatrix4fv(gRtxGlLocPrevInvVP, 1, GL_FALSE, gRtxGlInvViewProj);
             }
         }
+        if (prevScissor) glDisable(GL_SCISSOR_TEST);
+        glViewport(ox, oy, vw, vh);
         gGl.bindVertexArray(gRtxGlVao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
         // Restore OpenGL state cleanly
+        glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        if (prevScissor) glEnable(GL_SCISSOR_TEST);
         gGl.bindVertexArray(static_cast<GLuint>(prevVao));
         gGl.useProgram(static_cast<GLuint>(prevProg));
         gGl.activeTexture(GL_TEXTURE2);
@@ -11087,7 +11290,7 @@ class RtxVolFogPass : public MUserRenderOperation {
 public:
     RtxVolFogPass() : MUserRenderOperation("ReaPencil_rtx_vol_fog") {}
     MStatus execute(const MDrawContext& context) override {
-        if (!gRtxActiveThisFrame || gVolFogResolved.mode == 0u || !gRtxVolFogPtr || gRtxVolFogW == 0u || gRtxVolFogH == 0u) {
+        if (!gRtxActiveThisFrame || !gRtxVolFogPtr || gRtxVolFogW == 0u || gRtxVolFogH == 0u) {
             return MS::kSuccess;
         }
         if (context.getSelectionInfo() != nullptr) return MS::kSuccess;
@@ -11096,16 +11299,23 @@ public:
         if (!isShaded) return MS::kSuccess;
         if (!ensureRtxVolFogGlPipeline()) return MS::kSuccess;
 
+        int ox = 0, oy = 0, vw = 0, vh = 0;
+        context.getViewportDimensions(ox, oy, vw, vh);
+        if (vw <= 0 || vh <= 0) return MS::kSuccess;
+
         GLint prevProg = 0, prevVao = 0, prevActiveTex = 0, prevTex0 = 0;
+        GLint prevViewport[4] = { ox, oy, vw, vh };
         GLint prevBlendSrcRgb = GL_ONE, prevBlendDstRgb = GL_ZERO;
         GLboolean prevBlend = glIsEnabled(GL_BLEND);
         GLboolean prevDepth = glIsEnabled(GL_DEPTH_TEST);
         GLboolean prevCull = glIsEnabled(GL_CULL_FACE);
+        GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
         GLboolean prevDepthMask = GL_TRUE;
         GLboolean prevColorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
         glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
         glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+        glGetIntegerv(GL_VIEWPORT, prevViewport);
         glGetIntegerv(GL_BLEND_SRC, &prevBlendSrcRgb);
         glGetIntegerv(GL_BLEND_DST, &prevBlendDstRgb);
         glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
@@ -11127,6 +11337,8 @@ public:
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(gRtxVolFogW), static_cast<GLsizei>(gRtxVolFogH), GL_RGBA, GL_HALF_FLOAT, gRtxVolFogPtr);
         }
 
+        if (prevScissor) glDisable(GL_SCISSOR_TEST);
+        glViewport(ox, oy, vw, vh);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
         glDepthMask(GL_FALSE);
@@ -11139,6 +11351,8 @@ public:
         gGl.bindVertexArray(gRtxGlVao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
+        glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        if (prevScissor) glEnable(GL_SCISSOR_TEST);
         gGl.bindVertexArray(static_cast<GLuint>(prevVao));
         gGl.useProgram(static_cast<GLuint>(prevProg));
         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex0));
@@ -11392,7 +11606,7 @@ public:
         // Pass 2: Full-res Physically-Based Bokeh Gather directly back into Maya's active viewport FBO!
         gGl.bindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
         gGl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
-        glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        glViewport(ox, oy, vw, vh);
         gGl.activeTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, gDofSrcColorTex);
         gGl.activeTexture(GL_TEXTURE1);
@@ -11720,7 +11934,7 @@ public:
         glDisable(GL_BLEND);
         gGl.bindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
         gGl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
-        glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        glViewport(ox, oy, vw, vh);
 
         gGl.activeTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, gPostSrcColorTex);
@@ -12320,14 +12534,15 @@ public:
         }
 
         // Respect viewport Isolate Select filter if active on this panel
-        bool hasIsoFilter = false;
+        bool hasIsoFilter = gFrameIsoActive;
         MSelectionList isoList;
-        if (panelDest.length() > 0) {
+        if (!hasIsoFilter) {
             M3dView view;
-            if (M3dView::getM3dViewFromModelPanel(panelDest, view) && view.viewIsFiltered()) {
-                if (view.filteredObjectList(isoList)) {
-                    hasIsoFilter = true;
-                }
+            MString resPanel;
+            bool isMp = false;
+            if (resolveM3dViewForDestination(panelDest, &context, view, resPanel, isMp) && view.viewIsFiltered()) {
+                hasIsoFilter = true;
+                view.filteredObjectList(isoList);
             }
         }
 
@@ -12435,6 +12650,22 @@ public:
             { 0.0f,  pxY},
         };
 
+        auto isVolumeMeshKey = [](unsigned long long key) -> bool {
+            auto it = gActiveMeshMap.find(key);
+            if (it == gActiveMeshMap.end()) return false;
+            const auto& entry = it->second;
+            auto isVolBucket = [](int bi) -> bool {
+                return bi >= 0 && static_cast<size_t>(bi) < gActiveBuckets.size() &&
+                       gActiveBuckets[static_cast<size_t>(bi)] &&
+                       gActiveBuckets[static_cast<size_t>(bi)]->params.pbrIsVolume;
+            };
+            if (isVolBucket(entry.fullBucket)) return true;
+            for (const auto& pb : entry.partialBuckets) {
+                if (isVolBucket(pb.bucketIdx)) return true;
+            }
+            return false;
+        };
+
         for (const auto& item : items) {
             MStatus mst;
             MFnMesh fnMesh(item.path, &mst);
@@ -12444,6 +12675,7 @@ public:
             if (!mst || nPts == 0u || nPolys == 0u) continue;
             const float* rawPts = fnMesh.getRawPoints(&mst);
             if (!mst || !rawPts) continue;
+            const bool isVolMesh = isVolumeMeshKey(item.key);
 
             // Exact full-mesh object-space vertex hash (rigid transforms produce identical hash -> zero VBO upload!)
             uint64_t objHash = 0xcbf29ce484222325ULL;
@@ -12473,7 +12705,8 @@ public:
             }
             gGl.bindVertexArray(gpu.vao);
 
-            bool topoChanged = (gpu.numPts != nPts || gpu.numPolys != nPolys || gpu.indexCount == 0u);
+            bool modeChanged = (gpu.isVolumeMode != isVolMesh);
+            bool topoChanged = modeChanged || (gpu.numPts != nPts || gpu.numPolys != nPolys || (!isVolMesh && gpu.indexCount == 0u) || (isVolMesh && gpu.volEdges.empty()));
             bool vertsChanged = topoChanged || (gpu.objVertHash != objHash);
 
             if (vertsChanged) {
@@ -12489,7 +12722,170 @@ public:
                 gpu.objVertHash = objHash;
             }
 
-            if (topoChanged) {
+            MMatrix worldMat = item.path.inclusiveMatrix(&mst);
+            if (!mst) worldMat.setToIdentity();
+
+            if (isVolMesh) {
+                // Volume mesh (aiStandardVolume): hide dense interior wireframe and render ONLY crisp outer silhouette & hard corners!
+                if (topoChanged) {
+                    MIntArray polyCounts, polyVerts;
+                    if (!fnMesh.getVertices(polyCounts, polyVerts)) {
+                        gpu.indexCount = 0u;
+                        gpu.volEdges.clear();
+                        continue;
+                    }
+                    const unsigned nP = polyCounts.length();
+                    const unsigned nPV = polyVerts.length();
+                    gpu.volPolyCounts.resize(nP);
+                    gpu.volPolyVerts.resize(nPV);
+                    for (unsigned i = 0; i < nP; ++i) gpu.volPolyCounts[i] = polyCounts[i];
+                    for (unsigned i = 0; i < nPV; ++i) gpu.volPolyVerts[i] = polyVerts[i];
+
+                    std::unordered_map<uint64_t, size_t> edgeMap;
+                    edgeMap.reserve(nPV);
+                    gpu.volEdges.clear();
+                    gpu.volEdges.reserve(nPV / 2u + 16u);
+                    unsigned cursor = 0;
+                    for (unsigned f = 0; f < nP; ++f) {
+                        unsigned k = static_cast<unsigned>(std::max(0, gpu.volPolyCounts[f]));
+                        if (cursor + k > nPV) break;
+                        if (k >= 2u) {
+                            for (unsigned j = 0; j < k; ++j) {
+                                int a = gpu.volPolyVerts[cursor + j];
+                                int b = gpu.volPolyVerts[cursor + ((j + 1u) % k)];
+                                if (a < 0 || b < 0 || static_cast<uint32_t>(a) >= nPts || static_cast<uint32_t>(b) >= nPts || a == b) continue;
+                                uint32_t lo = static_cast<uint32_t>(a < b ? a : b);
+                                uint32_t hi = static_cast<uint32_t>(a < b ? b : a);
+                                uint64_t ek = (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
+                                auto itE = edgeMap.find(ek);
+                                if (itE == edgeMap.end()) {
+                                    edgeMap[ek] = gpu.volEdges.size();
+                                    gpu.volEdges.push_back({lo, hi, static_cast<int32_t>(f), -1});
+                                } else {
+                                    auto& ed = gpu.volEdges[itE->second];
+                                    if (ed.f1 == -1) ed.f1 = static_cast<int32_t>(f);
+                                    else if (ed.f1 != static_cast<int32_t>(f)) ed.f1 = -2;
+                                }
+                            }
+                        }
+                        cursor += k;
+                    }
+                    gpu.numPts = nPts;
+                    gpu.numPolys = nPolys;
+                    gpu.isVolumeMode = true;
+                }
+
+                if (vertsChanged) {
+                    const size_t nP = gpu.volPolyCounts.size();
+                    const size_t nPV = gpu.volPolyVerts.size();
+                    gpu.volFaceNormals.assign(nP * 3u, 0.0f);
+                    gpu.volFaceCenters.assign(nP * 3u, 0.0f);
+                    size_t cursor = 0;
+                    for (size_t f = 0; f < nP; ++f) {
+                        size_t k = static_cast<size_t>(std::max(0, gpu.volPolyCounts[f]));
+                        if (cursor + k > nPV) break;
+                        if (k >= 3u) {
+                            float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+                            for (size_t j = 0; j < k; ++j) {
+                                int vi = gpu.volPolyVerts[cursor + j];
+                                cx += rawPts[vi * 3 + 0];
+                                cy += rawPts[vi * 3 + 1];
+                                cz += rawPts[vi * 3 + 2];
+                            }
+                            float invK = 1.0f / static_cast<float>(k);
+                            gpu.volFaceCenters[f * 3 + 0] = cx * invK;
+                            gpu.volFaceCenters[f * 3 + 1] = cy * invK;
+                            gpu.volFaceCenters[f * 3 + 2] = cz * invK;
+
+                            int v0 = gpu.volPolyVerts[cursor];
+                            float p0x = rawPts[v0 * 3 + 0], p0y = rawPts[v0 * 3 + 1], p0z = rawPts[v0 * 3 + 2];
+                            float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+                            for (size_t j = 1; j + 1 < k; ++j) {
+                                int va = gpu.volPolyVerts[cursor + j];
+                                int vb = gpu.volPolyVerts[cursor + j + 1];
+                                float ax = rawPts[va * 3 + 0] - p0x, ay = rawPts[va * 3 + 1] - p0y, az = rawPts[va * 3 + 2] - p0z;
+                                float bx = rawPts[vb * 3 + 0] - p0x, by = rawPts[vb * 3 + 1] - p0y, bz = rawPts[vb * 3 + 2] - p0z;
+                                nx += ay * bz - az * by;
+                                ny += az * bx - ax * bz;
+                                nz += ax * by - ay * bx;
+                            }
+                            float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                            if (len > 1e-8f) {
+                                float invL = 1.0f / len;
+                                gpu.volFaceNormals[f * 3 + 0] = nx * invL;
+                                gpu.volFaceNormals[f * 3 + 1] = ny * invL;
+                                gpu.volFaceNormals[f * 3 + 2] = nz * invL;
+                            }
+                        }
+                        cursor += k;
+                    }
+                }
+
+                // Compute view-dependent outer silhouette + sharp corner outline in object space
+                MMatrix worldInv = worldMat.inverse();
+                float eyeObj[3] = { 0.0f, 0.0f, 0.0f };
+                float orthoViewDirObj[3] = { 0.0f, 0.0f, 1.0f };
+                if (gRtxCamIsOrtho && gRtxCamBasisValid) {
+                    MVector vObj = MVector(-gRtxCamFwd[0], -gRtxCamFwd[1], -gRtxCamFwd[2]) * worldInv;
+                    vObj.normalize();
+                    orthoViewDirObj[0] = static_cast<float>(vObj.x);
+                    orthoViewDirObj[1] = static_cast<float>(vObj.y);
+                    orthoViewDirObj[2] = static_cast<float>(vObj.z);
+                } else {
+                    MPoint pObj = MPoint(gMainEyeVector[0], gMainEyeVector[1], gMainEyeVector[2]) * worldInv;
+                    eyeObj[0] = static_cast<float>(pObj.x);
+                    eyeObj[1] = static_cast<float>(pObj.y);
+                    eyeObj[2] = static_cast<float>(pObj.z);
+                }
+
+                std::vector<uint32_t> silIndices;
+                silIndices.reserve(gpu.volEdges.size() / 4u + 32u);
+                const size_t nFaces = gpu.volFaceNormals.size() / 3u;
+                for (const auto& ed : gpu.volEdges) {
+                    bool keep = false;
+                    if (ed.f0 < 0 || ed.f1 < 0 || static_cast<size_t>(ed.f0) >= nFaces || static_cast<size_t>(ed.f1) >= nFaces) {
+                        keep = true; // Open boundary or non-manifold edge
+                    } else {
+                        const float* n0 = &gpu.volFaceNormals[static_cast<size_t>(ed.f0) * 3u];
+                        const float* n1 = &gpu.volFaceNormals[static_cast<size_t>(ed.f1) * 3u];
+                        const float nDot = n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2];
+                        if (nDot < 0.5f) {
+                            keep = true; // Crisp corner edge (e.g., 12 outer edges of a subdivided box; hides coplanar grid!)
+                        } else {
+                            float d0 = 0.0f, d1 = 0.0f;
+                            if (gRtxCamIsOrtho && gRtxCamBasisValid) {
+                                d0 = n0[0] * orthoViewDirObj[0] + n0[1] * orthoViewDirObj[1] + n0[2] * orthoViewDirObj[2];
+                                d1 = n1[0] * orthoViewDirObj[0] + n1[1] * orthoViewDirObj[1] + n1[2] * orthoViewDirObj[2];
+                            } else {
+                                const float* c0 = &gpu.volFaceCenters[static_cast<size_t>(ed.f0) * 3u];
+                                const float* c1 = &gpu.volFaceCenters[static_cast<size_t>(ed.f1) * 3u];
+                                d0 = n0[0] * (eyeObj[0] - c0[0]) + n0[1] * (eyeObj[1] - c0[1]) + n0[2] * (eyeObj[2] - c0[2]);
+                                d1 = n1[0] * (eyeObj[0] - c1[0]) + n1[1] * (eyeObj[1] - c1[1]) + n1[2] * (eyeObj[2] - c1[2]);
+                            }
+                            if ((d0 >= 0.0f) != (d1 >= 0.0f)) {
+                                keep = true; // Exact outer silhouette contour!
+                            }
+                        }
+                    }
+                    if (keep) {
+                        silIndices.push_back(ed.a);
+                        silIndices.push_back(ed.b);
+                    }
+                }
+                gGl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, gpu.ebo);
+                gGl.bufferData(
+                    GL_ELEMENT_ARRAY_BUFFER,
+                    static_cast<GLsizeiptrRP>(silIndices.size() * sizeof(uint32_t)),
+                    silIndices.empty() ? nullptr : silIndices.data(),
+                    GL_DYNAMIC_DRAW
+                );
+                gpu.indexCount = static_cast<uint32_t>(silIndices.size());
+            } else if (topoChanged) {
+                gpu.volEdges.clear();
+                gpu.volPolyCounts.clear();
+                gpu.volPolyVerts.clear();
+                gpu.volFaceNormals.clear();
+                gpu.volFaceCenters.clear();
                 MIntArray polyCounts, polyVerts;
                 if (!fnMesh.getVertices(polyCounts, polyVerts)) {
                     gpu.indexCount = 0u;
@@ -12534,12 +12930,11 @@ public:
                 gpu.numPts = nPts;
                 gpu.numPolys = nPolys;
                 gpu.indexCount = static_cast<uint32_t>(indices.size());
+                gpu.isVolumeMode = false;
             }
 
             if (gpu.indexCount == 0u) continue;
 
-            MMatrix worldMat = item.path.inclusiveMatrix(&mst);
-            if (!mst) worldMat.setToIdentity();
             MMatrix mvp = worldMat * viewProj;
             float mvpF[16];
             for (int r = 0; r < 4; ++r) {
@@ -12633,6 +13028,7 @@ class PreviewToonOverride : public MRenderOverride {
     MultiShaderToonPass multiShaderTransparent{"ReaPencil_toon_multi_transparent", true};
     std::vector<std::unique_ptr<ToonMultiPass>> toonMultiPasses;
     AlphaDepthPass alphaDepth;
+    PencilLinesPass pencilLines;
     ImagePlanePass imagePlanePass;
     OverlayPass overlay;
     RtxSelectionWirePass rtxSelectionWire;
@@ -12719,6 +13115,8 @@ public:
             gRtxFgBurst.hasNextPresentTime = false;
         }
         if (auto fn = resolveOverridePanel()) fn("");
+        if (auto fnA = resolveAlphaPhase()) fnA(0);
+        gPencilLinesDrawnThisFrame = false;
         return MS::kSuccess;
     }
 
@@ -12729,16 +13127,35 @@ public:
         ++gFrameCounter;
 
         auto frameCtx = getFrameContext();
+        M3dView resolvedView;
         MString panelDest = destination;
-        if (frameCtx) {
-            MString d;
-            if (frameCtx->renderingDestination(d) == MFrameContext::k3dViewport && d.length() > 0) {
-                panelDest = d;
+        bool resolvedIsModelPanel = false;
+        const bool hasResolvedView = resolveM3dViewForDestination(
+            destination, frameCtx, resolvedView, panelDest, resolvedIsModelPanel);
+        const std::string panelStr(panelDest.asChar());
+        if (resolvedIsModelPanel && !panelStr.empty()) {
+            watchPanelOverride(panelStr);
+        }
+
+        // Resolve active panel Isolate Select state once at the top of setup() so ALL modes
+        // (Use All Lights OFF, DLSS-FG fast sub-frame, RTX, aiToon, and ReaPencil Line Preview)
+        // immediately observe Isolate Select toggles, member edits, and empty isolate sets.
+        gFrameIsoActive = false;
+        gFrameIsoKeys.clear();
+        if (hasResolvedView && resolvedView.viewIsFiltered()) {
+            gFrameIsoActive = true;
+            MSelectionList isoLst;
+            if (resolvedView.filteredObjectList(isoLst)) {
+                buildIsoKeySet(isoLst, gFrameIsoKeys);
             }
         }
-        const std::string panelStr(panelDest.asChar());
-        if (!panelStr.empty()) {
-            watchPanelOverride(panelStr);
+        const uint64_t curFrameIsoHash = computeIsoKeyHash(gFrameIsoActive, gFrameIsoKeys);
+        if (gFrameIsoActive != gPrevLinesIsoActive || curFrameIsoHash != gPrevLinesIsoHash || panelStr != gPrevLinesIsoPanel) {
+            gPrevLinesIsoActive = gFrameIsoActive;
+            gPrevLinesIsoHash = curFrameIsoHash;
+            gPrevLinesIsoPanel = panelStr;
+            if (auto fnDirty = resolveRetainedSetDirty()) fnDirty(1);
+            if (gRtxFgBurst.hasPending()) clearFgPlaybackState();
         }
 
         // ReaPencil Preview <-> Use All Lights UX:
@@ -12756,7 +13173,7 @@ public:
             }
         }
         bool pendingAutoLit = false;
-        if (!panelStr.empty()) {
+        if (resolvedIsModelPanel && !panelStr.empty()) {
             if (gAutoLitPanels.find(panelStr) == gAutoLitPanels.end()) {
                 gAutoLitPanels.insert(panelStr);
                 if (!lightingIsAll) {
@@ -12780,13 +13197,20 @@ public:
                 }
             }
         }
+        MString rawCtxDest = destination;
+        if (frameCtx) {
+            MString d;
+            if (frameCtx->renderingDestination(d) == MFrameContext::k3dViewport && d.length() > 0) {
+                rawCtxDest = d;
+            }
+        }
         if (!(lightingIsAll || pendingAutoLit)) {
-            if (!panelStr.empty()) {
+            if (resolvedIsModelPanel && !panelStr.empty()) {
                 gSuspendedReaPencilPanels.insert(panelStr);
             }
             // Keep ReaPencil Line Preview outlines visible on top of fast native VP2 shading (stdScene),
             // while skipping RTX/aiToon/PostProcess passes and keeping Renderer on "ReaPencil Preview"!
-            if (auto fn = resolveOverridePanel()) fn(destination.asChar());
+            if (auto fn = resolveOverridePanel()) fn(rawCtxDest.asChar());
             gRtxActiveThisFrame = false;
             if (gRtxFgBurst.hasPending()) {
                 clearFgPlaybackState();
@@ -12798,15 +13222,15 @@ public:
             ops.push_back(&present);
             return MS::kSuccess;
         }
-        if (!panelStr.empty()) {
+        if (resolvedIsModelPanel && !panelStr.empty()) {
             gSuspendedReaPencilPanels.erase(panelStr);
         }
 
-        if (auto fn = resolveOverridePanel()) fn(destination.asChar());
+        if (auto fn = resolveOverridePanel()) fn(rawCtxDest.asChar());
 
         // Zero-Python fast path on clean interactive frames!
         if (gPythonNeedsSetup) {
-            MString pyCmd = MString("import reatoon.toon_viewport as _tv; _tv.on_setup('") + destination + "')";
+            MString pyCmd = MString("import reatoon.toon_viewport as _tv; _tv.on_setup('") + panelDest + "')";
             MGlobal::executePythonCommand(pyCmd, false, false);
         }
 
@@ -13102,7 +13526,8 @@ public:
             const double curTimelineVal = MAnimControl::currentTime().value();
             const uint64_t setupSceneGen = (static_cast<uint64_t>(gBucketRevision) << 32)
                                          ^ (static_cast<uint64_t>(gSceneGeomGeneration) << 16)
-                                         ^ static_cast<uint64_t>(gMaterialRevision);
+                                         ^ static_cast<uint64_t>(gMaterialRevision)
+                                         ^ curFrameIsoHash;
             if (!isPlayingNow && (gRtxFgBurst.hasPending() || gRtxPrevFramePlaying)) {
                 clearFgPlaybackState();
             }
@@ -13166,8 +13591,12 @@ public:
                         }
                     }
                 }
-                if (gVolFogResolved.mode != 0u) ops.push_back(&rtxVolFog);
                 if (gAlphaMode) ops.push_back(&alphaDepth);
+                if (gLinesBeforeEffects && refreshPencilLineHelpersCache()) {
+                    gPencilLinesDrawnThisFrame = true;
+                    ops.push_back(&pencilLines);
+                }
+                if (gVolFogResolved.mode != 0u || gRtxEngine.hasVolumeMesh()) ops.push_back(&rtxVolFog);
                 if (gHasOverlayImagePlanes) ops.push_back(&imagePlanePass);
                 if (hasActiveSelection) ops.push_back(&rtxSelectionWire);
                 if (!gWireOnShadedThisFrame && gRtxSelectionHighlight && !(gModelingToolActive && !gHasSelectedMeshComponents)) {
@@ -13188,6 +13617,8 @@ public:
             }
         }
 
+        gPencilLinesDrawnThisFrame = false;
+        const bool drawLinesBeforeFx = gLinesBeforeEffects && refreshPencilLineHelpersCache();
         resolveActiveVolFogParams(gVolFogResolved);
         const bool volFogActive = (gVolFogResolved.mode != 0u);
         bool hasProxyOrInstancer = !gRtxActiveProxyNodes.empty() || hasAnyVisibleInstancer();
@@ -13200,19 +13631,6 @@ public:
                 updatePbrLightsAndSky();
             }
             gFrameProf.lightsMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tLightStart).count();
-        }
-
-        gFrameIsoActive = false;
-        gFrameIsoKeys.clear();
-        if (panelDest.length() > 0) {
-            M3dView isoView;
-            MSelectionList isoLst;
-            if (M3dView::getM3dViewFromModelPanel(panelDest, isoView) && isoView.viewIsFiltered()) {
-                if (isoView.filteredObjectList(isoLst)) {
-                    gFrameIsoActive = true;
-                    buildIsoKeySet(isoLst, gFrameIsoKeys);
-                }
-            }
         }
 
         gRtxActiveThisFrame = false;
@@ -13236,7 +13654,7 @@ public:
                 }
             }
             if ((gHasPbrBuckets || hasProxyOrInstancer || volFogActive) && gRtxEnabled) {
-                gRtxActiveThisFrame = syncRtxSceneFromMaya(panelDest);
+                gRtxActiveThisFrame = syncRtxSceneFromMaya(panelDest, gFrameIsoActive, gFrameIsoKeys);
             }
             // Decide physical Ray-Traced Thin-Lens DOF vs GPU Bokeh Post-DOF:
             //   - Stationary pure RTX PBR scenes -> true physical thin-lens ray-traced DOF in DXR!
@@ -13263,18 +13681,18 @@ public:
                               | (activeDragMotion ? 16 : 0)
                               | (isPlayingNow ? 32 : 0);
                 // Stationary pure RTX PBR scenes -> true physical thin-lens ray-traced DOF!
-                // Active camera drag / playback / aiToon / hybrid -> noise-free GPU Bokeh CameraDofPass!
+                // Active camera drag / playback / aiToon / hybrid / lines-before-effects -> noise-free GPU Bokeh CameraDofPass
+                // so both 3D surfaces and ReaPencil outlines blur seamlessly together!
                 const bool pureRtxStationary = gRtxActiveThisFrame && !gHasAiToonBuckets && !gHasNonToonObjects &&
-                                               !activeDragMotion && !isPlayingNow;
+                                               !activeDragMotion && !isPlayingNow && !drawLinesBeforeFx;
                 gUseRaytracedDofThisFrame = pureRtxStationary;
                 gUsePostDofThisFrame = !pureRtxStationary;
             }
             // Enable full-viewport post-composite DLSS-FG whenever playback is active with FG enabled
-            // and the frame includes aiToon, non-toon, volumetric fog, alpha outlines, or post-DOF (so
-            // toon characters, hybrid scenes, and DOF bokeh interpolate seamlessly together!). Pure PBR-only
-            // scenes without post-DOF keep the zero-readback internal DX12 FG path inside RtxCompositePass.
+            // and the frame includes aiToon, non-toon, volumetric fog, volume meshes, lines-before-effects,
+            // alpha outlines, post-DOF, or Post-Process so meshes + outlines + effects interpolate seamlessly together!
             if (isPlayingNow && isInteractiveSetup && gRtxDlssFgMode != 0u &&
-                (!gRtxActiveThisFrame || gHasAiToonBuckets || gHasNonToonObjects || volFogActive || gAlphaMode || gUsePostDofThisFrame || gPostProcess.enabled != 0)) {
+                (!gRtxActiveThisFrame || gHasAiToonBuckets || gHasNonToonObjects || volFogActive || gRtxEngine.hasVolumeMesh() || gAlphaMode || gUsePostDofThisFrame || gPostProcess.enabled != 0 || drawLinesBeforeFx)) {
                 if (ensureRtxEngineInitialized() && gRtxEngine.isDlssFgAvailable() && gRtxEngine.dlssFgMaxMultiplier() >= 2) {
                     gUseFullViewportFgThisFrame = true;
                 }
@@ -13383,8 +13801,12 @@ public:
                 }
             }
 
-            if (gRtxActiveThisFrame && volFogActive) ops.push_back(&rtxVolFog);
             if (gAlphaMode) ops.push_back(&alphaDepth);
+            if (drawLinesBeforeFx) {
+                gPencilLinesDrawnThisFrame = true;
+                ops.push_back(&pencilLines);
+            }
+            if (gRtxActiveThisFrame && (volFogActive || gRtxEngine.hasVolumeMesh())) ops.push_back(&rtxVolFog);
             if (gUsePostDofThisFrame) ops.push_back(&cameraDof);
             if (gPostProcess.enabled != 0) ops.push_back(&postProcess);
             if (gUseFullViewportFgThisFrame) ops.push_back(&fullViewportFg);
@@ -13448,6 +13870,10 @@ public:
                             if (obj.hasFn(MFn::kMesh) || obj.hasFn(MFn::kTransform) || obj.hasFn(MFn::kWorld)) continue;
                             if (obj.hasFn(MFn::kLight) || obj.hasFn(MFn::kCamera) || obj.hasFn(MFn::kJoint) ||
                                 obj.hasFn(MFn::kLocator) || obj.hasFn(MFn::kNurbsCurve) || obj.hasFn(MFn::kPluginLocatorNode)) {
+                                if (gLinesBeforeEffects && obj.hasFn(MFn::kPluginLocatorNode)) {
+                                    MFnDependencyNode fnLoc(obj);
+                                    if (fnLoc.typeName() == "reaToonViewport") continue;
+                                }
                                 MDagPath dp;
                                 if (itO.getPath(dp) && dp.isValid()) {
                                     gOverlayNonMeshCache.add(dp, MObject::kNullObj, true);
@@ -13495,7 +13921,7 @@ public:
         } else if (gToonEnabled && gRtxEnabled && !gShaderPath.empty() && (hasProxyOrInstancer || volFogActive)) {
             // Proxy-only / MASH-Instancer-only / Plain-Lambert Volumetric Fog scene
             updatePbrLightsAndSky();
-            gRtxActiveThisFrame = syncRtxSceneFromMaya(panelDest);
+            gRtxActiveThisFrame = syncRtxSceneFromMaya(panelDest, gFrameIsoActive, gFrameIsoKeys);
             if (gFrameDof.enabled && !gRtxCamIsOrtho) {
                 gUsePostDofThisFrame = true;
             }
@@ -13508,9 +13934,15 @@ public:
             ops.push_back(&stdScene);
             if (gRtxActiveThisFrame) {
                 ops.push_back(&rtxComposite);
-                if (volFogActive) ops.push_back(&rtxVolFog);
             }
             if (gAlphaMode) ops.push_back(&alphaDepth);
+            if (drawLinesBeforeFx) {
+                gPencilLinesDrawnThisFrame = true;
+                ops.push_back(&pencilLines);
+            }
+            if (gRtxActiveThisFrame && (volFogActive || gRtxEngine.hasVolumeMesh())) {
+                ops.push_back(&rtxVolFog);
+            }
             if (gUsePostDofThisFrame) ops.push_back(&cameraDof);
             if (gPostProcess.enabled != 0) ops.push_back(&postProcess);
             if (gUseFullViewportFgThisFrame) ops.push_back(&fullViewportFg);
@@ -13537,6 +13969,10 @@ public:
             applyBackgroundClear(alphaSurface);
             ops.push_back(&alphaSurface);
             ops.push_back(&alphaDepth);
+            if (drawLinesBeforeFx) {
+                gPencilLinesDrawnThisFrame = true;
+                ops.push_back(&pencilLines);
+            }
             if (gUsePostDofThisFrame) ops.push_back(&cameraDof);
             if (gPostProcess.enabled != 0) ops.push_back(&postProcess);
             if (gUseFullViewportFgThisFrame) ops.push_back(&fullViewportFg);
@@ -14898,6 +15334,19 @@ extern "C" __declspec(dllexport) void rp_toon_set_lights_off_mode(int mode) {
 
 extern "C" __declspec(dllexport) int rp_toon_get_lights_off_mode() {
     return gLightsOffMode;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_lines_before_effects(int enabled) {
+    bool next = (enabled != 0);
+    if (gLinesBeforeEffects != next) {
+        gLinesBeforeEffects = next;
+        gOverlayCacheRev = 0;
+        gPencilLineHelpersRev = 0;
+    }
+}
+
+extern "C" __declspec(dllexport) int rp_toon_get_lines_before_effects() {
+    return gLinesBeforeEffects ? 1 : 0;
 }
 
 extern "C" __declspec(dllexport) int rp_toon_is_panel_suspended(const char* panelName) {

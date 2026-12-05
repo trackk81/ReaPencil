@@ -41,8 +41,8 @@ static std::vector<Style> styles;
 struct AlphaMask {std::vector<float> distance;unsigned w,h;MTexture* texture=nullptr;};
 static std::vector<AlphaMask> alphaMasks;
 static std::string alphaEffect;
-static bool alphaDepthPhase=false;
-extern "C" __declspec(dllexport) void rt_alpha_phase(int enabled){alphaDepthPhase=enabled!=0;}
+static int alphaDepthPhase=0;
+extern "C" __declspec(dllexport) void rt_alpha_phase(int enabled){alphaDepthPhase=enabled;}
 extern "C" __declspec(dllexport) void rt_alpha_effect(const char* path){alphaEffect=path;}
 // Exact squared Euclidean distance transform. Scratch storage is reused per row.
 static void alphaDistance1D(const float* f,float* d,int n,std::vector<int>& v,std::vector<double>& z){
@@ -323,7 +323,7 @@ static void preDraw(MDrawContext& context,const MRenderItemList&,MShaderInstance
     shader->setParameter("viewportOrigin",gCachedViewportOrigin);
     if(gCachedHasEye)shader->setParameter("eyeVector",gCachedEyeVec);
     if(!checkCenterDepth || gCachedDepthSamples>1)shader->setParameter("planeMatrix",gCachedPlaneMatrix);
-    bool alphaShader=bool(shader->setParameter("alphaDepthOnly",alphaDepthPhase));
+    bool alphaShader=bool(shader->setParameter("alphaDepthOnly",alphaDepthPhase==1));
     shader->updateParameters(context);
     auto manager=context.getStateManager();if(!manager)return;
     stateStack.push_back({manager->getBlendState(),manager->getRasterizerState(),manager->getDepthStencilState()});
@@ -341,7 +341,10 @@ static void preDraw(MDrawContext& context,const MRenderItemList&,MShaderInstance
         depth.depthFunc=MStateManager::kCompareAlways;
         lineDepthManual=MStateManager::acquireDepthStencilState(depth);
     }
-    manager->setBlendState(alphaDepthPhase?alphaDepthBlend:lineBlend);manager->setRasterizerState(lineRaster);manager->setDepthStencilState(alphaDepthPhase?(alphaShader?alphaDepthWrite:lineDepth):(checkCenterDepth && hasDepth?lineDepthManual:lineDepth));
+    const MDepthStencilState* chosenDepth = (alphaDepthPhase==2)
+        ? lineDepth
+        : (alphaDepthPhase==1 ? (alphaShader?alphaDepthWrite:lineDepth) : (checkCenterDepth && hasDepth?lineDepthManual:lineDepth));
+    manager->setBlendState(alphaDepthPhase!=0?alphaDepthBlend:lineBlend);manager->setRasterizerState(lineRaster);manager->setDepthStencilState(chosenDepth);
 }
 static void postDraw(MDrawContext& context,const MRenderItemList&,MShaderInstance*){
     auto manager=context.getStateManager();if(!manager||stateStack.empty())return;
@@ -522,6 +525,7 @@ public:
     bool enableUpdateForSelection()const override{return false;}
     void addUIDrawables(MUIDrawManager& draw,const MFrameContext& context)override{
         MString destination;context.renderingDestination(destination);auto found=fallbacks.find(destination.asChar());
+        if(alphaDepthPhase==2)return;
         if(found==fallbacks.end() || !found->second)return;auto fallback=found->second;
         draw.beginDrawable(MUIDrawManager::kNonSelectable);
         bool hidden=false;for(auto& g:*fallback)hidden|=g.hidden;

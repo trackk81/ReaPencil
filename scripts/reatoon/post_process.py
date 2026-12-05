@@ -2147,7 +2147,7 @@ def _build_post_process_widget(parent=None):
             self.setWindowTitle(_lbl('ReaPencil Post-Processing · DOF · Fog', 'ReaPencil 포스트 프로세싱 · DOF · 볼륨 포그'))
             self.setAttribute(QtCore.Qt.WA_StyledBackground, True)
             self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
-            self.setMinimumWidth(468)
+            self.setMinimumWidth(0)
             self.setStyleSheet(_STYLESHEET)
 
             self._syncing = False
@@ -2182,6 +2182,14 @@ def _build_post_process_widget(parent=None):
             self._chk_enabled.toggled.connect(lambda v: self._on_pp_change('enabled', bool(v), True))
             top_row.addWidget(self._chk_enabled, 1)
             mc_lay.addLayout(top_row)
+
+            self._chk_lines_before_fx = QtWidgets.QCheckBox(
+                _lbl('Composite Pencil lines before Fog / DOF / Post / Frame Gen',
+                     '펜슬 라인을 안개 · DOF · 포스트 · 프레임 생성 전에 합성 (권장)')
+            )
+            self._chk_lines_before_fx.setStyleSheet('color: #C5CBD6; font-size: 10.5px;')
+            self._chk_lines_before_fx.toggled.connect(self._on_lines_before_fx_toggled)
+            mc_lay.addWidget(self._chk_lines_before_fx)
 
             self._badge = QtWidgets.QLabel()
             self._badge.setWordWrap(True)
@@ -2222,7 +2230,7 @@ def _build_post_process_widget(parent=None):
             # --- Scrollable Sections ---
             scroll = QtWidgets.QScrollArea()
             scroll.setWidgetResizable(True)
-            scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+            scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
             content = QtWidgets.QWidget()
             content.setObjectName('rpScrollContent')
             self._content_lay = QtWidgets.QVBoxLayout(content)
@@ -2267,6 +2275,11 @@ def _build_post_process_widget(parent=None):
             super().showEvent(event)
             self._install_selection_job()
             self.sync_selected_volume()
+            _schedule_viewport_repaint()
+
+        def hideEvent(self, event):
+            super().hideEvent(event)
+            _schedule_viewport_repaint()
 
         def closeEvent(self, event):
             self._remove_selection_job()
@@ -2755,6 +2768,11 @@ def _build_post_process_widget(parent=None):
             try:
                 c = _current_settings
                 self._chk_enabled.setChecked(bool(c['enabled']))
+                try:
+                    from . import toon_viewport
+                    self._chk_lines_before_fx.setChecked(bool(toon_viewport.lines_before_effects()))
+                except Exception:
+                    self._chk_lines_before_fx.setChecked(True)
                 self._chk_color.setChecked(bool(c['color_enabled']))
                 self._chk_bloom.setChecked(bool(c['bloom_enabled']))
                 self._chk_vig.setChecked(bool(c['vignette_enabled']))
@@ -2923,6 +2941,16 @@ def _build_post_process_widget(parent=None):
             if not self._atmo_node:
                 return
             write_arnold_atmosphere(self._atmo_node, **kwargs)
+
+        def _on_lines_before_fx_toggled(self, checked):
+            if self._syncing:
+                return
+            try:
+                from . import toon_viewport
+                toon_viewport.set_lines_before_effects(bool(checked))
+                _refresh_viewport()
+            except Exception:
+                pass
 
         def _on_pp_change(self, key, val, save_now):
             if self._syncing:
@@ -3109,6 +3137,29 @@ def _restore_workspace_control():
         pass
 
 
+def _schedule_viewport_repaint():
+    """Force Maya's active viewport to repaint after a docked panel collapses, expands, or resizes."""
+    try:
+        QtCore, _, _, _ = _import_qt()
+
+        def _do_refresh():
+            try:
+                cmds = _maya_cmds()
+                cmds.refresh(force=True)
+            except Exception:
+                pass
+
+        QtCore.QTimer.singleShot(30, _do_refresh)
+        QtCore.QTimer.singleShot(160, _do_refresh)
+    except Exception:
+        pass
+
+
+def _on_workspace_control_visibility_changed():
+    """Maya workspaceControl visibleChangeCommand: repaint exposed viewport area after collapse/expand."""
+    _schedule_viewport_repaint()
+
+
 def _on_workspace_control_closed():
     """Maya workspaceControl closeCommand callback: release selection listener while hidden."""
     if _is_qt_valid(_qt_window_ref):
@@ -3116,6 +3167,7 @@ def _on_workspace_control_closed():
             _qt_window_ref._remove_selection_job()
         except Exception:
             pass
+    _schedule_viewport_repaint()
 
 
 def show():
@@ -3130,36 +3182,66 @@ def show():
         title = _lbl('ReaPencil Post-Processing', 'ReaPencil 포스트 프로세싱')
         ui_script = 'import reatoon.post_process as _rpp; _rpp._restore_workspace_control()'
         close_cmd = 'import reatoon.post_process as _rpp; _rpp._on_workspace_control_closed()'
+        vis_cmd = 'import reatoon.post_process as _rpp; _rpp._on_workspace_control_visibility_changed()'
         if cmds.workspaceControl(WORKSPACE_CONTROL, query=True, exists=True):
-            widget = _attach_to_workspace_control(WORKSPACE_CONTROL)
-            cmds.workspaceControl(
-                WORKSPACE_CONTROL,
-                edit=True,
-                label=title,
-                uiScript=ui_script,
-                closeCommand=close_cmd,
-                visible=True,
-                restore=True,
-            )
+            prev_parent = None
+            try:
+                prev_parent = cmds.setParent(query=True)
+            except Exception:
+                prev_parent = None
+            try:
+                widget = _attach_to_workspace_control(WORKSPACE_CONTROL)
+                cmds.workspaceControl(
+                    WORKSPACE_CONTROL,
+                    edit=True,
+                    label=title,
+                    minimumWidth=260,
+                    widthProperty='preferred',
+                    heightProperty='free',
+                    uiScript=ui_script,
+                    closeCommand=close_cmd,
+                    visibleChangeCommand=vis_cmd,
+                    visible=True,
+                    restore=True,
+                )
+            finally:
+                if prev_parent:
+                    try:
+                        cmds.setParent(prev_parent)
+                    except Exception:
+                        pass
             if widget is not None:
                 widget._install_selection_job()
                 widget.sync_from_state()
                 return widget
         else:
-            cmds.workspaceControl(
-                WORKSPACE_CONTROL,
-                label=title,
-                retain=True,
-                floating=True,
-                initialWidth=508,
-                initialHeight=840,
-                minimumWidth=468,
-                widthProperty='free',
-                heightProperty='free',
-                uiScript=ui_script,
-                closeCommand=close_cmd,
-            )
-            widget = _attach_to_workspace_control(WORKSPACE_CONTROL)
+            prev_parent = None
+            try:
+                prev_parent = cmds.setParent(query=True)
+            except Exception:
+                prev_parent = None
+            try:
+                cmds.workspaceControl(
+                    WORKSPACE_CONTROL,
+                    label=title,
+                    retain=True,
+                    floating=True,
+                    initialWidth=508,
+                    initialHeight=840,
+                    minimumWidth=260,
+                    widthProperty='preferred',
+                    heightProperty='free',
+                    uiScript=ui_script,
+                    closeCommand=close_cmd,
+                    visibleChangeCommand=vis_cmd,
+                )
+                widget = _attach_to_workspace_control(WORKSPACE_CONTROL)
+            finally:
+                if prev_parent:
+                    try:
+                        cmds.setParent(prev_parent)
+                    except Exception:
+                        pass
             if widget is not None:
                 return widget
     except Exception:

@@ -117,6 +117,7 @@ RTX_DLSS_MODE_OPTION = 'reaPencilPreviewRtxDlssMode'        # 0=Off, 1=DLAA(100%
 RTX_DLSS_FG_MODE_OPTION = 'reaPencilPreviewRtxDlssFgMode'   # 0=Off, 1=Auto(Match Display Hz), 2=2x, 3=3x, 4=4x, 5=5x, 6=6x (Playback only)
 RTX_ORBIT_BOOST_OPTION = 'reaPencilPreviewRtxOrbitBoost'    # 0=Off, 1=Fast Orbit (Auto DLSS Ultra Perf + Fast Rays), 2=Hybrid 120fps (+ Async 3D Reprojection)
 RTX_LIGHTS_OFF_MODE_OPTION = 'reaPencilPreviewLightsOffMode'  # 0=Full VP2 Speed (switch to VP2 + free VRAM), 1=Instant Resume (switch to VP2 + keep VRAM)
+LINES_BEFORE_EFFECTS_OPTION = 'reaPencilPreviewLinesBeforeEffects'  # True = composite ReaPencil outlines before Fog/DOF/Post-Process/DLSS FG (default)
 RTX_DYNAMIC_RES_OPTION = 'reaPencilPreviewRtxDynamicRes'    # True = 50% res during camera drag / live deformation
 RTX_SMOOTH_MESH_OPTION = 'reaPencilPreviewRtxSmoothMesh'    # True = reflect Maya viewport Smooth Mesh Preview (3 key / displaySmoothMesh) in RTX
 RTX_SEL_HIGHLIGHT_OPTION = 'reaPencilPreviewRtxSelHighlight'  # True = high-contrast halo + neon selection wireframe in RTX viewport
@@ -528,11 +529,37 @@ def set_rtx_lights_off_mode(mode):
             pass
 
 
+def lines_before_effects():
+    """Return True when ReaPencil outlines are composited before Fog / DOF / Post-Process / DLSS Frame Gen."""
+    if cmds.optionVar(exists=LINES_BEFORE_EFFECTS_OPTION):
+        return bool(cmds.optionVar(q=LINES_BEFORE_EFFECTS_OPTION))
+    return True
+
+
+def set_lines_before_effects(enabled):
+    flag = bool(enabled)
+    cmds.optionVar(intValue=(LINES_BEFORE_EFFECTS_OPTION, int(flag)))
+    if _library is not None and hasattr(_library, 'rp_toon_set_lines_before_effects'):
+        _library.rp_toon_set_lines_before_effects(int(flag))
+    if cmds.checkBox('reaPencilPreviewLinesBeforeFxControl', exists=True):
+        try:
+            cmds.checkBox('reaPencilPreviewLinesBeforeFxControl', e=True, value=flag)
+        except Exception:
+            pass
+    try:
+        from . import post_process
+        post_process.refresh_ui()
+    except Exception:
+        pass
+
+
 def _apply_rtx_options():
     if _library is None:
         return
     if hasattr(_library, 'rp_toon_set_lights_off_mode'):
         _library.rp_toon_set_lights_off_mode(int(rtx_lights_off_mode()))
+    if hasattr(_library, 'rp_toon_set_lines_before_effects'):
+        _library.rp_toon_set_lines_before_effects(int(lines_before_effects()))
     if hasattr(_library, 'rp_toon_set_rtx_enabled'):
         _library.rp_toon_set_rtx_enabled(int(rtx_enabled()))
     mode = int(rtx_denoise_mode())
@@ -1769,6 +1796,12 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_get_lights_off_mode'):
         lib.rp_toon_get_lights_off_mode.argtypes = []
         lib.rp_toon_get_lights_off_mode.restype = c.c_int
+    if hasattr(lib, 'rp_toon_set_lines_before_effects'):
+        lib.rp_toon_set_lines_before_effects.argtypes = [c.c_int]
+        lib.rp_toon_set_lines_before_effects.restype = None
+    if hasattr(lib, 'rp_toon_get_lines_before_effects'):
+        lib.rp_toon_get_lines_before_effects.argtypes = []
+        lib.rp_toon_get_lines_before_effects.restype = c.c_int
     if hasattr(lib, 'rp_toon_is_panel_suspended'):
         lib.rp_toon_is_panel_suspended.argtypes = [c.c_char_p]
         lib.rp_toon_is_panel_suspended.restype = c.c_int
