@@ -1224,7 +1224,8 @@ EvalMat evaluateMaterial(
     float f0s = (ior - 1.0f) / max(ior + 1.0f, 1e-4f);
     f0s *= f0s;
 
-    float3 bColClamped = saturate(bCol);
+    float3 bColHdr = clamp(bCol, float3(0.0f, 0.0f, 0.0f), float3(4.0f, 4.0f, 4.0f));
+    float3 bColClamped = saturate(bColHdr);
     em.baseCol = bColClamped;
     em.specColor = saturate(m.specColor);
     em.f0s = f0s;
@@ -1258,7 +1259,7 @@ EvalMat evaluateMaterial(
     em.sssAniso = clamp(m.sssAniso, -0.95f, 0.95f);
     float effSssW = rawSssW * (1.0f - met) * (1.0f - em.transmission);
 
-    float3 baseDiff = bColClamped * clamp(m.baseWeight, 0.0f, 4.0f) * (1.0f - em.transmission) * (1.0f - rawSssW);
+    float3 baseDiff = bColHdr * clamp(m.baseWeight, 0.0f, 4.0f) * (1.0f - em.transmission) * (1.0f - rawSssW);
     // If SSS mean-free-path is near zero OR Fast Orbit Boost is active, fold directly into Lambertian diffuse (zero walk overhead!)
     if (effSssW > 1e-4f && (((gSceneFlags & 4u) != 0u) || max(em.sssMfp.r, max(em.sssMfp.g, em.sssMfp.b)) < 1e-4f)) {
         em.diffAlbedo = baseDiff + em.sssCol * effSssW;
@@ -2830,7 +2831,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
                         if (dot(nRr, -rayDir) < 0.0f) nRr = hit.geomN;
                         float ndotvRr = saturate(dot(nRr, -rayDir));
                         bool transGoesToSpec = (em.transmission > 0.05f && em.transAlpha < 0.04f);
-                        float3 diffBase = saturate((em.diffAlbedo + em.sssCol * em.sssWeight + (transGoesToSpec ? float3(0, 0, 0) : (em.transColor * em.transmission * 0.5f))) * (1.0f - em.metalness));
+                        float3 diffRaw = max((em.diffAlbedo + em.sssCol * em.sssWeight + (transGoesToSpec ? float3(0, 0, 0) : (em.transColor * em.transmission * 0.5f))) * (1.0f - em.metalness), float3(0.0f, 0.0f, 0.0f));
+                        float diffPeak = max(diffRaw.r, max(diffRaw.g, diffRaw.b));
+                        float3 diffBase = (diffPeak > 1.0f) ? (diffRaw / diffPeak) : diffRaw;
                         float3 specF0 = lerp(em.specColor * em.f0s, em.baseCol, em.metalness) * em.specWeight;
                         float3 specAlb = envBRDFApprox(specF0, em.rough, ndotvRr);
                         if (em.thinFilmThickness > 1e-3f) {

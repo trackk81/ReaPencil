@@ -110,6 +110,7 @@ RTX_OPTION = 'reaPencilPreviewRtxEnabled'
 RTX_DENOISE_OPTION = 'reaPencilPreviewRtxDenoise'
 RTX_DENOISE_MODE_OPTION = 'reaPencilPreviewRtxDenoiseMode'  # 0=Off, 1=GPU A-Trous, 2=Hybrid (GPU + AI OIDN)
 RTX_DLSS_MODE_OPTION = 'reaPencilPreviewRtxDlssMode'        # 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)
+RTX_DLSS_FG_MODE_OPTION = 'reaPencilPreviewRtxDlssFgMode'   # 0=Off, 1=Auto(Match Display Hz), 2=2x, 3=3x, 4=4x, 5=5x, 6=6x (Playback only)
 RTX_ORBIT_BOOST_OPTION = 'reaPencilPreviewRtxOrbitBoost'    # 0=Off, 1=Fast Orbit (Auto DLSS Ultra Perf + Fast Rays), 2=Hybrid 120fps (+ Async 3D Reprojection)
 RTX_DYNAMIC_RES_OPTION = 'reaPencilPreviewRtxDynamicRes'    # True = 50% res during camera drag / live deformation
 RTX_SMOOTH_MESH_OPTION = 'reaPencilPreviewRtxSmoothMesh'    # True = reflect Maya viewport Smooth Mesh Preview (3 key / displaySmoothMesh) in RTX
@@ -215,6 +216,84 @@ def rtx_dlss_rr_status():
     if _library is not None and hasattr(_library, 'rp_toon_rtx_dlss_rr_status'):
         return int(_library.rp_toon_rtx_dlss_rr_status())
     return 0
+
+
+def rtx_gpu_name():
+    """Return detected DXR / primary GPU adapter name."""
+    if _library is not None and hasattr(_library, 'rp_toon_rtx_gpu_name'):
+        raw = _library.rp_toon_rtx_gpu_name()
+        if raw:
+            return raw.decode('utf-8', errors='replace')
+    return ''
+
+
+def rtx_gpu_series():
+    """Return detected NVIDIA RTX series number (0, 20, 30, 40, 50, ...)."""
+    if _library is not None and hasattr(_library, 'rp_toon_rtx_gpu_series'):
+        return int(_library.rp_toon_rtx_gpu_series())
+    from . import dlss_fg
+    return int(dlss_fg.classify_rtx_gpu(rtx_gpu_name())['rtx_series'])
+
+
+def rtx_dlss_fg_status():
+    """Return DLSS Frame Generation status: 1=ready, -1=DLL+RTX40/50 detected (pre-init), -2=RTX40/50 missing DLL, 0=unavailable."""
+    if _library is not None and hasattr(_library, 'rp_toon_rtx_dlss_fg_status'):
+        return int(_library.rp_toon_rtx_dlss_fg_status())
+    return 0
+
+
+def rtx_dlss_fg_max_mult():
+    """Return max DLSS Frame Generation multiplier supported on this GPU/driver (1=unavail, 2=RTX40, 4/6=RTX50)."""
+    if _library is not None and hasattr(_library, 'rp_toon_rtx_dlss_fg_max_mult'):
+        return max(1, int(_library.rp_toon_rtx_dlss_fg_max_mult()))
+    from . import dlss_fg
+    return int(dlss_fg.classify_rtx_gpu(rtx_gpu_name())['max_mult'])
+
+
+def rtx_dlss_fg_active_mult():
+    """Return live DLSS Frame Generation multiplier currently running during playback (1 when inactive, 2..6 when active)."""
+    if _library is not None and hasattr(_library, 'rp_toon_rtx_dlss_fg_active_mult'):
+        return max(1, int(_library.rp_toon_rtx_dlss_fg_active_mult()))
+    return 1
+
+
+def rtx_dlss_fg_info():
+    if _library is not None and hasattr(_library, 'rp_toon_rtx_dlss_fg_info'):
+        raw = _library.rp_toon_rtx_dlss_fg_info()
+        if raw:
+            return raw.decode('utf-8', errors='replace')
+    return ''
+
+
+def rtx_dlss_fg_mode():
+    """Return DLSS Frame Generation playback mode: 0=Off, 1=Auto, 2=2x, 3=3x, 4=4x, 5=5x, 6=6x."""
+    if cmds.optionVar(exists=RTX_DLSS_FG_MODE_OPTION):
+        v = int(cmds.optionVar(q=RTX_DLSS_FG_MODE_OPTION))
+        if 0 <= v <= 6:
+            return v
+    return 0
+
+
+def set_rtx_dlss_fg_mode(mode):
+    from . import dlss_fg
+    if _library is not None:
+        m = dlss_fg.clamp_fg_mode(int(mode), rtx_dlss_fg_max_mult())
+    else:
+        m = max(0, min(6, int(mode)))
+    cmds.optionVar(intValue=(RTX_DLSS_FG_MODE_OPTION, m))
+    if _library is not None and hasattr(_library, 'rp_toon_set_rtx_dlss_fg_mode'):
+        _library.rp_toon_set_rtx_dlss_fg_mode(m)
+    else:
+        _apply_rtx_options()
+    if m == 0:
+        _stop_rtx_fg_timer()
+    else:
+        try:
+            if cmds.play(q=True, state=True):
+                _start_rtx_fg_pump()
+        except Exception:
+            pass
+    return m
 
 
 def rtx_target_samples():
@@ -406,6 +485,10 @@ def _apply_rtx_options():
         _library.rp_toon_set_rtx_denoise_mode(mode)
     if hasattr(_library, 'rp_toon_set_rtx_dlss_mode'):
         _library.rp_toon_set_rtx_dlss_mode(int(rtx_dlss_mode()))
+    if hasattr(_library, 'rp_toon_set_rtx_dlss_fg_mode'):
+        from . import dlss_fg
+        fg_m = dlss_fg.clamp_fg_mode(int(rtx_dlss_fg_mode()), rtx_dlss_fg_max_mult())
+        _library.rp_toon_set_rtx_dlss_fg_mode(fg_m)
     if hasattr(_library, 'rp_toon_set_rtx_dynamic_res'):
         _library.rp_toon_set_rtx_dynamic_res(int(rtx_dynamic_res_enabled()))
     if hasattr(_library, 'rp_toon_set_rtx_smooth_mesh'):
@@ -449,6 +532,94 @@ def set_rtx_target_samples(samples):
 
 _rtx_refine_pending = False
 _rtx_refine_timer = None
+_rtx_fg_timer = None
+_rtx_fg_in_refresh = False
+
+
+def _stop_rtx_fg_timer():
+    global _rtx_fg_timer
+    if _rtx_fg_timer is not None:
+        try:
+            _rtx_fg_timer.stop()
+        except Exception:
+            pass
+
+
+def _fg_pump_tick():
+    global _rtx_fg_in_refresh
+    if _library is None or _rtx_fg_in_refresh:
+        return
+    try:
+        playing = bool(cmds.play(q=True, state=True))
+        if not playing:
+            _stop_rtx_fg_timer()
+            if hasattr(_library, 'rp_toon_rtx_fg_on_playback_stop'):
+                _library.rp_toon_rtx_fg_on_playback_stop()
+            return
+        if hasattr(_library, 'rp_toon_rtx_fg_due'):
+            if not _library.rp_toon_rtx_fg_due():
+                return
+        elif hasattr(_library, 'rp_toon_rtx_fg_has_pending'):
+            if not _library.rp_toon_rtx_fg_has_pending():
+                return
+        else:
+            return
+        from . import preview_renderers
+        if not preview_renderers.any_active():
+            return
+        _rtx_fg_in_refresh = True
+        try:
+            cmds.refresh(currentView=True, force=True)
+        finally:
+            _rtx_fg_in_refresh = False
+    except Exception:
+        _rtx_fg_in_refresh = False
+
+
+def _start_rtx_fg_pump():
+    """Run a lightweight 2ms Qt PreciseTimer pump during playback so DLSS-FG sub-frames
+    are presented on time BEFORE Maya's playback idle advances the timeline."""
+    global _rtx_fg_timer
+    if _library is None:
+        return
+    try:
+        if cmds.about(batch=True):
+            return
+    except Exception:
+        pass
+    try:
+        try:
+            from PySide6 import QtCore
+        except ImportError:
+            from PySide2 import QtCore
+        if _rtx_fg_timer is None:
+            _rtx_fg_timer = QtCore.QTimer()
+            _rtx_fg_timer.setSingleShot(False)
+            try:
+                _rtx_fg_timer.setTimerType(QtCore.Qt.PreciseTimer)
+            except Exception:
+                pass
+            _rtx_fg_timer.timeout.connect(_fg_pump_tick)
+        if not _rtx_fg_timer.isActive():
+            _rtx_fg_timer.start(2)
+    except Exception:
+        utils.executeDeferred(_fg_pump_tick)
+
+
+def _schedule_rtx_fg_present(delay_ms=8):
+    """Ensure the high-priority Qt PreciseTimer DLSS-FG sub-frame pump is active during playback."""
+    if _library is None:
+        return
+    try:
+        if cmds.about(batch=True):
+            return
+    except Exception:
+        pass
+    if hasattr(_library, 'rp_toon_rtx_fg_has_pending') and not _library.rp_toon_rtx_fg_has_pending():
+        return
+    _start_rtx_fg_pump()
+    if int(delay_ms) <= 0:
+        _fg_pump_tick()
 
 
 def _schedule_rtx_refine(delay_ms=16):
@@ -600,13 +771,56 @@ def mark_dirty(*_):
 _last_proxy_sync_time = None
 
 
+def _invalidate_shadows_playback():
+    """Reset sample counter & toon shadows during playback without wiping DLSS/DLSS-G temporal history."""
+    if _library is not None:
+        _library.rp_toon_invalidate_shadows()
+        if hasattr(_library, 'rp_toon_rtx_reset_samples'):
+            _library.rp_toon_rtx_reset_samples()
+        elif hasattr(_library, 'rp_toon_rtx_reset'):
+            _library.rp_toon_rtx_reset()
+
+
+def _on_playback_mode_changed(state=None, *_):
+    """Handle Maya timeline playback start/stop cleanly for DLSS Frame Generation."""
+    global _rtx_refine_pending
+    if isinstance(state, bool):
+        is_playing = state
+    else:
+        try:
+            is_playing = bool(cmds.play(q=True, state=True))
+        except Exception:
+            is_playing = False
+    if is_playing:
+        if _rtx_refine_timer is not None:
+            try:
+                _rtx_refine_timer.stop()
+            except Exception:
+                pass
+        _rtx_refine_pending = False
+        if rtx_enabled() and rtx_dlss_fg_mode() != 0:
+            _start_rtx_fg_pump()
+    else:
+        _stop_rtx_fg_timer()
+        if _library is not None and hasattr(_library, 'rp_toon_rtx_fg_on_playback_stop'):
+            _library.rp_toon_rtx_fg_on_playback_stop()
+        _schedule_vp_refresh(16)
+
+
 def _on_time_changed(*_):
     # Only re-sync proxy assets when the timeline frame actually changed AND animated proxies exist
     global _last_proxy_sync_time
     try:
+        is_playing = bool(cmds.play(q=True, state=True))
+    except Exception:
+        is_playing = False
+    try:
         cur_t = cmds.currentTime(q=True)
         if _last_proxy_sync_time is not None and abs(float(cur_t) - float(_last_proxy_sync_time)) < 1e-4:
-            _invalidate_shadows()
+            if is_playing:
+                _invalidate_shadows_playback()
+            else:
+                _invalidate_shadows()
             return
         has_anim_proxy = False
         existing = set(cmds.allNodeTypes() or [])
@@ -625,7 +839,10 @@ def _on_time_changed(*_):
             mark_dirty()
     except Exception:
         pass
-    _invalidate_shadows()
+    if is_playing:
+        _invalidate_shadows_playback()
+    else:
+        _invalidate_shadows()
 
 
 def _invalidate_shadows(*_):
@@ -639,6 +856,7 @@ def _invalidate_shadows(*_):
 def release_gpu(*_):
     """Release all GPU textures, shadow map, shaders, and CPU caches (e.g. renderer switch / scene change)."""
     global _dirty, _watchers_stale, _next_tex_id, _tex_revision, _all_sgs_dirty, _geom_dirty, _last_include_maya_std, _sky_dirty
+    _stop_rtx_fg_timer()
     _dirty = True
     _watchers_stale = True
     _all_sgs_dirty = True
@@ -1053,6 +1271,14 @@ def _start_scene_callbacks():
     _callbacks.append(om.MEventMessage.addEventCallback('Undo', _invalidate_shadows))
     _callbacks.append(om.MEventMessage.addEventCallback('Redo', _invalidate_shadows))
     _callbacks.append(om.MEventMessage.addEventCallback('timeChanged', _on_time_changed))
+    try:
+        _callbacks.append(om.MConditionMessage.addConditionCallback('playingBack', _on_playback_mode_changed))
+    except Exception:
+        pass
+    try:
+        _callbacks.append(om.MEventMessage.addEventCallback('playbackModeChanged', _on_playback_mode_changed))
+    except Exception:
+        pass
     _callbacks.append(om.MEventMessage.addEventCallback('DragRelease', _invalidate_shadows))
     for ev in ('displayLayerVisibilityChanged', 'displayLayerChange', 'displayLayerManagerChange'):
         try:
@@ -1252,6 +1478,51 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_rtx_dlss_rr_status'):
         lib.rp_toon_rtx_dlss_rr_status.argtypes = []
         lib.rp_toon_rtx_dlss_rr_status.restype = c.c_int
+    if hasattr(lib, 'rp_toon_set_rtx_dlss_fg_mode'):
+        lib.rp_toon_set_rtx_dlss_fg_mode.argtypes = [c.c_int]
+        lib.rp_toon_set_rtx_dlss_fg_mode.restype = None
+    if hasattr(lib, 'rp_toon_get_rtx_dlss_fg_mode'):
+        lib.rp_toon_get_rtx_dlss_fg_mode.argtypes = []
+        lib.rp_toon_get_rtx_dlss_fg_mode.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_dlss_fg_status'):
+        lib.rp_toon_rtx_dlss_fg_status.argtypes = []
+        lib.rp_toon_rtx_dlss_fg_status.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_dlss_fg_max_mult'):
+        lib.rp_toon_rtx_dlss_fg_max_mult.argtypes = []
+        lib.rp_toon_rtx_dlss_fg_max_mult.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_dlss_fg_active_mult'):
+        lib.rp_toon_rtx_dlss_fg_active_mult.argtypes = []
+        lib.rp_toon_rtx_dlss_fg_active_mult.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_dlss_fg_info'):
+        lib.rp_toon_rtx_dlss_fg_info.argtypes = []
+        lib.rp_toon_rtx_dlss_fg_info.restype = c.c_char_p
+    if hasattr(lib, 'rp_toon_rtx_gpu_name'):
+        lib.rp_toon_rtx_gpu_name.argtypes = []
+        lib.rp_toon_rtx_gpu_name.restype = c.c_char_p
+    if hasattr(lib, 'rp_toon_rtx_gpu_series'):
+        lib.rp_toon_rtx_gpu_series.argtypes = []
+        lib.rp_toon_rtx_gpu_series.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_reset_samples'):
+        lib.rp_toon_rtx_reset_samples.argtypes = []
+        lib.rp_toon_rtx_reset_samples.restype = None
+    if hasattr(lib, 'rp_toon_rtx_fg_on_playback_stop'):
+        lib.rp_toon_rtx_fg_on_playback_stop.argtypes = []
+        lib.rp_toon_rtx_fg_on_playback_stop.restype = None
+    if hasattr(lib, 'rp_toon_rtx_fg_has_pending'):
+        lib.rp_toon_rtx_fg_has_pending.argtypes = []
+        lib.rp_toon_rtx_fg_has_pending.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_fg_due'):
+        lib.rp_toon_rtx_fg_due.argtypes = []
+        lib.rp_toon_rtx_fg_due.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_fg_next_delay_ms'):
+        lib.rp_toon_rtx_fg_next_delay_ms.argtypes = []
+        lib.rp_toon_rtx_fg_next_delay_ms.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_fg_stats'):
+        lib.rp_toon_rtx_fg_stats.argtypes = []
+        lib.rp_toon_rtx_fg_stats.restype = c.c_char_p
+    if hasattr(lib, 'rp_toon_debug_force_playback'):
+        lib.rp_toon_debug_force_playback.argtypes = [c.c_int]
+        lib.rp_toon_debug_force_playback.restype = None
     if hasattr(lib, 'rp_toon_rtx_proxy_begin'):
         lib.rp_toon_rtx_proxy_begin.argtypes = []
         lib.rp_toon_rtx_proxy_begin.restype = None
@@ -1424,6 +1695,7 @@ def register():
 
 def unregister():
     global _library, _plugin, _dirty, _watchers_stale
+    _stop_rtx_fg_timer()
     _remove_callbacks(_callbacks)
     _remove_callbacks(_node_callbacks)
     _tex_cache.clear()

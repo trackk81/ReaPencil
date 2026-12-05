@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -302,6 +303,67 @@ std::wstring utf8ToWide(const std::string& s) {
     std::wstring w(static_cast<size_t>(n - 1), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n);
     return w;
+}
+
+std::string wideToUtf8(const wchar_t* ws) {
+    if (!ws || !ws[0]) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return std::string();
+    std::string out(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, &out[0], n, nullptr, nullptr);
+    return out;
+}
+
+void mul4x4d(const double a[16], const double b[16], double out[16]) {
+    double tmp[16];
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            double s = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                s += a[r * 4 + k] * b[k * 4 + c];
+            }
+            tmp[r * 4 + c] = s;
+        }
+    }
+    std::memcpy(out, tmp, sizeof(tmp));
+}
+
+bool invert4x4d(const double m[16], double out[16]) {
+    double a[4][8] = {};
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            a[r][c] = m[r * 4 + c];
+            a[r][c + 4] = (r == c) ? 1.0 : 0.0;
+        }
+    }
+    for (int col = 0; col < 4; ++col) {
+        int piv = col;
+        double maxAbs = std::fabs(a[col][col]);
+        for (int r = col + 1; r < 4; ++r) {
+            double v = std::fabs(a[r][col]);
+            if (v > maxAbs) { maxAbs = v; piv = r; }
+        }
+        if (maxAbs < 1e-14 || !std::isfinite(maxAbs)) return false;
+        if (piv != col) {
+            for (int c = 0; c < 8; ++c) std::swap(a[col][c], a[piv][c]);
+        }
+        double invDiag = 1.0 / a[col][col];
+        for (int c = 0; c < 8; ++c) a[col][c] *= invDiag;
+        for (int r = 0; r < 4; ++r) {
+            if (r == col) continue;
+            double f = a[r][col];
+            if (f == 0.0) continue;
+            for (int c = 0; c < 8; ++c) a[r][c] -= f * a[col][c];
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            double v = a[r][c + 4];
+            if (!std::isfinite(v)) return false;
+            out[r * 4 + c] = v;
+        }
+    }
+    return true;
 }
 
 bool fileExistsW(const std::wstring& path) {
@@ -660,12 +722,17 @@ std::wstring findDlssRrDllDir(const std::string& hintDir) {
     return findNgxDllDir(hintDir, L"nvngx_dlssd.dll");
 }
 
+std::wstring findDlssFgDllDir(const std::string& hintDir) {
+    return findNgxDllDir(hintDir, L"nvngx_dlssg.dll");
+}
+
 // NVIDIA DLSS 4.5+ (v310.9.16 Super Resolution K/L/M & Ray Reconstruction RR2 Preset F) DX12 Backend
 struct DlssBackend {
     bool available = false;
     bool rrAvailable = false;
     bool upscalesAlpha = false;
     bool curIsRr = false;
+    bool ngxInited = false;
     std::string status = "DLSS unavailable";
     uint32_t curRenderW = 0;
     uint32_t curRenderH = 0;
@@ -685,7 +752,6 @@ struct DlssBackend {
     ID3D12Device* devRef = nullptr;
     NVSDK_NGX_Parameter* params = nullptr;
     NVSDK_NGX_Handle* handle = nullptr;
-    bool ngxInited = false;
 
     static NVSDK_NGX_PerfQuality_Value modeToPerfQuality(uint32_t mode) {
         switch (mode) {
@@ -699,26 +765,31 @@ struct DlssBackend {
     }
 
     bool init(ID3D12Device* dev, const std::string& hintDir) {
-        if (available || rrAvailable) return true;
+        if (available || rrAvailable || ngxInited) return true;
         if (!dev) return false;
         devRef = dev;
 
         std::wstring dllDir = findDlssDllDir(hintDir);
         std::wstring rrDir = findDlssRrDllDir(hintDir);
+        std::wstring fgDir = findDlssFgDllDir(hintDir);
         wchar_t tmpPath[MAX_PATH] = {};
         GetTempPathW(MAX_PATH, tmpPath);
         std::wstring appDataDir = std::wstring(tmpPath) + L"ReaToonNGX";
         CreateDirectoryW(appDataDir.c_str(), nullptr);
 
         NVSDK_NGX_FeatureCommonInfo commonInfo = {};
-        const wchar_t* searchPaths[2] = {};
+        const wchar_t* searchPaths[3] = {};
         unsigned int numPaths = 0;
-        if (!dllDir.empty()) {
-            searchPaths[numPaths++] = dllDir.c_str();
-        }
-        if (!rrDir.empty() && rrDir != dllDir && numPaths < 2) {
-            searchPaths[numPaths++] = rrDir.c_str();
-        }
+        auto addPath = [&](const std::wstring& p) {
+            if (p.empty() || numPaths >= 3) return;
+            for (unsigned int i = 0; i < numPaths; ++i) {
+                if (p == searchPaths[i]) return;
+            }
+            searchPaths[numPaths++] = p.c_str();
+        };
+        addPath(dllDir);
+        addPath(rrDir);
+        addPath(fgDir);
         commonInfo.PathListInfo.Path = (numPaths > 0) ? searchPaths : nullptr;
         commonInfo.PathListInfo.Length = numPaths;
         commonInfo.LoggingInfo.LoggingCallback = nullptr;
@@ -761,13 +832,15 @@ struct DlssBackend {
         }
         int dlssSupported = 0;
         int rrSupported = 0;
+        int fgSupported = 0;
         params->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &dlssSupported);
         params->Get(NVSDK_NGX_Parameter_SuperSamplingDenoising_Available, &rrSupported);
-        if (!dlssSupported && !rrSupported) {
+        params->Get("FrameGeneration.Available", &fgSupported);
+        if (!dlssSupported && !rrSupported && !fgSupported) {
             int needsUpdatedDriver = 0;
             params->Get(NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, &needsUpdatedDriver);
             char hexBuf[128] = {};
-            snprintf(hexBuf, sizeof(hexBuf), "DLSS not supported (sr=%d, rr=%d, needsDrv=%d)", dlssSupported, rrSupported, needsUpdatedDriver);
+            snprintf(hexBuf, sizeof(hexBuf), "DLSS not supported (sr=%d, rr=%d, fg=%d, needsDrv=%d)", dlssSupported, rrSupported, fgSupported, needsUpdatedDriver);
             status = hexBuf;
             shutdown();
             return false;
@@ -779,8 +852,10 @@ struct DlssBackend {
             status = "NVIDIA DLSS 4.5+ SR (K/L/M) & Ray Reconstruction (RR2)";
         } else if (rrAvailable) {
             status = "NVIDIA DLSS 4.5+ Ray Reconstruction (RR2)";
-        } else {
+        } else if (available) {
             status = "NVIDIA DLSS 4.5+ Super Resolution (K/L/M)";
+        } else {
+            status = "NVIDIA NGX active (Frame Generation only)";
         }
         return true;
     }
@@ -1050,7 +1125,919 @@ struct DlssBackend {
     bool ensureFeature(ID3D12Device*, ID3D12CommandAllocator*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, const std::function<void()>&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool) { return false; }
     bool evaluate(ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, uint32_t, uint32_t, float, float, bool) { return false; }
     bool evaluateRr(ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, float*, float*, uint32_t, uint32_t, float, float, bool) { return false; }
-    void shutdown() { available = false; rrAvailable = false; }
+    void shutdown() { available = false; rrAvailable = false; ngxInited = false; }
+#endif
+};
+
+// NVIDIA DLSS Frame Generation (DLSS 3 2x on RTX 40 / DLSS 4 & 4.5 Multi Frame Generation 2x-6x on RTX 50)
+// Runs completely offscreen on DX12 without requiring IDXGISwapChain, using reversible ST.2084 PQ (R10G10B10A2)
+// or Reinhard SDR (R8G8B8A8) compute shaders compiled via built-in d3dcompiler_47.dll.
+struct DlssFgBackend {
+    static constexpr uint32_t kMaxGeneratedFrames = 5u; // up to 6x (5 AI frames + 1 real frame)
+
+    bool available = false;
+    int maxMultiplier = 1;           // 1=unavail, 2=RTX 40, 4=RTX 50 DLSS 4, 6=RTX 50 DLSS 4.5
+    int ngxMultiFrameCountMax = 1;
+    std::string status = "DLSS Frame Generation unavailable";
+
+    DXGI_FORMAT bbFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
+    bool usePqHdr = true;
+    uint32_t curDisplayW = 0;
+    uint32_t curDisplayH = 0;
+    uint32_t curRenderW = 0;
+    uint32_t curRenderH = 0;
+    bool curDynRes = false;
+
+    uint64_t backbufferFrameId = 0;
+    bool hasPrevVpD3d = false;
+    double prevVpD3d[16] = {};
+    bool resetPending = true;
+
+    uint32_t lastGeneratedCount = 0;
+    uint32_t lastGeneratedW = 0;
+    uint32_t lastGeneratedH = 0;
+    std::vector<uint16_t> hostGenFrames[kMaxGeneratedFrames];
+
+    HMODULE hD3dCompiler = nullptr;
+    ComPtr<ID3D12DescriptorHeap> fgDescHeap;
+    uint32_t fgDescSize = 0;
+    ComPtr<ID3D12RootSignature> convRootSig;
+    ComPtr<ID3D12PipelineState> encodePso;
+    ComPtr<ID3D12PipelineState> decodePso;
+
+    ComPtr<ID3D12Resource> backbufferTex;     // dw x dh, bbFormat
+    ComPtr<ID3D12Resource> outputRealTex;     // dw x dh, bbFormat
+    ComPtr<ID3D12Resource> outputInterpTex;   // dw x dh, bbFormat
+    ComPtr<ID3D12Resource> decodedTex;        // dw x dh, RGBA16F
+    ComPtr<ID3D12Resource> disableInterpBuf;  // 256B UAV
+    ComPtr<ID3D12Resource> disableInterpRb;   // 256B READBACK
+    uint8_t* disableInterpRbPtr = nullptr;
+    ComPtr<ID3D12Resource> genReadback[kMaxGeneratedFrames];
+    uint8_t* genReadbackPtr[kMaxGeneratedFrames] = {};
+    uint32_t genRowPitch = 0;
+
+    void resetHistory() {
+        resetPending = true;
+        hasPrevVpD3d = false;
+        lastGeneratedCount = 0;
+    }
+
+#ifdef REATOON_HAS_DLSS
+    NVSDK_NGX_Parameter* fgParams = nullptr;
+    NVSDK_NGX_Handle* fgHandle = nullptr;
+
+    struct FgConvConstants {
+        uint32_t dstW, dstH;
+        uint32_t srcW, srcH;
+        uint32_t depthW, depthH;
+        uint32_t modeFlags; // bit0=usePQ, bit1=fillBgOnMiss, bit2=bgGradient
+        uint32_t pad0;
+        float bgTop[4];
+        float bgBot[4];
+    };
+    static_assert(sizeof(FgConvConstants) == 64, "FgConvConstants must be 16 dwords");
+
+    D3D12_CPU_DESCRIPTOR_HANDLE fgCpu(uint32_t idx) const {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = fgDescHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(idx) * fgDescSize;
+        return h;
+    }
+
+    D3D12_GPU_DESCRIPTOR_HANDLE fgGpu(uint32_t idx) const {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = fgDescHeap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<UINT64>(idx) * fgDescSize;
+        return h;
+    }
+
+    bool init(ID3D12Device* dev, bool ngxInited, const RtxGpuInfo& gpu, const std::string& hintDir) {
+        available = false;
+        maxMultiplier = 1;
+        ngxMultiFrameCountMax = 1;
+        resetHistory();
+
+        if (!dev) {
+            status = "DLSS Frame Generation unavailable (no DX12 device)";
+            return false;
+        }
+        if (gpu.vendorId != 0x10DEu) {
+            status = "DLSS Frame Generation requires an NVIDIA RTX 40/50 GPU";
+            return false;
+        }
+        const bool dllFound = !findDlssFgDllDir(hintDir).empty();
+        if (!ngxInited) {
+            if (!dllFound) {
+                status = "nvngx_dlssg.dll not found (place in plug-ins/2025/)";
+            } else if (gpu.dlssFgHwMaxMult <= 1) {
+                status = "Requires RTX 40 Series or newer (" + gpu.name + ")";
+            } else {
+                status = "DLSS Frame Generation unavailable (NGX init failed)";
+            }
+            return false;
+        }
+
+        NVSDK_NGX_Result res = NVSDK_NGX_D3D12_GetCapabilityParameters(&fgParams);
+        if (NVSDK_NGX_FAILED(res) || !fgParams) {
+            status = "DLSS Frame Generation capability query failed";
+            return false;
+        }
+
+        int fgSupported = 0;
+        int needsDrv = 0;
+        int initRes = 0;
+        int mfMax = 1;
+        fgParams->Get("FrameGeneration.Available", &fgSupported);
+        fgParams->Get("FrameGeneration.NeedsUpdatedDriver", &needsDrv);
+        fgParams->Get("FrameGeneration.FeatureInitResult", &initRes);
+        fgParams->Get("DLSSG.MultiFrameCountMax", &mfMax);
+
+        if (!fgSupported) {
+            if (needsDrv) {
+                status = "NVIDIA driver update required for DLSS Frame Generation";
+            } else if (!dllFound) {
+                status = "nvngx_dlssg.dll not found (place in plug-ins/2025/)";
+            } else if (gpu.dlssFgHwMaxMult <= 1) {
+                status = "Requires RTX 40 Series or newer (" + gpu.name + ")";
+            } else {
+                char buf[192] = {};
+                snprintf(
+                    buf, sizeof(buf),
+                    "DLSS Frame Generation unavailable - enable Windows HAGS & update driver (init=0x%X)",
+                    static_cast<unsigned>(initRes)
+                );
+                status = buf;
+            }
+            NVSDK_NGX_D3D12_DestroyParameters(fgParams);
+            fgParams = nullptr;
+            return false;
+        }
+
+        if (mfMax < 1) mfMax = 1;
+        if (mfMax > static_cast<int>(kMaxGeneratedFrames)) mfMax = static_cast<int>(kMaxGeneratedFrames);
+        ngxMultiFrameCountMax = mfMax;
+        maxMultiplier = mfMax + 1;
+        available = true;
+        char buf[192] = {};
+        if (maxMultiplier > 2) {
+            snprintf(
+                buf, sizeof(buf),
+                "NVIDIA DLSS Multi Frame Generation ready (up to %dx on %s)",
+                maxMultiplier,
+                gpu.name.empty() ? "RTX GPU" : gpu.name.c_str()
+            );
+        } else {
+            snprintf(
+                buf, sizeof(buf),
+                "NVIDIA DLSS Frame Generation ready (2x on %s)",
+                gpu.name.empty() ? "RTX GPU" : gpu.name.c_str()
+            );
+        }
+        status = buf;
+        return true;
+    }
+
+    bool ensurePipelines(ID3D12Device* dev, HMODULE hD3d12) {
+        if (encodePso && decodePso && convRootSig && fgDescHeap) return true;
+        if (!dev || !hD3d12) return false;
+
+        if (!hD3dCompiler) {
+            hD3dCompiler = LoadLibraryW(L"d3dcompiler_47.dll");
+            if (!hD3dCompiler) {
+                status = "DLSS FG error: d3dcompiler_47.dll missing";
+                return false;
+            }
+        }
+        using PFN_D3DCompile = HRESULT(WINAPI*)(
+            LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
+            LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+        auto fnCompile = reinterpret_cast<PFN_D3DCompile>(GetProcAddress(hD3dCompiler, "D3DCompile"));
+        auto fnSerializeRS = reinterpret_cast<HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**)>(
+            GetProcAddress(hD3d12, "D3D12SerializeVersionedRootSignature"));
+        if (!fnCompile || !fnSerializeRS) return false;
+
+        if (!fgDescHeap) {
+            D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            hd.NumDescriptors = 8;
+            hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&fgDescHeap)))) return false;
+            fgDescSize = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+
+        if (!convRootSig) {
+            D3D12_DESCRIPTOR_RANGE1 rSrv = {};
+            rSrv.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            rSrv.NumDescriptors = 2;
+            rSrv.BaseShaderRegister = 0;
+            rSrv.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+
+            D3D12_DESCRIPTOR_RANGE1 rUav = {};
+            rUav.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            rUav.NumDescriptors = 1;
+            rUav.BaseShaderRegister = 0;
+            rUav.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+
+            D3D12_ROOT_PARAMETER1 rp[3] = {};
+            rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            rp[0].Constants.ShaderRegister = 0;
+            rp[0].Constants.RegisterSpace = 0;
+            rp[0].Constants.Num32BitValues = 16;
+            rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            rp[1].DescriptorTable.NumDescriptorRanges = 1;
+            rp[1].DescriptorTable.pDescriptorRanges = &rSrv;
+            rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            rp[2].DescriptorTable.NumDescriptorRanges = 1;
+            rp[2].DescriptorTable.pDescriptorRanges = &rUav;
+            rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsd = {};
+            rsd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+            rsd.Desc_1_1.NumParameters = 3;
+            rsd.Desc_1_1.pParameters = rp;
+            ComPtr<ID3DBlob> rsBlob, errBlob;
+            if (FAILED(fnSerializeRS(&rsd, &rsBlob, &errBlob))) return false;
+            if (FAILED(dev->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&convRootSig)))) return false;
+        }
+
+        static const char* kEncodeHlsl = R"HLSL(
+cbuffer FgConvCB : register(b0) {
+    uint gDstW;
+    uint gDstH;
+    uint gSrcW;
+    uint gSrcH;
+    uint gDepthW;
+    uint gDepthH;
+    uint gModeFlags;
+    uint gPad0;
+    float4 gBgTop;
+    float4 gBgBot;
+};
+Texture2D<float4> gSrcColor : register(t0);
+Texture2D<float>  gCompDepth : register(t1);
+RWTexture2D<float4> gDstOut : register(u0);
+
+float3 linearToPQ(float3 lin) {
+    float3 Y = clamp(lin, 0.0, 100.0) * 0.01;
+    float3 Yp = pow(Y, 0.1593017578125);
+    float3 num = 0.8359375 + 18.8515625 * Yp;
+    float3 den = 1.0 + 18.6875 * Yp;
+    return saturate(pow(num / den, 78.84375));
+}
+
+float3 linearToSdr(float3 lin) {
+    float3 c = max(lin, 0.0);
+    float3 t = c / (1.0 + c);
+    return saturate(pow(t, 1.0 / 2.2));
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= gDstW || tid.y >= gDstH) return;
+    uint sx = (gSrcW == gDstW) ? tid.x : min((tid.x * gSrcW) / max(gDstW, 1u), gSrcW - 1u);
+    uint sy = (gSrcH == gDstH) ? tid.y : min((tid.y * gSrcH) / max(gDstH, 1u), gSrcH - 1u);
+    float4 c = gSrcColor.Load(int3(sx, sy, 0));
+    float3 rgb = float3(
+        (c.r > 0.0 && c.r < 65000.0) ? c.r : 0.0,
+        (c.g > 0.0 && c.g < 65000.0) ? c.g : 0.0,
+        (c.b > 0.0 && c.b < 65000.0) ? c.b : 0.0
+    );
+    if ((gModeFlags & 2u) != 0u) {
+        uint dx = (gDepthW == gDstW) ? tid.x : min((tid.x * gDepthW) / max(gDstW, 1u), gDepthW - 1u);
+        uint dy = (gDepthH == gDstH) ? tid.y : min((tid.y * gDepthH) / max(gDstH, 1u), gDepthH - 1u);
+        float d = gCompDepth.Load(int3(dx, dy, 0));
+        if (d >= 2.5) {
+            float vy = (float(tid.y) + 0.5) / float(max(gDstH, 1u));
+            rgb = ((gModeFlags & 4u) != 0u) ? lerp(gBgBot.rgb, gBgTop.rgb, saturate(vy)) : gBgTop.rgb;
+        }
+    }
+    float3 enc = ((gModeFlags & 1u) != 0u) ? linearToPQ(rgb) : linearToSdr(rgb);
+    gDstOut[tid.xy] = float4(enc, 1.0);
+}
+)HLSL";
+
+        static const char* kDecodeHlsl = R"HLSL(
+cbuffer FgConvCB : register(b0) {
+    uint gDstW;
+    uint gDstH;
+    uint gSrcW;
+    uint gSrcH;
+    uint gDepthW;
+    uint gDepthH;
+    uint gModeFlags;
+    uint gPad0;
+    float4 gBgTop;
+    float4 gBgBot;
+};
+Texture2D<float4> gSrcEnc : register(t0);
+Texture2D<float>  gUnused : register(t1);
+RWTexture2D<float4> gDstLin : register(u0);
+
+float3 pqToLinear(float3 N) {
+    float3 Np = pow(saturate(N), 1.0 / 78.84375);
+    float3 num = max(Np - 0.8359375, 0.0);
+    float3 den = max(18.8515625 - 18.6875 * Np, 1e-6);
+    return pow(num / den, 1.0 / 0.1593017578125) * 100.0;
+}
+
+float3 sdrToLinear(float3 e) {
+    float3 t = pow(saturate(e), 2.2);
+    return t / max(1.0 - t, 1.0 / 256.0);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= gDstW || tid.y >= gDstH) return;
+    float4 c = gSrcEnc.Load(int3(tid.xy, 0));
+    float3 lin = ((gModeFlags & 1u) != 0u) ? pqToLinear(c.rgb) : sdrToLinear(c.rgb);
+    gDstLin[tid.xy] = float4(lin, 1.0);
+}
+)HLSL";
+
+        constexpr UINT kOpt3 = (1u << 15);
+        ComPtr<ID3DBlob> encBlob, decBlob, errBlob;
+        if (FAILED(fnCompile(kEncodeHlsl, std::strlen(kEncodeHlsl), "fg_encode.hlsl", nullptr, nullptr, "main", "cs_5_0", kOpt3, 0, &encBlob, &errBlob))) {
+            return false;
+        }
+        if (FAILED(fnCompile(kDecodeHlsl, std::strlen(kDecodeHlsl), "fg_decode.hlsl", nullptr, nullptr, "main", "cs_5_0", kOpt3, 0, &decBlob, &errBlob))) {
+            return false;
+        }
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = convRootSig.Get();
+        pd.CS.pShaderBytecode = encBlob->GetBufferPointer();
+        pd.CS.BytecodeLength = encBlob->GetBufferSize();
+        if (FAILED(dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&encodePso)))) return false;
+
+        pd.CS.pShaderBytecode = decBlob->GetBufferPointer();
+        pd.CS.BytecodeLength = decBlob->GetBufferSize();
+        if (FAILED(dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&decodePso)))) return false;
+
+        return true;
+    }
+
+    void releaseFeature() {
+        if (fgHandle) {
+            NVSDK_NGX_D3D12_ReleaseFeature(fgHandle);
+            fgHandle = nullptr;
+        }
+        if (disableInterpRb && disableInterpRbPtr) {
+            D3D12_RANGE wr = { 0, 0 };
+            disableInterpRb->Unmap(0, &wr);
+            disableInterpRbPtr = nullptr;
+        }
+        for (uint32_t i = 0; i < kMaxGeneratedFrames; ++i) {
+            if (genReadback[i] && genReadbackPtr[i]) {
+                D3D12_RANGE wr = { 0, 0 };
+                genReadback[i]->Unmap(0, &wr);
+                genReadbackPtr[i] = nullptr;
+            }
+            genReadback[i].Reset();
+        }
+        backbufferTex.Reset();
+        outputRealTex.Reset();
+        outputInterpTex.Reset();
+        decodedTex.Reset();
+        disableInterpBuf.Reset();
+        disableInterpRb.Reset();
+        curDisplayW = curDisplayH = curRenderW = curRenderH = 0;
+        curDynRes = false;
+        genRowPitch = 0;
+        resetHistory();
+    }
+
+    bool ensureFeature(
+        ID3D12Device* dev,
+        HMODULE hD3d12,
+        ID3D12CommandAllocator* alloc,
+        ID3D12GraphicsCommandList* cmdList,
+        ID3D12CommandQueue* queue,
+        const std::function<void()>& waitFn,
+        uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh
+    ) {
+        if (!available || !fgParams || !dev || dw < 64u || dh < 64u) return false;
+        const bool dynRes = (rw != dw || rh != dh);
+        if (fgHandle && backbufferTex && outputInterpTex && decodedTex &&
+            curDisplayW == dw && curDisplayH == dh &&
+            curRenderW == rw && curRenderH == rh &&
+            curDynRes == dynRes) {
+            return true;
+        }
+        if (!ensurePipelines(dev, hD3d12)) return false;
+
+        waitFn();
+        releaseFeature();
+
+        auto tryCreate = [&](DXGI_FORMAT fmt) -> bool {
+            alloc->Reset();
+            cmdList->Reset(alloc, nullptr);
+            fgParams->Set(NVSDK_NGX_Parameter_CreationNodeMask, static_cast<unsigned int>(1u));
+            fgParams->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, static_cast<unsigned int>(1u));
+            fgParams->Set(NVSDK_NGX_Parameter_Width, static_cast<unsigned int>(dw));
+            fgParams->Set(NVSDK_NGX_Parameter_Height, static_cast<unsigned int>(dh));
+            fgParams->Set("DLSSG.Width", static_cast<unsigned int>(dw));
+            fgParams->Set("DLSSG.Height", static_cast<unsigned int>(dh));
+            fgParams->Set("DLSSG.BackbufferFormat", static_cast<unsigned int>(fmt));
+            fgParams->Set("DLSSG.InternalWidth", static_cast<unsigned int>(rw));
+            fgParams->Set("DLSSG.InternalHeight", static_cast<unsigned int>(rh));
+            fgParams->Set("DLSSG.DynamicResolution", static_cast<unsigned int>(dynRes ? 1u : 0u));
+
+            NVSDK_NGX_Result r = NVSDK_NGX_D3D12_CreateFeature(
+                cmdList,
+                static_cast<NVSDK_NGX_Feature>(11), // NVSDK_NGX_Feature_FrameGeneration
+                fgParams,
+                &fgHandle
+            );
+            cmdList->Close();
+            if (NVSDK_NGX_FAILED(r) || !fgHandle) {
+                fgHandle = nullptr;
+                return false;
+            }
+            ID3D12CommandList* lists[] = { cmdList };
+            queue->ExecuteCommandLists(1, lists);
+            waitFn();
+            return true;
+        };
+
+        if (tryCreate(DXGI_FORMAT_R10G10B10A2_UNORM)) {
+            bbFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
+            usePqHdr = true;
+        } else if (tryCreate(DXGI_FORMAT_R8G8B8A8_UNORM)) {
+            bbFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+            usePqHdr = false;
+        } else {
+            releaseFeature();
+            return false;
+        }
+
+        auto hpDef = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        auto makeTex2D = [&](DXGI_FORMAT fmt, ComPtr<ID3D12Resource>& out) -> bool {
+            D3D12_RESOURCE_DESC td = {};
+            td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            td.Width = dw;
+            td.Height = dh;
+            td.DepthOrArraySize = 1;
+            td.MipLevels = 1;
+            td.Format = fmt;
+            td.SampleDesc.Count = 1;
+            td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            return SUCCEEDED(dev->CreateCommittedResource(
+                &hpDef, D3D12_HEAP_FLAG_NONE, &td,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&out)));
+        };
+
+        if (!makeTex2D(bbFormat, backbufferTex) ||
+            !makeTex2D(bbFormat, outputRealTex) ||
+            !makeTex2D(bbFormat, outputInterpTex) ||
+            !makeTex2D(DXGI_FORMAT_R16G16B16A16_FLOAT, decodedTex)) {
+            releaseFeature();
+            return false;
+        }
+
+        auto rdDis = makeBufferDesc(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (FAILED(dev->CreateCommittedResource(
+                &hpDef, D3D12_HEAP_FLAG_NONE, &rdDis,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&disableInterpBuf)))) {
+            releaseFeature();
+            return false;
+        }
+        auto hpRb = makeHeapProps(D3D12_HEAP_TYPE_READBACK);
+        auto rdDisRb = makeBufferDesc(256);
+        if (FAILED(dev->CreateCommittedResource(
+                &hpRb, D3D12_HEAP_FLAG_NONE, &rdDisRb,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&disableInterpRb)))) {
+            releaseFeature();
+            return false;
+        }
+        disableInterpRb->Map(0, nullptr, reinterpret_cast<void**>(&disableInterpRbPtr));
+
+        genRowPitch = static_cast<uint32_t>(alignUp(static_cast<uint64_t>(dw) * 8u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        const uint32_t rbSlots = static_cast<uint32_t>(std::clamp(maxMultiplier - 1, 1, static_cast<int>(kMaxGeneratedFrames)));
+        auto rdRb = makeBufferDesc(static_cast<uint64_t>(genRowPitch) * dh);
+        for (uint32_t i = 0; i < rbSlots; ++i) {
+            if (FAILED(dev->CreateCommittedResource(
+                    &hpRb, D3D12_HEAP_FLAG_NONE, &rdRb,
+                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&genReadback[i])))) {
+                releaseFeature();
+                return false;
+            }
+            genReadback[i]->Map(0, nullptr, reinterpret_cast<void**>(&genReadbackPtr[i]));
+        }
+
+        // Write static descriptors for FG internal textures (slots 2, 4, 5)
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvInterp = {};
+        srvInterp.Format = bbFormat;
+        srvInterp.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvInterp.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvInterp.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(outputInterpTex.Get(), &srvInterp, fgCpu(2));
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uavBb = {};
+        uavBb.Format = bbFormat;
+        uavBb.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        dev->CreateUnorderedAccessView(backbufferTex.Get(), nullptr, &uavBb, fgCpu(4));
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uavDec = {};
+        uavDec.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        uavDec.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        dev->CreateUnorderedAccessView(decodedTex.Get(), nullptr, &uavDec, fgCpu(5));
+
+        curDisplayW = dw;
+        curDisplayH = dh;
+        curRenderW = rw;
+        curRenderH = rh;
+        curDynRes = dynRes;
+        resetHistory();
+        return true;
+    }
+
+    // All input textures must be in D3D12_RESOURCE_STATE_UNORDERED_ACCESS on entry,
+    // and are restored to D3D12_RESOURCE_STATE_UNORDERED_ACCESS on exit.
+    bool evaluateMultiFrame(
+        ID3D12Device* dev,
+        ID3D12CommandAllocator* alloc,
+        ID3D12GraphicsCommandList* cmdList,
+        ID3D12CommandQueue* queue,
+        const std::function<void()>& waitFn,
+        ID3D12Resource* colorSrcTex,
+        uint32_t srcW, uint32_t srcH,
+        ID3D12Resource* compDepthTex,
+        ID3D12Resource* ndcDepthTex,
+        ID3D12Resource* motionVecTex,
+        uint32_t rw, uint32_t rh,
+        uint32_t dw, uint32_t dh,
+        const RtxFrameParams& params,
+        float jitterX, float jitterY,
+        uint32_t requestedMult,
+        bool forceReset
+    ) {
+        lastGeneratedCount = 0;
+        if (!available || !fgHandle || !fgParams || !colorSrcTex || !ndcDepthTex || !motionVecTex || !compDepthTex) {
+            return false;
+        }
+        const uint32_t clampedMult = static_cast<uint32_t>(std::clamp<int>(
+            static_cast<int>(requestedMult), 2, std::max(maxMultiplier, 2)));
+        const uint32_t numGenWanted = std::min(clampedMult - 1u, kMaxGeneratedFrames);
+        if (!genReadback[numGenWanted - 1u]) return false;
+
+        // Bind per-frame dynamic SRVs into slots 0, 1, 3
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvColor = {};
+        srvColor.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        srvColor.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvColor.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvColor.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(colorSrcTex, &srvColor, fgCpu(0));
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvDepth = {};
+        srvDepth.Format = DXGI_FORMAT_R32_FLOAT;
+        srvDepth.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvDepth.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvDepth.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(compDepthTex, &srvDepth, fgCpu(1));
+        dev->CreateShaderResourceView(compDepthTex, &srvDepth, fgCpu(3));
+
+        // Build row-major D3D12 clip-space matrices in double precision for numerical stability across large far clip planes
+        float viewToClip[16] = {};
+        float clipToView[16] = {};
+        float clipToLens[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        };
+        double curVpD3d[16] = {};
+        double invCurVpD3d[16] = {};
+        float clipToPrevClip[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        };
+        float prevClipToClip[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        };
+
+        bool matricesOk = false;
+        if (params.hasViewProjMatrices) {
+            double viewD[16], projD[16], invProjD[16];
+            for (int i = 0; i < 16; ++i) {
+                viewD[i] = static_cast<double>(params.viewMatrix[i]);
+                projD[i] = static_cast<double>(params.projMatrix[i]);
+                viewToClip[i] = params.projMatrix[i];
+            }
+            mul4x4d(viewD, projD, curVpD3d);
+            bool invProjOk = invert4x4d(projD, invProjD);
+            bool invVpOk = invert4x4d(curVpD3d, invCurVpD3d);
+            if (invProjOk && invVpOk) {
+                for (int i = 0; i < 16; ++i) clipToView[i] = static_cast<float>(invProjD[i]);
+                matricesOk = true;
+                if (hasPrevVpD3d) {
+                    double c2pD[16], p2cD[16];
+                    mul4x4d(invCurVpD3d, prevVpD3d, c2pD);
+                    if (invert4x4d(c2pD, p2cD)) {
+                        for (int i = 0; i < 16; ++i) {
+                            clipToPrevClip[i] = static_cast<float>(c2pD[i]);
+                            prevClipToClip[i] = static_cast<float>(p2cD[i]);
+                        }
+                    } else {
+                        matricesOk = false;
+                    }
+                }
+            }
+        }
+        const bool doReset = forceReset || resetPending || !hasPrevVpD3d || !matricesOk;
+
+        ++backbufferFrameId;
+
+        FgConvConstants convCb = {};
+        convCb.dstW = dw;
+        convCb.dstH = dh;
+        convCb.srcW = srcW;
+        convCb.srcH = srcH;
+        convCb.depthW = rw;
+        convCb.depthH = rh;
+        convCb.modeFlags = (usePqHdr ? 1u : 0u)
+                         | (params.fgFillBgOnMiss ? 2u : 0u)
+                         | (params.fgBgGradient ? 4u : 0u);
+        convCb.bgTop[0] = params.fgBgTop[0]; convCb.bgTop[1] = params.fgBgTop[1]; convCb.bgTop[2] = params.fgBgTop[2]; convCb.bgTop[3] = 1.0f;
+        convCb.bgBot[0] = params.fgBgBot[0]; convCb.bgBot[1] = params.fgBgBot[1]; convCb.bgBot[2] = params.fgBgBot[2]; convCb.bgBot[3] = 1.0f;
+
+        alloc->Reset();
+        cmdList->Reset(alloc, nullptr);
+
+        D3D12_RESOURCE_BARRIER bIn[4] = {
+            makeTransition(colorSrcTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            makeTransition(compDepthTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            makeTransition(ndcDepthTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            makeTransition(motionVecTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+        };
+        cmdList->ResourceBarrier(4, bIn);
+
+        // 1. Encode RGBA16F linear -> R10G10B10A2 ST.2084 PQ (or RGBA8 SDR) backbuffer
+        ID3D12DescriptorHeap* heaps[] = { fgDescHeap.Get() };
+        cmdList->SetDescriptorHeaps(1, heaps);
+        cmdList->SetComputeRootSignature(convRootSig.Get());
+        cmdList->SetPipelineState(encodePso.Get());
+        cmdList->SetComputeRoot32BitConstants(0, 16, &convCb, 0);
+        cmdList->SetComputeRootDescriptorTable(1, fgGpu(0));
+        cmdList->SetComputeRootDescriptorTable(2, fgGpu(4));
+        const uint32_t gx = (dw + 7u) / 8u;
+        const uint32_t gy = (dh + 7u) / 8u;
+        cmdList->Dispatch(gx, gy, 1);
+
+        auto bBbToSrv = makeTransition(backbufferTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        cmdList->ResourceBarrier(1, &bBbToSrv);
+
+        // 2. Populate NGX DLSS-G evaluation parameters (shared across 1..K multi-frame calls)
+        fgParams->Set("DLSSG.Backbuffer", backbufferTex.Get());
+        fgParams->Set("DLSSG.Depth", ndcDepthTex);
+        fgParams->Set("DLSSG.MVecs", motionVecTex);
+        fgParams->Set("DLSSG.HUDLess", static_cast<ID3D12Resource*>(nullptr));
+        fgParams->Set("DLSSG.UI", static_cast<ID3D12Resource*>(nullptr));
+        fgParams->Set("DLSSG.UIAlpha", static_cast<ID3D12Resource*>(nullptr));
+        fgParams->Set("DLSSG.BidirectionalDistortionField", static_cast<ID3D12Resource*>(nullptr));
+        fgParams->Set("DLSSG.OutputInterpolated", outputInterpTex.Get());
+        fgParams->Set("DLSSG.OutputReal", outputRealTex.Get());
+        fgParams->Set("DLSSG.OutputDisableInterpolation", disableInterpBuf.Get());
+        fgParams->Set("DLSSG.BackbufferFrameID", static_cast<unsigned long long>(backbufferFrameId));
+
+        fgParams->Set("DLSSG.CameraViewToClip", static_cast<void*>(viewToClip));
+        fgParams->Set("DLSSG.ClipToCameraView", static_cast<void*>(clipToView));
+        fgParams->Set("DLSSG.ClipToLensClip", static_cast<void*>(clipToLens));
+        fgParams->Set("DLSSG.ClipToPrevClip", static_cast<void*>(clipToPrevClip));
+        fgParams->Set("DLSSG.PrevClipToClip", static_cast<void*>(prevClipToClip));
+
+        fgParams->Set("DLSSG.JitterOffsetX", jitterX);
+        fgParams->Set("DLSSG.JitterOffsetY", jitterY);
+        fgParams->Set("DLSSG.MvecScaleX", 1.0f / static_cast<float>(std::max(rw, 1u)));
+        fgParams->Set("DLSSG.MvecScaleY", 1.0f / static_cast<float>(std::max(rh, 1u)));
+        fgParams->Set("DLSSG.CameraPinholeOffsetX", 0.0f);
+        fgParams->Set("DLSSG.CameraPinholeOffsetY", 0.0f);
+
+        fgParams->Set("DLSSG.CameraPosX", params.camPos[0]);
+        fgParams->Set("DLSSG.CameraPosY", params.camPos[1]);
+        fgParams->Set("DLSSG.CameraPosZ", params.camPos[2]);
+        // Match D3D12 flipped-Y projection in fp.projMatrix
+        fgParams->Set("DLSSG.CameraUpX", -params.camUp[0]);
+        fgParams->Set("DLSSG.CameraUpY", -params.camUp[1]);
+        fgParams->Set("DLSSG.CameraUpZ", -params.camUp[2]);
+        fgParams->Set("DLSSG.CameraRightX", params.camRight[0]);
+        fgParams->Set("DLSSG.CameraRightY", params.camRight[1]);
+        fgParams->Set("DLSSG.CameraRightZ", params.camRight[2]);
+        fgParams->Set("DLSSG.CameraFwdX", params.camFwd[0]);
+        fgParams->Set("DLSSG.CameraFwdY", params.camFwd[1]);
+        fgParams->Set("DLSSG.CameraFwdZ", params.camFwd[2]);
+
+        fgParams->Set("DLSSG.CameraNear", std::max(params.camNear, 1e-4f));
+        fgParams->Set("DLSSG.CameraFar", std::max(params.camFar, params.camNear + 1.0f));
+        fgParams->Set("DLSSG.CameraFOV", std::clamp(params.camFovY, 0.05f, 3.0f));
+        fgParams->Set("DLSSG.CameraAspectRatio", static_cast<float>(dw) / static_cast<float>(std::max(dh, 1u)));
+
+        fgParams->Set("DLSSG.ColorBuffersHDR", static_cast<unsigned int>(usePqHdr ? 1u : 0u));
+        fgParams->Set("DLSSG.DepthInverted", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.CameraMotionIncluded", static_cast<unsigned int>(1u));
+        fgParams->Set("DLSSG.AutomodeOverrideReset", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.NotRenderingGameFrames", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.OrthoProjection", static_cast<unsigned int>(params.camIsOrtho ? 1u : 0u));
+        fgParams->Set("DLSSG.MvecInvalidValue", 0.0f);
+        fgParams->Set("DLSSG.MvecDilated", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.MvecJittered", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.MenuDetectionEnabled", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.MinRelativeLinearDepthObjectSeparation", 40.0f);
+
+        fgParams->Set("DLSSG.BackbufferSubrectBaseX", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.BackbufferSubrectBaseY", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.BackbufferSubrectWidth", static_cast<unsigned int>(dw));
+        fgParams->Set("DLSSG.BackbufferSubrectHeight", static_cast<unsigned int>(dh));
+        fgParams->Set("DLSSG.MVecsSubrectBaseX", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.MVecsSubrectBaseY", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.MVecsSubrectWidth", static_cast<unsigned int>(rw));
+        fgParams->Set("DLSSG.MVecsSubrectHeight", static_cast<unsigned int>(rh));
+        fgParams->Set("DLSSG.DepthSubrectBaseX", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.DepthSubrectBaseY", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.DepthSubrectWidth", static_cast<unsigned int>(rw));
+        fgParams->Set("DLSSG.DepthSubrectHeight", static_cast<unsigned int>(rh));
+        fgParams->Set("DLSSG.HUDLessSubrectBaseX", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.HUDLessSubrectBaseY", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.HUDLessSubrectWidth", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.HUDLessSubrectHeight", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.UISubrectBaseX", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.UISubrectBaseY", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.UISubrectWidth", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.UISubrectHeight", static_cast<unsigned int>(0u));
+
+        // 3. Evaluate DLSS-G for each intermediate frame idx = 1 .. K (or 1 history-priming call on reset)
+        const uint32_t evalLoops = doReset ? 1u : numGenWanted;
+        bool evalOk = true;
+        for (uint32_t idx = 1u; idx <= evalLoops; ++idx) {
+            fgParams->Set("DLSSG.MultiFrameCount", static_cast<unsigned int>(doReset ? 1u : numGenWanted));
+            fgParams->Set("DLSSG.MultiFrameIndex", static_cast<unsigned int>(idx));
+            fgParams->Set("DLSSG.Reset", static_cast<unsigned int>(doReset ? 1u : 0u));
+
+            NVSDK_NGX_Result er = NVSDK_NGX_D3D12_EvaluateFeature(cmdList, fgHandle, fgParams, nullptr);
+            if (NVSDK_NGX_FAILED(er)) {
+                evalOk = false;
+                break;
+            }
+
+            if (!doReset) {
+                if (idx == 1u) {
+                    auto bDisToSrc = makeTransition(disableInterpBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    cmdList->ResourceBarrier(1, &bDisToSrc);
+                    cmdList->CopyBufferRegion(disableInterpRb.Get(), 0, disableInterpBuf.Get(), 0, 4);
+                    auto bDisToUav = makeTransition(disableInterpBuf.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    cmdList->ResourceBarrier(1, &bDisToUav);
+                }
+                auto bInterpToSrv = makeTransition(outputInterpTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                cmdList->ResourceBarrier(1, &bInterpToSrv);
+
+                // Re-bind descriptor heap, root sig, and decode PSO (NGX alters D3D12 command list state!)
+                cmdList->SetDescriptorHeaps(1, heaps);
+                cmdList->SetComputeRootSignature(convRootSig.Get());
+                cmdList->SetPipelineState(decodePso.Get());
+                cmdList->SetComputeRoot32BitConstants(0, 16, &convCb, 0);
+                cmdList->SetComputeRootDescriptorTable(1, fgGpu(2));
+                cmdList->SetComputeRootDescriptorTable(2, fgGpu(5));
+                cmdList->Dispatch(gx, gy, 1);
+
+                D3D12_RESOURCE_BARRIER bAfterDec[2] = {
+                    makeTransition(decodedTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    makeTransition(outputInterpTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                };
+                cmdList->ResourceBarrier(2, bAfterDec);
+
+                D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
+                srcLoc.pResource = decodedTex.Get();
+                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
+                dstLoc.pResource = genReadback[idx - 1u].Get();
+                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                dstLoc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                dstLoc.PlacedFootprint.Footprint.Width = dw;
+                dstLoc.PlacedFootprint.Footprint.Height = dh;
+                dstLoc.PlacedFootprint.Footprint.Depth = 1;
+                dstLoc.PlacedFootprint.Footprint.RowPitch = genRowPitch;
+                cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+                auto bDecRestore = makeTransition(decodedTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                cmdList->ResourceBarrier(1, &bDecRestore);
+            } else {
+                D3D12_RESOURCE_BARRIER bUav[3] = {
+                    makeUavBarrier(outputInterpTex.Get()),
+                    makeUavBarrier(outputRealTex.Get()),
+                    makeUavBarrier(disableInterpBuf.Get())
+                };
+                cmdList->ResourceBarrier(3, bUav);
+            }
+        }
+
+        // 4. Restore all shared textures back to UNORDERED_ACCESS
+        D3D12_RESOURCE_BARRIER bRestore[5] = {
+            makeTransition(backbufferTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            makeTransition(colorSrcTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            makeTransition(compDepthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            makeTransition(ndcDepthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            makeTransition(motionVecTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+        };
+        cmdList->ResourceBarrier(5, bRestore);
+
+        cmdList->Close();
+        ID3D12CommandList* lists[] = { cmdList };
+        queue->ExecuteCommandLists(1, lists);
+        waitFn();
+
+        if (params.hasViewProjMatrices) {
+            std::memcpy(prevVpD3d, curVpD3d, sizeof(prevVpD3d));
+            hasPrevVpD3d = true;
+        }
+        resetPending = false;
+
+        if (doReset || !evalOk) {
+            return evalOk;
+        }
+
+        // Honor DLSS-G automatic scene-cut detection hint
+        if (disableInterpRbPtr && disableInterpRbPtr[0] != 0u) {
+            lastGeneratedCount = 0;
+            return true;
+        }
+
+        const size_t tightRow = static_cast<size_t>(dw) * 8u;
+        const size_t elemCount = static_cast<size_t>(dw) * dh * 4u;
+        for (uint32_t i = 0; i < numGenWanted; ++i) {
+            hostGenFrames[i].resize(elemCount);
+            const uint8_t* src = genReadbackPtr[i];
+            if (!src) {
+                lastGeneratedCount = 0;
+                return false;
+            }
+            uint8_t* dst = reinterpret_cast<uint8_t*>(hostGenFrames[i].data());
+            if (static_cast<size_t>(genRowPitch) == tightRow) {
+                std::memcpy(dst, src, tightRow * dh);
+            } else {
+                for (uint32_t y = 0; y < dh; ++y) {
+                    std::memcpy(dst + y * tightRow, src + static_cast<size_t>(y) * genRowPitch, tightRow);
+                }
+            }
+        }
+        lastGeneratedCount = numGenWanted;
+        lastGeneratedW = dw;
+        lastGeneratedH = dh;
+        return true;
+    }
+
+    void shutdown() {
+        if (isProcessShuttingDown()) {
+            fgHandle = nullptr;
+            fgParams = nullptr;
+            disableInterpRbPtr = nullptr;
+            for (uint32_t i = 0; i < kMaxGeneratedFrames; ++i) genReadbackPtr[i] = nullptr;
+            available = false;
+            maxMultiplier = 1;
+            lastGeneratedCount = 0;
+            return;
+        }
+        releaseFeature();
+        encodePso.Reset();
+        decodePso.Reset();
+        convRootSig.Reset();
+        fgDescHeap.Reset();
+        if (fgParams) {
+            NVSDK_NGX_D3D12_DestroyParameters(fgParams);
+            fgParams = nullptr;
+        }
+        if (hD3dCompiler) {
+            FreeLibrary(hD3dCompiler);
+            hD3dCompiler = nullptr;
+        }
+        available = false;
+        maxMultiplier = 1;
+        lastGeneratedCount = 0;
+    }
+#else
+    bool init(ID3D12Device*, bool, const RtxGpuInfo&, const std::string&) {
+        available = false;
+        maxMultiplier = 1;
+        status = "DLSS Frame Generation disabled (built without NGX SDK)";
+        return false;
+    }
+    bool ensureFeature(ID3D12Device*, HMODULE, ID3D12CommandAllocator*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, const std::function<void()>&, uint32_t, uint32_t, uint32_t, uint32_t) {
+        return false;
+    }
+    bool evaluateMultiFrame(ID3D12Device*, ID3D12CommandAllocator*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, const std::function<void()>&, ID3D12Resource*, uint32_t, uint32_t, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, uint32_t, uint32_t, uint32_t, uint32_t, const RtxFrameParams&, float, float, uint32_t, bool) {
+        lastGeneratedCount = 0;
+        return false;
+    }
+    void shutdown() {
+        available = false;
+        maxMultiplier = 1;
+        lastGeneratedCount = 0;
+    }
 #endif
 };
 
@@ -1263,8 +2250,12 @@ struct RtxEngine::Impl {
     bool oidnAuxDirty = true;
     uint32_t nextCpuOidnTarget = 16u;
 
-    // NVIDIA DLSS 4.5+ Super Resolution (K/L/M) & Ray Reconstruction (RR2)
+    // Detected DXR GPU info (model name, vendor/device ID, RTX series, FG HW cap)
+    RtxGpuInfo gpuInfo;
+
+    // NVIDIA DLSS 4.5+ Super Resolution (K/L/M), Ray Reconstruction (RR2), & Frame Generation (DLSS-G)
     DlssBackend dlss;
+    DlssFgBackend dlssFg;
     float prevFrameViewProj[16] = {};
     bool hasPrevFrame = false;
     bool dlssResetPending = true;
@@ -1608,6 +2599,16 @@ struct RtxEngine::Impl {
             err = "No DXR Tier 1.1 capable GPU found";
             return false;
         }
+        if (chosen) {
+            DXGI_ADAPTER_DESC1 chosenDesc = {};
+            if (SUCCEEDED(chosen->GetDesc1(&chosenDesc))) {
+                gpuInfo = RtxEngine::classifyNvidiaGpu(
+                    wideToUtf8(chosenDesc.Description),
+                    chosenDesc.VendorId,
+                    chosenDesc.DeviceId
+                );
+            }
+        }
 
         D3D12_COMMAND_QUEUE_DESC qd = {};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -1837,6 +2838,8 @@ struct RtxEngine::Impl {
 
         // Optional: initialize NVIDIA DLSS 4.5+ Super Resolution & Ray Reconstruction (2nd-Gen Transformer)
         dlss.init(device.Get(), shaderDir);
+        // Optional: query NVIDIA DLSS Frame Generation (DLSS 3 / DLSS 4 & 4.5 Multi Frame Generation) capabilities
+        dlssFg.init(device.Get(), dlss.ngxInited, gpuInfo, shaderDir);
 
         available = true;
         return true;
@@ -1844,6 +2847,7 @@ struct RtxEngine::Impl {
 
     void shutdown() {
         if (isProcessShuttingDown()) {
+            dlssFg.shutdown();
             dlss.shutdown();
             oidn.shutdown();
             available = false;
@@ -1851,6 +2855,7 @@ struct RtxEngine::Impl {
             return;
         }
         waitGpu();
+        dlssFg.shutdown();
         dlss.shutdown();
         oidn.shutdown();
         if (frameCbBuf && frameCbPtr) { frameCbBuf->Unmap(0, nullptr); frameCbPtr = nullptr; }
@@ -2212,6 +3217,7 @@ struct RtxEngine::Impl {
         pendingDynStart = pendingDynCount = 0;
         blasList.clear();
         overlayBlasList.clear();
+        overlayBlasRecords.clear();
         overlayTlasInstances.clear();
         overlayTlasFirstTri.clear();
         tlasBuf.Reset();
@@ -2264,15 +3270,24 @@ struct RtxEngine::Impl {
 
             auto planPart = [&](const std::vector<uint32_t>& idxList, const std::vector<uint32_t>& matList, bool isOpaque) {
                 if (idxList.size() < 3 || matList.empty()) return;
-                SubGeom sg = {};
-                sg.firstIndex = static_cast<uint32_t>(curIndices);
-                sg.indexCount = static_cast<uint32_t>(idxList.size());
-                sg.firstTri = static_cast<uint32_t>(curTris);
-                sg.instanceMask = mask;
-                sg.opaque = isOpaque;
-                sg.isDynamic = isDynamic;
-                sg.instMeshIdx = instMeshIdx;
-                subGeoms.push_back(sg);
+                const size_t totalTris = std::min(idxList.size() / 3u, matList.size());
+                // Chunk huge static groups (>3M tris) into ~3M-tri BLAS slices:
+                // keeps VB/IB/TriMat layout 100% identical while slashing peak BLAS scratch & pre-compaction VRAM by ~5x!
+                const size_t kMaxStaticBlasTris = 3000000u;
+                const bool doChunk = (!isDynamic && instMeshIdx < 0 && totalTris > kMaxStaticBlasTris);
+                const size_t stepTris = doChunk ? kMaxStaticBlasTris : totalTris;
+                for (size_t tOff = 0; tOff < totalTris; tOff += stepTris) {
+                    const size_t tCnt = std::min(stepTris, totalTris - tOff);
+                    SubGeom sg = {};
+                    sg.firstIndex = static_cast<uint32_t>(curIndices + tOff * 3u);
+                    sg.indexCount = static_cast<uint32_t>(tCnt * 3u);
+                    sg.firstTri = static_cast<uint32_t>(curTris + tOff);
+                    sg.instanceMask = mask;
+                    sg.opaque = isOpaque;
+                    sg.isDynamic = isDynamic;
+                    sg.instMeshIdx = instMeshIdx;
+                    subGeoms.push_back(sg);
+                }
                 curIndices += idxList.size();
                 curTris += matList.size();
             };
@@ -2325,9 +3340,9 @@ struct RtxEngine::Impl {
         dynVertCap = std::max<uint32_t>(dynVertCount * 2u, hugeScene ? 65536u : 262144u);
         dynIdxCap = std::max<uint32_t>(dynIdxCount * 2u, hugeScene ? 196608u : 786432u);
         dynTriCap = std::max<uint32_t>(dynTriCount * 2u, hugeScene ? 65536u : 262144u);
-        const uint32_t kOverlayVertReserve = hugeScene ? 32768u : 131072u;
-        const uint32_t kOverlayIdxReserve = hugeScene ? 98304u : 393216u;
-        const uint32_t kOverlayTriReserve = hugeScene ? 32768u : 131072u;
+        const uint32_t kOverlayVertReserve = hugeScene ? 262144u : 131072u;
+        const uint32_t kOverlayIdxReserve = hugeScene ? 786432u : 393216u;
+        const uint32_t kOverlayTriReserve = hugeScene ? 262144u : 131072u;
         overlayVertStart = dynVertStart + dynVertCap;
         overlayIdxStart = dynIdxStart + dynIdxCap;
         overlayTriStart = dynTriStart + dynTriCap;
@@ -2351,16 +3366,59 @@ struct RtxEngine::Impl {
         // Phase 1: Allocate DEFAULT-heap geometry buffers & stream via ONE reusable 128MB UPLOAD staging buffer!
         // Eliminates 3-4GB simultaneous staging spikes on 35M+ triangle scenes.
         auto hpDef = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        HRESULT lastAllocHr = S_OK;
         auto makeDefBuf = [&](uint64_t bytes, ComPtr<ID3D12Resource>& out) -> bool {
             auto rd = makeBufferDesc(std::max<uint64_t>(bytes, 256u));
-            return SUCCEEDED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&out)));
+            lastAllocHr = device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&out));
+            return SUCCEEDED(lastAllocHr);
         };
-        if (!makeDefBuf(vbBytesTotal, vbBuf) ||
-            !makeDefBuf(ibBytesTotal, ibBuf) ||
-            !makeDefBuf(tmBytesTotal, triMatBuf) ||
-            !makeDefBuf(matBytesTotal, matBuf)) {
-            err = "Failed allocating RTX DEFAULT geometry buffers (VRAM exhausted)";
-            return false;
+        auto tryAllocGeom = [&]() -> bool {
+            vbBuf.Reset(); ibBuf.Reset(); triMatBuf.Reset(); matBuf.Reset();
+            return makeDefBuf(vbBytesTotal, vbBuf) &&
+                   makeDefBuf(ibBytesTotal, ibBuf) &&
+                   makeDefBuf(tmBytesTotal, triMatBuf) &&
+                   makeDefBuf(matBytesTotal, matBuf);
+        };
+        if (!tryAllocGeom()) {
+            // OOM recovery on 12GB GPUs: release optional DLSS-G feature & cached RTs & tighten dynamic/overlay reserves, then retry once!
+            waitGpu();
+            dlssFg.releaseFeature();
+            rtSlots[0].reset();
+            rtSlots[1].reset();
+            activeRtSlot = -1;
+            dynVertCap = std::max<uint32_t>(dynVertCount + 4096u, 16384u);
+            dynIdxCap = std::max<uint32_t>(dynIdxCount + 12288u, 49152u);
+            dynTriCap = std::max<uint32_t>(dynTriCount + 4096u, 16384u);
+            overlayVertStart = dynVertStart + dynVertCap;
+            overlayIdxStart = dynIdxStart + dynIdxCap;
+            overlayTriStart = dynTriStart + dynTriCap;
+            vbCapVerts = overlayVertStart + 4096u;
+            ibCapIndices = overlayIdxStart + 12288u;
+            tmCapTris = overlayTriStart + 4096u;
+            uint64_t retryVbBytes = static_cast<uint64_t>(vbCapVerts) * sizeof(RtxVertex);
+            uint64_t retryIbBytes = static_cast<uint64_t>(ibCapIndices) * sizeof(uint32_t);
+            uint64_t retryTmBytes = static_cast<uint64_t>(tmCapTris) * sizeof(uint32_t);
+            vbBuf.Reset(); ibBuf.Reset(); triMatBuf.Reset(); matBuf.Reset();
+            if (!(makeDefBuf(retryVbBytes, vbBuf) &&
+                  makeDefBuf(retryIbBytes, ibBuf) &&
+                  makeDefBuf(retryTmBytes, triMatBuf) &&
+                  makeDefBuf(matBytesTotal, matBuf))) {
+                HRESULT remHr = device->GetDeviceRemovedReason();
+                char ebuf[256];
+                std::snprintf(
+                    ebuf, sizeof(ebuf),
+                    "Failed allocating RTX DEFAULT geometry buffers (hr=0x%08X removed=0x%08X vb=%uMB ib=%uMB tm=%uMB verts=%llu tris=%llu)",
+                    static_cast<unsigned>(lastAllocHr),
+                    static_cast<unsigned>(remHr),
+                    static_cast<unsigned>(retryVbBytes / (1024ull * 1024ull)),
+                    static_cast<unsigned>(retryIbBytes / (1024ull * 1024ull)),
+                    static_cast<unsigned>(retryTmBytes / (1024ull * 1024ull)),
+                    static_cast<unsigned long long>(curVerts),
+                    static_cast<unsigned long long>(curTris)
+                );
+                err = ebuf;
+                return false;
+            }
         }
 
         const size_t kChunkBytes = 128ull * 1024ull * 1024ull;
@@ -2560,12 +3618,38 @@ struct RtxEngine::Impl {
             auto rdCompInfo = makeBufferDesc(256u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             auto hpRb = makeHeapProps(D3D12_HEAP_TYPE_READBACK);
             auto rdCompRb = makeBufferDesc(256u);
-            if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdScratch, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&sharedScratch))) ||
-                FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdCompInfo, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&compactInfoBuf))) ||
-                FAILED(device->CreateCommittedResource(&hpRb, D3D12_HEAP_FLAG_NONE, &rdCompRb, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&compactInfoRb)))) {
-                cmdList->Close();
-                err = "Failed allocating shared BLAS scratch buffer";
-                return false;
+            HRESULT hrScratch = S_OK;
+            auto tryAllocScratch = [&]() -> bool {
+                sharedScratch.Reset();
+                compactInfoBuf.Reset();
+                compactInfoRb.Reset();
+                hrScratch = device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdScratch, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&sharedScratch));
+                if (FAILED(hrScratch)) return false;
+                hrScratch = device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdCompInfo, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&compactInfoBuf));
+                if (FAILED(hrScratch)) return false;
+                hrScratch = device->CreateCommittedResource(&hpRb, D3D12_HEAP_FLAG_NONE, &rdCompRb, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&compactInfoRb));
+                return SUCCEEDED(hrScratch);
+            };
+            if (!tryAllocScratch()) {
+                // OOM recovery: release DLSS-G + RT slots (lazily recreated on next renderFrame) and retry once!
+                dlssFg.releaseFeature();
+                rtSlots[0].reset();
+                rtSlots[1].reset();
+                activeRtSlot = -1;
+                if (!tryAllocScratch()) {
+                    cmdList->Close();
+                    HRESULT remHr = device->GetDeviceRemovedReason();
+                    char ebuf[256];
+                    std::snprintf(
+                        ebuf, sizeof(ebuf),
+                        "Failed allocating shared BLAS scratch buffer (hr=0x%08X removed=0x%08X scratch=%uMB)",
+                        static_cast<unsigned>(hrScratch),
+                        static_cast<unsigned>(remHr),
+                        static_cast<unsigned>(rdScratch.Width / (1024ull * 1024ull))
+                    );
+                    err = ebuf;
+                    return false;
+                }
             }
         }
 
@@ -2574,9 +3658,27 @@ struct RtxEngine::Impl {
             const auto& bp = blasPlans[si];
             ComPtr<ID3D12Resource> blas;
             auto rdBlas = makeBufferDesc(std::max<uint64_t>(bp.info.ResultDataMaxSizeInBytes, 256u), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-            if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdBlas, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, IID_PPV_ARGS(&blas)))) {
+            HRESULT hrBlas = device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdBlas, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, IID_PPV_ARGS(&blas));
+            if (FAILED(hrBlas)) {
+                dlssFg.releaseFeature();
+                rtSlots[0].reset();
+                rtSlots[1].reset();
+                activeRtSlot = -1;
+                hrBlas = device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdBlas, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, IID_PPV_ARGS(&blas));
+            }
+            if (FAILED(hrBlas)) {
                 cmdList->Close();
-                err = "Failed allocating BLAS buffer (VRAM exhausted at subgeom " + std::to_string(si) + ")";
+                HRESULT remHr = device->GetDeviceRemovedReason();
+                char ebuf[256];
+                std::snprintf(
+                    ebuf, sizeof(ebuf),
+                    "Failed allocating BLAS buffer (subgeom=%zu hr=0x%08X removed=0x%08X size=%uMB)",
+                    si,
+                    static_cast<unsigned>(hrBlas),
+                    static_cast<unsigned>(remHr),
+                    static_cast<unsigned>(rdBlas.Width / (1024ull * 1024ull))
+                );
+                err = ebuf;
                 return false;
             }
 
@@ -3312,6 +4414,22 @@ struct RtxEngine::Impl {
             return false;
         }
 
+        // Validate static NaN-retirement capability BEFORE waitGpu() / cmdList->Reset() so we NEVER
+        // leave cmdList open or mutate pendingDynRefit if we must fall back to full uploadScene()!
+        size_t totalNanVerts = 0;
+        bool invalidNanRange = false;
+        for (const auto& r : retiredStaticVertRanges) {
+            if (r.vertCount == 0) continue;
+            if (r.firstVert + r.vertCount > staticVertCount) {
+                invalidNanRange = true;
+                break;
+            }
+            totalNanVerts += r.vertCount;
+        }
+        if (invalidNanRange || (totalNanVerts > 0 && (staticBlasRecords.empty() || !staticBlasScratch))) {
+            return false;
+        }
+
         waitGpu();
         if (!reuseExistingDyn) {
             pendingDynRefit = false;
@@ -3384,21 +4502,7 @@ struct RtxEngine::Impl {
         }
 
         // 3. Batch all VB/IB/TriMat uploads (NaN retirement + Dynamic region + Overlay region)
-        size_t totalNanVerts = 0;
-        bool invalidNanRange = false;
-        for (const auto& r : retiredStaticVertRanges) {
-            if (r.vertCount == 0) continue;
-            if (r.firstVert + r.vertCount > staticVertCount) {
-                invalidNanRange = true;
-                break;
-            }
-            totalNanVerts += r.vertCount;
-        }
-        if (invalidNanRange || (totalNanVerts > 0 && (staticBlasRecords.empty() || !staticBlasScratch))) {
-            // Cannot NaN-retire retired static meshes without an updatable static BLAS ->
-            // caller MUST fall back to full uploadScene() so no ghost geometry remains!
-            return false;
-        }
+        // (totalNanVerts & staticBlasRecords availability already validated before cmdList->Reset()!)
         const bool hasNan = (totalNanVerts > 0);
         const bool hasDyn = (!dVerts.empty() && !dIndices.empty());
         const bool hasOv = (!ovVerts.empty() && !ovIndices.empty());
@@ -4177,11 +5281,14 @@ struct RtxEngine::Impl {
         if (outVolFogRgba16f) *outVolFogRgba16f = nullptr;
         if (outVolW) *outVolW = 0u;
         if (outVolH) *outVolH = 0u;
+        dlssFg.lastGeneratedCount = 0u;
         if (!available || !hasScene || displayWidth == 0 || displayHeight == 0) return false;
 
-        // Decide whether NVIDIA DLSS 4.5+ Ray Reconstruction (RR2) or Super Resolution (SR) is active.
+        // Decide whether NVIDIA DLSS 4.5+ Ray Reconstruction (RR2), Super Resolution (SR), or Frame Generation (DLSS-G) is active.
         // Keep the single cached DLSS handle intact across orbit start/stop (zero extra VRAM, zero NGX stalls!).
         const bool fastOrbit = params.inInteraction && (params.orbitBoostMode >= 1u);
+        const bool wantDlssFg = params.inPlayback && (params.dlssFgMultiplier >= 2u) && dlssFg.available &&
+                                displayWidth >= 64u && displayHeight >= 64u;
         uint32_t effMode = params.enableDenoise ? params.denoiseMode : 0u;
         bool useDlss = false;
         bool useDlssRr = false;
@@ -4337,7 +5444,7 @@ struct RtxEngine::Impl {
         cb.indirectClamp = params.indirectClamp;
         cb.maxDiffDepth = params.inInteraction ? std::min(params.maxDiffDepth, 1u) : params.maxDiffDepth;
         cb.maxSpecDepth = params.inInteraction ? std::min(params.maxSpecDepth, 1u) : params.maxSpecDepth;
-        cb.useDlss = useDlss ? 1u : 0u;
+        cb.useDlss = (useDlss || wantDlssFg) ? 1u : 0u;
         std::memcpy(cb.prevViewProj, hasPrevFrame ? prevFrameViewProj : params.viewProj, sizeof(cb.prevViewProj));
         cb.jitterOffset[0] = jitterX;
         cb.jitterOffset[1] = jitterY;
@@ -4426,7 +5533,7 @@ struct RtxEngine::Impl {
         //   effMode 2: Hybrid (fast GPU A-Trous while dragging or < 16 spp; Intel OIDN AI on settled >= 16 spp!)
         //   effMode 3: NVIDIA DLSS 4.5+ Ray Reconstruction (unified GPU AI denoise + upscale; no A-Trous, no OIDN!)
         bool useOidn = false;
-        if (!useDlssRr && effMode == 2u && !params.inInteraction && newSampleCount >= 16u) {
+        if (!useDlssRr && effMode == 2u && !params.inInteraction && !params.inPlayback && newSampleCount >= 16u) {
             if (!oidnInitTried) {
                 oidnInitTried = true;
                 oidn.init(cachedShaderDir);
@@ -4993,6 +6100,33 @@ struct RtxEngine::Impl {
             }
         }
 
+        // 6. Optional NVIDIA DLSS Frame Generation / Multi Frame Generation (playback-only)
+        if (wantDlssFg) {
+            ID3D12Resource* fgColorSrc = dlssOutputReady ? dlss.outTex.Get() : finalColorTex;
+            const uint32_t fgSrcW = dlssOutputReady ? displayWidth : width;
+            const uint32_t fgSrcH = dlssOutputReady ? displayHeight : height;
+            if (dlssFg.ensureFeature(
+                    device.Get(), hD3d12, cmdAlloc.Get(), cmdList.Get(), queue.Get(),
+                    [&]() { waitGpu(); },
+                    width, height, displayWidth, displayHeight)) {
+                const bool fgReset = params.dlssFgReset || params.forceResetAccum || !hasPrevFrame;
+                dlssFg.evaluateMultiFrame(
+                    device.Get(), cmdAlloc.Get(), cmdList.Get(), queue.Get(),
+                    [&]() { waitGpu(); },
+                    fgColorSrc, fgSrcW, fgSrcH,
+                    rt.compDepthTex.Get(),
+                    rt.ndcDepthTex.Get(),
+                    rt.motionVecTex.Get(),
+                    width, height,
+                    displayWidth, displayHeight,
+                    params,
+                    -jitterX, -jitterY,
+                    params.dlssFgMultiplier,
+                    fgReset
+                );
+            }
+        }
+
         std::memcpy(prevFrameViewProj, params.viewProj, sizeof(prevFrameViewProj));
         hasPrevFrame = true;
         prevUsedOidn = useOidn;
@@ -5037,6 +6171,162 @@ bool RtxEngine::initialize(const std::string& shaderDir) { return m_impl->init(s
 void RtxEngine::shutdown() { if (m_impl) m_impl->shutdown(); }
 bool RtxEngine::isAvailable() const { return m_impl && m_impl->available; }
 const std::string& RtxEngine::lastError() const { return m_impl->err; }
+
+RtxGpuInfo RtxEngine::classifyNvidiaGpu(const std::string& name, uint32_t vendorId, uint32_t deviceId) {
+    RtxGpuInfo info;
+    info.name = name;
+    info.vendorId = vendorId;
+    info.deviceId = deviceId;
+    info.rtxSeries = 0;
+    info.dlssFgHwMaxMult = 1;
+
+    std::string up;
+    up.reserve(name.size());
+    for (unsigned char ch : name) {
+        up.push_back(static_cast<char>(std::toupper(ch)));
+    }
+
+    const bool isNvidia = (vendorId == 0x10DEu) ||
+                          (vendorId == 0u && (up.find("NVIDIA") != std::string::npos ||
+                                              up.find("GEFORCE") != std::string::npos ||
+                                              up.find("RTX") != std::string::npos));
+    if (!isNvidia) {
+        return info;
+    }
+
+    // 1. Check Ada Lovelace workstation cards BEFORE generic 5000/6000 digits (e.g. "RTX 5000 Ada Generation")
+    if (up.find("ADA") != std::string::npos ||
+        up.find(" L40") != std::string::npos ||
+        up.find(" L4") != std::string::npos) {
+        info.rtxSeries = 40;
+        info.dlssFgHwMaxMult = 2;
+        return info;
+    }
+    // 2. Blackwell / RTX 50 Series / RTX PRO Blackwell (DLSS 4 & 4.5 Multi Frame Generation up to 6x)
+    if (up.find("BLACKWELL") != std::string::npos ||
+        up.find("RTX 50") != std::string::npos ||
+        up.find("RTX PRO ") != std::string::npos) {
+        info.rtxSeries = 50;
+        info.dlssFgHwMaxMult = 6;
+        return info;
+    }
+    // 3. Ada Lovelace / RTX 40 Series (DLSS 3 Frame Generation 2x)
+    if (up.find("RTX 40") != std::string::npos) {
+        info.rtxSeries = 40;
+        info.dlssFgHwMaxMult = 2;
+        return info;
+    }
+    // 4. Ampere / RTX 30 Series & RTX Axxxx workstation (no HW Optical Flow FG)
+    if (up.find("RTX A") != std::string::npos ||
+        up.find("RTX 30") != std::string::npos ||
+        up.find("A100") != std::string::npos ||
+        up.find("A40") != std::string::npos) {
+        info.rtxSeries = 30;
+        info.dlssFgHwMaxMult = 1;
+        return info;
+    }
+    // 5. Turing / RTX 20 Series / Quadro RTX / Titan RTX
+    if (up.find("RTX 20") != std::string::npos ||
+        up.find("QUADRO RTX") != std::string::npos ||
+        up.find("TITAN RTX") != std::string::npos) {
+        info.rtxSeries = 20;
+        info.dlssFgHwMaxMult = 1;
+        return info;
+    }
+    // 6. Future RTX 60xx+ naming ("RTX NNNN")
+    size_t rtxPos = up.find("RTX ");
+    if (rtxPos != std::string::npos) {
+        size_t i = rtxPos + 4;
+        while (i < up.size() && up[i] == ' ') ++i;
+        int modelNum = 0;
+        int digits = 0;
+        while (i < up.size() && std::isdigit(static_cast<unsigned char>(up[i])) && digits < 5) {
+            modelNum = modelNum * 10 + (up[i] - '0');
+            ++i;
+            ++digits;
+        }
+        if (digits == 4) {
+            int series = (modelNum / 1000) * 10;
+            if (series >= 50) {
+                info.rtxSeries = series;
+                info.dlssFgHwMaxMult = 6;
+                return info;
+            } else if (series == 40) {
+                info.rtxSeries = 40;
+                info.dlssFgHwMaxMult = 2;
+                return info;
+            } else if (series == 30 || series == 20) {
+                info.rtxSeries = series;
+                info.dlssFgHwMaxMult = 1;
+                return info;
+            }
+        }
+    }
+    // 7. PCI Device ID fallback for NVIDIA adapters with custom OEM names
+    if (vendorId == 0x10DEu && deviceId != 0u) {
+        if (deviceId >= 0x2B00u && deviceId <= 0x2F9Fu) {
+            info.rtxSeries = 50;
+            info.dlssFgHwMaxMult = 6;
+        } else if (deviceId >= 0x2680u && deviceId <= 0x28FFu) {
+            info.rtxSeries = 40;
+            info.dlssFgHwMaxMult = 2;
+        } else if (deviceId >= 0x2200u && deviceId <= 0x25FFu) {
+            info.rtxSeries = 30;
+            info.dlssFgHwMaxMult = 1;
+        } else if (deviceId >= 0x1E00u && deviceId <= 0x21FFu) {
+            info.rtxSeries = 20;
+            info.dlssFgHwMaxMult = 1;
+        }
+    }
+    return info;
+}
+
+RtxGpuInfo RtxEngine::probeGpuInfo() {
+    static bool sProbed = false;
+    static RtxGpuInfo sCached;
+    if (sProbed) return sCached;
+    sProbed = true;
+
+    HMODULE hDxgi = LoadLibraryA("dxgi.dll");
+    if (!hDxgi) return sCached;
+    auto fnCreateFactory1 = reinterpret_cast<HRESULT(WINAPI*)(REFIID, void**)>(
+        GetProcAddress(hDxgi, "CreateDXGIFactory1"));
+    if (fnCreateFactory1) {
+        ComPtr<IDXGIFactory1> fac;
+        if (SUCCEEDED(fnCreateFactory1(IID_PPV_ARGS(&fac))) && fac) {
+            RtxGpuInfo fallback;
+            bool hasFallback = false;
+            for (UINT idx = 0; ; ++idx) {
+                ComPtr<IDXGIAdapter1> adp;
+                if (FAILED(fac->EnumAdapters1(idx, &adp)) || !adp) break;
+                DXGI_ADAPTER_DESC1 ad = {};
+                if (FAILED(adp->GetDesc1(&ad))) continue;
+                if (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+                RtxGpuInfo cand = classifyNvidiaGpu(wideToUtf8(ad.Description), ad.VendorId, ad.DeviceId);
+                if (ad.VendorId == 0x10DEu) {
+                    sCached = cand;
+                    break;
+                }
+                if (!hasFallback) {
+                    fallback = cand;
+                    hasFallback = true;
+                }
+            }
+            if (sCached.name.empty() && hasFallback) {
+                sCached = fallback;
+            }
+        }
+    }
+    FreeLibrary(hDxgi);
+    return sCached;
+}
+
+const RtxGpuInfo& RtxEngine::gpuInfo() const {
+    static RtxGpuInfo sEmpty;
+    if (m_impl && !m_impl->gpuInfo.name.empty()) return m_impl->gpuInfo;
+    return sEmpty;
+}
+
 int RtxEngine::oidnDeviceType() const { return (m_impl && m_impl->oidn.available) ? m_impl->oidn.deviceType : 0; }
 const std::string& RtxEngine::oidnStatusString() const { return m_impl->oidn.status; }
 bool RtxEngine::probeOidnInstalled(const std::string& hintDir) { return !findOidnDllPath(hintDir).empty(); }
@@ -5045,6 +6335,27 @@ bool RtxEngine::isDlssRrAvailable() const { return m_impl && m_impl->dlss.rrAvai
 const std::string& RtxEngine::dlssStatusString() const { return m_impl->dlss.status; }
 bool RtxEngine::probeDlssInstalled(const std::string& hintDir) { return !findDlssDllDir(hintDir).empty(); }
 bool RtxEngine::probeDlssRrInstalled(const std::string& hintDir) { return !findDlssRrDllDir(hintDir).empty(); }
+bool RtxEngine::isDlssFgAvailable() const { return m_impl && m_impl->dlssFg.available; }
+int RtxEngine::dlssFgMaxMultiplier() const {
+    if (!m_impl) return 1;
+    if (m_impl->dlssFg.available) return m_impl->dlssFg.maxMultiplier;
+    return 1;
+}
+const std::string& RtxEngine::dlssFgStatusString() const { return m_impl->dlssFg.status; }
+bool RtxEngine::probeDlssFgInstalled(const std::string& hintDir) { return !findDlssFgDllDir(hintDir).empty(); }
+uint32_t RtxEngine::generatedFrameCount() const { return m_impl ? m_impl->dlssFg.lastGeneratedCount : 0u; }
+const uint16_t* RtxEngine::getGeneratedFrame(uint32_t idx, uint32_t& outW, uint32_t& outH) const {
+    outW = 0u;
+    outH = 0u;
+    if (!m_impl || idx >= m_impl->dlssFg.lastGeneratedCount || idx >= DlssFgBackend::kMaxGeneratedFrames) {
+        return nullptr;
+    }
+    const auto& buf = m_impl->dlssFg.hostGenFrames[idx];
+    if (buf.empty()) return nullptr;
+    outW = m_impl->dlssFg.lastGeneratedW;
+    outH = m_impl->dlssFg.lastGeneratedH;
+    return buf.data();
+}
 bool RtxEngine::uploadScene(const RtxSceneUpload& scene) { return m_impl->uploadScene(scene); }
 bool RtxEngine::updateMaterials(const std::vector<RtxMaterial>& materials, const std::vector<RtxTextureUpload>& textures) { return m_impl->updateMaterials(materials, textures); }
 bool RtxEngine::updateOverlay(
@@ -5121,6 +6432,19 @@ void RtxEngine::resetAccumulation() {
         m_impl->lastInInteraction = false;
         m_impl->prevUsedOidn = false;
         m_impl->prevUsedRr = false;
+        m_impl->dlssFg.resetHistory();
+    }
+}
+void RtxEngine::resetSamplesOnly() {
+    if (m_impl) {
+        m_impl->sampleIdx = 0;
+        m_impl->oidnAuxDirty = true;
+        m_impl->nextCpuOidnTarget = 16u;
+    }
+}
+void RtxEngine::resetFrameGen() {
+    if (m_impl) {
+        m_impl->dlssFg.resetHistory();
     }
 }
 uint32_t RtxEngine::sampleCount() const { return m_impl ? m_impl->sampleIdx : 0u; }

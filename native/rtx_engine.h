@@ -41,7 +41,9 @@ inline uint16_t floatToHalfBits(float v) {
         return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13));
     }
     if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x00001000u) >> 13));
+    uint32_t h = (static_cast<uint32_t>(exp) << 10) + ((mant + 0x00001000u) >> 13);
+    if (h >= 0x7C00u) h = 0x7BFFu;
+    return static_cast<uint16_t>(sign | h);
 }
 
 inline uint32_t packHalf2(float a, float b) {
@@ -272,6 +274,29 @@ struct RtxFrameParams {
     float skyVolumeScale = 0.0f;
     uint32_t lightLinkObjCount = 0;   // 0=off (all lights illuminate all objects); >0=per-obj 256-bit mask in gLightLinkMasks
     uint32_t lightBlockerCount = 0;   // number of active aiLightBlocker entries in gLightBlockers (0..64)
+    // NVIDIA DLSS Frame Generation (Playback-only Multi Frame Generation)
+    bool inPlayback = false;          // true during Maya timeline playback
+    uint32_t dlssFgMultiplier = 1;    // 1=Off, 2..6=total frame multiplier (generates M-1 intermediate frames)
+    bool dlssFgReset = false;         // true on playback start / loop wrap / scrub jump / discontinuity
+    float camRight[3] = { 1.0f, 0.0f, 0.0f };
+    float camUp[3] = { 0.0f, 1.0f, 0.0f };
+    float camFwd[3] = { 0.0f, 0.0f, -1.0f };
+    float camNear = 0.1f;
+    float camFar = 10000.0f;
+    float camFovY = 0.6f;             // vertical FOV in radians
+    bool camIsOrtho = false;
+    bool fgFillBgOnMiss = false;      // bake Maya viewport background into miss pixels for clean FG silhouettes
+    bool fgBgGradient = false;
+    float fgBgTop[3] = { 0.36f, 0.36f, 0.36f };
+    float fgBgBot[3] = { 0.10f, 0.10f, 0.10f };
+};
+
+struct RtxGpuInfo {
+    std::string name;
+    uint32_t vendorId = 0;            // 0x10DE=NVIDIA, 0x1002=AMD, 0x8086=Intel
+    uint32_t deviceId = 0;
+    int rtxSeries = 0;                // 0=non-RTX/unknown, 20, 30, 40, 50, ...
+    int dlssFgHwMaxMult = 1;          // 1=unsupported, 2=RTX 40 (2x), 6=RTX 50+ (up to 6x)
 };
 
 class RtxEngine {
@@ -283,6 +308,11 @@ public:
     void shutdown();
     bool isAvailable() const;
     const std::string& lastError() const;
+
+    // GPU model detection & RTX series classification
+    const RtxGpuInfo& gpuInfo() const;
+    static RtxGpuInfo probeGpuInfo();
+    static RtxGpuInfo classifyNvidiaGpu(const std::string& name, uint32_t vendorId, uint32_t deviceId);
 
     // Returns OIDN device type: 0=unavailable, 1=CPU, 2=SYCL, 3=CUDA, 4=HIP
     int oidnDeviceType() const;
@@ -296,6 +326,14 @@ public:
     const std::string& dlssStatusString() const;
     static bool probeDlssInstalled(const std::string& hintDir = "");
     static bool probeDlssRrInstalled(const std::string& hintDir = "");
+
+    // NVIDIA DLSS Frame Generation (DLSS-G / Multi Frame Generation) status & outputs
+    bool isDlssFgAvailable() const;
+    int dlssFgMaxMultiplier() const;
+    const std::string& dlssFgStatusString() const;
+    static bool probeDlssFgInstalled(const std::string& hintDir = "");
+    uint32_t generatedFrameCount() const;
+    const uint16_t* getGeneratedFrame(uint32_t idx, uint32_t& outW, uint32_t& outH) const;
 
     bool uploadScene(const RtxSceneUpload& scene);
     // Sub-millisecond material/texture-only GPU update (zero mesh extraction, zero BLAS/TLAS rebuild!)
@@ -345,6 +383,8 @@ public:
     void uploadLightBlockers(const RtxLightBlocker* blockers, uint32_t count);
     void uploadProjLayers(const RtxWorldProjLayer* layers, uint32_t count);
     void resetAccumulation();
+    void resetSamplesOnly();
+    void resetFrameGen();
     uint32_t sampleCount() const;
 
     // Renders frame and outputs host-readable RGBA16F (outColorW x outColorH) + R32F depth (outDepthW x outDepthH).

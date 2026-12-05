@@ -41,10 +41,37 @@ if ((Test-Path $dlssIncSrc) -and (Test-Path $dlssLibSrc)) {
     $dlssLibs = ' nvsdk_ngx_d.lib ole32.lib advapi32.lib user32.lib'
 }
 $vcvars='C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
+if (-not (Test-Path $vcvars)) {
+    $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path $vswhere) {
+        try {
+            $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null | Select-Object -First 1)
+            if ($vsPath) {
+                $cand = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+                if (Test-Path $cand) { $vcvars = $cand }
+            }
+        } catch {}
+    }
+}
+if (-not (Test-Path $vcvars)) {
+    foreach ($cand in @(
+        'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat',
+        'C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat',
+        'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat',
+        'C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat',
+        'C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Auxiliary\Build\vcvars64.bat',
+        'C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\VC\Auxiliary\Build\vcvars64.bat'
+    )) {
+        if (Test-Path $cand) { $vcvars = $cand; break }
+    }
+}
+if (-not (Test-Path $vcvars)) {
+    throw "Visual Studio C++ x64 build tools (vcvars64.bat) not found. Install Visual Studio 2022 Build Tools with 'Desktop development with C++'."
+}
 $lines=@(
     '@echo off',
     ('call "'+$vcvars+'" >nul'),
-    ('cl /nologo /LD /O2 /MD /EHsc /std:c++17 /DNT_PLUGIN /DREQUIRE_IOSTREAM'+$dlssFlags+' /I"'+$MayaRoot+'\include" viewport_preview_toon.cpp rtx_engine.cpp /link /OUT:'+$OutputName+' /LIBPATH:"'+$MayaRoot+'\lib" Foundation.lib OpenMaya.lib OpenMayaUI.lib OpenMayaRender.lib OpenMayaFX.lib OpenGL32.lib'+$dlssLibs+' /EXPORT:initializePlugin /EXPORT:uninitializePlugin'),
+    ('cl /nologo /utf-8 /LD /O2 /MD /EHsc /std:c++17 /DNT_PLUGIN /DREQUIRE_IOSTREAM'+$dlssFlags+' /I"'+$MayaRoot+'\include" viewport_preview_toon.cpp rtx_engine.cpp /link /OUT:'+$OutputName+' /LIBPATH:"'+$MayaRoot+'\lib" Foundation.lib OpenMaya.lib OpenMayaUI.lib OpenMayaRender.lib OpenMayaFX.lib OpenMayaAnim.lib OpenGL32.lib user32.lib'+$dlssLibs+' /EXPORT:initializePlugin /EXPORT:uninitializePlugin'),
     'exit /b %errorlevel%'
 )
 [IO.File]::WriteAllLines((Join-Path $build 'build.cmd'),$lines,[Text.Encoding]::ASCII)

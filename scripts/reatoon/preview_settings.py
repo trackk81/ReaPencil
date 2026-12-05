@@ -100,7 +100,7 @@ def set_option(name,enabled):
         viewport_alpha.OPTION,viewport_alpha_gpu.OPTION,
         toon_viewport.OPTION,toon_viewport.SHADOW_OPTION,
         toon_viewport.RTX_OPTION,toon_viewport.RTX_DENOISE_OPTION,toon_viewport.RTX_DENOISE_MODE_OPTION,
-        toon_viewport.RTX_DLSS_MODE_OPTION,toon_viewport.RTX_ORBIT_BOOST_OPTION,toon_viewport.RTX_DYNAMIC_RES_OPTION,toon_viewport.RTX_SMOOTH_MESH_OPTION,toon_viewport.RTX_SEL_HIGHLIGHT_OPTION,
+        toon_viewport.RTX_DLSS_MODE_OPTION,toon_viewport.RTX_DLSS_FG_MODE_OPTION,toon_viewport.RTX_ORBIT_BOOST_OPTION,toon_viewport.RTX_DYNAMIC_RES_OPTION,toon_viewport.RTX_SMOOTH_MESH_OPTION,toon_viewport.RTX_SEL_HIGHLIGHT_OPTION,
     )
     if name not in valid:raise ValueError('Unknown viewport preference')
     if name==LINES_ENABLED:
@@ -146,6 +146,10 @@ def set_option(name,enabled):
         return
     if name==toon_viewport.RTX_DLSS_MODE_OPTION:
         toon_viewport.set_rtx_dlss_mode(enabled)
+        cmds.refresh(force=True)
+        return
+    if name==toon_viewport.RTX_DLSS_FG_MODE_OPTION:
+        toon_viewport.set_rtx_dlss_fg_mode(enabled)
         cmds.refresh(force=True)
         return
     if name==toon_viewport.RTX_ORBIT_BOOST_OPTION:
@@ -323,6 +327,40 @@ def show():
         dlss_msg = label('DLSS unavailable on this GPU/driver (falls back to native / dynamic resolution).',
                          'DLSS 미지원 환경 (자동으로 네이티브 / 동적 해상도 모드 동작)')
     cmds.text('reaPencilPreviewRtxDlssStatusText', label=dlss_msg, align='left', wordWrap=True, height=22)
+    from . import dlss_fg
+    fg_st = toon_viewport.rtx_dlss_fg_status()
+    fg_max_mult = toon_viewport.rtx_dlss_fg_max_mult()
+    fg_active_mult = toon_viewport.rtx_dlss_fg_active_mult()
+    fg_gpu_name = toon_viewport.rtx_gpu_name()
+    fg_gpu_series = toon_viewport.rtx_gpu_series()
+    fg_raw_info = toon_viewport.rtx_dlss_fg_info()
+    fg_items = dlss_fg.mode_menu_items(fg_max_mult, lang=i18n.language())
+    rtx_fg = cmds.optionMenuGrp(
+        'reaPencilPreviewRtxDlssFgModeControl',
+        label=label('DLSS Frame Generation (Playback)', 'DLSS 프레임 생성 (플레이백)'),
+        enable=(fg_max_mult >= 2),
+    )
+    for _, item_label in fg_items:
+        cmds.menuItem(label=item_label)
+    cur_fg = dlss_fg.clamp_fg_mode(toon_viewport.rtx_dlss_fg_mode(), fg_max_mult)
+    cur_fg_idx = next((idx + 1 for idx, (m, _) in enumerate(fg_items) if m == cur_fg), 1)
+    cmds.optionMenuGrp(rtx_fg, e=True, select=cur_fg_idx)
+    def _on_rtx_fg(*_):
+        sel_idx = int(cmds.optionMenuGrp(rtx_fg, q=True, select=True)) - 1
+        mode = fg_items[sel_idx][0] if 0 <= sel_idx < len(fg_items) else 0
+        toon_viewport.set_rtx_dlss_fg_mode(mode)
+        cmds.refresh(force=True)
+    cmds.optionMenuGrp(rtx_fg, e=True, changeCommand=_on_rtx_fg)
+    fg_msg = dlss_fg.format_fg_status(
+        status=fg_st,
+        gpu_name=fg_gpu_name,
+        rtx_series=fg_gpu_series,
+        max_mult=fg_max_mult,
+        active_mult=fg_active_mult,
+        raw_info=fg_raw_info,
+        lang=i18n.language(),
+    )
+    cmds.text('reaPencilPreviewRtxDlssFgStatusText', label=fg_msg, align='left', wordWrap=True, height=32)
     orbit_items = (
         (0, label('Off (Keep full quality while orbiting)', '끄기 (회전 중 원본 품질 유지)')),
         (1, label('Fast Orbit (Light rays while orbiting · 0 extra VRAM, Recommended)', '빠른 회전 (회전 중 경량 광선 · 추가 VRAM 없음, 권장)')),
