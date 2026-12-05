@@ -1164,6 +1164,8 @@ struct DlssFgBackend {
     ComPtr<ID3D12RootSignature> convRootSig;
     ComPtr<ID3D12PipelineState> encodePso;
     ComPtr<ID3D12PipelineState> decodePso;
+    ComPtr<ID3D12RootSignature> extMvecRootSig;
+    ComPtr<ID3D12PipelineState> extMvecPso;
 
     ComPtr<ID3D12Resource> backbufferTex;     // dw x dh, bbFormat
     ComPtr<ID3D12Resource> outputRealTex;     // dw x dh, bbFormat
@@ -1176,9 +1178,27 @@ struct DlssFgBackend {
     uint8_t* genReadbackPtr[kMaxGeneratedFrames] = {};
     uint32_t genRowPitch = 0;
 
+    // External full-viewport (RTX + aiToon) FG staging & camera motion-vector resources
+    ComPtr<ID3D12Resource> extColorTex;       // extW x extH, RGBA16F
+    ComPtr<ID3D12Resource> extDepthTex;       // extW x extH, R32_FLOAT
+    ComPtr<ID3D12Resource> extMvecTex;        // extW x extH, R16G16_FLOAT
+    ComPtr<ID3D12Resource> extColorUpload;
+    uint8_t* extColorUploadPtr = nullptr;
+    uint32_t extColorRowPitch = 0;
+    ComPtr<ID3D12Resource> extDepthUpload;
+    uint8_t* extDepthUploadPtr = nullptr;
+    uint32_t extDepthRowPitch = 0;
+    ComPtr<ID3D12Resource> extMvecCb;
+    uint8_t* extMvecCbPtr = nullptr;
+    uint32_t extW = 0;
+    uint32_t extH = 0;
+    bool hasPrevExtVp = false;
+    float prevExtVp[16] = {};
+
     void resetHistory() {
         resetPending = true;
         hasPrevVpD3d = false;
+        hasPrevExtVp = false;
         lastGeneratedCount = 0;
     }
 
@@ -1296,7 +1316,7 @@ struct DlssFgBackend {
     }
 
     bool ensurePipelines(ID3D12Device* dev, HMODULE hD3d12) {
-        if (encodePso && decodePso && convRootSig && fgDescHeap) return true;
+        if (encodePso && decodePso && convRootSig && extMvecPso && extMvecRootSig && fgDescHeap) return true;
         if (!dev || !hD3d12) return false;
 
         if (!hD3dCompiler) {
@@ -1475,6 +1495,197 @@ void main(uint3 tid : SV_DispatchThreadID) {
         pd.CS.BytecodeLength = decBlob->GetBufferSize();
         if (FAILED(dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&decodePso)))) return false;
 
+        if (!extMvecRootSig) {
+            D3D12_DESCRIPTOR_RANGE1 rDepthSrv = {};
+            rDepthSrv.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            rDepthSrv.NumDescriptors = 1;
+            rDepthSrv.BaseShaderRegister = 0;
+            rDepthSrv.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+
+            D3D12_DESCRIPTOR_RANGE1 rMvUav = {};
+            rMvUav.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            rMvUav.NumDescriptors = 1;
+            rMvUav.BaseShaderRegister = 0;
+            rMvUav.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+
+            D3D12_ROOT_PARAMETER1 mrp[3] = {};
+            mrp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+            mrp[0].Descriptor.ShaderRegister = 0;
+            mrp[0].Descriptor.RegisterSpace = 0;
+            mrp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            mrp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            mrp[1].DescriptorTable.NumDescriptorRanges = 1;
+            mrp[1].DescriptorTable.pDescriptorRanges = &rDepthSrv;
+            mrp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            mrp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            mrp[2].DescriptorTable.NumDescriptorRanges = 1;
+            mrp[2].DescriptorTable.pDescriptorRanges = &rMvUav;
+            mrp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+            D3D12_VERSIONED_ROOT_SIGNATURE_DESC mrsd = {};
+            mrsd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+            mrsd.Desc_1_1.NumParameters = 3;
+            mrsd.Desc_1_1.pParameters = mrp;
+            ComPtr<ID3DBlob> mrsBlob, merrBlob;
+            if (FAILED(fnSerializeRS(&mrsd, &mrsBlob, &merrBlob))) return false;
+            if (FAILED(dev->CreateRootSignature(0, mrsBlob->GetBufferPointer(), mrsBlob->GetBufferSize(), IID_PPV_ARGS(&extMvecRootSig)))) return false;
+        }
+
+        if (!extMvecPso) {
+            static const char* kExtMvecHlsl = R"HLSL(
+cbuffer ExtMvecCB : register(b0) {
+    float4x4 gInvCurVP;
+    float4x4 gPrevVP;
+    uint gW;
+    uint gH;
+    uint gHasPrev;
+    uint gPad0;
+};
+Texture2D<float> gDepth : register(t0);
+RWTexture2D<float2> gMvec : register(u0);
+
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= gW || tid.y >= gH) return;
+    if (gHasPrev == 0u) {
+        gMvec[tid.xy] = float2(0.0, 0.0);
+        return;
+    }
+    float2 uv = (float2(tid.xy) + 0.5) / float2(max(gW, 1u), max(gH, 1u));
+    float2 curNdc = uv * 2.0 - 1.0;
+    float d = gDepth.Load(int3(tid.xy, 0));
+    float3 worldPt;
+    if (d >= 0.99999) {
+        // Numerically stable infinite-distance point along camera ray (avoids farClipPlane FP32 cancellation)
+        float4 pNear = mul(gInvCurVP, float4(curNdc, -1.0, 1.0));
+        float4 pMid  = mul(gInvCurVP, float4(curNdc,  0.0, 1.0));
+        float3 o = pNear.xyz / (abs(pNear.w) > 1e-6 ? pNear.w : 1.0);
+        float3 m = pMid.xyz  / (abs(pMid.w)  > 1e-6 ? pMid.w  : 1.0);
+        float3 dir = m - o;
+        float len = length(dir);
+        dir = (len > 1e-6) ? (dir / len) : float3(0.0, 0.0, -1.0);
+        worldPt = o + dir * 100000.0;
+    } else {
+        float ndcZ = clamp(d, 0.0, 0.9999) * 2.0 - 1.0;
+        float4 wPos = mul(gInvCurVP, float4(curNdc, ndcZ, 1.0));
+        float invW = (abs(wPos.w) > 1e-6) ? (1.0 / wPos.w) : 1.0;
+        worldPt = wPos.xyz * invW;
+    }
+    float4 prevClip = mul(gPrevVP, float4(worldPt, 1.0));
+    if (abs(prevClip.w) <= 1e-6) {
+        gMvec[tid.xy] = float2(0.0, 0.0);
+        return;
+    }
+    float2 prevNdc = prevClip.xy / prevClip.w;
+    float2 mv = (prevNdc - curNdc) * 0.5 * float2(float(gW), float(gH));
+    if (any(isnan(mv)) || any(isinf(mv))) mv = float2(0.0, 0.0);
+    gMvec[tid.xy] = mv;
+}
+)HLSL";
+            ComPtr<ID3DBlob> mvBlob, mvErr;
+            if (FAILED(fnCompile(kExtMvecHlsl, std::strlen(kExtMvecHlsl), "fg_ext_mvec.hlsl", nullptr, nullptr, "main", "cs_5_0", kOpt3, 0, &mvBlob, &mvErr))) {
+                return false;
+            }
+            D3D12_COMPUTE_PIPELINE_STATE_DESC mpd = {};
+            mpd.pRootSignature = extMvecRootSig.Get();
+            mpd.CS.pShaderBytecode = mvBlob->GetBufferPointer();
+            mpd.CS.BytecodeLength = mvBlob->GetBufferSize();
+            if (FAILED(dev->CreateComputePipelineState(&mpd, IID_PPV_ARGS(&extMvecPso)))) return false;
+        }
+
+        return true;
+    }
+
+    void releaseExternalResources() {
+        if (extColorUpload && extColorUploadPtr) {
+            D3D12_RANGE wr = { 0, 0 };
+            extColorUpload->Unmap(0, &wr);
+            extColorUploadPtr = nullptr;
+        }
+        if (extDepthUpload && extDepthUploadPtr) {
+            D3D12_RANGE wr = { 0, 0 };
+            extDepthUpload->Unmap(0, &wr);
+            extDepthUploadPtr = nullptr;
+        }
+        if (extMvecCb && extMvecCbPtr) {
+            D3D12_RANGE wr = { 0, 0 };
+            extMvecCb->Unmap(0, &wr);
+            extMvecCbPtr = nullptr;
+        }
+        extColorUpload.Reset();
+        extDepthUpload.Reset();
+        extMvecCb.Reset();
+        extColorTex.Reset();
+        extDepthTex.Reset();
+        extMvecTex.Reset();
+        extColorRowPitch = extDepthRowPitch = 0;
+        extW = extH = 0;
+        hasPrevExtVp = false;
+    }
+
+    bool ensureExternalResources(ID3D12Device* dev, uint32_t w, uint32_t h) {
+        if (extColorTex && extDepthTex && extMvecTex && extColorUpload && extDepthUpload && extMvecCb &&
+            extW == w && extH == h) {
+            return true;
+        }
+        releaseExternalResources();
+        auto hpDef = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        auto hpUp = makeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
+        auto makeTex = [&](DXGI_FORMAT fmt, ComPtr<ID3D12Resource>& out) -> bool {
+            D3D12_RESOURCE_DESC td = {};
+            td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            td.Width = w;
+            td.Height = h;
+            td.DepthOrArraySize = 1;
+            td.MipLevels = 1;
+            td.Format = fmt;
+            td.SampleDesc.Count = 1;
+            td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            return SUCCEEDED(dev->CreateCommittedResource(
+                &hpDef, D3D12_HEAP_FLAG_NONE, &td,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&out)));
+        };
+        if (!makeTex(DXGI_FORMAT_R16G16B16A16_FLOAT, extColorTex) ||
+            !makeTex(DXGI_FORMAT_R32_FLOAT, extDepthTex) ||
+            !makeTex(DXGI_FORMAT_R16G16_FLOAT, extMvecTex)) {
+            releaseExternalResources();
+            return false;
+        }
+        extColorRowPitch = static_cast<uint32_t>(alignUp(static_cast<uint64_t>(w) * 8u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        extDepthRowPitch = static_cast<uint32_t>(alignUp(static_cast<uint64_t>(w) * 4u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        auto rdColUp = makeBufferDesc(static_cast<uint64_t>(extColorRowPitch) * h);
+        auto rdDepUp = makeBufferDesc(static_cast<uint64_t>(extDepthRowPitch) * h);
+        auto rdCb = makeBufferDesc(256u);
+        if (FAILED(dev->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &rdColUp, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&extColorUpload))) ||
+            FAILED(dev->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &rdDepUp, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&extDepthUpload))) ||
+            FAILED(dev->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &rdCb, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&extMvecCb)))) {
+            releaseExternalResources();
+            return false;
+        }
+        D3D12_RANGE z = { 0, 0 };
+        if (FAILED(extColorUpload->Map(0, &z, reinterpret_cast<void**>(&extColorUploadPtr))) ||
+            FAILED(extDepthUpload->Map(0, &z, reinterpret_cast<void**>(&extDepthUploadPtr))) ||
+            FAILED(extMvecCb->Map(0, &z, reinterpret_cast<void**>(&extMvecCbPtr)))) {
+            releaseExternalResources();
+            return false;
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvD = {};
+        srvD.Format = DXGI_FORMAT_R32_FLOAT;
+        srvD.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvD.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvD.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(extDepthTex.Get(), &srvD, fgCpu(6));
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uavMv = {};
+        uavMv.Format = DXGI_FORMAT_R16G16_FLOAT;
+        uavMv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        dev->CreateUnorderedAccessView(extMvecTex.Get(), nullptr, &uavMv, fgCpu(7));
+
+        extW = w;
+        extH = h;
+        hasPrevExtVp = false;
         return true;
     }
 
@@ -1502,6 +1713,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         decodedTex.Reset();
         disableInterpBuf.Reset();
         disableInterpRb.Reset();
+        releaseExternalResources();
         curDisplayW = curDisplayH = curRenderW = curRenderH = 0;
         curDynRes = false;
         genRowPitch = 0;
@@ -1991,11 +2203,147 @@ void main(uint3 tid : SV_DispatchThreadID) {
         return true;
     }
 
+    bool evaluateExternal(
+        ID3D12Device* dev,
+        HMODULE hD3d12,
+        ID3D12CommandAllocator* alloc,
+        ID3D12GraphicsCommandList* cmdList,
+        ID3D12CommandQueue* queue,
+        const std::function<void()>& waitFn,
+        const uint16_t* rgba16f,
+        const float* glDepth32f,
+        uint32_t w, uint32_t h,
+        const RtxFrameParams& params,
+        bool forceReset
+    ) {
+        lastGeneratedCount = 0;
+        if (!available || !dev || !rgba16f || !glDepth32f || w < 64u || h < 64u) return false;
+        if (!ensureFeature(dev, hD3d12, alloc, cmdList, queue, waitFn, w, h, w, h)) return false;
+        if (!ensureExternalResources(dev, w, h)) return false;
+
+        // 1. Copy RGBA16F color & R32F GL depth into mapped GPU upload buffers
+        const size_t colTight = static_cast<size_t>(w) * 8u;
+        const uint8_t* colSrc = reinterpret_cast<const uint8_t*>(rgba16f);
+        if (static_cast<size_t>(extColorRowPitch) == colTight) {
+            std::memcpy(extColorUploadPtr, colSrc, colTight * h);
+        } else {
+            for (uint32_t y = 0; y < h; ++y) {
+                std::memcpy(extColorUploadPtr + static_cast<size_t>(y) * extColorRowPitch, colSrc + y * colTight, colTight);
+            }
+        }
+        const size_t depTight = static_cast<size_t>(w) * 4u;
+        const uint8_t* depSrc = reinterpret_cast<const uint8_t*>(glDepth32f);
+        if (static_cast<size_t>(extDepthRowPitch) == depTight) {
+            std::memcpy(extDepthUploadPtr, depSrc, depTight * h);
+        } else {
+            for (uint32_t y = 0; y < h; ++y) {
+                std::memcpy(extDepthUploadPtr + static_cast<size_t>(y) * extDepthRowPitch, depSrc + y * depTight, depTight);
+            }
+        }
+
+        // 2. Populate camera motion-vector CB
+        struct ExtMvecCbData {
+            float invCurVP[16];
+            float prevVP[16];
+            uint32_t w, h, hasPrev, pad0;
+        };
+        ExtMvecCbData mcb = {};
+        std::memcpy(mcb.invCurVP, params.invViewProj, sizeof(mcb.invCurVP));
+        if (hasPrevExtVp && !forceReset && !resetPending) {
+            std::memcpy(mcb.prevVP, prevExtVp, sizeof(mcb.prevVP));
+            mcb.hasPrev = 1u;
+        } else {
+            std::memcpy(mcb.prevVP, params.viewProj, sizeof(mcb.prevVP));
+            mcb.hasPrev = 0u;
+        }
+        mcb.w = w;
+        mcb.h = h;
+        std::memcpy(extMvecCbPtr, &mcb, sizeof(mcb));
+
+        // 3. Upload color/depth to GPU textures and compute exact camera motion vectors in one compute dispatch
+        alloc->Reset();
+        cmdList->Reset(alloc, nullptr);
+        D3D12_RESOURCE_BARRIER bToCopy[2] = {
+            makeTransition(extColorTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+            makeTransition(extDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)
+        };
+        cmdList->ResourceBarrier(2, bToCopy);
+
+        D3D12_TEXTURE_COPY_LOCATION srcCol = {}, dstCol = {};
+        srcCol.pResource = extColorUpload.Get();
+        srcCol.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        srcCol.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        srcCol.PlacedFootprint.Footprint.Width = w;
+        srcCol.PlacedFootprint.Footprint.Height = h;
+        srcCol.PlacedFootprint.Footprint.Depth = 1;
+        srcCol.PlacedFootprint.Footprint.RowPitch = extColorRowPitch;
+        dstCol.pResource = extColorTex.Get();
+        dstCol.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        cmdList->CopyTextureRegion(&dstCol, 0, 0, 0, &srcCol, nullptr);
+
+        D3D12_TEXTURE_COPY_LOCATION srcDep = {}, dstDep = {};
+        srcDep.pResource = extDepthUpload.Get();
+        srcDep.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        srcDep.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
+        srcDep.PlacedFootprint.Footprint.Width = w;
+        srcDep.PlacedFootprint.Footprint.Height = h;
+        srcDep.PlacedFootprint.Footprint.Depth = 1;
+        srcDep.PlacedFootprint.Footprint.RowPitch = extDepthRowPitch;
+        dstDep.pResource = extDepthTex.Get();
+        dstDep.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        cmdList->CopyTextureRegion(&dstDep, 0, 0, 0, &srcDep, nullptr);
+
+        D3D12_RESOURCE_BARRIER bAfterCopy[2] = {
+            makeTransition(extColorTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            makeTransition(extDepthTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+        };
+        cmdList->ResourceBarrier(2, bAfterCopy);
+
+        ID3D12DescriptorHeap* heaps[] = { fgDescHeap.Get() };
+        cmdList->SetDescriptorHeaps(1, heaps);
+        cmdList->SetComputeRootSignature(extMvecRootSig.Get());
+        cmdList->SetPipelineState(extMvecPso.Get());
+        cmdList->SetComputeRootConstantBufferView(0, extMvecCb->GetGPUVirtualAddress());
+        cmdList->SetComputeRootDescriptorTable(1, fgGpu(6));
+        cmdList->SetComputeRootDescriptorTable(2, fgGpu(7));
+        cmdList->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+
+        D3D12_RESOURCE_BARRIER bAfterMv[2] = {
+            makeTransition(extDepthTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            makeUavBarrier(extMvecTex.Get())
+        };
+        cmdList->ResourceBarrier(2, bAfterMv);
+        cmdList->Close();
+        ID3D12CommandList* prepLists[] = { cmdList };
+        queue->ExecuteCommandLists(1, prepLists);
+        waitFn();
+
+        std::memcpy(prevExtVp, params.viewProj, sizeof(prevExtVp));
+        hasPrevExtVp = true;
+
+        // 4. Evaluate NVIDIA DLSS-G on the full composited viewport (RTX + aiToon + non-toon + background!)
+        RtxFrameParams extParams = params;
+        extParams.fgFillBgOnMiss = false; // Background is already present in full-viewport rgba16f
+        return evaluateMultiFrame(
+            dev, alloc, cmdList, queue, waitFn,
+            extColorTex.Get(), w, h,
+            extDepthTex.Get(), extDepthTex.Get(), extMvecTex.Get(),
+            w, h, w, h,
+            extParams,
+            0.0f, 0.0f,
+            extParams.dlssFgMultiplier,
+            forceReset
+        );
+    }
+
     void shutdown() {
         if (isProcessShuttingDown()) {
             fgHandle = nullptr;
             fgParams = nullptr;
             disableInterpRbPtr = nullptr;
+            extColorUploadPtr = nullptr;
+            extDepthUploadPtr = nullptr;
+            extMvecCbPtr = nullptr;
             for (uint32_t i = 0; i < kMaxGeneratedFrames; ++i) genReadbackPtr[i] = nullptr;
             available = false;
             maxMultiplier = 1;
@@ -2006,6 +2354,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
         encodePso.Reset();
         decodePso.Reset();
         convRootSig.Reset();
+        extMvecPso.Reset();
+        extMvecRootSig.Reset();
         fgDescHeap.Reset();
         if (fgParams) {
             NVSDK_NGX_D3D12_DestroyParameters(fgParams);
@@ -2030,6 +2380,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
         return false;
     }
     bool evaluateMultiFrame(ID3D12Device*, ID3D12CommandAllocator*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, const std::function<void()>&, ID3D12Resource*, uint32_t, uint32_t, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, uint32_t, uint32_t, uint32_t, uint32_t, const RtxFrameParams&, float, float, uint32_t, bool) {
+        lastGeneratedCount = 0;
+        return false;
+    }
+    bool evaluateExternal(ID3D12Device*, HMODULE, ID3D12CommandAllocator*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, const std::function<void()>&, const uint16_t*, const float*, uint32_t, uint32_t, const RtxFrameParams&, bool) {
         lastGeneratedCount = 0;
         return false;
     }
@@ -6597,6 +6951,30 @@ void RtxEngine::resetFrameGen() {
     if (m_impl) {
         m_impl->dlssFg.resetHistory();
     }
+}
+bool RtxEngine::evaluateExternalFrameGen(
+    const uint16_t* rgba16f,
+    const float* glDepth32f,
+    uint32_t width,
+    uint32_t height,
+    const RtxFrameParams& params,
+    bool forceReset
+) {
+    if (!m_impl || !m_impl->available || !m_impl->dlssFg.available) return false;
+    return m_impl->dlssFg.evaluateExternal(
+        m_impl->device.Get(),
+        m_impl->hD3d12,
+        m_impl->cmdAlloc.Get(),
+        m_impl->cmdList.Get(),
+        m_impl->queue.Get(),
+        [&]() { m_impl->waitGpu(); },
+        rgba16f,
+        glDepth32f,
+        width,
+        height,
+        params,
+        forceReset
+    );
 }
 uint32_t RtxEngine::sampleCount() const { return m_impl ? m_impl->sampleIdx : 0u; }
 

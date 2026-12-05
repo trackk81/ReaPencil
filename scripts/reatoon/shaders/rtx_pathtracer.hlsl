@@ -2642,13 +2642,16 @@ void main(uint3 tid : SV_DispatchThreadID) {
         // NDC: x in [-1,1], y in [-1,1] (bottom-up to match OpenGL glTexSubImage2D directly!)
         float2 ndc = float2(uvScreen.x * 2.0f - 1.0f, uvScreen.y * 2.0f - 1.0f);
 
+        // Unproject at NDC z = -1.0 (near plane) and z = 0.0 (mid-depth, w ~= 0.5/near) instead of z = +1.0
+        // (far plane, w = 1/far). This prevents FP32 catastrophic cancellation in pFar.w when Maya cameras use
+        // huge farClipPlane values (e.g. 1e8 - 1e9), which otherwise flips rayDir backwards across a line in NDC!
         float4 pNear = mul(gInvViewProj, float4(ndc, -1.0f, 1.0f));
-        float4 pFar  = mul(gInvViewProj, float4(ndc,  1.0f, 1.0f));
+        float4 pMid  = mul(gInvViewProj, float4(ndc,  0.0f, 1.0f));
         pNear.xyz /= pNear.w;
-        pFar.xyz  /= pFar.w;
+        pMid.xyz  /= pMid.w;
 
         float3 rayOrig = pNear.xyz;
-        float3 rayDir = normalize(pFar.xyz - pNear.xyz);
+        float3 rayDir = normalize(pMid.xyz - pNear.xyz);
 
         float3 radDiff = float3(0, 0, 0);
         float3 radSpec = float3(0, 0, 0);

@@ -10,6 +10,7 @@ import ctypes as c
 import hashlib
 import math
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -112,6 +113,7 @@ RTX_DENOISE_MODE_OPTION = 'reaPencilPreviewRtxDenoiseMode'  # 0=Off, 1=GPU A-Tro
 RTX_DLSS_MODE_OPTION = 'reaPencilPreviewRtxDlssMode'        # 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)
 RTX_DLSS_FG_MODE_OPTION = 'reaPencilPreviewRtxDlssFgMode'   # 0=Off, 1=Auto(Match Display Hz), 2=2x, 3=3x, 4=4x, 5=5x, 6=6x (Playback only)
 RTX_ORBIT_BOOST_OPTION = 'reaPencilPreviewRtxOrbitBoost'    # 0=Off, 1=Fast Orbit (Auto DLSS Ultra Perf + Fast Rays), 2=Hybrid 120fps (+ Async 3D Reprojection)
+RTX_LIGHTS_OFF_MODE_OPTION = 'reaPencilPreviewLightsOffMode'  # 0=Full VP2 Speed (switch to VP2 + free VRAM), 1=Instant Resume (switch to VP2 + keep VRAM)
 RTX_DYNAMIC_RES_OPTION = 'reaPencilPreviewRtxDynamicRes'    # True = 50% res during camera drag / live deformation
 RTX_SMOOTH_MESH_OPTION = 'reaPencilPreviewRtxSmoothMesh'    # True = reflect Maya viewport Smooth Mesh Preview (3 key / displaySmoothMesh) in RTX
 RTX_SEL_HIGHLIGHT_OPTION = 'reaPencilPreviewRtxSelHighlight'  # True = high-contrast halo + neon selection wireframe in RTX viewport
@@ -471,9 +473,34 @@ def create_arnold_atmosphere_volume():
     return node
 
 
+def rtx_lights_off_mode():
+    """Return Use-All-Lights-OFF VP2 toggle mode: 1=Instant Resume (switch to VP2 + keep cache, default), 0=Free VRAM (switch to VP2 + release GPU)."""
+    if cmds.optionVar(exists=RTX_LIGHTS_OFF_MODE_OPTION):
+        v = int(cmds.optionVar(q=RTX_LIGHTS_OFF_MODE_OPTION))
+        if v in (0, 1):
+            return v
+    return 1
+
+
+def set_rtx_lights_off_mode(mode):
+    m = 1 if int(mode) != 0 else 0
+    cmds.optionVar(intValue=(RTX_LIGHTS_OFF_MODE_OPTION, m))
+    if _library is not None and hasattr(_library, 'rp_toon_set_lights_off_mode'):
+        _library.rp_toon_set_lights_off_mode(m)
+    if m == 0:
+        try:
+            from . import preview_renderers
+            if not preview_renderers.any_active():
+                release_gpu(keep_cpu_cache=True)
+        except Exception:
+            pass
+
+
 def _apply_rtx_options():
     if _library is None:
         return
+    if hasattr(_library, 'rp_toon_set_lights_off_mode'):
+        _library.rp_toon_set_lights_off_mode(int(rtx_lights_off_mode()))
     if hasattr(_library, 'rp_toon_set_rtx_enabled'):
         _library.rp_toon_set_rtx_enabled(int(rtx_enabled()))
     mode = int(rtx_denoise_mode())
@@ -534,6 +561,24 @@ _rtx_refine_pending = False
 _rtx_refine_timer = None
 _rtx_fg_timer = None
 _rtx_fg_in_refresh = False
+_rtx_fg_winmm_active = False
+
+
+def _set_fg_winmm_1ms(enable):
+    global _rtx_fg_winmm_active
+    if enable == _rtx_fg_winmm_active:
+        return
+    try:
+        import ctypes as _ct
+        winmm = getattr(_ct, 'windll', None)
+        if winmm is not None:
+            if enable:
+                winmm.winmm.timeBeginPeriod(1)
+            else:
+                winmm.winmm.timeEndPeriod(1)
+            _rtx_fg_winmm_active = bool(enable)
+    except Exception:
+        pass
 
 
 def _stop_rtx_fg_timer():
@@ -543,6 +588,7 @@ def _stop_rtx_fg_timer():
             _rtx_fg_timer.stop()
         except Exception:
             pass
+    _set_fg_winmm_1ms(False)
 
 
 def _fg_pump_tick():
@@ -556,20 +602,33 @@ def _fg_pump_tick():
             if hasattr(_library, 'rp_toon_rtx_fg_on_playback_stop'):
                 _library.rp_toon_rtx_fg_on_playback_stop()
             return
-        if hasattr(_library, 'rp_toon_rtx_fg_due'):
-            if not _library.rp_toon_rtx_fg_due():
-                return
-        elif hasattr(_library, 'rp_toon_rtx_fg_has_pending'):
+        if hasattr(_library, 'rp_toon_rtx_fg_has_pending'):
             if not _library.rp_toon_rtx_fg_has_pending():
+                return
+        elif hasattr(_library, 'rp_toon_rtx_fg_due'):
+            if not _library.rp_toon_rtx_fg_due():
                 return
         else:
             return
         from . import preview_renderers
         if not preview_renderers.any_active():
             return
+        # Maya's Real-Time playback idle loop sleeps on the main thread between frames without
+        # dispatching additional Qt timer ticks until the next timeline frame (e.g. 41.67ms).
+        # Pace all pending sub-frames (G2..GK + Real) inside that already-idle window so every
+        # generated frame is visibly scanned out at exact sub-frame intervals with zero drops!
         _rtx_fg_in_refresh = True
         try:
-            cmds.refresh(currentView=True, force=True)
+            for _ in range(6):
+                if not bool(cmds.play(q=True, state=True)):
+                    break
+                if hasattr(_library, 'rp_toon_rtx_fg_has_pending') and not _library.rp_toon_rtx_fg_has_pending():
+                    break
+                if hasattr(_library, 'rp_toon_rtx_fg_next_delay_ms'):
+                    delay_ms = int(_library.rp_toon_rtx_fg_next_delay_ms())
+                    if delay_ms > 0:
+                        time.sleep(min(delay_ms, 35) / 1000.0)
+                cmds.refresh(currentView=True, force=True)
         finally:
             _rtx_fg_in_refresh = False
     except Exception:
@@ -601,6 +660,7 @@ def _start_rtx_fg_pump():
                 pass
             _rtx_fg_timer.timeout.connect(_fg_pump_tick)
         if not _rtx_fg_timer.isActive():
+            _set_fg_winmm_1ms(True)
             _rtx_fg_timer.start(2)
     except Exception:
         utils.executeDeferred(_fg_pump_tick)
@@ -832,18 +892,36 @@ def _on_playback_mode_changed(state=None, *_):
             except Exception:
                 pass
         _rtx_refine_pending = False
-        if rtx_enabled() and rtx_dlss_fg_mode() != 0:
+        try:
+            from . import preview_renderers
+            if not preview_renderers.any_active():
+                return
+        except Exception:
+            pass
+        if rtx_dlss_fg_mode() != 0:
             _start_rtx_fg_pump()
     else:
         _stop_rtx_fg_timer()
         if _library is not None and hasattr(_library, 'rp_toon_rtx_fg_on_playback_stop'):
             _library.rp_toon_rtx_fg_on_playback_stop()
+        try:
+            from . import preview_renderers
+            if not preview_renderers.any_active():
+                return
+        except Exception:
+            pass
         _schedule_vp_refresh(16)
 
 
 def _on_time_changed(*_):
     # Only re-sync proxy assets when the timeline frame actually changed AND animated proxies exist
     global _last_proxy_sync_time
+    try:
+        from . import preview_renderers
+        if not preview_renderers.any_active():
+            return
+    except Exception:
+        pass
     try:
         is_playing = bool(cmds.play(q=True, state=True))
     except Exception:
@@ -906,8 +984,8 @@ _last_proxy_sig = None
 _scene_extras_synced = False
 
 
-def release_gpu(*_):
-    """Release all GPU textures, shadow map, shaders, and CPU caches (e.g. renderer switch / scene change)."""
+def release_gpu(*_, keep_cpu_cache=False):
+    """Release all GPU textures, shadow map, shaders, and caches (e.g. renderer switch / scene change)."""
     global _dirty, _watchers_stale, _next_tex_id, _tex_revision, _all_sgs_dirty, _geom_dirty, _last_include_maya_std, _sky_dirty
     global _last_proxy_sig, _scene_extras_synced
     _stop_rtx_fg_timer()
@@ -921,7 +999,8 @@ def release_gpu(*_):
     _last_proxy_sig = None
     _scene_extras_synced = False
     _tex_cache.clear()
-    _file_raw_cache.clear()
+    if not keep_cpu_cache:
+        _file_raw_cache.clear()
     _subgraph_cache.clear()
     _sky_ibl_cache.clear()
     _sg_spec_cache.clear()
@@ -1620,6 +1699,18 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_invalidate_lights'):
         lib.rp_toon_invalidate_lights.argtypes = []
         lib.rp_toon_invalidate_lights.restype = None
+    if hasattr(lib, 'rp_toon_set_lights_off_mode'):
+        lib.rp_toon_set_lights_off_mode.argtypes = [c.c_int]
+        lib.rp_toon_set_lights_off_mode.restype = None
+    if hasattr(lib, 'rp_toon_get_lights_off_mode'):
+        lib.rp_toon_get_lights_off_mode.argtypes = []
+        lib.rp_toon_get_lights_off_mode.restype = c.c_int
+    if hasattr(lib, 'rp_toon_is_panel_suspended'):
+        lib.rp_toon_is_panel_suspended.argtypes = [c.c_char_p]
+        lib.rp_toon_is_panel_suspended.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_active'):
+        lib.rp_toon_rtx_active.argtypes = []
+        lib.rp_toon_rtx_active.restype = c.c_int
     if hasattr(lib, 'rp_toon_set_rtx_dynamic_res'):
         lib.rp_toon_set_rtx_dynamic_res.argtypes = [c.c_int]
         lib.rp_toon_set_rtx_dynamic_res.restype = None

@@ -100,7 +100,7 @@ def set_option(name,enabled):
         viewport_alpha.OPTION,viewport_alpha_gpu.OPTION,
         toon_viewport.OPTION,toon_viewport.SHADOW_OPTION,
         toon_viewport.RTX_OPTION,toon_viewport.RTX_DENOISE_OPTION,toon_viewport.RTX_DENOISE_MODE_OPTION,
-        toon_viewport.RTX_DLSS_MODE_OPTION,toon_viewport.RTX_DLSS_FG_MODE_OPTION,toon_viewport.RTX_ORBIT_BOOST_OPTION,toon_viewport.RTX_DYNAMIC_RES_OPTION,toon_viewport.RTX_SMOOTH_MESH_OPTION,toon_viewport.RTX_SEL_HIGHLIGHT_OPTION,
+        toon_viewport.RTX_DLSS_MODE_OPTION,toon_viewport.RTX_DLSS_FG_MODE_OPTION,toon_viewport.RTX_ORBIT_BOOST_OPTION,toon_viewport.RTX_LIGHTS_OFF_MODE_OPTION,toon_viewport.RTX_DYNAMIC_RES_OPTION,toon_viewport.RTX_SMOOTH_MESH_OPTION,toon_viewport.RTX_SEL_HIGHLIGHT_OPTION,
     )
     if name not in valid:raise ValueError('Unknown viewport preference')
     if name==LINES_ENABLED:
@@ -154,6 +154,10 @@ def set_option(name,enabled):
         return
     if name==toon_viewport.RTX_ORBIT_BOOST_OPTION:
         toon_viewport.set_rtx_orbit_boost_mode(enabled)
+        cmds.refresh(force=True)
+        return
+    if name==toon_viewport.RTX_LIGHTS_OFF_MODE_OPTION:
+        toon_viewport.set_rtx_lights_off_mode(enabled)
         cmds.refresh(force=True)
         return
     if name==toon_viewport.RTX_DYNAMIC_RES_OPTION:
@@ -254,6 +258,32 @@ def show():
     cmds.columnLayout(adjustableColumn=True,rowSpacing=6)
     cmds.checkBox('reaPencilPreviewAiToonControl',label=label('Arnold real-time surface shading (aiToon / aiStandardSurface)','Arnold 리얼타임 면 쉐이딩 (aiToon · aiStandardSurface)'),value=toon_viewport.enabled(),changeCommand=lambda v:set_option(toon_viewport.OPTION,v))
     cmds.checkBox('reaPencilPreviewRtxControl',label=label('Hardware RTX raytracing for aiStandardSurface (DXR 1.1)','하드웨어 RTX 레이트레이싱 사용 (aiStandardSurface, DXR 1.1)'),value=toon_viewport.rtx_enabled(),changeCommand=lambda v:set_option(toon_viewport.RTX_OPTION,v))
+    lights_off_items = (
+        (1, label('Instant Resume (Switch to VP2 + Keep RTX Cache · Recommended)', '즉시 복귀 (순정 VP2 전환 + RTX 캐시 유지 · 권장)')),
+        (0, label('Free VRAM (Switch to VP2 + Release GPU Memory · Low VRAM)', 'VRAM 해제 (순정 VP2 전환 + GPU 메모리 해제 · VRAM 절약용)')),
+    )
+    rtx_lights_off = cmds.optionMenuGrp(
+        'reaPencilPreviewLightsOffModeControl',
+        label=label('Use All Lights OFF (7) mode', '모든 라이트 끄기(7) 전환 모드'),
+    )
+    for _, item_label in lights_off_items:
+        cmds.menuItem(label=item_label)
+    cur_lo = toon_viewport.rtx_lights_off_mode()
+    cur_lo_idx = next((idx + 1 for idx, (m, _) in enumerate(lights_off_items) if m == cur_lo), 1)
+    cmds.optionMenuGrp(rtx_lights_off, e=True, select=cur_lo_idx)
+    def _on_rtx_lights_off(*_):
+        sel_idx = int(cmds.optionMenuGrp(rtx_lights_off, q=True, select=True)) - 1
+        mode = lights_off_items[sel_idx][0] if 0 <= sel_idx < len(lights_off_items) else 1
+        toon_viewport.set_rtx_lights_off_mode(mode)
+        cmds.refresh(force=True)
+    cmds.optionMenuGrp(rtx_lights_off, e=True, changeCommand=_on_rtx_lights_off)
+    cmds.text(
+        label=label(
+            'Turning Use All Lights OFF switches to genuine native Viewport 2.0 (turning it back ON resumes ReaPencil). Instant Resume keeps RTX caches hot for <1s toggle; Free VRAM releases GPU memory when editing heavy scenes on tight VRAM.',
+            '모든 라이트 사용(7)을 끄면 순정 Viewport 2.0으로 자동 전환되고 다시 켜면 ReaPencil로 복귀합니다. 즉시 복귀는 RTX 캐시를 유지해 1초 이내로 전환되며, VRAM 해제는 메모리가 부족한 대형 씬에서 GPU 메모리를 비웁니다.',
+        ),
+        align='left', wordWrap=True, height=34,
+    )
     denoise_items = (
         (3, label('NVIDIA DLSS Ray Reconstruction (AI Unified · Recommended)', 'NVIDIA DLSS Ray Reconstruction (AI 디노이즈+업스케일 통합 · 권장)')),
         (2, label('Hybrid: GPU Fast + AI OIDN', '하이브리드: GPU 고속 + AI OIDN')),

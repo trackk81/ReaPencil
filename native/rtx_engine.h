@@ -391,6 +391,16 @@ public:
     void resetAccumulation();
     void resetSamplesOnly();
     void resetFrameGen();
+    // Runs NVIDIA DLSS Frame Generation / Multi Frame Generation on an external full-viewport
+    // RGBA16F color + R32F OpenGL [0..1] depth buffer (enables FG for aiToon & hybrid RTX+aiToon scenes!).
+    bool evaluateExternalFrameGen(
+        const uint16_t* rgba16f,
+        const float* glDepth32f,
+        uint32_t width,
+        uint32_t height,
+        const RtxFrameParams& params,
+        bool forceReset
+    );
     uint32_t sampleCount() const;
 
     // Renders frame and outputs host-readable RGBA16F (outColorW x outColorH) + R32F depth (outDepthW x outDepthH).
