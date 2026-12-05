@@ -138,7 +138,8 @@ def schedule_release_gpu():
 
 def select_precise():
     if _override is None:return
-    for panel in cmds.getPanel(type='modelPanel') or []:cmds.modelEditor(panel,e=True,rendererOverrideName=NAME)
+    for panel in cmds.getPanel(type='modelPanel') or []:
+        cmds.modelEditor(panel,e=True,rendererOverrideName=NAME,displayLights='all')
 
 def unregister():
     global _override

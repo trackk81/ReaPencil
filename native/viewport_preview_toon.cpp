@@ -75,7 +75,9 @@
 #include <maya/MSelectionList.h>
 #include <maya/MShaderManager.h>
 #include <maya/MStateManager.h>
+#include <maya/MStringArray.h>
 #include <maya/MTextureManager.h>
+#include <maya/MUiMessage.h>
 #include <maya/MVector.h>
 #include <maya/MViewport2Renderer.h>
 
@@ -3786,6 +3788,154 @@ static void onToolChangedCallback(void*) {
     if (refreshQuadDrawState()) {
         MGlobal::executeCommandOnIdle("refresh;");
     }
+}
+
+// Per-panel ReaPencil Preview <-> Use All Lights UX state:
+//   - Switching a viewport into ReaPencil Preview automatically enables "Use All Lights" (displayLights="all").
+//   - While staying in ReaPencil Preview, disabling "Use All Lights" outputs pure native Viewport 2.0
+//     (zero ReaPencil render/sync overhead) so artists can edit in VP2 and flip back with a single toggle (7 / lightbulb).
+struct PanelWatchCallbacks {
+    MCallbackId overrideChanged = 0;
+    MCallbackId destroyed = 0;
+};
+static std::unordered_map<std::string, PanelWatchCallbacks> gPanelWatchCallbacks;
+static std::unordered_set<std::string> gAutoLitPanels;
+static std::unordered_map<std::string, std::chrono::steady_clock::time_point> gAutoLitPendingPanels;
+static std::vector<MCallbackId> gPanelDiscoveryCbIds;
+static bool gInAutoLightCmd = false;
+
+static std::string buildAutoUseAllLightsMel(const std::string& panelName) {
+    std::string safe;
+    safe.reserve(panelName.size());
+    for (char ch : panelName) {
+        if (ch == '"' || ch == '\\') safe.push_back('\\');
+        safe.push_back(ch);
+    }
+    return
+        "if (`modelPanel -ex \"" + safe + "\"`) { "
+        "if (`modelEditor -q -rendererOverrideName \"" + safe + "\"` == \"" + std::string(kOverrideName) + "\") { "
+        "if (`modelEditor -q -displayLights \"" + safe + "\"` != \"all\") { "
+        "modelEditor -e -displayLights \"all\" \"" + safe + "\"; "
+        "} } }";
+}
+
+static void scheduleAutoUseAllLights(const std::string& panelName) {
+    if (panelName.empty() || MGlobal::mayaState() != MGlobal::kInteractive) return;
+    MGlobal::executeCommandOnIdle(MString(buildAutoUseAllLightsMel(panelName).c_str()));
+}
+
+static bool applyAutoUseAllLightsNow(const std::string& panelName) {
+    if (panelName.empty() || MGlobal::mayaState() != MGlobal::kInteractive || gInAutoLightCmd) return false;
+    gInAutoLightCmd = true;
+    MStatus st = MGlobal::executeCommand(MString(buildAutoUseAllLightsMel(panelName).c_str()), false, false);
+    gInAutoLightCmd = false;
+    return st == MS::kSuccess;
+}
+
+static void onPanelOverrideChanged(
+    const MString& panelName,
+    const MString& oldOverride,
+    const MString& newOverride,
+    void*
+) {
+    const std::string p(panelName.asChar());
+    if (p.empty()) return;
+    if (newOverride == kOverrideName) {
+        if (oldOverride != kOverrideName) {
+            gAutoLitPanels.insert(p);
+            bool alreadyAll = false;
+            M3dView view;
+            M3dView::LightingMode lm = M3dView::kLightDefault;
+            if (M3dView::getM3dViewFromModelPanel(panelName, view) && view.getLightingMode(lm)) {
+                alreadyAll = (lm == M3dView::kLightAll);
+            }
+            if (!alreadyAll) {
+                if (!applyAutoUseAllLightsNow(p)) {
+                    gAutoLitPendingPanels[p] = std::chrono::steady_clock::now();
+                    scheduleAutoUseAllLights(p);
+                } else {
+                    gAutoLitPendingPanels.erase(p);
+                }
+            } else {
+                gAutoLitPendingPanels.erase(p);
+            }
+        }
+    } else {
+        gAutoLitPanels.erase(p);
+        gAutoLitPendingPanels.erase(p);
+    }
+}
+
+static void onPanelDestroyed(const MString& panelName, void*) {
+    const std::string p(panelName.asChar());
+    gAutoLitPanels.erase(p);
+    gAutoLitPendingPanels.erase(p);
+    auto it = gPanelWatchCallbacks.find(p);
+    if (it != gPanelWatchCallbacks.end()) {
+        PanelWatchCallbacks cbs = it->second;
+        gPanelWatchCallbacks.erase(it);
+        if (cbs.overrideChanged) MMessage::removeCallback(cbs.overrideChanged);
+        if (cbs.destroyed) MMessage::removeCallback(cbs.destroyed);
+    }
+}
+
+static void watchPanelOverride(const std::string& panelName) {
+    if (panelName.empty() || MGlobal::mayaState() != MGlobal::kInteractive) return;
+    if (gPanelWatchCallbacks.find(panelName) != gPanelWatchCallbacks.end()) return;
+    MString mPanel(panelName.c_str());
+    PanelWatchCallbacks cbs;
+    MStatus st1, st2;
+    cbs.overrideChanged = MUiMessage::add3dViewRenderOverrideChangedCallback(mPanel, onPanelOverrideChanged, nullptr, &st1);
+    if (!st1) cbs.overrideChanged = 0;
+    cbs.destroyed = MUiMessage::add3dViewDestroyMsgCallback(mPanel, onPanelDestroyed, nullptr, &st2);
+    if (!st2) cbs.destroyed = 0;
+    if (cbs.overrideChanged || cbs.destroyed) {
+        gPanelWatchCallbacks[panelName] = cbs;
+    }
+}
+
+static void watchAllExistingModelPanels() {
+    if (MGlobal::mayaState() != MGlobal::kInteractive) return;
+    MStringArray panels;
+    if (MGlobal::executeCommand("getPanel -type modelPanel", panels)) {
+        for (unsigned i = 0; i < panels.length(); ++i) {
+            if (panels[i].length() > 0) {
+                watchPanelOverride(panels[i].asChar());
+            }
+        }
+    }
+}
+
+static void onPanelsMayHaveChangedCallback(void*) {
+    watchAllExistingModelPanels();
+}
+
+static void installPanelWatchCallbacks() {
+    watchAllExistingModelPanels();
+    if (MGlobal::mayaState() != MGlobal::kInteractive) return;
+    if (gPanelDiscoveryCbIds.empty()) {
+        const char* events[] = { "SceneOpened", "NewSceneOpened", "ModelPanelSetFocus" };
+        for (const char* ev : events) {
+            MStatus st;
+            MCallbackId id = MEventMessage::addEventCallback(ev, onPanelsMayHaveChangedCallback, nullptr, &st);
+            if (st && id) gPanelDiscoveryCbIds.push_back(id);
+        }
+    }
+}
+
+static void clearPanelWatchCallbacks() {
+    for (MCallbackId id : gPanelDiscoveryCbIds) {
+        if (id) MMessage::removeCallback(id);
+    }
+    gPanelDiscoveryCbIds.clear();
+    for (auto& kv : gPanelWatchCallbacks) {
+        if (kv.second.overrideChanged) MMessage::removeCallback(kv.second.overrideChanged);
+        if (kv.second.destroyed) MMessage::removeCallback(kv.second.destroyed);
+    }
+    gPanelWatchCallbacks.clear();
+    gAutoLitPanels.clear();
+    gAutoLitPendingPanels.clear();
+    gInAutoLightCmd = false;
 }
 
 static void quadDrawClayPreDraw(MDrawContext& context, const MRenderItemList&, MShaderInstance* shader) {
@@ -10038,6 +10188,73 @@ public:
         gFrameProf = FrameProfileStats{};
         gFrameProf.frameStart = tSetupStart;
         ++gFrameCounter;
+
+        auto frameCtx = getFrameContext();
+        MString panelDest = destination;
+        if (frameCtx) {
+            MString d;
+            if (frameCtx->renderingDestination(d) == MFrameContext::k3dViewport && d.length() > 0) {
+                panelDest = d;
+            }
+        }
+        const std::string panelStr(panelDest.asChar());
+        if (!panelStr.empty()) {
+            watchPanelOverride(panelStr);
+        }
+
+        // ReaPencil Preview <-> Use All Lights UX:
+        //   - Switching a panel into ReaPencil Preview automatically enables "Use All Lights" (displayLights="all").
+        //   - Turning "Use All Lights" OFF while staying in ReaPencil Preview outputs pure native Viewport 2.0
+        //     (skipping Python sync, DXR/aiToon rendering, and ReaPencil outlines) while keeping GPU caches hot.
+        bool lightingIsAll = true;
+        if (frameCtx) {
+            lightingIsAll = (frameCtx->getLightingMode() == MFrameContext::kSceneLights);
+        } else if (!panelStr.empty()) {
+            M3dView view;
+            M3dView::LightingMode lm = M3dView::kLightDefault;
+            if (M3dView::getM3dViewFromModelPanel(panelDest, view) && view.getLightingMode(lm)) {
+                lightingIsAll = (lm == M3dView::kLightAll);
+            }
+        }
+        bool pendingAutoLit = false;
+        if (!panelStr.empty()) {
+            if (gAutoLitPanels.find(panelStr) == gAutoLitPanels.end()) {
+                gAutoLitPanels.insert(panelStr);
+                if (!lightingIsAll) {
+                    gAutoLitPendingPanels[panelStr] = tSetupStart;
+                    scheduleAutoUseAllLights(panelStr);
+                    pendingAutoLit = true;
+                }
+            } else {
+                auto itPend = gAutoLitPendingPanels.find(panelStr);
+                if (itPend != gAutoLitPendingPanels.end()) {
+                    if (lightingIsAll) {
+                        gAutoLitPendingPanels.erase(itPend);
+                    } else {
+                        double elapsedMs = std::chrono::duration<double, std::milli>(tSetupStart - itPend->second).count();
+                        if (elapsedMs < 350.0) {
+                            pendingAutoLit = true;
+                        } else {
+                            gAutoLitPendingPanels.erase(itPend);
+                        }
+                    }
+                }
+            }
+        }
+        if (!(lightingIsAll || pendingAutoLit)) {
+            if (auto fn = resolveOverridePanel()) fn("");
+            gRtxActiveThisFrame = false;
+            if (gRtxFgBurst.hasPending()) {
+                clearFgPlaybackState();
+            }
+            ops.clear();
+            applyBackgroundClear(stdScene);
+            ops.push_back(&stdScene);
+            ops.push_back(&hud);
+            ops.push_back(&present);
+            return MS::kSuccess;
+        }
+
         if (auto fn = resolveOverridePanel()) fn(destination.asChar());
 
         // Zero-Python fast path on clean interactive frames!
@@ -10199,14 +10416,6 @@ public:
             ops.push_back(&hud);
             ops.push_back(&present);
             return MS::kSuccess;
-        }
-
-        MString panelDest = destination;
-        if (auto ctx = getFrameContext()) {
-            MString d;
-            if (ctx->renderingDestination(d) == MFrameContext::k3dViewport && d.length() > 0) {
-                panelDest = d;
-            }
         }
 
         bool wireframeOnly = ((dispStyle & MFrameContext::kWireFrame) != 0) &&
@@ -11807,6 +12016,10 @@ extern "C" __declspec(dllexport) void rp_toon_set_rtx_imager_params(
     gRtxImagerLutDirty = true;
 }
 
+extern "C" __declspec(dllexport) int rp_toon_rtx_active() {
+    return gRtxActiveThisFrame ? 1 : 0;
+}
+
 extern "C" __declspec(dllexport) int rp_toon_rtx_needs_refine() {
     if (!gRtxActiveThisFrame || !gRtxEngine.isAvailable() || isPlaybackActive()) return 0;
     return (gInInteractionThisFrame || gRtxLastFrameHalfRes || gRtxLastFrameReprojected ||
@@ -12879,11 +13092,13 @@ MStatus initializePlugin(MObject object) {
         gToolChangedCbId = MEventMessage::addEventCallback("PostToolChanged", onToolChangedCallback, nullptr, &cbSt);
         if (!cbSt) gToolChangedCbId = 0;
     }
+    installPanelWatchCallbacks();
     gQuadDrawCheckedOnce = false;
     return MS::kSuccess;
 }
 
 MStatus uninitializePlugin(MObject) {
+    clearPanelWatchCallbacks();
     if (gToolChangedCbId) {
         MMessage::removeCallback(gToolChangedCbId);
         gToolChangedCbId = 0;
