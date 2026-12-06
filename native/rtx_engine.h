@@ -308,6 +308,25 @@ struct RtxGpuInfo {
     int dlssFgHwMaxMult = 1;          // 1=unsupported, 2=RTX 40 (2x), 6=RTX 50+ (up to 6x)
 };
 
+struct RtxSharedTexExport {
+    void* ntHandle = nullptr;         // Win32 HANDLE from ID3D12Device::CreateSharedHandle (owned by RtxEngine)
+    uint64_t allocBytes = 0;          // Exact SizeInBytes from GetResourceAllocationInfo
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint64_t generation = 0;          // Unique non-zero ID per allocated resource
+};
+
+struct RtxInteropFrame {
+    bool valid = false;
+    bool hasVolFog = false;
+    RtxSharedTexExport color;         // DXGI_FORMAT_R16G16B16A16_FLOAT
+    RtxSharedTexExport depth;         // DXGI_FORMAT_R32_FLOAT
+    RtxSharedTexExport volFog;        // DXGI_FORMAT_R16G16B16A16_FLOAT (valid if hasVolFog)
+    void* fenceNtHandle = nullptr;    // Shared ID3D12Fence Win32 HANDLE (owned by RtxEngine)
+    uint64_t fenceGen = 0;
+    uint64_t dx12DoneFenceVal = 0;    // OpenGL waits for interopFence >= dx12DoneFenceVal before sampling
+};
+
 class RtxEngine {
 public:
     RtxEngine();
@@ -411,7 +430,14 @@ public:
     );
     uint32_t sampleCount() const;
 
-    // Renders frame and outputs host-readable RGBA16F (outColorW x outColorH) + R32F depth (outDepthW x outDepthH).
+    // Zero-Copy DX12 <-> OpenGL hardware fence handshake helpers
+    bool isZeroCopyInteropSupported() const;
+    uint64_t reserveInteropFenceValue();
+    void markInteropGlSignaled(uint64_t val);
+    void waitInteropDx12Done();
+
+    // Renders frame and outputs either Zero-Copy DX12 shared handles (when outInterop != nullptr and supported)
+    // or host-readable RGBA16F (outColorW x outColorH) + R32F depth (outDepthW x outDepthH).
     // When DLSS is active, traces at optimal render resolution and upscales on GPU to full (displayW x displayH)!
     bool renderFrame(
         const RtxFrameParams& params,
@@ -428,7 +454,8 @@ public:
         uint32_t& outDepthH,
         const uint16_t** outVolFogRgba16f = nullptr,
         uint32_t* outVolW = nullptr,
-        uint32_t* outVolH = nullptr
+        uint32_t* outVolH = nullptr,
+        RtxInteropFrame* outInterop = nullptr
     );
 
 private:

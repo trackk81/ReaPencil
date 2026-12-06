@@ -341,8 +341,27 @@ struct MeshMaterialLookup {
 #define GL_FRAMEBUFFER_SRGB 0x8DB9
 #define GL_SAMPLE_BUFFERS 0x80A8
 #endif
+#ifndef GL_DEDICATED_MEMORY_OBJECT_EXT
+#define GL_DEDICATED_MEMORY_OBJECT_EXT 0x9581
+#endif
+#ifndef GL_HANDLE_TYPE_D3D12_RESOURCE_EXT
+#define GL_HANDLE_TYPE_D3D12_RESOURCE_EXT 0x958A
+#endif
+#ifndef GL_HANDLE_TYPE_D3D12_FENCE_EXT
+#define GL_HANDLE_TYPE_D3D12_FENCE_EXT 0x9594
+#endif
+#ifndef GL_D3D12_FENCE_VALUE_EXT
+#define GL_D3D12_FENCE_VALUE_EXT 0x9595
+#endif
+#ifndef GL_LAYOUT_GENERAL_EXT
+#define GL_LAYOUT_GENERAL_EXT 0x958D
+#endif
+#ifndef GL_LAYOUT_SHADER_READ_ONLY_EXT
+#define GL_LAYOUT_SHADER_READ_ONLY_EXT 0x958F
+#endif
 typedef ptrdiff_t GLsizeiptrRP;
 typedef char GLcharRP;
+typedef uint64_t GLuint64RP;
 
 struct GlApi {
     void (APIENTRY* genVertexArrays)(GLsizei, GLuint*) = nullptr;
@@ -390,6 +409,19 @@ struct GlApi {
     void (APIENTRY* bindRenderbuffer)(GLenum, GLuint) = nullptr;
     void (APIENTRY* getRenderbufferParameteriv)(GLenum, GLenum, GLint*) = nullptr;
     GLenum (APIENTRY* checkFramebufferStatus)(GLenum) = nullptr;
+    // GL_EXT_memory_object_win32 + GL_EXT_semaphore_win32 (Zero-Copy DX12 <-> OpenGL Interop)
+    void (APIENTRY* createMemoryObjectsEXT)(GLsizei, GLuint*) = nullptr;
+    void (APIENTRY* deleteMemoryObjectsEXT)(GLsizei, const GLuint*) = nullptr;
+    void (APIENTRY* memoryObjectParameterivEXT)(GLuint, GLenum, const GLint*) = nullptr;
+    void (APIENTRY* importMemoryWin32HandleEXT)(GLuint, GLuint64RP, GLenum, void*) = nullptr;
+    void (APIENTRY* texStorageMem2DEXT)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLuint, GLuint64RP) = nullptr;
+    void (APIENTRY* genSemaphoresEXT)(GLsizei, GLuint*) = nullptr;
+    void (APIENTRY* deleteSemaphoresEXT)(GLsizei, const GLuint*) = nullptr;
+    void (APIENTRY* importSemaphoreWin32HandleEXT)(GLuint, GLenum, void*) = nullptr;
+    void (APIENTRY* waitSemaphoreEXT)(GLuint, GLuint, const GLuint*, GLuint, const GLuint*, const GLenum*) = nullptr;
+    void (APIENTRY* signalSemaphoreEXT)(GLuint, GLuint, const GLuint*, GLuint, const GLuint*, const GLenum*) = nullptr;
+    void (APIENTRY* semaphoreParameterui64vEXT)(GLuint, GLenum, const GLuint64RP*) = nullptr;
+    bool hasDx12Interop = false;
     bool loaded = false;
 
     bool ensure() {
@@ -442,6 +474,21 @@ struct GlApi {
         bindRenderbuffer = reinterpret_cast<decltype(bindRenderbuffer)>(load("glBindRenderbuffer"));
         getRenderbufferParameteriv = reinterpret_cast<decltype(getRenderbufferParameteriv)>(load("glGetRenderbufferParameteriv"));
         checkFramebufferStatus = reinterpret_cast<decltype(checkFramebufferStatus)>(load("glCheckFramebufferStatus"));
+        createMemoryObjectsEXT = reinterpret_cast<decltype(createMemoryObjectsEXT)>(load("glCreateMemoryObjectsEXT"));
+        deleteMemoryObjectsEXT = reinterpret_cast<decltype(deleteMemoryObjectsEXT)>(load("glDeleteMemoryObjectsEXT"));
+        memoryObjectParameterivEXT = reinterpret_cast<decltype(memoryObjectParameterivEXT)>(load("glMemoryObjectParameterivEXT"));
+        importMemoryWin32HandleEXT = reinterpret_cast<decltype(importMemoryWin32HandleEXT)>(load("glImportMemoryWin32HandleEXT"));
+        texStorageMem2DEXT = reinterpret_cast<decltype(texStorageMem2DEXT)>(load("glTexStorageMem2DEXT"));
+        genSemaphoresEXT = reinterpret_cast<decltype(genSemaphoresEXT)>(load("glGenSemaphoresEXT"));
+        deleteSemaphoresEXT = reinterpret_cast<decltype(deleteSemaphoresEXT)>(load("glDeleteSemaphoresEXT"));
+        importSemaphoreWin32HandleEXT = reinterpret_cast<decltype(importSemaphoreWin32HandleEXT)>(load("glImportSemaphoreWin32HandleEXT"));
+        waitSemaphoreEXT = reinterpret_cast<decltype(waitSemaphoreEXT)>(load("glWaitSemaphoreEXT"));
+        signalSemaphoreEXT = reinterpret_cast<decltype(signalSemaphoreEXT)>(load("glSignalSemaphoreEXT"));
+        semaphoreParameterui64vEXT = reinterpret_cast<decltype(semaphoreParameterui64vEXT)>(load("glSemaphoreParameterui64vEXT"));
+        hasDx12Interop = (createMemoryObjectsEXT && deleteMemoryObjectsEXT && memoryObjectParameterivEXT &&
+                          importMemoryWin32HandleEXT && texStorageMem2DEXT &&
+                          genSemaphoresEXT && deleteSemaphoresEXT && importSemaphoreWin32HandleEXT &&
+                          waitSemaphoreEXT && signalSemaphoreEXT && semaphoreParameterui64vEXT);
         loaded = (genVertexArrays && deleteVertexArrays && bindVertexArray &&
                   genBuffers && deleteBuffers && bindBuffer && bufferData &&
                   enableVertexAttribArray && disableVertexAttribArray && vertexAttribPointer &&
@@ -1359,6 +1406,238 @@ static GLint gRtxGlLocImagerParams = -1;
 static GLuint gRtxGlColorTex = 0;
 static GLuint gRtxGlDepthTex = 0;
 static GLuint gRtxGlImagerLutTex = 0;
+static GLuint gRtxActiveColorTex = 0;
+static GLuint gRtxActiveDepthTex = 0;
+static GLuint gRtxActiveVolTex = 0;
+static bool gRtxActiveVolIsInterop = false;
+static bool gRtxLastFrameZeroCopy = false;
+
+// Zero-Copy DX12 <-> OpenGL External Memory & Timeline Fence Manager
+// Keeps a 2-slot GL imported texture cache per target (so 50% <-> 100% orbit toggles with ZERO re-imports!)
+struct GlInteropTexSlot {
+    GLuint memObj = 0;
+    GLuint tex = 0;
+    uint64_t generation = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+struct GlRtxInteropState {
+    GlInteropTexSlot colorSlots[2] = {};
+    GlInteropTexSlot depthSlots[2] = {};
+    GlInteropTexSlot volSlots[2] = {};
+    int colorNext = 0;
+    int depthNext = 0;
+    int volNext = 0;
+    GLuint sem = 0;
+    uint64_t semGen = 0;
+    uint64_t pendingGlSignalVal = 0;
+    GLuint pendingTexs[3] = { 0, 0, 0 };
+    GLuint pendingNumTexs = 0;
+    bool envChecked = false;
+    bool envEnabled = true;
+    bool disabled = false;
+    std::string failReason;
+
+    bool isEnvEnabled() {
+        if (!envChecked) {
+            envChecked = true;
+            char buf[16] = {};
+            DWORD n = GetEnvironmentVariableA("REAPENCIL_RTX_ZERO_COPY", buf, sizeof(buf));
+            if (n > 0 && (buf[0] == '0' || buf[0] == 'f' || buf[0] == 'F' || buf[0] == 'n' || buf[0] == 'N')) {
+                envEnabled = false;
+            } else {
+                envEnabled = true;
+            }
+        }
+        return envEnabled;
+    }
+
+    bool isAvailable() {
+        return isEnvEnabled() && !disabled && gGl.hasDx12Interop && gRtxEngine.isZeroCopyInteropSupported();
+    }
+
+    void releaseSlot(GlInteropTexSlot& s) {
+        const bool hasCtx = (wglGetCurrentContext() != nullptr);
+        if (s.tex) {
+            if (hasCtx) glDeleteTextures(1, &s.tex);
+            s.tex = 0;
+        }
+        if (s.memObj) {
+            if (hasCtx && gGl.deleteMemoryObjectsEXT) gGl.deleteMemoryObjectsEXT(1, &s.memObj);
+            s.memObj = 0;
+        }
+        s.generation = 0;
+        s.width = 0;
+        s.height = 0;
+    }
+
+    GLuint importOrGetTex(GlInteropTexSlot slots[2], int& nextSlot, const reatoon_rtx::RtxSharedTexExport& exp, GLenum internalFormat) {
+        if (disabled || !gGl.hasDx12Interop || !exp.ntHandle || exp.allocBytes == 0 || exp.width == 0 || exp.height == 0 || exp.generation == 0) {
+            return 0u;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (slots[i].generation == exp.generation && slots[i].tex != 0u) {
+                return slots[i].tex;
+            }
+        }
+        GlInteropTexSlot& s = slots[nextSlot];
+        nextSlot ^= 1;
+        releaseSlot(s);
+
+        while (glGetError() != GL_NO_ERROR) {}
+        gGl.createMemoryObjectsEXT(1, &s.memObj);
+        if (!s.memObj) {
+            disabled = true;
+            failReason = "createMemoryObjectsEXT";
+            return 0u;
+        }
+        GLint dedicated = GL_TRUE;
+        gGl.memoryObjectParameterivEXT(s.memObj, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
+        gGl.importMemoryWin32HandleEXT(s.memObj, static_cast<GLuint64RP>(exp.allocBytes), GL_HANDLE_TYPE_D3D12_RESOURCE_EXT, exp.ntHandle);
+        GLenum err = glGetError();
+        if (err != GL_NO_ERROR) {
+            char eb[64];
+            std::snprintf(eb, sizeof(eb), "importMemoryWin32=0x%X", static_cast<unsigned>(err));
+            failReason = eb;
+            releaseSlot(s);
+            disabled = true;
+            return 0u;
+        }
+
+        GLint prevTex = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+        glGenTextures(1, &s.tex);
+        glBindTexture(GL_TEXTURE_2D, s.tex);
+        gGl.texStorageMem2DEXT(
+            GL_TEXTURE_2D, 1, internalFormat,
+            static_cast<GLsizei>(exp.width), static_cast<GLsizei>(exp.height),
+            s.memObj, 0ull
+        );
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+
+        err = glGetError();
+        if (err != GL_NO_ERROR) {
+            char eb[64];
+            std::snprintf(eb, sizeof(eb), "texStorageMem2D=0x%X", static_cast<unsigned>(err));
+            failReason = eb;
+            releaseSlot(s);
+            disabled = true;
+            return 0u;
+        }
+        s.generation = exp.generation;
+        s.width = exp.width;
+        s.height = exp.height;
+        return s.tex;
+    }
+
+    GLuint importOrGetSem(void* fenceNtHandle, uint64_t fenceGen) {
+        if (disabled || !gGl.hasDx12Interop || !fenceNtHandle || fenceGen == 0) return 0u;
+        if (sem != 0u && semGen == fenceGen) return sem;
+        if (sem != 0u) {
+            gGl.deleteSemaphoresEXT(1, &sem);
+            sem = 0u;
+            semGen = 0;
+        }
+        while (glGetError() != GL_NO_ERROR) {}
+        gGl.genSemaphoresEXT(1, &sem);
+        if (!sem) {
+            disabled = true;
+            failReason = "genSemaphoresEXT";
+            return 0u;
+        }
+        gGl.importSemaphoreWin32HandleEXT(sem, GL_HANDLE_TYPE_D3D12_FENCE_EXT, fenceNtHandle);
+        GLenum err = glGetError();
+        if (err != GL_NO_ERROR) {
+            char eb[64];
+            std::snprintf(eb, sizeof(eb), "importSemWin32=0x%X", static_cast<unsigned>(err));
+            failReason = eb;
+            gGl.deleteSemaphoresEXT(1, &sem);
+            sem = 0u;
+            semGen = 0;
+            disabled = true;
+            return 0u;
+        }
+        semGen = fenceGen;
+        return sem;
+    }
+
+    bool waitDx12(uint64_t dxDoneVal, const GLuint* texs, GLuint numTexs) {
+        if (!sem || dxDoneVal == 0ull || !gGl.hasDx12Interop || numTexs == 0u || !wglGetCurrentContext()) return false;
+        GLuint64RP v = static_cast<GLuint64RP>(dxDoneVal);
+        gGl.semaphoreParameterui64vEXT(sem, GL_D3D12_FENCE_VALUE_EXT, &v);
+        GLenum layouts[3] = { GL_LAYOUT_GENERAL_EXT, GL_LAYOUT_GENERAL_EXT, GL_LAYOUT_GENERAL_EXT };
+        gGl.waitSemaphoreEXT(sem, 0u, nullptr, numTexs, texs, layouts);
+        return true;
+    }
+
+    void signalGlDone(uint64_t glDoneVal, const GLuint* texs, GLuint numTexs) {
+        if (!sem || glDoneVal == 0ull || !gGl.hasDx12Interop || numTexs == 0u || !wglGetCurrentContext()) return;
+        GLuint64RP v = static_cast<GLuint64RP>(glDoneVal);
+        gGl.semaphoreParameterui64vEXT(sem, GL_D3D12_FENCE_VALUE_EXT, &v);
+        GLenum layouts[3] = { GL_LAYOUT_GENERAL_EXT, GL_LAYOUT_GENERAL_EXT, GL_LAYOUT_GENERAL_EXT };
+        gGl.signalSemaphoreEXT(sem, 0u, nullptr, numTexs, texs, layouts);
+        glFlush();
+        gRtxEngine.markInteropGlSignaled(glDoneVal);
+    }
+
+    void setPendingSignal(uint64_t glDoneVal, const GLuint* texs, GLuint numTexs) {
+        pendingGlSignalVal = glDoneVal;
+        pendingNumTexs = (numTexs <= 3u) ? numTexs : 3u;
+        for (GLuint i = 0u; i < pendingNumTexs; ++i) pendingTexs[i] = texs[i];
+    }
+
+    void flushPendingSignal() {
+        if (pendingGlSignalVal != 0ull) {
+            uint64_t val = pendingGlSignalVal;
+            GLuint n = pendingNumTexs;
+            GLuint tx[3] = { pendingTexs[0], pendingTexs[1], pendingTexs[2] };
+            pendingGlSignalVal = 0ull;
+            pendingNumTexs = 0u;
+            signalGlDone(val, tx, n);
+        }
+    }
+
+    void releaseGl() {
+        const bool hasCtx = (wglGetCurrentContext() != nullptr);
+        if (hasCtx) {
+            flushPendingSignal();
+        } else {
+            pendingGlSignalVal = 0ull;
+            pendingNumTexs = 0u;
+        }
+        for (int i = 0; i < 2; ++i) {
+            releaseSlot(colorSlots[i]);
+            releaseSlot(depthSlots[i]);
+            releaseSlot(volSlots[i]);
+        }
+        colorNext = depthNext = volNext = 0;
+        if (sem) {
+            if (hasCtx && gGl.deleteSemaphoresEXT) {
+                gGl.deleteSemaphoresEXT(1, &sem);
+            }
+            sem = 0u;
+        }
+        semGen = 0;
+        pendingGlSignalVal = 0ull;
+        pendingNumTexs = 0u;
+    }
+
+    std::string statusString() {
+        if (!isEnvEnabled()) return "disabled_env";
+        if (disabled) return std::string("disabled_err:") + failReason;
+        if (!gGl.loaded) return "gl_not_loaded";
+        if (!gGl.hasDx12Interop) return "unsupported_gl";
+        if (!gRtxEngine.isAvailable()) return "dx12_not_init";
+        if (!gRtxEngine.isZeroCopyInteropSupported()) return "unsupported_dx12";
+        return gRtxLastFrameZeroCopy ? "active" : "ready";
+    }
+};
+static GlRtxInteropState gGlInterop;
 static bool gRtxImagerEnabled = false;
 static float gRtxImagerExposureMul = 1.0f;
 static float gRtxImagerSat = 1.0f;
@@ -5300,6 +5579,14 @@ public:
 };
 
 static void releaseRtxGlResources() {
+    gGlInterop.flushPendingSignal();
+    gRtxEngine.waitInteropDx12Done();
+    gGlInterop.releaseGl();
+    gRtxActiveColorTex = 0;
+    gRtxActiveDepthTex = 0;
+    gRtxActiveVolTex = 0;
+    gRtxActiveVolIsInterop = false;
+    gRtxLastFrameZeroCopy = false;
     gRtxFgBurst.clear();
     gRtxFgPresentingSubFrame = false;
     gRtxDlssFgActiveMult = 1u;
@@ -10674,12 +10961,17 @@ public:
         if (vw <= 0 || vh <= 0) return MS::kSuccess;
 
         reatoon_rtx::RtxFrameParams fp = {};
+        reatoon_rtx::RtxInteropFrame interopFrame = {};
         const uint16_t* rgba16f = nullptr;
         const float* depth32f = nullptr;
         uint32_t outColorW = 0, outColorH = 0, outDepthW = 0, outDepthH = 0;
         RtxAsyncCompleted asyncDone;
         RtxFgBurstFrame fgBurstCur;
         bool needUploadTex = false;
+        bool usedZeroCopy = false;
+        GLuint zcColorTex = 0u, zcDepthTex = 0u, zcVolTex = 0u;
+        GLuint zcWaitTexs[3] = { 0u, 0u, 0u };
+        GLuint zcWaitNum = 0u;
         bool doReproject = false;
         bool effDlssAlpha = false;
         bool rtxOwnsAllShaded = (!gHasNonToonObjects) || (!gRtxOnlyArnoldPrimary);
@@ -11057,6 +11349,7 @@ public:
                 effDlssAlpha = gRtxGlDlssActive;
                 gRtxLastFrameReprojected = doReproject;
             } else {
+                gGlInterop.flushPendingSignal();
                 gRtxAsync.waitIdle();
                 gRtxAsync.discardCompleted();
                 gRtxLastFrameReprojected = false;
@@ -11068,16 +11361,57 @@ public:
                 gRtxVolFogW = 0;
                 gRtxVolFogH = 0;
 
+                const bool tryZeroCopy = gGlInterop.isAvailable() && !dlssFgActive;
                 if (!gRtxEngine.renderFrame(
                         fp, rtxLights,
                         static_cast<uint32_t>(vw), static_cast<uint32_t>(vh),
                         rw, rh,
                         rgba16f, outColorW, outColorH,
                         depth32f, outDepthW, outDepthH,
-                        &gRtxVolFogPtr, &gRtxVolFogW, &gRtxVolFogH)) {
+                        &gRtxVolFogPtr, &gRtxVolFogW, &gRtxVolFogH,
+                        tryZeroCopy ? &interopFrame : nullptr)) {
                     return MS::kSuccess;
                 }
-                needUploadTex = true;
+
+                if (interopFrame.valid) {
+                    zcColorTex = gGlInterop.importOrGetTex(gGlInterop.colorSlots, gGlInterop.colorNext, interopFrame.color, GL_RGBA16F);
+                    zcDepthTex = gGlInterop.importOrGetTex(gGlInterop.depthSlots, gGlInterop.depthNext, interopFrame.depth, GL_R32F);
+                    zcVolTex = interopFrame.hasVolFog
+                        ? gGlInterop.importOrGetTex(gGlInterop.volSlots, gGlInterop.volNext, interopFrame.volFog, GL_RGBA16F)
+                        : 0u;
+                    GLuint zcSem = gGlInterop.importOrGetSem(interopFrame.fenceNtHandle, interopFrame.fenceGen);
+                    if (zcColorTex != 0u && zcDepthTex != 0u && zcSem != 0u && (!interopFrame.hasVolFog || zcVolTex != 0u)) {
+                        usedZeroCopy = true;
+                        needUploadTex = false;
+                        zcWaitNum = 0u;
+                        zcWaitTexs[zcWaitNum++] = zcColorTex;
+                        zcWaitTexs[zcWaitNum++] = zcDepthTex;
+                        if (interopFrame.hasVolFog && zcVolTex != 0u) {
+                            zcWaitTexs[zcWaitNum++] = zcVolTex;
+                        }
+                    } else {
+                        // First-import GL failure: seamlessly fall back to CPU readback on this frame
+                        gGlInterop.disabled = true;
+                        gRtxEngine.waitInteropDx12Done();
+                        interopFrame = reatoon_rtx::RtxInteropFrame{};
+                        gRtxVolFogPtr = nullptr;
+                        gRtxVolFogW = 0;
+                        gRtxVolFogH = 0;
+                        if (!gRtxEngine.renderFrame(
+                                fp, rtxLights,
+                                static_cast<uint32_t>(vw), static_cast<uint32_t>(vh),
+                                rw, rh,
+                                rgba16f, outColorW, outColorH,
+                                depth32f, outDepthW, outDepthH,
+                                &gRtxVolFogPtr, &gRtxVolFogW, &gRtxVolFogH,
+                                nullptr)) {
+                            return MS::kSuccess;
+                        }
+                        needUploadTex = true;
+                    }
+                } else {
+                    needUploadTex = true;
+                }
                 std::memcpy(gRtxGlViewProj, fp.viewProj, sizeof(gRtxGlViewProj));
                 std::memcpy(gRtxGlInvViewProj, fp.invViewProj, sizeof(gRtxGlInvViewProj));
                 gRtxGlSceneGen = curSceneGen;
@@ -11196,17 +11530,53 @@ public:
         glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
         glGetIntegerv(GL_DEPTH_FUNC, &prevDepthFunc);
 
-        if (!gRtxGlColorTex) glGenTextures(1, &gRtxGlColorTex);
-        if (!gRtxGlDepthTex) glGenTextures(1, &gRtxGlDepthTex);
+        if (usedZeroCopy) {
+            gGlInterop.waitDx12(interopFrame.dx12DoneFenceVal, zcWaitTexs, zcWaitNum);
+            gRtxActiveColorTex = zcColorTex;
+            gRtxActiveDepthTex = zcDepthTex;
+            gRtxGlColorW = interopFrame.color.width;
+            gRtxGlColorH = interopFrame.color.height;
+            gRtxGlDepthW = interopFrame.depth.width;
+            gRtxGlDepthH = interopFrame.depth.height;
+            if (interopFrame.hasVolFog && zcVolTex != 0u) {
+                gRtxActiveVolTex = zcVolTex;
+                gRtxActiveVolIsInterop = true;
+                gRtxVolFogPtr = nullptr;
+                gRtxVolFogW = interopFrame.volFog.width;
+                gRtxVolFogH = interopFrame.volFog.height;
+            } else {
+                gRtxActiveVolTex = 0u;
+                gRtxActiveVolIsInterop = false;
+                gRtxVolFogPtr = nullptr;
+                gRtxVolFogW = 0u;
+                gRtxVolFogH = 0u;
+            }
+            gRtxLastFrameZeroCopy = true;
+        } else {
+            if (!gRtxGlColorTex) glGenTextures(1, &gRtxGlColorTex);
+            if (!gRtxGlDepthTex) glGenTextures(1, &gRtxGlDepthTex);
+            if (needUploadTex) {
+                gRtxActiveVolTex = 0u;
+                gRtxActiveVolIsInterop = false;
+                gRtxLastFrameZeroCopy = false;
+            }
+        }
 
-        GLint colFilter = (doReproject || gRtxGlColorW != static_cast<uint32_t>(vw) || gRtxGlColorH != static_cast<uint32_t>(vh) || (needUploadTex && (outColorW != static_cast<uint32_t>(vw) || outColorH != static_cast<uint32_t>(vh)))) ? GL_LINEAR : GL_NEAREST;
+        const uint32_t effColW = needUploadTex ? outColorW : gRtxGlColorW;
+        const uint32_t effColH = needUploadTex ? outColorH : gRtxGlColorH;
+        GLint colFilter = (doReproject || effColW != static_cast<uint32_t>(vw) || effColH != static_cast<uint32_t>(vh)) ? GL_LINEAR : GL_NEAREST;
+
         gGl.activeTexture(GL_TEXTURE0);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex0);
-        glBindTexture(GL_TEXTURE_2D, gRtxGlColorTex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, colFilter);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, colFilter);
-        if (needUploadTex && rgba16f && outColorW > 0 && outColorH > 0) {
-            if (gRtxGlColorW != outColorW || gRtxGlColorH != outColorH) {
+        if (usedZeroCopy) {
+            glBindTexture(GL_TEXTURE_2D, zcColorTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, colFilter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, colFilter);
+        } else if (needUploadTex && rgba16f && outColorW > 0 && outColorH > 0) {
+            glBindTexture(GL_TEXTURE_2D, gRtxGlColorTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, colFilter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, colFilter);
+            if (gRtxGlColorW != outColorW || gRtxGlColorH != outColorH || gRtxActiveColorTex != gRtxGlColorTex) {
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, static_cast<GLsizei>(outColorW), static_cast<GLsizei>(outColorH), 0, GL_RGBA, GL_HALF_FLOAT, rgba16f);
@@ -11215,13 +11585,23 @@ public:
             } else {
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(outColorW), static_cast<GLsizei>(outColorH), GL_RGBA, GL_HALF_FLOAT, rgba16f);
             }
+            gRtxActiveColorTex = gRtxGlColorTex;
+        } else {
+            GLuint bindCol = gRtxActiveColorTex ? gRtxActiveColorTex : gRtxGlColorTex;
+            glBindTexture(GL_TEXTURE_2D, bindCol);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, colFilter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, colFilter);
         }
 
         gGl.activeTexture(GL_TEXTURE1);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex1);
-        glBindTexture(GL_TEXTURE_2D, gRtxGlDepthTex);
-        if (needUploadTex && depth32f && outDepthW > 0 && outDepthH > 0) {
-            if (gRtxGlDepthW != outDepthW || gRtxGlDepthH != outDepthH) {
+        if (usedZeroCopy) {
+            glBindTexture(GL_TEXTURE_2D, zcDepthTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        } else if (needUploadTex && depth32f && outDepthW > 0 && outDepthH > 0) {
+            glBindTexture(GL_TEXTURE_2D, gRtxGlDepthTex);
+            if (gRtxGlDepthW != outDepthW || gRtxGlDepthH != outDepthH || gRtxActiveDepthTex != gRtxGlDepthTex) {
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -11232,6 +11612,10 @@ public:
             } else {
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(outDepthW), static_cast<GLsizei>(outDepthH), GL_RED, GL_FLOAT, depth32f);
             }
+            gRtxActiveDepthTex = gRtxGlDepthTex;
+        } else {
+            GLuint bindDep = gRtxActiveDepthTex ? gRtxActiveDepthTex : gRtxGlDepthTex;
+            glBindTexture(GL_TEXTURE_2D, bindDep);
         }
 
         gGl.activeTexture(GL_TEXTURE2);
@@ -11322,6 +11706,15 @@ public:
         if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
         glDepthFunc(static_cast<GLenum>(prevDepthFunc));
         glDepthMask(prevDepthMask);
+
+        if (usedZeroCopy) {
+            uint64_t glDone = gRtxEngine.reserveInteropFenceValue();
+            if (gRtxActiveVolIsInterop) {
+                gGlInterop.setPendingSignal(glDone, zcWaitTexs, zcWaitNum);
+            } else {
+                gGlInterop.signalGlDone(glDone, zcWaitTexs, zcWaitNum);
+            }
+        }
         gFrameProf.rtxGlMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tRtxRenderEnd).count();
 
         // Ensure high-priority DLSS-G sub-frame pump is running during playback, OR schedule progressive refine when idle
@@ -11348,18 +11741,32 @@ class RtxVolFogPass : public MUserRenderOperation {
 public:
     RtxVolFogPass() : MUserRenderOperation("ReaPencil_rtx_vol_fog") {}
     MStatus execute(const MDrawContext& context) override {
-        if (!gRtxActiveThisFrame || !gRtxVolFogPtr || gRtxVolFogW == 0u || gRtxVolFogH == 0u) {
+        const bool useInteropVol = gRtxActiveVolIsInterop && (gRtxActiveVolTex != 0u);
+        if (!gRtxActiveThisFrame || gRtxVolFogW == 0u || gRtxVolFogH == 0u || (!useInteropVol && !gRtxVolFogPtr)) {
+            gGlInterop.flushPendingSignal();
             return MS::kSuccess;
         }
-        if (context.getSelectionInfo() != nullptr) return MS::kSuccess;
+        if (context.getSelectionInfo() != nullptr) {
+            gGlInterop.flushPendingSignal();
+            return MS::kSuccess;
+        }
         unsigned int style = context.getDisplayStyle();
         bool isShaded = (style & (MFrameContext::kGouraudShaded | MFrameContext::kFlatShaded | MFrameContext::kTextured)) != 0;
-        if (!isShaded) return MS::kSuccess;
-        if (!ensureRtxVolFogGlPipeline()) return MS::kSuccess;
+        if (!isShaded) {
+            gGlInterop.flushPendingSignal();
+            return MS::kSuccess;
+        }
+        if (!ensureRtxVolFogGlPipeline()) {
+            gGlInterop.flushPendingSignal();
+            return MS::kSuccess;
+        }
 
         int ox = 0, oy = 0, vw = 0, vh = 0;
         context.getViewportDimensions(ox, oy, vw, vh);
-        if (vw <= 0 || vh <= 0) return MS::kSuccess;
+        if (vw <= 0 || vh <= 0) {
+            gGlInterop.flushPendingSignal();
+            return MS::kSuccess;
+        }
 
         GLint prevProg = 0, prevVao = 0, prevActiveTex = 0, prevTex0 = 0;
         GLint prevViewport[4] = { ox, oy, vw, vh };
@@ -11379,20 +11786,26 @@ public:
         glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
         glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
 
-        if (!gRtxGlVolFogTex) glGenTextures(1, &gRtxGlVolFogTex);
         gGl.activeTexture(GL_TEXTURE0);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex0);
-        glBindTexture(GL_TEXTURE_2D, gRtxGlVolFogTex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        if (gRtxGlVolFogW != gRtxVolFogW || gRtxGlVolFogH != gRtxVolFogH) {
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, static_cast<GLsizei>(gRtxVolFogW), static_cast<GLsizei>(gRtxVolFogH), 0, GL_RGBA, GL_HALF_FLOAT, gRtxVolFogPtr);
-            gRtxGlVolFogW = gRtxVolFogW;
-            gRtxGlVolFogH = gRtxVolFogH;
+        if (useInteropVol) {
+            glBindTexture(GL_TEXTURE_2D, gRtxActiveVolTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         } else {
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(gRtxVolFogW), static_cast<GLsizei>(gRtxVolFogH), GL_RGBA, GL_HALF_FLOAT, gRtxVolFogPtr);
+            if (!gRtxGlVolFogTex) glGenTextures(1, &gRtxGlVolFogTex);
+            glBindTexture(GL_TEXTURE_2D, gRtxGlVolFogTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            if (gRtxGlVolFogW != gRtxVolFogW || gRtxGlVolFogH != gRtxVolFogH) {
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, static_cast<GLsizei>(gRtxVolFogW), static_cast<GLsizei>(gRtxVolFogH), 0, GL_RGBA, GL_HALF_FLOAT, gRtxVolFogPtr);
+                gRtxGlVolFogW = gRtxVolFogW;
+                gRtxGlVolFogH = gRtxVolFogH;
+            } else {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(gRtxVolFogW), static_cast<GLsizei>(gRtxVolFogH), GL_RGBA, GL_HALF_FLOAT, gRtxVolFogPtr);
+            }
         }
 
         if (prevScissor) glDisable(GL_SCISSOR_TEST);
@@ -11421,6 +11834,9 @@ public:
         if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
         glDepthMask(prevDepthMask);
         glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+        if (useInteropVol) {
+            gGlInterop.flushPendingSignal();
+        }
         return MS::kSuccess;
     }
 };
@@ -13152,6 +13568,7 @@ public:
     }
 
     MStatus cleanup() override {
+        gGlInterop.flushPendingSignal();
         auto now = std::chrono::steady_clock::now();
         gFrameProf.overrideTotalMs = std::chrono::duration<double, std::milli>(now - gFrameProf.frameStart).count();
         gLastOpTimings = opTimingsBuf;
@@ -14287,15 +14704,21 @@ extern "C" __declspec(dllexport) const char* rp_toon_last_frame_profile() {
     char buf[768];
     std::snprintf(
         buf, sizeof(buf),
-        "tot=%.2f setup=%.2f vis=%.2f staticH=%.2f dynCpu=%.2f rtxSync=%.2f base=%.2f rtxRender=%.2f rtxGl=%.2f toon=%.2f multi=%.2f trans=%.2f imgP=%.2f ov=%.2f",
+        "tot=%.2f setup=%.2f vis=%.2f staticH=%.2f dynCpu=%.2f rtxSync=%.2f base=%.2f rtxRender=%.2f rtxGl=%.2f toon=%.2f multi=%.2f trans=%.2f imgP=%.2f ov=%.2f zc=%d",
         gFrameProf.overrideTotalMs, gFrameProf.setupTotalMs, gFrameProf.visHashMs,
         gFrameProf.staticHashMs, gFrameProf.dynCpuMs, gFrameProf.rtxSyncMs,
         gFrameProf.basePassMs, gFrameProf.rtxRenderMs, gFrameProf.rtxGlMs,
         gFrameProf.toonPassMs, gFrameProf.multiPassMs, gFrameProf.transPassMs, gFrameProf.imgPlaneMs,
-        gFrameProf.ovPassMs
+        gFrameProf.ovPassMs, gRtxLastFrameZeroCopy ? 1 : 0
     );
     gFrameProfStr = buf;
     return gFrameProfStr.c_str();
+}
+
+extern "C" __declspec(dllexport) const char* rp_toon_rtx_zero_copy_status() {
+    static std::string sZcStatus;
+    sZcStatus = gGlInterop.statusString();
+    return sZcStatus.c_str();
 }
 
 extern "C" __declspec(dllexport) void rp_toon_set_texture(unsigned id, const float* rgba, unsigned w, unsigned h, unsigned rev) {

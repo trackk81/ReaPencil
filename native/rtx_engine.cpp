@@ -2663,6 +2663,55 @@ struct RtxEngine::Impl {
         return h;
     }
 
+    // 2-Slot Zero-Copy DX12 <-> OpenGL Shared Interop Cache (zero realloc on 50% <-> 100% orbit toggle!)
+    struct SharedTexSlot {
+        ComPtr<ID3D12Resource> tex;
+        HANDLE ntHandle = nullptr;
+        uint64_t allocBytes = 0;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+        uint64_t generation = 0;
+
+        void reset() {
+            if (ntHandle) {
+                CloseHandle(ntHandle);
+                ntHandle = nullptr;
+            }
+            tex.Reset();
+            allocBytes = 0;
+            w = 0;
+            h = 0;
+            fmt = DXGI_FORMAT_UNKNOWN;
+            generation = 0;
+        }
+        RtxSharedTexExport toExport() const {
+            RtxSharedTexExport ex;
+            ex.ntHandle = ntHandle;
+            ex.allocBytes = allocBytes;
+            ex.width = w;
+            ex.height = h;
+            ex.generation = generation;
+            return ex;
+        }
+    };
+    SharedTexSlot interopColorSlots[2];
+    SharedTexSlot interopDepthSlots[2];
+    SharedTexSlot interopVolSlots[2];
+    int interopColorNext = 0;
+    int interopDepthNext = 0;
+    int interopVolNext = 0;
+    uint64_t interopTexGenCounter = 0;
+
+    ComPtr<ID3D12Fence> interopFence;
+    HANDLE interopFenceHandle = nullptr;
+    HANDLE interopFenceEvent = nullptr;
+    uint64_t interopFenceGen = 0;
+    uint64_t interopFenceVal = 0;
+    uint64_t pendingGlInteropFenceVal = 0;
+    bool interopFailed = false;
+    bool dx12InFlight = false;
+
     void waitGpu() {
         if (!queue || !fence || !fenceEvent) return;
         const uint64_t target = ++fenceVal;
@@ -2671,6 +2720,106 @@ struct RtxEngine::Impl {
             fence->SetEventOnCompletion(target, fenceEvent);
             WaitForSingleObject(fenceEvent, INFINITE);
         }
+        dx12InFlight = false;
+    }
+
+    void waitInteropGlDone() {
+        if (!interopFence || !interopFenceEvent || pendingGlInteropFenceVal == 0) return;
+        if (interopFence->GetCompletedValue() < pendingGlInteropFenceVal) {
+            interopFence->SetEventOnCompletion(pendingGlInteropFenceVal, interopFenceEvent);
+            WaitForSingleObject(interopFenceEvent, 1500);
+        }
+    }
+
+    bool ensureInteropFence() {
+        if (interopFailed || !device) return false;
+        if (interopFence && interopFenceHandle && interopFenceEvent) return true;
+        ComPtr<ID3D12Fence> f;
+        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&f)))) {
+            interopFailed = true;
+            return false;
+        }
+        HANDLE h = nullptr;
+        if (FAILED(device->CreateSharedHandle(f.Get(), nullptr, GENERIC_ALL, nullptr, &h)) || !h) {
+            interopFailed = true;
+            return false;
+        }
+        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!ev) {
+            CloseHandle(h);
+            interopFailed = true;
+            return false;
+        }
+        interopFence = f;
+        interopFenceHandle = h;
+        interopFenceEvent = ev;
+        interopFenceGen = ++interopTexGenCounter;
+        interopFenceVal = 0;
+        pendingGlInteropFenceVal = 0;
+        return true;
+    }
+
+    SharedTexSlot* ensureSharedTex(SharedTexSlot slots[2], int& nextSlot, uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
+        if (interopFailed || !device || w == 0 || h == 0) return nullptr;
+        for (int i = 0; i < 2; ++i) {
+            if (slots[i].tex && slots[i].ntHandle && slots[i].w == w && slots[i].h == h && slots[i].fmt == fmt) {
+                return &slots[i];
+            }
+        }
+        waitGpu();
+        waitInteropGlDone();
+        SharedTexSlot& dst = slots[nextSlot];
+        dst.reset();
+
+        D3D12_RESOURCE_DESC d = {};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = w;
+        d.Height = h;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.Format = fmt;
+        d.SampleDesc.Count = 1;
+        d.SampleDesc.Quality = 0;
+        d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+
+        auto hp = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        ComPtr<ID3D12Resource> res;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&res)))) {
+            interopFailed = true;
+            return nullptr;
+        }
+        HANDLE ntH = nullptr;
+        if (FAILED(device->CreateSharedHandle(res.Get(), nullptr, GENERIC_ALL, nullptr, &ntH)) || !ntH) {
+            interopFailed = true;
+            return nullptr;
+        }
+        D3D12_RESOURCE_ALLOCATION_INFO ai = device->GetResourceAllocationInfo(0, 1, &d);
+        dst.tex = res;
+        dst.ntHandle = ntH;
+        dst.allocBytes = ai.SizeInBytes;
+        dst.w = w;
+        dst.h = h;
+        dst.fmt = fmt;
+        dst.generation = ++interopTexGenCounter;
+        nextSlot ^= 1;
+        return &dst;
+    }
+
+    void releaseInteropResources() {
+        waitGpu();
+        waitInteropGlDone();
+        for (int i = 0; i < 2; ++i) {
+            interopColorSlots[i].reset();
+            interopDepthSlots[i].reset();
+            interopVolSlots[i].reset();
+        }
+        if (interopFenceHandle) { CloseHandle(interopFenceHandle); interopFenceHandle = nullptr; }
+        if (interopFenceEvent) { CloseHandle(interopFenceEvent); interopFenceEvent = nullptr; }
+        interopFence.Reset();
+        interopFenceGen = 0;
+        interopFenceVal = 0;
+        pendingGlInteropFenceVal = 0;
     }
 
     bool createUploadBuffer(const void* data, size_t bytes, ComPtr<ID3D12Resource>& outBuf) {
@@ -3230,6 +3379,7 @@ struct RtxEngine::Impl {
             return;
         }
         waitGpu();
+        releaseInteropResources();
         dlssFg.shutdown();
         dlss.shutdown();
         oidn.shutdown();
@@ -5802,13 +5952,18 @@ struct RtxEngine::Impl {
         uint32_t& outDepthH,
         const uint16_t** outVolFogRgba16f,
         uint32_t* outVolW,
-        uint32_t* outVolH
+        uint32_t* outVolH,
+        RtxInteropFrame* outInterop = nullptr
     ) {
+        if (outInterop) *outInterop = RtxInteropFrame{};
         if (outVolFogRgba16f) *outVolFogRgba16f = nullptr;
         if (outVolW) *outVolW = 0u;
         if (outVolH) *outVolH = 0u;
         dlssFg.lastGeneratedCount = 0u;
         if (!available || !hasScene || displayWidth == 0 || displayHeight == 0) return false;
+        if (dx12InFlight) {
+            waitGpu();
+        }
 
         // Decide whether NVIDIA DLSS 4.5+ Ray Reconstruction (RR2), Super Resolution (SR), or Frame Generation (DLSS-G) is active.
         // Keep the single cached DLSS handle intact across orbit start/stop (zero extra VRAM, zero NGX stalls!).
@@ -6034,6 +6189,53 @@ struct RtxEngine::Impl {
 
         uint32_t newSampleCount = sampleIdx + spp;
 
+        // Denoiser decision (computed BEFORE cmdAlloc->Reset() so Zero-Copy shared interop slots can be prepared cleanly!)
+        //   effMode 0: Off (raw path-traced diff + spec combine)
+        //   effMode 1: GPU Fast (dual-channel multi-pass A-Trous on DX12 GPU)
+        //   effMode 2: Hybrid (fast GPU A-Trous while dragging or < 16 spp; Intel OIDN AI on settled >= 16 spp!)
+        //   effMode 3: NVIDIA DLSS 4.5+ Ray Reconstruction (unified GPU AI denoise + upscale; no A-Trous, no OIDN!)
+        bool useOidn = false;
+        if (!useDlssRr && effMode == 2u && !params.inInteraction && !params.inPlayback && newSampleCount >= 16u) {
+            if (!oidnInitTried) {
+                oidnInitTried = true;
+                oidn.init(cachedShaderDir);
+            }
+            if (oidn.available) {
+                if (oidn.deviceType != OidnBackend::kDevCpu) {
+                    // CUDA / HIP / SYCL GPU OIDN (~3-18 ms): run on every idle frame >= 16 spp
+                    useOidn = true;
+                } else {
+                    // CPU OIDN: run at doubling milestones (16, 32, 64, 128, 256, 512) or final target / batch
+                    if (newSampleCount >= nextCpuOidnTarget || newSampleCount >= params.targetSamples || spp >= 16u) {
+                        useOidn = true;
+                        while (nextCpuOidnTarget <= newSampleCount) {
+                            nextCpuOidnTarget *= 2u;
+                        }
+                    }
+                }
+            }
+        }
+        const bool runGpuAtrous = (!useDlssRr) && (!raytracedDofActive) && (effMode >= 1u) && !useOidn;
+        const bool copyAuxForOidn = useOidn && (raytracedDofActive || oidnAuxDirty || oidn.bufW != width || oidn.bufH != height);
+
+        // Prepare Zero-Copy DX12 <-> OpenGL shared textures BEFORE cmdAlloc->Reset()!
+        SharedTexSlot* zcColorSlot = nullptr;
+        SharedTexSlot* zcDepthSlot = nullptr;
+        SharedTexSlot* zcVolSlot = nullptr;
+        bool wantZeroCopy = (outInterop != nullptr) && !wantDlssFg && !useOidn && ensureInteropFence();
+        if (wantZeroCopy) {
+            const uint32_t zcColW = useDlss ? displayWidth : width;
+            const uint32_t zcColH = useDlss ? displayHeight : height;
+            zcColorSlot = ensureSharedTex(interopColorSlots, interopColorNext, zcColW, zcColH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            zcDepthSlot = ensureSharedTex(interopDepthSlots, interopDepthNext, width, height, DXGI_FORMAT_R32_FLOAT);
+            if (volActive) {
+                zcVolSlot = ensureSharedTex(interopVolSlots, interopVolNext, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            }
+            if (!zcColorSlot || !zcDepthSlot || (volActive && !zcVolSlot)) {
+                wantZeroCopy = false;
+            }
+        }
+
         cmdAlloc->Reset();
         cmdList->Reset(cmdAlloc.Get(), nullptr);
 
@@ -6081,35 +6283,6 @@ struct RtxEngine::Impl {
             makeTransition(rt.accumVolTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         };
         cmdList->ResourceBarrier(volActive ? 5u : 4u, b1);
-
-        // Denoiser decision:
-        //   effMode 0: Off (raw path-traced diff + spec combine)
-        //   effMode 1: GPU Fast (dual-channel multi-pass A-Trous on DX12 GPU)
-        //   effMode 2: Hybrid (fast GPU A-Trous while dragging or < 16 spp; Intel OIDN AI on settled >= 16 spp!)
-        //   effMode 3: NVIDIA DLSS 4.5+ Ray Reconstruction (unified GPU AI denoise + upscale; no A-Trous, no OIDN!)
-        bool useOidn = false;
-        if (!useDlssRr && effMode == 2u && !params.inInteraction && !params.inPlayback && newSampleCount >= 16u) {
-            if (!oidnInitTried) {
-                oidnInitTried = true;
-                oidn.init(cachedShaderDir);
-            }
-            if (oidn.available) {
-                if (oidn.deviceType != OidnBackend::kDevCpu) {
-                    // CUDA / HIP / SYCL GPU OIDN (~3-18 ms): run on every idle frame >= 16 spp
-                    useOidn = true;
-                } else {
-                    // CPU OIDN: run at doubling milestones (16, 32, 64, 128, 256, 512) or final target / batch
-                    if (newSampleCount >= nextCpuOidnTarget || newSampleCount >= params.targetSamples || spp >= 16u) {
-                        useOidn = true;
-                        while (nextCpuOidnTarget <= newSampleCount) {
-                            nextCpuOidnTarget *= 2u;
-                        }
-                    }
-                }
-            }
-        }
-        const bool runGpuAtrous = (!useDlssRr) && (!raytracedDofActive) && (effMode >= 1u) && !useOidn;
-        const bool copyAuxForOidn = useOidn && (raytracedDofActive || oidnAuxDirty || oidn.bufW != width || oidn.bufH != height);
 
         // 2A. Multi-Pass Firefly-Clamped Specular A-Trous Denoiser (GPU A-Trous path only; skipped for OIDN so AI sees raw signal!)
         const uint32_t steps[5] = { 1u, 2u, 4u, 8u, 16u };
@@ -6321,14 +6494,15 @@ struct RtxEngine::Impl {
         };
 
         bool dlssOutputReady = false;
+        bool zeroCopyDispatched = false;
         const uint16_t* directColorPtr = nullptr;
         const float* directDepthPtr = nullptr;
         const bool dlssReset = dlssResetPending || params.forceResetAccum || !hasPrevFrame || (prevUsedOidn != useOidn) || (prevUsedRr != useDlssRr) || (changed && spp > 1u);
 
         if (useDlss && !useOidn) {
             // Fast single-submit GPU path:
-            //   - DLSS-RR: Path Tracer -> 1-pass raw combine -> DLSS 4.5+ Ray Reconstruction (RR2) -> Readback!
-            //   - DLSS-SR: Path Tracer -> GPU A-Trous -> DLSS 4.5+ Super Resolution (K/L/M) -> Readback!
+            //   - DLSS-RR: Path Tracer -> 1-pass raw combine -> DLSS 4.5+ Ray Reconstruction (RR2) -> Zero-Copy Interop / Readback!
+            //   - DLSS-SR: Path Tracer -> GPU A-Trous -> DLSS 4.5+ Super Resolution (K/L/M) -> Zero-Copy Interop / Readback!
             std::vector<D3D12_RESOURCE_BARRIER> bDlssIn;
             bDlssIn.push_back(makeTransition(finalColorTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
             bDlssIn.push_back(makeTransition(rt.ndcDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
@@ -6383,6 +6557,8 @@ struct RtxEngine::Impl {
             // RtxCompositePass derives exact hit/sky/miss state from compDepthTex ([0..1]=geom, 2.0=sky, 3.0=miss),
             // eliminating both the extra CPU patchDisplayAlpha loop and any far-distance depth sentinel collision!
             const bool needCpuAlphaPatch = false;
+            const bool doZeroCopyNow = wantZeroCopy && dlssOk && zcColorSlot && zcDepthSlot &&
+                                       zcColorSlot->w == displayWidth && zcColorSlot->h == displayHeight;
 
             std::vector<D3D12_RESOURCE_BARRIER> bCopyIn;
             bCopyIn.push_back(makeTransition(rt.compDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
@@ -6397,19 +6573,34 @@ struct RtxEngine::Impl {
             if (volActive && finalVolTex) {
                 bCopyIn.push_back(makeTransition(finalVolTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
             }
+            if (doZeroCopyNow) {
+                bCopyIn.push_back(makeTransition(zcColorSlot->tex.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
+                bCopyIn.push_back(makeTransition(zcDepthSlot->tex.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
+                if (volActive && finalVolTex && zcVolSlot) {
+                    bCopyIn.push_back(makeTransition(zcVolSlot->tex.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
+                }
+            }
             cmdList->ResourceBarrier(static_cast<UINT>(bCopyIn.size()), bCopyIn.data());
 
-            copyTexToRb(rt.compDepthTex.Get(), rt.depthReadback.Get(), DXGI_FORMAT_R32_FLOAT, width, height, rt.depthRowPitch);
-            if (dlssOk) {
-                copyTexToRb(dlss.outTex.Get(), dlss.outReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, displayWidth, displayHeight, dlss.outRowPitch);
-                if (needCpuAlphaPatch) {
-                    copyTexToRb(finalColorTex, rt.colorReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
+            if (doZeroCopyNow) {
+                cmdList->CopyResource(zcColorSlot->tex.Get(), dlss.outTex.Get());
+                cmdList->CopyResource(zcDepthSlot->tex.Get(), rt.compDepthTex.Get());
+                if (volActive && finalVolTex && zcVolSlot) {
+                    cmdList->CopyResource(zcVolSlot->tex.Get(), finalVolTex);
                 }
             } else {
-                copyTexToRb(finalColorTex, rt.colorReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
-            }
-            if (volActive && finalVolTex) {
-                copyTexToRb(finalVolTex, rt.volReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
+                copyTexToRb(rt.compDepthTex.Get(), rt.depthReadback.Get(), DXGI_FORMAT_R32_FLOAT, width, height, rt.depthRowPitch);
+                if (dlssOk) {
+                    copyTexToRb(dlss.outTex.Get(), dlss.outReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, displayWidth, displayHeight, dlss.outRowPitch);
+                    if (needCpuAlphaPatch) {
+                        copyTexToRb(finalColorTex, rt.colorReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
+                    }
+                } else {
+                    copyTexToRb(finalColorTex, rt.colorReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
+                }
+                if (volActive && finalVolTex) {
+                    copyTexToRb(finalVolTex, rt.volReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
+                }
             }
 
             std::vector<D3D12_RESOURCE_BARRIER> bRestore;
@@ -6441,6 +6632,13 @@ struct RtxEngine::Impl {
             if (dlssOk) {
                 bRestore.push_back(makeTransition(dlss.outTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             }
+            if (doZeroCopyNow) {
+                bRestore.push_back(makeTransition(zcColorSlot->tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON));
+                bRestore.push_back(makeTransition(zcDepthSlot->tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON));
+                if (volActive && finalVolTex && zcVolSlot) {
+                    bRestore.push_back(makeTransition(zcVolSlot->tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON));
+                }
+            }
             if (numPasses > 1u) {
                 ID3D12Resource* other = (finalColorTex == rt.pingTex.Get()) ? rt.pongTex.Get() : rt.pingTex.Get();
                 bRestore.push_back(makeTransition(other, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
@@ -6455,70 +6653,108 @@ struct RtxEngine::Impl {
 
             cmdList->Close();
             ID3D12CommandList* lists[] = { cmdList.Get() };
-            queue->ExecuteCommandLists(1, lists);
-            waitGpu();
-
-            if (rt.depthReadbackPtr && static_cast<size_t>(rt.depthRowPitch) == static_cast<size_t>(width) * 4u) {
-                directDepthPtr = reinterpret_cast<const float*>(rt.depthReadbackPtr);
-            } else {
-                if (!unpackReadback(rt.depthReadback.Get(), height, rt.depthRowPitch, static_cast<size_t>(width) * 4u, hostDepth32f.data())) return false;
-            }
-            if (volActive) {
-                if (rt.volReadbackPtr && static_cast<size_t>(rt.colorRowPitch) == static_cast<size_t>(width) * 8u) {
-                    directVolPtr = reinterpret_cast<const uint16_t*>(rt.volReadbackPtr);
-                } else {
-                    if (!unpackReadback(rt.volReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostVolFogRgba16f.data())) return false;
+            if (doZeroCopyNow) {
+                if (pendingGlInteropFenceVal > 0) {
+                    queue->Wait(interopFence.Get(), pendingGlInteropFenceVal);
                 }
-            }
-            if (dlssOk) {
-                if (!needCpuAlphaPatch && dlss.outReadbackPtr && static_cast<size_t>(dlss.outRowPitch) == static_cast<size_t>(displayWidth) * 8u) {
-                    directColorPtr = reinterpret_cast<const uint16_t*>(dlss.outReadbackPtr);
+                queue->ExecuteCommandLists(1, lists);
+                const uint64_t dxDone = ++interopFenceVal;
+                queue->Signal(interopFence.Get(), dxDone);
+                dx12InFlight = true;
+                dlssOutputReady = true;
+                zeroCopyDispatched = true;
+                outInterop->valid = true;
+                outInterop->color = zcColorSlot->toExport();
+                outInterop->depth = zcDepthSlot->toExport();
+                outInterop->hasVolFog = (volActive && finalVolTex && zcVolSlot);
+                if (outInterop->hasVolFog) outInterop->volFog = zcVolSlot->toExport();
+                outInterop->fenceNtHandle = interopFenceHandle;
+                outInterop->fenceGen = interopFenceGen;
+                outInterop->dx12DoneFenceVal = dxDone;
+            } else {
+                queue->ExecuteCommandLists(1, lists);
+                waitGpu();
+
+                if (rt.depthReadbackPtr && static_cast<size_t>(rt.depthRowPitch) == static_cast<size_t>(width) * 4u) {
+                    directDepthPtr = reinterpret_cast<const float*>(rt.depthReadbackPtr);
                 } else {
-                    if (!unpackReadback(dlss.outReadback.Get(), displayHeight, dlss.outRowPitch, static_cast<size_t>(displayWidth) * 8u, hostDisplayColorRgba16f.data())) return false;
-                    if (needCpuAlphaPatch) {
-                        if (unpackReadback(rt.colorReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostColorRgba16f.data())) {
-                            patchDisplayAlpha();
-                        }
+                    if (!unpackReadback(rt.depthReadback.Get(), height, rt.depthRowPitch, static_cast<size_t>(width) * 4u, hostDepth32f.data())) return false;
+                }
+                if (volActive) {
+                    if (rt.volReadbackPtr && static_cast<size_t>(rt.colorRowPitch) == static_cast<size_t>(width) * 8u) {
+                        directVolPtr = reinterpret_cast<const uint16_t*>(rt.volReadbackPtr);
+                    } else {
+                        if (!unpackReadback(rt.volReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostVolFogRgba16f.data())) return false;
                     }
                 }
-                dlssOutputReady = true;
-            } else {
-                if (rt.colorReadbackPtr && static_cast<size_t>(rt.colorRowPitch) == static_cast<size_t>(width) * 8u) {
-                    directColorPtr = reinterpret_cast<const uint16_t*>(rt.colorReadbackPtr);
+                if (dlssOk) {
+                    if (!needCpuAlphaPatch && dlss.outReadbackPtr && static_cast<size_t>(dlss.outRowPitch) == static_cast<size_t>(displayWidth) * 8u) {
+                        directColorPtr = reinterpret_cast<const uint16_t*>(dlss.outReadbackPtr);
+                    } else {
+                        if (!unpackReadback(dlss.outReadback.Get(), displayHeight, dlss.outRowPitch, static_cast<size_t>(displayWidth) * 8u, hostDisplayColorRgba16f.data())) return false;
+                        if (needCpuAlphaPatch) {
+                            if (unpackReadback(rt.colorReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostColorRgba16f.data())) {
+                                patchDisplayAlpha();
+                            }
+                        }
+                    }
+                    dlssOutputReady = true;
                 } else {
-                    if (!unpackReadback(rt.colorReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostColorRgba16f.data())) return false;
+                    if (rt.colorReadbackPtr && static_cast<size_t>(rt.colorRowPitch) == static_cast<size_t>(width) * 8u) {
+                        directColorPtr = reinterpret_cast<const uint16_t*>(rt.colorReadbackPtr);
+                    } else {
+                        if (!unpackReadback(rt.colorReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostColorRgba16f.data())) return false;
+                    }
                 }
             }
         } else {
-            // 3. Copy final RGBA16F color & R32F composite depth (plus albedo + normalDepth ONCE per camera stop for OIDN)
+            // 3. Copy final RGBA16F color & R32F composite depth (Zero-Copy Interop when !useOidn & !useDlss, else Readback)
+            const bool doZeroCopyNow = wantZeroCopy && !useOidn && !useDlss && zcColorSlot && zcDepthSlot &&
+                                       zcColorSlot->w == width && zcColorSlot->h == height;
+
             std::vector<D3D12_RESOURCE_BARRIER> bCopyIn;
             bCopyIn.push_back(makeTransition(finalColorTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
             bCopyIn.push_back(makeTransition(rt.compDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
             if (volActive && finalVolTex) {
                 bCopyIn.push_back(makeTransition(finalVolTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
             }
-            if (copyAuxForOidn) {
+            if (!doZeroCopyNow && copyAuxForOidn) {
                 bCopyIn.push_back(makeTransition(rt.albedoTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE));
                 bCopyIn.push_back(makeTransition(rt.normDepthTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE));
             }
+            if (doZeroCopyNow) {
+                bCopyIn.push_back(makeTransition(zcColorSlot->tex.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
+                bCopyIn.push_back(makeTransition(zcDepthSlot->tex.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
+                if (volActive && finalVolTex && zcVolSlot) {
+                    bCopyIn.push_back(makeTransition(zcVolSlot->tex.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
+                }
+            }
             cmdList->ResourceBarrier(static_cast<UINT>(bCopyIn.size()), bCopyIn.data());
 
-            copyTexToRb(finalColorTex, rt.colorReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
-            copyTexToRb(rt.compDepthTex.Get(), rt.depthReadback.Get(), DXGI_FORMAT_R32_FLOAT, width, height, rt.depthRowPitch);
-            if (volActive && finalVolTex) {
-                copyTexToRb(finalVolTex, rt.volReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
-            }
-            if (copyAuxForOidn) {
-                copyTexToRb(rt.albedoTex.Get(), rt.albedoReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
-                copyTexToRb(rt.normDepthTex.Get(), rt.normDepthReadback.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT, width, height, rt.normDepthRowPitch);
+            if (doZeroCopyNow) {
+                cmdList->CopyResource(zcColorSlot->tex.Get(), finalColorTex);
+                cmdList->CopyResource(zcDepthSlot->tex.Get(), rt.compDepthTex.Get());
+                if (volActive && finalVolTex && zcVolSlot) {
+                    cmdList->CopyResource(zcVolSlot->tex.Get(), finalVolTex);
+                }
+            } else {
+                copyTexToRb(finalColorTex, rt.colorReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
+                copyTexToRb(rt.compDepthTex.Get(), rt.depthReadback.Get(), DXGI_FORMAT_R32_FLOAT, width, height, rt.depthRowPitch);
+                if (volActive && finalVolTex) {
+                    copyTexToRb(finalVolTex, rt.volReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
+                }
+                if (copyAuxForOidn) {
+                    copyTexToRb(rt.albedoTex.Get(), rt.albedoReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
+                    copyTexToRb(rt.normDepthTex.Get(), rt.normDepthReadback.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT, width, height, rt.normDepthRowPitch);
+                }
             }
 
             // Restore all RT states back to UNORDERED_ACCESS for next frame
             std::vector<D3D12_RESOURCE_BARRIER> bRestore;
             bRestore.push_back(makeTransition(rt.accumTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             bRestore.push_back(makeTransition(rt.accumSpecTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-            bRestore.push_back(makeTransition(rt.albedoTex.Get(), copyAuxForOidn ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-            bRestore.push_back(makeTransition(rt.normDepthTex.Get(), copyAuxForOidn ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            bRestore.push_back(makeTransition(rt.albedoTex.Get(), (!doZeroCopyNow && copyAuxForOidn) ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            bRestore.push_back(makeTransition(rt.normDepthTex.Get(), (!doZeroCopyNow && copyAuxForOidn) ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             bRestore.push_back(makeTransition(finalColorTex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             bRestore.push_back(makeTransition(rt.compDepthTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             if (volActive) {
@@ -6531,6 +6767,13 @@ struct RtxEngine::Impl {
                     bRestore.push_back(makeTransition(otherVol, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 }
             }
+            if (doZeroCopyNow) {
+                bRestore.push_back(makeTransition(zcColorSlot->tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON));
+                bRestore.push_back(makeTransition(zcDepthSlot->tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON));
+                if (volActive && finalVolTex && zcVolSlot) {
+                    bRestore.push_back(makeTransition(zcVolSlot->tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON));
+                }
+            }
             if (numPasses > 1u) {
                 ID3D12Resource* other = (finalColorTex == rt.pingTex.Get()) ? rt.pongTex.Get() : rt.pingTex.Get();
                 bRestore.push_back(makeTransition(other, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
@@ -6545,24 +6788,43 @@ struct RtxEngine::Impl {
 
             cmdList->Close();
             ID3D12CommandList* lists[] = { cmdList.Get() };
-            queue->ExecuteCommandLists(1, lists);
-            waitGpu();
+            if (doZeroCopyNow) {
+                if (pendingGlInteropFenceVal > 0) {
+                    queue->Wait(interopFence.Get(), pendingGlInteropFenceVal);
+                }
+                queue->ExecuteCommandLists(1, lists);
+                const uint64_t dxDone = ++interopFenceVal;
+                queue->Signal(interopFence.Get(), dxDone);
+                dx12InFlight = true;
+                zeroCopyDispatched = true;
+                outInterop->valid = true;
+                outInterop->color = zcColorSlot->toExport();
+                outInterop->depth = zcDepthSlot->toExport();
+                outInterop->hasVolFog = (volActive && finalVolTex && zcVolSlot);
+                if (outInterop->hasVolFog) outInterop->volFog = zcVolSlot->toExport();
+                outInterop->fenceNtHandle = interopFenceHandle;
+                outInterop->fenceGen = interopFenceGen;
+                outInterop->dx12DoneFenceVal = dxDone;
+            } else {
+                queue->ExecuteCommandLists(1, lists);
+                waitGpu();
 
-            if (!useOidn && !useDlss && rt.colorReadbackPtr && static_cast<size_t>(rt.colorRowPitch) == static_cast<size_t>(width) * 8u) {
-                directColorPtr = reinterpret_cast<const uint16_t*>(rt.colorReadbackPtr);
-            } else {
-                if (!unpackReadback(rt.colorReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostColorRgba16f.data())) return false;
-            }
-            if (rt.depthReadbackPtr && static_cast<size_t>(rt.depthRowPitch) == static_cast<size_t>(width) * 4u) {
-                directDepthPtr = reinterpret_cast<const float*>(rt.depthReadbackPtr);
-            } else {
-                if (!unpackReadback(rt.depthReadback.Get(), height, rt.depthRowPitch, static_cast<size_t>(width) * 4u, hostDepth32f.data())) return false;
-            }
-            if (volActive) {
-                if (rt.volReadbackPtr && static_cast<size_t>(rt.colorRowPitch) == static_cast<size_t>(width) * 8u) {
-                    directVolPtr = reinterpret_cast<const uint16_t*>(rt.volReadbackPtr);
+                if (!useOidn && !useDlss && rt.colorReadbackPtr && static_cast<size_t>(rt.colorRowPitch) == static_cast<size_t>(width) * 8u) {
+                    directColorPtr = reinterpret_cast<const uint16_t*>(rt.colorReadbackPtr);
                 } else {
-                    if (!unpackReadback(rt.volReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostVolFogRgba16f.data())) return false;
+                    if (!unpackReadback(rt.colorReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostColorRgba16f.data())) return false;
+                }
+                if (rt.depthReadbackPtr && static_cast<size_t>(rt.depthRowPitch) == static_cast<size_t>(width) * 4u) {
+                    directDepthPtr = reinterpret_cast<const float*>(rt.depthReadbackPtr);
+                } else {
+                    if (!unpackReadback(rt.depthReadback.Get(), height, rt.depthRowPitch, static_cast<size_t>(width) * 4u, hostDepth32f.data())) return false;
+                }
+                if (volActive) {
+                    if (rt.volReadbackPtr && static_cast<size_t>(rt.colorRowPitch) == static_cast<size_t>(width) * 8u) {
+                        directVolPtr = reinterpret_cast<const uint16_t*>(rt.volReadbackPtr);
+                    } else {
+                        if (!unpackReadback(rt.volReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostVolFogRgba16f.data())) return false;
+                    }
                 }
             }
 
@@ -6690,6 +6952,20 @@ struct RtxEngine::Impl {
         ++dlssFrameIndex;
 
         sampleIdx = newSampleCount;
+        if (zeroCopyDispatched) {
+            outRgba16f = nullptr;
+            outColorW = dlssOutputReady ? displayWidth : width;
+            outColorH = dlssOutputReady ? displayHeight : height;
+            outDepth32f = nullptr;
+            outDepthW = width;
+            outDepthH = height;
+            if (volActive) {
+                if (outVolFogRgba16f) *outVolFogRgba16f = nullptr;
+                if (outVolW) *outVolW = width;
+                if (outVolH) *outVolH = height;
+            }
+            return true;
+        }
         if (dlssOutputReady) {
             outRgba16f = directColorPtr ? directColorPtr : hostDisplayColorRgba16f.data();
             outColorW = displayWidth;
@@ -6911,8 +7187,14 @@ const uint16_t* RtxEngine::getGeneratedFrame(uint32_t idx, uint32_t& outW, uint3
     outH = m_impl->dlssFg.lastGeneratedH;
     return buf.data();
 }
-bool RtxEngine::uploadScene(const RtxSceneUpload& scene) { return m_impl->uploadScene(scene); }
-bool RtxEngine::updateMaterials(const std::vector<RtxMaterial>& materials, const std::vector<RtxTextureUpload>& textures) { return m_impl->updateMaterials(materials, textures); }
+bool RtxEngine::uploadScene(const RtxSceneUpload& scene) {
+    if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();
+    return m_impl->uploadScene(scene);
+}
+bool RtxEngine::updateMaterials(const std::vector<RtxMaterial>& materials, const std::vector<RtxTextureUpload>& textures) {
+    if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();
+    return m_impl->updateMaterials(materials, textures);
+}
 bool RtxEngine::updateOverlay(
     const RtxGeometryGroup& ovBoth,
     const RtxGeometryGroup& ovShadowOnly,
@@ -6922,6 +7204,7 @@ bool RtxEngine::updateOverlay(
     const std::vector<RtxTriMatPatch>& triMatPatches,
     const std::vector<RtxInstanceDesc>& liveInstances
 ) {
+    if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();
     return m_impl->updateOverlay(ovBoth, ovShadowOnly, ovPrimaryOnly, materials, textures, triMatPatches, liveInstances);
 }
 bool RtxEngine::updateDynamicAndOverlay(
@@ -6938,6 +7221,7 @@ bool RtxEngine::updateDynamicAndOverlay(
     const std::vector<RtxInstanceDesc>& liveInstances,
     bool reuseExistingDyn
 ) {
+    if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();
     return m_impl->updateDynamicAndOverlay(
         dynBoth, dynShadowOnly, dynPrimaryOnly,
         ovBoth, ovShadowOnly, ovPrimaryOnly,
@@ -6946,39 +7230,53 @@ bool RtxEngine::updateDynamicAndOverlay(
     );
 }
 bool RtxEngine::updateDynamicVertices(const RtxVertex* dynVerts, uint32_t dynVertCount, uint32_t dirtyStart, uint32_t dirtyCount, bool uvOnly) {
+    if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();
     return m_impl->updateDynamicVertices(dynVerts, dynVertCount, dirtyStart, dirtyCount, uvOnly);
 }
 RtxVertex* RtxEngine::beginDynamicStaging(const RtxVertex* seedVerts, uint32_t expectedCount) {
+    if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();
     return m_impl->beginDynamicStaging(seedVerts, expectedCount);
 }
 bool RtxEngine::commitDynamicStaging(uint32_t expectedCount, uint32_t dirtyStart, uint32_t dirtyCount, bool uvOnly) {
+    if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();
     return m_impl->commitDynamicStaging(expectedCount, dirtyStart, dirtyCount, uvOnly);
 }
 bool RtxEngine::updateOverlayVertices(const RtxVertex* ovVerts, uint32_t ovVertCount, uint32_t dirtyStart, uint32_t dirtyCount, bool uvOnly) {
+    if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();
     return m_impl->updateOverlayVertices(ovVerts, ovVertCount, dirtyStart, dirtyCount, uvOnly);
 }
 bool RtxEngine::updateStaticVerticesRange(uint32_t firstVert, const RtxVertex* verts, uint32_t vertCount) {
+    if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();
     return m_impl->updateStaticVerticesRange(firstVert, verts, vertCount);
 }
 uint32_t RtxEngine::dynamicVertexCount() const { return m_impl ? m_impl->dynVertCount : 0u; }
 uint32_t RtxEngine::overlayVertexCount() const { return m_impl ? m_impl->overlayVertCount : 0u; }
 bool RtxEngine::hasVolumeMesh() const { return m_impl ? m_impl->hasAnyVolumeMesh : false; }
-bool RtxEngine::updateInstances(const std::vector<RtxInstanceDesc>& newInstances) { return m_impl->updateInstances(newInstances); }
-bool RtxEngine::uploadSkyEnv(int width, int height, const float* rgba32f) { return m_impl->uploadSkyEnv(width, height, rgba32f); }
+bool RtxEngine::updateInstances(const std::vector<RtxInstanceDesc>& newInstances) {
+    if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();
+    return m_impl->updateInstances(newInstances);
+}
+bool RtxEngine::uploadSkyEnv(int width, int height, const float* rgba32f) {
+    if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();
+    return m_impl->uploadSkyEnv(width, height, rgba32f);
+}
 void RtxEngine::uploadLightLinkMasks(const uint32_t* masks, uint32_t objCount) {
     if (!m_impl || !m_impl->available || !m_impl->lightLinkBufPtr || !masks || objCount == 0u) return;
+    if (m_impl->dx12InFlight) m_impl->waitGpu();
     uint32_t clamped = std::min(objCount, kMaxLightLinkObjs);
     std::memcpy(m_impl->lightLinkBufPtr, masks, static_cast<size_t>(clamped) * kLightLinkWordsPerObj * sizeof(uint32_t));
 }
 
 void RtxEngine::uploadLightBlockers(const RtxLightBlocker* blockers, uint32_t count) {
     if (!m_impl || !m_impl->available || !m_impl->lightBlockerBufPtr || !blockers || count == 0u) return;
+    if (m_impl->dx12InFlight) m_impl->waitGpu();
     uint32_t clamped = std::min(count, kMaxLightBlockers);
     std::memcpy(m_impl->lightBlockerBufPtr, blockers, static_cast<size_t>(clamped) * sizeof(RtxLightBlocker));
 }
 
 void RtxEngine::uploadProjLayers(const RtxWorldProjLayer* layers, uint32_t count) {
     if (!m_impl || !m_impl->available || !m_impl->projLayerBufPtr || !layers || count == 0u) return;
+    if (m_impl->dx12InFlight) m_impl->waitGpu();
     uint32_t clamped = std::min(count, kMaxProjLayers);
     std::memcpy(m_impl->projLayerBufPtr, layers, static_cast<size_t>(clamped) * sizeof(RtxWorldProjLayer));
 }
@@ -7018,6 +7316,7 @@ bool RtxEngine::evaluateExternalFrameGen(
     bool forceReset
 ) {
     if (!m_impl || !m_impl->available || !m_impl->dlssFg.available) return false;
+    if (m_impl->dx12InFlight) m_impl->waitGpu();
     return m_impl->dlssFg.evaluateExternal(
         m_impl->device.Get(),
         m_impl->hD3d12,
@@ -7035,6 +7334,26 @@ bool RtxEngine::evaluateExternalFrameGen(
 }
 uint32_t RtxEngine::sampleCount() const { return m_impl ? m_impl->sampleIdx : 0u; }
 
+bool RtxEngine::isZeroCopyInteropSupported() const {
+    return m_impl && m_impl->available && !m_impl->interopFailed && m_impl->ensureInteropFence();
+}
+
+uint64_t RtxEngine::reserveInteropFenceValue() {
+    if (!m_impl || !m_impl->available) return 0ull;
+    return ++m_impl->interopFenceVal;
+}
+
+void RtxEngine::markInteropGlSignaled(uint64_t val) {
+    if (!m_impl || val == 0ull) return;
+    if (val > m_impl->pendingGlInteropFenceVal) {
+        m_impl->pendingGlInteropFenceVal = val;
+    }
+}
+
+void RtxEngine::waitInteropDx12Done() {
+    if (m_impl) m_impl->waitGpu();
+}
+
 bool RtxEngine::renderFrame(
     const RtxFrameParams& params,
     const std::vector<RtxLight>& lights,
@@ -7050,7 +7369,8 @@ bool RtxEngine::renderFrame(
     uint32_t& outDepthH,
     const uint16_t** outVolFogRgba16f,
     uint32_t* outVolW,
-    uint32_t* outVolH
+    uint32_t* outVolH,
+    RtxInteropFrame* outInterop
 ) {
     return m_impl->renderFrame(
         params, lights,
@@ -7058,7 +7378,8 @@ bool RtxEngine::renderFrame(
         renderWidthOverride, renderHeightOverride,
         outRgba16f, outColorW, outColorH,
         outDepth32f, outDepthW, outDepthH,
-        outVolFogRgba16f, outVolW, outVolH
+        outVolFogRgba16f, outVolW, outVolH,
+        outInterop
     );
 }
 
