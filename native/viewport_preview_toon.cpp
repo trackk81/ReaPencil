@@ -4179,10 +4179,26 @@ static bool refreshQuadDrawState() {
     return changed;
 }
 
+static bool gToolCheckPending = false;
+static bool gPanelsRescanPending = false;
+static bool gSuspendedReleasePending = false;
+static bool gPanelEventsFlushScheduled = false;
+
+static void scheduleCppPanelEventsFlush() {
+    if (MGlobal::mayaState() != MGlobal::kInteractive) return;
+    if (gPanelEventsFlushScheduled) return;
+    gPanelEventsFlushScheduled = true;
+    MGlobal::executePythonCommandOnIdle(
+        "import reatoon.toon_viewport as _tv; _tv._flush_cpp_panel_events()",
+        false
+    );
+}
+
 static void onToolChangedCallback(void*) {
-    if (refreshQuadDrawState()) {
-        MGlobal::executeCommandOnIdle("refresh;");
-    }
+    // NEVER call MGlobal::executeCommand() synchronously inside Maya UI/event callbacks:
+    // doing so clobbers MPxCommand::setResult() of the active MEL command on the stack!
+    gToolCheckPending = true;
+    scheduleCppPanelEventsFlush();
 }
 
 // Per-panel ReaPencil Preview <-> Use All Lights UX state:
@@ -4298,12 +4314,9 @@ static void onPanelOverrideChanged(
                 alreadyAll = (lm == M3dView::kLightAll);
             }
             if (!alreadyAll) {
-                if (!applyAutoUseAllLightsNow(p)) {
-                    gAutoLitPendingPanels[p] = std::chrono::steady_clock::now();
-                    scheduleAutoUseAllLights(p);
-                } else {
-                    gAutoLitPendingPanels.erase(p);
-                }
+                // Always defer MEL modelEditor edit to idle so we never clobber an active MEL command result!
+                gAutoLitPendingPanels[p] = std::chrono::steady_clock::now();
+                scheduleAutoUseAllLights(p);
             } else {
                 gAutoLitPendingPanels.erase(p);
             }
@@ -4334,22 +4347,17 @@ static void onModelEditorChangedCallback(void*) {
     if (gInAutoToggleSwitch || gInAutoLightCmd || MGlobal::mayaState() != MGlobal::kInteractive) return;
     if (gAutoLitPanels.empty() && gSuspendedReaPencilPanels.empty()) return;
 
-    // Keep Maya's Renderer dropdown on "ReaPencil Preview" when Use All Lights (7) is toggled OFF!
-    // Track paused-lighting panels in gSuspendedReaPencilPanels so shading falls back to fast VP2 + Line Preview
-    // inside PreviewToonOverride::setup(), while RTX/aiToon timers pause and optionally release RTX VRAM.
+    // CRITICAL: NEVER call MGlobal::executeCommand() / MGlobal::executePythonCommand() synchronously
+    // inside modelEditorChanged! Maya fires modelEditorChanged mid-command during `modelEditor -parent ...`
+    // (e.g. hyperShadePanel.mel:9133 createShaderBallPanel), and running MEL here clobbers the active
+    // MEL command's return value (replacing $gShaderBallEditor with "modelPanel4"!).
+    // Use pure C++ M3dView queries here, and defer any MEL/Python cleanup to idle.
     std::unordered_set<std::string> watched = gAutoLitPanels;
     watched.insert(gSuspendedReaPencilPanels.begin(), gSuspendedReaPencilPanels.end());
 
     bool newlySuspended = false;
     for (const std::string& p : watched) {
         if (gAutoLitPendingPanels.find(p) != gAutoLitPendingPanels.end()) continue;
-        const std::string curOv = queryPanelOverrideName(p);
-        if (curOv != kOverrideName) {
-            gAutoLitPanels.erase(p);
-            gAutoLitPendingPanels.erase(p);
-            gSuspendedReaPencilPanels.erase(p);
-            continue;
-        }
         M3dView view;
         M3dView::LightingMode lm = M3dView::kLightDefault;
         if (!M3dView::getM3dViewFromModelPanel(MString(p.c_str()), view) || !view.getLightingMode(lm)) {
@@ -4366,11 +4374,9 @@ static void onModelEditorChangedCallback(void*) {
         }
     }
 
-    if (newlySuspended && gLightsOffMode == 0 && !anyLitReaPencilPanel()) {
-        MGlobal::executePythonCommand(
-            "import reatoon.toon_viewport as _tv; _tv.release_gpu(keep_cpu_cache=True)",
-            false, false
-        );
+    if (newlySuspended && gLightsOffMode == 0) {
+        gSuspendedReleasePending = true;
+        scheduleCppPanelEventsFlush();
     }
 }
 
@@ -4406,7 +4412,7 @@ static void watchPanelOverride(const std::string& panelName) {
 static void watchAllExistingModelPanels() {
     if (MGlobal::mayaState() != MGlobal::kInteractive) return;
     MStringArray panels;
-    if (MGlobal::executeCommand("getPanel -type modelPanel", panels)) {
+    if (MGlobal::executeCommand("getPanel -type modelPanel", panels, false, false)) {
         for (unsigned i = 0; i < panels.length(); ++i) {
             if (panels[i].length() > 0) {
                 watchPanelOverride(panels[i].asChar());
@@ -4415,8 +4421,54 @@ static void watchAllExistingModelPanels() {
     }
 }
 
+static void flushCppPanelEvents() {
+    gPanelEventsFlushScheduled = false;
+    if (MGlobal::mayaState() != MGlobal::kInteractive) {
+        gToolCheckPending = false;
+        gPanelsRescanPending = false;
+        gSuspendedReleasePending = false;
+        return;
+    }
+    if (gPanelsRescanPending) {
+        gPanelsRescanPending = false;
+        watchAllExistingModelPanels();
+    }
+    if (gToolCheckPending) {
+        gToolCheckPending = false;
+        if (refreshQuadDrawState()) {
+            MGlobal::executeCommandOnIdle("refresh;");
+        }
+    }
+    if (gSuspendedReleasePending) {
+        gSuspendedReleasePending = false;
+        // Prune any panel that switched away from ReaPencil Preview before checking release
+        std::vector<std::string> stale;
+        for (const std::string& p : gSuspendedReaPencilPanels) {
+            if (queryPanelOverrideName(p) != kOverrideName) {
+                stale.push_back(p);
+            }
+        }
+        for (const std::string& p : stale) {
+            gAutoLitPanels.erase(p);
+            gAutoLitPendingPanels.erase(p);
+            gSuspendedReaPencilPanels.erase(p);
+        }
+        if (gLightsOffMode == 0 && !gSuspendedReaPencilPanels.empty() && !anyLitReaPencilPanel()) {
+            MGlobal::executePythonCommand(
+                "import reatoon.toon_viewport as _tv; _tv.release_gpu(keep_cpu_cache=True)",
+                false, false
+            );
+        }
+    }
+}
+
 static void onPanelsMayHaveChangedCallback(void*) {
-    watchAllExistingModelPanels();
+    // NEVER call MGlobal::executeCommand("getPanel -type modelPanel") synchronously inside ModelPanelSetFocus!
+    // Maya fires ModelPanelSetFocus synchronously while creating Hypershade's Material Viewer modelEditor
+    // (hyperShadePanel.mel:9133), and executing MEL here clobbers the `modelEditor` return string with
+    // "modelPanel4" / "modelPanel3", hijacking the user's main viewport into the ShaderBall viewer!
+    gPanelsRescanPending = true;
+    scheduleCppPanelEventsFlush();
 }
 
 static bool gLinesBeforeEffects = true;
@@ -4434,12 +4486,14 @@ static void onScenePanelsResetCallback(void*) {
     gPrevLinesIsoActive = false;
     gPrevLinesIsoHash = 0ull;
     gPrevLinesIsoPanel.clear();
-    watchAllExistingModelPanels();
+    gPanelsRescanPending = true;
+    scheduleCppPanelEventsFlush();
 }
 
 static void installPanelWatchCallbacks() {
-    watchAllExistingModelPanels();
     if (MGlobal::mayaState() != MGlobal::kInteractive) return;
+    gPanelsRescanPending = true;
+    scheduleCppPanelEventsFlush();
     if (gPanelDiscoveryCbIds.empty()) {
         MStatus st;
         MCallbackId id;
@@ -4469,6 +4523,10 @@ static void clearPanelWatchCallbacks() {
     gSuspendedReaPencilPanels.clear();
     gInAutoLightCmd = false;
     gInAutoToggleSwitch = false;
+    gToolCheckPending = false;
+    gPanelsRescanPending = false;
+    gSuspendedReleasePending = false;
+    gPanelEventsFlushScheduled = false;
 }
 
 static void quadDrawClayPreDraw(MDrawContext& context, const MRenderItemList&, MShaderInstance* shader) {
@@ -12535,14 +12593,18 @@ public:
 
         // Respect viewport Isolate Select filter if active on this panel
         bool hasIsoFilter = gFrameIsoActive;
-        MSelectionList isoList;
+        std::unordered_set<unsigned long long> localIsoKeys;
+        const std::unordered_set<unsigned long long>* activeIsoKeys = hasIsoFilter ? &gFrameIsoKeys : nullptr;
         if (!hasIsoFilter) {
             M3dView view;
             MString resPanel;
             bool isMp = false;
             if (resolveM3dViewForDestination(panelDest, &context, view, resPanel, isMp) && view.viewIsFiltered()) {
                 hasIsoFilter = true;
+                MSelectionList isoList;
                 view.filteredObjectList(isoList);
+                buildIsoKeySet(isoList, localIsoKeys);
+                activeIsoKeys = &localIsoKeys;
             }
         }
 
@@ -12553,22 +12615,25 @@ public:
         };
         std::vector<SelectedMeshItem> items;
         std::unordered_map<unsigned long long, size_t> seenIdx;
+        constexpr size_t kMaxSelWireMeshes = 512u;
 
         const unsigned selLen = activeSel.length();
         for (unsigned i = 0; i < selLen; ++i) {
+            const bool isLead = (i + 1u == selLen);
+            if (!isLead && items.size() >= kMaxSelWireMeshes) continue;
             MDagPath selPath;
             MObject comp;
             if (!activeSel.getDagPath(i, selPath, comp) || !selPath.isValid()) continue;
             // In component mode (verts/edges/faces), let Maya's native OverlayPass draw exact component highlights
             if (!comp.isNull()) continue;
-            bool isLead = (i + 1u == selLen);
 
             auto pushMesh = [&](const MDagPath& mp) {
+                if (!isLead && items.size() >= kMaxSelWireMeshes) return;
                 MStatus mst;
                 MFnDagNode fnDag(mp, &mst);
                 if (!mst || fnDag.isIntermediateObject()) return;
                 if (!isDagPathShadedVisible(mp)) return;
-                if (hasIsoFilter && !isPathInIsolateList(mp, isoList)) return;
+                if (hasIsoFilter && (!activeIsoKeys || !isPathInIsoKeys(mp, *activeIsoKeys))) return;
                 unsigned long long k = dagPathKey(mp);
                 auto it = seenIdx.find(k);
                 if (it != seenIdx.end()) {
@@ -12586,6 +12651,7 @@ public:
                 MItDag itDag(MItDag::kDepthFirst, MFn::kMesh, &ditSt);
                 if (ditSt && itDag.reset(selPath, MItDag::kDepthFirst, MFn::kMesh)) {
                     for (; !itDag.isDone(); itDag.next()) {
+                        if (!isLead && items.size() >= kMaxSelWireMeshes) break;
                         MDagPath mp;
                         if (itDag.getPath(mp) && mp.isValid()) {
                             pushMesh(mp);
@@ -16410,6 +16476,10 @@ extern "C" __declspec(dllexport) const char* rp_toon_scan_scene_meshes() {
         gSceneMeshScanBuf.push_back('\n');
     }
     return gSceneMeshScanBuf.c_str();
+}
+
+extern "C" __declspec(dllexport) void rp_toon_flush_panel_events() {
+    flushCppPanelEvents();
 }
 
 MStatus initializePlugin(MObject object) {

@@ -657,9 +657,28 @@ def _stop_rtx_fg_timer():
     _set_fg_winmm_1ms(False)
 
 
+def _maya_wait_cursor_active():
+    """True while Maya is inside a blocking command (e.g. SeparatePolygon, Combine, Boolean, File Open)."""
+    try:
+        return bool(cmds.waitCursor(q=True, state=True))
+    except Exception:
+        return False
+
+
+def _flush_cpp_panel_events():
+    """Safe idle flush for deferred C++ panel/tool/lights-off callbacks (never runs mid-MEL command)."""
+    if _library is not None and hasattr(_library, 'rp_toon_flush_panel_events'):
+        try:
+            _library.rp_toon_flush_panel_events()
+        except Exception:
+            pass
+
+
 def _fg_pump_tick():
     global _rtx_fg_in_refresh
     if _library is None or _rtx_fg_in_refresh:
+        return
+    if _maya_wait_cursor_active():
         return
     try:
         playing = bool(cmds.play(q=True, state=True))
@@ -795,6 +814,9 @@ def _schedule_rtx_refine(delay_ms=16):
             if rem > 10.0:
                 _schedule_rtx_refine(int(rem))
                 return
+            if _maya_wait_cursor_active():
+                _schedule_rtx_refine(120)
+                return
             # If user is still holding a mouse button (e.g. paused mid-orbit/mid-drag), wait cleanly until release!
             try:
                 try:
@@ -856,6 +878,9 @@ def _schedule_vp_refresh(delay_ms=25):
         global _vp_refresh_pending
         _vp_refresh_pending = False
         try:
+            if _maya_wait_cursor_active():
+                _schedule_vp_refresh(120)
+                return
             from . import preview_renderers
             if not preview_renderers.any_override_active():
                 return
@@ -1155,7 +1180,7 @@ def _node_added(node, *_):
         except RuntimeError:
             pass
         # Adding a mesh does NOT invalidate cached ShadingEngine specs or shader watchers!
-        _pause_rtx_refine(160)
+        _pause_rtx_refine(350)
         _geom_dirty = True
         mark_dirty()
         return
@@ -1790,6 +1815,9 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_invalidate_lights'):
         lib.rp_toon_invalidate_lights.argtypes = []
         lib.rp_toon_invalidate_lights.restype = None
+    if hasattr(lib, 'rp_toon_flush_panel_events'):
+        lib.rp_toon_flush_panel_events.argtypes = []
+        lib.rp_toon_flush_panel_events.restype = None
     if hasattr(lib, 'rp_toon_set_lights_off_mode'):
         lib.rp_toon_set_lights_off_mode.argtypes = [c.c_int]
         lib.rp_toon_set_lights_off_mode.restype = None
@@ -9041,6 +9069,11 @@ def sync(force=False):
     native_mesh_records = None
     used_sgs = set()
     sg_uv1_nodes = {}
+    has_uv_choosers = False
+    try:
+        has_uv_choosers = bool(cmds.ls(type='uvChooser'))
+    except Exception:
+        has_uv_choosers = True
     if _library is not None and hasattr(_library, 'rp_toon_scan_scene_meshes'):
         try:
             raw_scan = _library.rp_toon_scan_scene_meshes()
@@ -9076,7 +9109,7 @@ def sync(force=False):
                             mesh_sgs_for_uv.append(sgn)
                             slot_entries.append((sgn, rng))
                         native_mesh_records.append(('M', fp_name, None, slot_entries, has_unassigned))
-                    if uv1_idx >= 0 and mesh_sgs_for_uv:
+                    if has_uv_choosers and uv1_idx >= 0 and mesh_sgs_for_uv:
                         uv_cache_key = (fp_name, uv1_idx)
                         cached_links = _mesh_uv1_cache.get(uv_cache_key)
                         if cached_links is None:
@@ -9109,7 +9142,7 @@ def sync(force=False):
                         fp_name = path.fullPathName()
                         mesh_records.append((fp_name, n_poly, sg_names, face_sg_ids))
                         # Record uvLink texture nodes bound to the 2nd non-empty UV set (uv1) for dual-UV shaders!
-                        uv_names = fn.getUVSetNames()
+                        uv_names = fn.getUVSetNames() if has_uv_choosers else []
                         if len(uv_names) > 1:
                             uv_cache_key = (fp_name, tuple(uv_names))
                             cached_links = _mesh_uv1_cache.get(uv_cache_key)

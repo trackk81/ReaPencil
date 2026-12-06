@@ -1115,7 +1115,14 @@ def find_selected_volume_box():
     """
     try:
         cmds = _maya_cmds()
+        # O(1) fast-path: skip scanning thousands of selected meshes (e.g. after polySeparate)
+        # when the scene contains no aiStandardVolume nodes at all!
+        if not (cmds.ls(type='aiStandardVolume') or []):
+            return None, None, None
         sel = cmds.ls(selection=True, long=True) or []
+        if len(sel) > 64:
+            # Always check the lead selection + first 63 items so huge multi-shell selections stay instant
+            sel = sel[:63] + [sel[-1]]
         for obj in sel:
             if not cmds.objExists(obj):
                 continue
@@ -2275,11 +2282,9 @@ def _build_post_process_widget(parent=None):
             super().showEvent(event)
             self._install_selection_job()
             self.sync_selected_volume()
-            _schedule_viewport_repaint()
 
         def hideEvent(self, event):
             super().hideEvent(event)
-            _schedule_viewport_repaint()
 
         def closeEvent(self, event):
             self._remove_selection_job()
@@ -3137,20 +3142,38 @@ def _restore_workspace_control():
         pass
 
 
+_repaint_timer_fast = None
+_repaint_timer_slow = None
+
+
 def _schedule_viewport_repaint():
-    """Force Maya's active viewport to repaint after a docked panel collapses, expands, or resizes."""
+    """Force Maya's active viewport to repaint after a docked panel collapses, expands, or closes."""
+    global _repaint_timer_fast, _repaint_timer_slow
     try:
         QtCore, _, _, _ = _import_qt()
 
         def _do_refresh():
             try:
                 cmds = _maya_cmds()
-                cmds.refresh(force=True)
+                try:
+                    if cmds.waitCursor(q=True, state=True):
+                        return
+                except Exception:
+                    pass
+                cmds.refresh(currentView=True, force=True)
             except Exception:
                 pass
 
-        QtCore.QTimer.singleShot(30, _do_refresh)
-        QtCore.QTimer.singleShot(160, _do_refresh)
+        if _repaint_timer_fast is None:
+            _repaint_timer_fast = QtCore.QTimer()
+            _repaint_timer_fast.setSingleShot(True)
+            _repaint_timer_fast.timeout.connect(_do_refresh)
+        if _repaint_timer_slow is None:
+            _repaint_timer_slow = QtCore.QTimer()
+            _repaint_timer_slow.setSingleShot(True)
+            _repaint_timer_slow.timeout.connect(_do_refresh)
+        _repaint_timer_fast.start(35)
+        _repaint_timer_slow.start(170)
     except Exception:
         pass
 
