@@ -174,12 +174,14 @@ def end_export_cache():
     _sg_source_cache = None
 
 
-def material_sources(shape):
-    from .maya_scene import _dag
-    from .mesh_surface import mesh_function
-    path=_dag(shape);fn=mesh_function(path)
-    if fn is None:return {}
-    engines,ids=fn.getConnectedShaders(path.instanceNumber());sources={}
+def material_sources(shape, engines=None):
+    if engines is None:
+        from .maya_scene import _dag
+        from .mesh_surface import mesh_function
+        path=_dag(shape);fn=mesh_function(path)
+        if fn is None:return {}
+        engines,ids=fn.getConnectedShaders(path.instanceNumber())
+    sources={}
     cache=_sg_source_cache
     for index,sg in enumerate(engines):
         sg_name=om.MFnDependencyNode(sg).name()

@@ -3,6 +3,8 @@ import numpy as np
 _cache={}
 _dag_path_cache_key=None
 _dag_path_cache=()
+_dag_vis_cache_sig=None
+_dag_vis_cache=None
 _known_display_sets=set()
 
 
@@ -63,10 +65,15 @@ def panel_for_destination(destination):
     return focused if focused in panels else None
 
 
-def snapshots(destination=''):
+def snapshots(destination='', fast_panel_only=False):
     from maya import cmds
     result={}
-    for panel in cmds.getPanel(type='modelPanel') or []:
+    selected=panel_for_destination(destination)
+    if fast_panel_only and selected:
+        panels=[selected]
+    else:
+        panels=cmds.getPanel(type='modelPanel') or []
+    for panel in panels:
         try:
             enabled=bool(cmds.isolateSelect(panel,q=True,state=True))
             set_name=cmds.isolateSelect(panel,q=True,viewObjects=True) if enabled else ''
@@ -77,41 +84,73 @@ def snapshots(destination=''):
             polygons=bool(cmds.modelEditor(panel,q=True,polymeshes=True))
             result[panel]=(enabled,polygons,tuple(sorted(resolved)))
         except RuntimeError:continue
-    selected=panel_for_destination(destination)
     if destination and destination not in result and selected in result:result[destination]=result[selected]
     return result
 
 
-def sync(lib,names,destination=''):
+def sync(lib,names,destination='',live=None):
+    global _dag_vis_cache_sig, _dag_vis_cache
     import ctypes as c
-    signature=tuple(names)
-    dag_visible=dag_visibility_mask(names)
+    signature=names if isinstance(names, tuple) else tuple(names)
+    in_playback=False
+    if live is not None:
+        try:
+            from . import retained_viewport
+            in_playback=retained_viewport._is_playback_or_scrub()
+        except Exception:
+            in_playback=False
+    if live is not None and len(getattr(live, 'paths', ())) == len(signature):
+        paths=live.paths
+        if in_playback and (_dag_vis_cache_sig is signature or _dag_vis_cache_sig == signature) and _dag_vis_cache is not None:
+            dag_visible=_dag_vis_cache
+            for idx in getattr(live, 'anim_vis_indices', ()):
+                p=paths[idx]
+                try:
+                    dag_visible[idx]=bool(p.isValid() and p.isVisible())
+                except RuntimeError:
+                    dag_visible[idx]=False
+        else:
+            out=np.ones(len(signature), bool)
+            for idx, p in enumerate(paths):
+                try:
+                    if not p.isValid() or not p.isVisible():
+                        out[idx]=False
+                except RuntimeError:
+                    out[idx]=False
+            dag_visible=out
+            _dag_vis_cache_sig=signature
+            _dag_vis_cache=out
+    else:
+        dag_visible=dag_visibility_mask(signature)
+        _dag_vis_cache_sig=signature
+        _dag_vis_cache=dag_visible
     dag_key=dag_visible.tobytes()
-    states=snapshots(destination)
+    states=snapshots(destination, fast_panel_only=in_playback)
     states['__all__']=(False,True,())
     counts={}
     for panel,state in states.items():
         isolated,polygons,members=state
-        key=(signature,dag_key,state)
         cached=_cache.get(panel)
-        if cached is None or cached[0]!=key:
+        if cached is not None and (cached[0] is signature or cached[0] == signature) and cached[1] == dag_key and cached[2] == state:
+            vis_count=cached[3]
+        else:
             visible=(dag_visible & member_mask(names,members)) if isolated else dag_visible.copy()
             if not polygons:visible[:]=False
             values=np.ascontiguousarray(np.r_[1,visible],np.float32)
             lib.rt_scope(panel.encode('utf-8'),c.c_void_p(values.ctypes.data),len(values))
             vis_count=int(visible.sum())
-            _cache[panel]=(key,vis_count)
-        else:
-            vis_count=cached[1]
+            _cache[panel]=(signature,dag_key,state,vis_count)
         counts[panel]=dict(isolated=isolated,visible_meshes=vis_count)
     return counts
 
 
 def reset():
-    global _dag_path_cache_key, _dag_path_cache
+    global _dag_path_cache_key, _dag_path_cache, _dag_vis_cache_sig, _dag_vis_cache
     _cache.clear()
     _dag_path_cache_key=None
     _dag_path_cache=()
+    _dag_vis_cache_sig=None
+    _dag_vis_cache=None
 
 
 def is_display_set(name):

@@ -129,6 +129,36 @@ struct RtxWorldProjLayer {
 };
 static_assert(sizeof(RtxWorldProjLayer) == 112, "RtxWorldProjLayer size mismatch");
 
+// Per-material Arnold aiToon / layered aiLayerRgba / Maya Lambert / surfaceShader data (t13, 1:1 with gMaterials)
+struct RtxToonData {
+    int32_t toonMode;              // 0=aiToon, 1=layered_aiLayerRgba/lambert, 2=PBR(unused), 3=surfaceShader/unlit
+    int32_t shadowInvert;
+    int32_t highlightSource;       // 0=spec, 1=litMask, 2=flat, 3=projTex.r
+    int32_t opacitySource;         // 0=opaque, 1=opacityTex.r, 2=projTex.a
+    int32_t projTarget;            // 0=none, 1=color/alpha, 2=roughness
+    int32_t clampOutput;
+    int32_t isTransparent;
+    int32_t shadowTexIdx;
+    int32_t baseRampTexIdx;
+    int32_t specRampTexIdx;
+    int32_t shadowFacingTexIdx;
+    int32_t highlightFacingTexIdx;
+    int32_t highlightTexIdx;
+    int32_t projTexIdx;
+    float shadowMix;
+    float indirectDiffuse;
+    float shadowColor[3];
+    float specAnisotropy;
+    float specRotation;
+    float highlightMix;
+    float rimWeight;
+    float rimWidth;
+    float rimColor[3];
+    float rimTint;
+    float projMatrix[16];          // row-major 4x4 projection matrix
+};
+static_assert(sizeof(RtxToonData) == 176, "RtxToonData size mismatch");
+
 struct RtxLight {
     float pos[3];
     uint32_t type;         // 0=dir, 1=point, 2=spot, 3=quadArea
@@ -298,6 +328,13 @@ struct RtxFrameParams {
     float dofRotationRad = 0.0f;      // aperture blade rotation in radians
     float dofCurvature = 0.0f;        // blade curvature (-20..20, 0 = straight)
     float dofAspectRatio = 1.0f;      // anamorphic aspect ratio (> 0, default 1.0)
+    // Unified DX12 aiToon / Lambert / surfaceShader lighting parameters (100% matching ai_toon_surface.ogsfx)
+    uint32_t toonLightCount = 0;
+    uint32_t toonEnergyConserving = 1;
+    float toonShadowDensity = 1.0f;
+    uint32_t toonCastShadows = 0;
+    float toonLightDirFlags[4][4] = {};
+    float toonLightColorLum[4][4] = {};
 };
 
 struct RtxGpuInfo {
@@ -360,6 +397,7 @@ public:
     bool isDlssFgAvailable() const;
     int dlssFgMaxMultiplier() const;
     const std::string& dlssFgStatusString() const;
+    const std::string& dlssFgLastDiag() const;
     static bool probeDlssFgInstalled(const std::string& hintDir = "");
     uint32_t generatedFrameCount() const;
     const uint16_t* getGeneratedFrame(uint32_t idx, uint32_t& outW, uint32_t& outH) const;
@@ -415,6 +453,7 @@ public:
     void uploadLightLinkMasks(const uint32_t* masks, uint32_t objCount);
     void uploadLightBlockers(const RtxLightBlocker* blockers, uint32_t count);
     void uploadProjLayers(const RtxWorldProjLayer* layers, uint32_t count);
+    void uploadToonData(const RtxToonData* data, uint32_t count);
     void resetAccumulation();
     void resetSamplesOnly();
     void resetFrameGen();

@@ -419,25 +419,65 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
     surface_records=surface_lines.records()
     native_ready=False;shader_cache={}
     global_smooth_type=cmds.optionVar(query='globalPolyDefaultSmoothDrawType') if geometry_purpose=='render' else None
-    mesh_names = cmds.ls(type="mesh", long=True, allPaths=True) or []
+    mesh_entries = []
+    it_meshes = om.MItDag(om.MItDag.kDepthFirst, om.MFn.kMesh)
+    while not it_meshes.isDone():
+        try:
+            p = it_meshes.getPath()
+            mesh_entries.append((p, p.fullPathName()))
+        except RuntimeError:
+            pass
+        it_meshes.next()
+    vis_driven_cache = {}
+    def _has_driven_visibility(dag_path):
+        cur = om.MDagPath(dag_path)
+        while cur.length():
+            node = cur.node()
+            h = om.MObjectHandle(node).hashCode()
+            cached_v = vis_driven_cache.get(h)
+            if cached_v is None:
+                cached_v = False
+                try:
+                    dep = om.MFnDependencyNode(node)
+                    for pname in ('visibility', 'lodVisibility', 'overrideVisibility'):
+                        try:
+                            if dep.findPlug(pname, False).isDestination:
+                                cached_v = True
+                                break
+                        except RuntimeError:
+                            pass
+                except RuntimeError:
+                    pass
+                vis_driven_cache[h] = cached_v
+            if cached_v:
+                return True
+            cur.pop()
+        return False
     alpha_boundary.begin_export_cache()
     try:
-      for mesh_number, name in enumerate(mesh_names):
-        if progress:progress("export", mesh_number, len(mesh_names), name)
+      for mesh_number, (path, name) in enumerate(mesh_entries):
+        if progress:progress("export", mesh_number, len(mesh_entries), name)
         if geometry_purpose=='viewport' and mesh_filter is not None and name not in mesh_filter:continue
-        path = _dag(name)
-        if om.MFnDagNode(path).isIntermediateObject or not path.isVisible():
+        if om.MFnDagNode(path).isIntermediateObject:
             continue
+        if not path.isVisible():
+            if not (geometry_purpose=='viewport' and mesh_filter is None and _has_driven_visibility(path)):
+                continue
         source_fn = mesh_function(path)
         # Empty DAG placeholders have no renderable surface and Maya's shader
         # query can fail even though the shape node itself still exists.
         if source_fn is None:
             continue
-        alpha_config=(alpha_configuration(name) if alpha_configuration is not None else
-                      (alpha_boundary.render_configuration(name,source_fn) if geometry_purpose=='render' else
-                       alpha_boundary.configuration(name,source_fn)))
         shading_engines, ids = source_fn.getConnectedShaders(path.instanceNumber())
         if as_arrays:ids=np.asarray(ids,dtype=np.int64)
+        if alpha_configuration is not None:
+            try:
+                alpha_config = alpha_configuration(name, source_fn, shading_engines)
+            except TypeError:
+                alpha_config = alpha_configuration(name)
+        else:
+            alpha_config = (alpha_boundary.render_configuration(name,source_fn) if geometry_purpose=='render' else
+                            alpha_boundary.configuration(name,source_fn))
         chosen, selected = _line_membership(path, line_sets)
         passes = None
         if graph_enabled:
@@ -504,9 +544,15 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
                 hard_edges.append(list(fn.getEdgeVertices(edge)))
             if not evaluated["level"] and edge in selected:
                 selected_edges.append(list(fn.getEdgeVertices(edge)))
+        if geometry_purpose=="render" and fn is None:
+            mat_ids = []
+        elif as_arrays and geometry_purpose=="viewport" and not alpha_config:
+            mat_ids = (np.maximum(0, np.asarray(ids, dtype=np.int32)[evaluated['base_face_ids']]) if len(ids) else np.zeros(len(faces), dtype=np.int32))
+        else:
+            mat_ids = (np.maximum(0,np.asarray(ids,dtype=np.int64)[evaluated['base_face_ids']]).tolist() if len(ids) else [0]*len(faces))
         mesh = {"name": name, "vertices": evaluated["world_points"], "faces": faces,
                 "triangles": triangles, "triangle_faces": triangle_faces,
-                "material_ids": [] if geometry_purpose=="render" and fn is None else (np.maximum(0,np.asarray(ids,dtype=np.int64)[evaluated['base_face_ids']]).tolist() if len(ids) else [0]*len(faces)), "materials": materials,
+                "material_ids": mat_ids, "materials": materials,
                 "hard_edges": hard_edges, "selected_edges": selected_edges,
                 "crease_edges": [] if evaluated["level"] else base_crease_pairs,
                 "smooth_level": evaluated["level"], "geometry_purpose": geometry_purpose,
@@ -555,7 +601,7 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
             else:map_styles=[dict(map_base,**result['line_sets'].get(chosen,{}))]
             export_uv_sets(mesh,path,evaluated,map_styles)
         if alpha_config:
-            if progress:progress("alpha", mesh_number, len(mesh_names), name)
+            if progress:progress("alpha", mesh_number, len(mesh_entries), name)
             evaluated['purpose']=geometry_purpose
             if alpha_transform is None:
                 if geometry_purpose=='render':

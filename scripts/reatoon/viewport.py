@@ -72,6 +72,10 @@ _alpha_dependency_hashes=set()
 _sg_member_snapshots={}
 _scene_mesh_paths=set()
 _watched_display_set_hashes=set()
+_last_time_change_ts=0.0
+_time_change_burst=0
+_time_changed_only=False
+_in_playback=False
 
 
 def _is_internal_preview_geom(obj):
@@ -203,17 +207,65 @@ def _mark_visibility_dirty(*_):
 
 
 def _invalidate(*_):
-    global _generation, _geometry_dirty_all
+    global _generation, _geometry_dirty_all, _time_changed_only
     _generation += 1
     if _ and isinstance(_[0],om.MObject):
         _geometry_dirty_objects.add(om.MObjectHandle(_[0]).hashCode())
     else:
         _geometry_dirty_all = True
+        _time_changed_only = False
     try:
         from . import retained_viewport
         retained_viewport.mark_dirty()
     except Exception:
         pass
+
+
+def _on_time_changed(*_):
+    global _generation, _last_time_change_ts, _time_change_burst, _time_changed_only
+    now = time.perf_counter()
+    if now - _last_time_change_ts < 0.45:
+        _time_change_burst = min(_time_change_burst + 1, 1000)
+    else:
+        _time_change_burst = 1
+    _last_time_change_ts = now
+    _generation += 1
+    if not _geometry_dirty_all:
+        _time_changed_only = True
+    try:
+        from . import retained_viewport
+        retained_viewport.mark_dirty()
+    except Exception:
+        pass
+
+
+def _on_playback_changed(state, *_):
+    global _in_playback
+    _in_playback = bool(state)
+    if not _in_playback:
+        try:
+            from . import retained_viewport
+            retained_viewport.on_playback_stop()
+        except Exception:
+            pass
+
+
+def _poly_topology_changed(node, *_):
+    """Guard against false-positive polyTopologyChanged on skinned/deforming meshes."""
+    if _gpu_scene is not None and not _gpu_rebuild and node is not None and not node.isNull():
+        try:
+            key = om.MObjectHandle(node).hashCode()
+            idx = getattr(_gpu_scene, 'mesh_index_by_node', {}).get(key)
+            if idx is not None:
+                fn = om.MFnMesh(node)
+                cur_counts = (fn.numVertices, fn.numPolygons, fn.numEdges)
+                if cur_counts == _gpu_scene.topo_counts[idx]:
+                    if _gpu_scene.deformable[idx] or _in_playback or (time.perf_counter() - _last_time_change_ts) < 0.5:
+                        _invalidate(node)
+                        return
+        except RuntimeError:
+            pass
+    _scene_changed()
 
 
 _VISIBILITY_ATTR_NAMES = frozenset((
@@ -230,6 +282,8 @@ def _node_dirty_plug(node, plug, *_):
                 _mark_visibility_dirty()
                 return
             if base_name in _IGNORED_ATTR_NAMES:
+                return
+            if _in_playback:
                 return
             if om.MFnDependencyNode(node).typeName in ('polyCrease', 'polySoftEdge') or 'crease' in base_name.lower():
                 _gpu_rebuild = True
@@ -436,6 +490,14 @@ def _attribute_changed(message, *args):
                 except RuntimeError:
                     pass
             _invalidate(plug.node())
+            if (message & om.MNodeMessage.kConnectionMade) and (base_name in _DRIVEN_TRANSFORM_PLUGS or base_name == 'inMesh'):
+                try:
+                    n_obj = plug.node()
+                    if _gpu_scene is not None and hasattr(_gpu_scene, 'mark_dynamic_node'):
+                        _gpu_scene.mark_dynamic_node(om.MObjectHandle(n_obj).hashCode())
+                    _node_callbacks.append(om.MNodeMessage.addNodeDirtyPlugCallback(n_obj, _node_dirty_plug))
+                except RuntimeError:
+                    pass
             if om.MObjectHandle(plug.node()).hashCode() in _alpha_dependency_hashes:
                 _gpu_rebuild=True;_smooth_rebuild_only=False
                 if message & (om.MNodeMessage.kConnectionMade|om.MNodeMessage.kConnectionBroken):_scene_changed()
@@ -551,6 +613,37 @@ def _remove_callbacks(callbacks):
             pass
 
 
+_DRIVEN_TRANSFORM_PLUGS = (
+    'translate', 'translateX', 'translateY', 'translateZ',
+    'rotate', 'rotateX', 'rotateY', 'rotateZ',
+    'scale', 'scaleX', 'scaleY', 'scaleZ',
+    'offsetParentMatrix', 'visibility', 'lodVisibility',
+)
+
+
+def _node_needs_dirty_plug_cb(obj):
+    """True if a mesh/transform has incoming DG connections that bypass attributeChanged."""
+    try:
+        dep = om.MFnDependencyNode(obj)
+        if obj.hasFn(om.MFn.kMesh):
+            if dep.findPlug('inMesh', False).isDestination:
+                return True
+            if dep.findPlug('visibility', False).isDestination:
+                return True
+            return False
+        if obj.hasFn(om.MFn.kTransform):
+            for pname in _DRIVEN_TRANSFORM_PLUGS:
+                try:
+                    if dep.findPlug(pname, False).isDestination:
+                        return True
+                except RuntimeError:
+                    pass
+            return False
+    except RuntimeError:
+        return True
+    return True
+
+
 def _watch_scene():
     """Watch evaluated geometry, its ancestors and persistent style nodes."""
     global _watchers_stale
@@ -608,17 +701,19 @@ def _watch_scene():
     names.update(cmds.ls(type="shadingEngine") or [])
     # A merge group can contain existing/nested sets whose membership changes
     # independently of the registered wrapper set.
-    names.update(cmds.ls(type="objectSet") or [])
+    object_sets = set(cmds.ls(type="objectSet") or [])
+    names.update(object_sets)
     names.update(cmds.ls(type=("polyCrease", "polySoftEdge")) or [])
     for node_type in ('revToonLine','revToonLineSet','revToonRenderElement','revToonRenderSettings'):
         if node_type in cmds.allNodeTypes():names.update(cmds.ls(type=node_type) or [])
     names.update(cmds.ls('*.revToonGraphOwned',objectsOnly=True) or [])
     names.update(cmds.ls("*.reaToonKind", objectsOnly=True,recursive=True) or [])
     display_layers = set(cmds.ls(type='displayLayer') or [])
+    large_scene = len(names) > 1024
     seen = set()
     for name in names:
         try:
-            if cmds.nodeType(name)=='objectSet':
+            if name in object_sets:
                 if is_display_set(name):
                     sel_ds = om.MSelectionList(); sel_ds.add(name)
                     ds_obj = sel_ds.getDependNode(0)
@@ -637,10 +732,11 @@ def _watch_scene():
             if name in alpha_names:_alpha_dependency_hashes.add(key)
             if name in surface_nodes:_node_callbacks.append(om.MNodeMessage.addNodePreRemovalCallback(obj,_scene_changed))
             if not obj.hasFn(om.MFn.kShadingEngine):
-                _node_callbacks.append(om.MNodeMessage.addNodeDirtyPlugCallback(obj, _node_dirty_plug))
+                if (not large_scene) or (name in alpha_names) or (name in surface_nodes) or _node_needs_dirty_plug_cb(obj):
+                    _node_callbacks.append(om.MNodeMessage.addNodeDirtyPlugCallback(obj, _node_dirty_plug))
             _node_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(obj, _attribute_changed))
             if obj.hasFn(om.MFn.kMesh):
-                _node_callbacks.append(om.MPolyMessage.addPolyTopologyChangedCallback(obj, _scene_changed))
+                _node_callbacks.append(om.MPolyMessage.addPolyTopologyChangedCallback(obj, _poly_topology_changed))
                 if mesh_function(om.MDagPath.getAPathTo(obj)) is None:
                     _node_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(obj,surface_input_changed))
             if obj.hasFn(om.MFn.kSet):
@@ -750,7 +846,11 @@ def _on_undo_redo(*_):
 def _start_callbacks():
     if _callbacks:
         return
-    _callbacks.append(om.MEventMessage.addEventCallback("timeChanged", _invalidate))
+    _callbacks.append(om.MEventMessage.addEventCallback("timeChanged", _on_time_changed))
+    try:
+        _callbacks.append(om.MConditionMessage.addConditionCallback("playingBack", _on_playback_changed))
+    except RuntimeError:
+        pass
     _callbacks.append(om.MEventMessage.addEventCallback("SelectionChanged", _watch_selection))
     _callbacks.append(om.MEventMessage.addEventCallback("DragRelease", _on_drag_release))
     _watch_selection()

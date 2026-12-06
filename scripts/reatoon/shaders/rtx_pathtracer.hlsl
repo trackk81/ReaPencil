@@ -132,6 +132,34 @@ struct RtxLightBlocker {
     uint pad;
 };
 
+struct RtxToonData {
+    int toonMode;
+    int shadowInvert;
+    int highlightSource;
+    int opacitySource;
+    int projTarget;
+    int clampOutput;
+    int isTransparent;
+    int shadowTexIdx;
+    int baseRampTexIdx;
+    int specRampTexIdx;
+    int shadowFacingTexIdx;
+    int highlightFacingTexIdx;
+    int highlightTexIdx;
+    int projTexIdx;
+    float shadowMix;
+    float indirectDiffuse;
+    float3 shadowColor;
+    float specAnisotropy;
+    float specRotation;
+    float highlightMix;
+    float rimWeight;
+    float rimWidth;
+    float3 rimColor;
+    float rimTint;
+    float4x4 projMatrix;
+};
+
 cbuffer FrameCB : register(b0) {
     float4x4 gInvViewProj;
     float4x4 gViewProj;
@@ -188,6 +216,13 @@ cbuffer FrameCB : register(b0) {
     float gDofCurvature;       // blade curvature (-20..20, 0 = straight)
     float gDofAspectRatio;     // anamorphic aspect ratio (>0, default 1.0)
     float gCamNear;            // camera near clip plane distance
+    // Unified DX12 aiToon / Lambert / surfaceShader lighting parameters
+    uint gToonLightCount;
+    uint gToonEnergyConserving;
+    float gToonShadowDensity;
+    uint gToonCastShadows;
+    float4 gToonLightDirFlags[4];
+    float4 gToonLightColorLum[4];
 };
 
 RaytracingAccelerationStructure gScene : register(t0);
@@ -203,6 +238,7 @@ StructuredBuffer<uint> gLightLinkMasks : register(t9);
 StructuredBuffer<RtxLightBlocker> gLightBlockers : register(t10);
 StructuredBuffer<RtxWorldProjLayer> gProjLayers : register(t11);
 StructuredBuffer<uint> gInstanceFirstTri : register(t12);
+StructuredBuffer<RtxToonData> gToonData : register(t13);
 
 bool isLightLinked(uint objId, uint lightIdx) {
     if (gLightLinkObjCount == 0u || objId >= gLightLinkObjCount) return true;
@@ -1098,9 +1134,36 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
         while (q.Proceed()) {
             if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
                 uint cTriIdx = gInstanceFirstTri[q.CandidateInstanceID()] + q.CandidatePrimitiveIndex();
-                float op = evalHitOpacity(cTriIdx, q.CandidateInstanceContributionToHitGroupIndex(), q.CandidateTriangleBarycentrics());
-                if (op >= 0.995f || (op > 0.005f && rand01(rng) < op)) {
-                    q.CommitNonOpaqueTriangleHit();
+                uint cOvr = q.CandidateInstanceContributionToHitGroupIndex();
+                uint cMatId = (cOvr > 0u) ? (cOvr - 1u) : (gTriMat[cTriIdx] & 0xFFFFu);
+                RtxMaterial cMat = gMaterials[cMatId];
+                if (mask == 0x01u && ((cMat.flags & 256u) != 0u)) {
+                    // Deterministic alpha test for unified DX12 aiToon / Lambert / surfaceShader primary rays
+                    // (front-to-back Over blending happens in CSMain -> zero stochastic stipple noise!)
+                    RtxToonData cTd = gToonData[cMatId];
+                    float op = 1.0f;
+                    if (cTd.opacitySource == 1 && cMat.opacityTexIdx >= 0) {
+                        float2 cb = q.CandidateTriangleBarycentrics();
+                        uint ci0 = gIndices[cTriIdx * 3u + 0u];
+                        uint ci1 = gIndices[cTriIdx * 3u + 1u];
+                        uint ci2 = gIndices[cTriIdx * 3u + 2u];
+                        float2 cuv = gVertices[ci0].uv * (1.0f - cb.x - cb.y) + gVertices[ci1].uv * cb.x + gVertices[ci2].uv * cb.y;
+                        op = saturate(sampleMatTex(cMat.opacityTexIdx, cuv).r);
+                    } else if (cTd.opacitySource == 2 && cTd.projTexIdx >= 0) {
+                        float3 cPos = origin + dir * q.CandidateTriangleRayT();
+                        float2 cpuv = mul(cTd.projMatrix, float4(cPos, 1.0f)).xy;
+                        op = saturate(sampleMatTex(cTd.projTexIdx, cpuv).a);
+                    } else {
+                        op = saturate(cMat.opacity);
+                    }
+                    if (op >= 0.004f) {
+                        q.CommitNonOpaqueTriangleHit();
+                    }
+                } else {
+                    float op = evalHitOpacity(cTriIdx, cOvr, q.CandidateTriangleBarycentrics());
+                    if (op >= 0.995f || (op > 0.005f && rand01(rng) < op)) {
+                        q.CommitNonOpaqueTriangleHit();
+                    }
                 }
             }
         }
@@ -2915,6 +2978,276 @@ float2 sampleThinLensAperture(float2 u, uint blades, float rotRad, float curvatu
     return d;
 }
 
+// --- Unified DX12 aiToon / layered aiLayerRgba / Lambert / surfaceShader evaluator ---
+// Matches ai_toon_surface.ogsfx PS_Main 100% verbatim while replacing 4K shadow maps with crisp DXR shadow rays!
+float3 evalToonBaseTonemap(RtxToonData td, float t) {
+    float u = saturate(t);
+    if (td.baseRampTexIdx >= 0) {
+        return sampleLut1D(td.baseRampTexIdx, u).rgb;
+    }
+    return float3(u, u, u);
+}
+
+float3 evalToonSpecTonemap(RtxToonData td, float t) {
+    float u = saturate(t);
+    if (td.specRampTexIdx >= 0) {
+        return sampleLut1D(td.specRampTexIdx, u).rgb;
+    }
+    return float3(u, u, u);
+}
+
+float evalToonSpecLobe(RtxToonData td, float3 N, float3 L, float3 V, float rough) {
+    if (rough <= 1e-4f) return 0.0f;
+    float ndotl = dot(N, L);
+    float ndotv = dot(N, V);
+    if (ndotl <= 0.0f || ndotv <= 0.0f) return 0.0f;
+    float3 H = normalize(L + V);
+    float ndoth = max(dot(N, H), 0.0f);
+    float r = clamp(rough, 0.02f, 1.0f);
+    float a = r * r;
+
+    if (abs(td.specAnisotropy) < 1e-4f) {
+        float a2 = a * a;
+        float denom = ndoth * ndoth * (a2 - 1.0f) + 1.0f;
+        float D = a2 / (PI * denom * denom);
+        float g1L = (2.0f * ndotl) / (ndotl + sqrt(a2 + (1.0f - a2) * ndotl * ndotl));
+        float g1V = (2.0f * ndotv) / (ndotv + sqrt(a2 + (1.0f - a2) * ndotv * ndotv));
+        return (D * g1L * g1V) / (4.0f * max(ndotv, 1e-4f));
+    }
+
+    float an = clamp(td.specAnisotropy, -0.99f, 0.99f);
+    float aspect = sqrt(max(1.0f - abs(an), 0.01f));
+    float ax = max((an >= 0.0f) ? (a / aspect) : (a * aspect), 1e-4f);
+    float ay = max((an >= 0.0f) ? (a * aspect) : (a / aspect), 1e-4f);
+
+    float3 T, B;
+    buildOrthonormalBasis(N, T, B);
+    if (abs(td.specRotation) > 1e-5f) {
+        float phi = td.specRotation * 2.0f * PI;
+        float cp = cos(phi);
+        float sp = sin(phi);
+        float3 Tr = T * cp + B * sp;
+        float3 Br = -T * sp + B * cp;
+        T = Tr;
+        B = Br;
+    }
+
+    float th = dot(T, H);
+    float bh = dot(B, H);
+    float d = (th * th) / (ax * ax) + (bh * bh) / (ay * ay) + ndoth * ndoth;
+    float D = 1.0f / (PI * ax * ay * d * d);
+
+    float tl = dot(T, L);
+    float bl = dot(B, L);
+    float tv = dot(T, V);
+    float bv = dot(B, V);
+    float lamL = 0.5f * (-1.0f + sqrt(1.0f + ((ax * tl) * (ax * tl) + (ay * bl) * (ay * bl)) / max(ndotl * ndotl, 1e-6f)));
+    float lamV = 0.5f * (-1.0f + sqrt(1.0f + ((ax * tv) * (ax * tv) + (ay * bv) * (ay * bv)) / max(ndotv * ndotv, 1e-6f)));
+    float g1L = 1.0f / (1.0f + lamL);
+    float g1V = 1.0f / (1.0f + lamV);
+    return (D * g1L * g1V) / (4.0f * max(ndotv, 1e-4f));
+}
+
+// Ultra-fast single-ray DXR shadow test for aiToon / Lambert surfaces
+// (hardware-terminated ACCEPT_FIRST_HIT_AND_END_SEARCH; skips 8-step dielectric/volume marching!)
+float traceToonShadowFast(float3 origin, float3 dir) {
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = dir;
+    ray.TMin = 1e-3f;
+    ray.TMax = 1e15f;
+    const bool opaqueOnly = ((gSceneFlags & 1u) == 0u);
+    if (opaqueOnly) {
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+        q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, ray);
+        q.Proceed();
+        return (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 0.0f : 1.0f;
+    }
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(gScene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, ray);
+    while (q.Proceed()) {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            uint cTriIdx = gInstanceFirstTri[q.CandidateInstanceID()] + q.CandidatePrimitiveIndex();
+            float op = evalHitOpacity(cTriIdx, q.CandidateInstanceContributionToHitGroupIndex(), q.CandidateTriangleBarycentrics());
+            if (op >= 0.35f) {
+                q.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
+    return (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 0.0f : 1.0f;
+}
+
+float4 evalToonSurface(RtxMaterial mat, RtxToonData td, float3 worldPos, float3 shadN, float3 geomN, float2 uv, float3 V, float hitT) {
+    float3 N = normalize(shadN);
+    if (dot(N, V) < 0.0f) N = -N;
+    float3 gN = geomN;
+    if (dot(gN, V) < 0.0f) gN = -gN;
+
+    float4 projSample = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (td.projTexIdx >= 0) {
+        float2 puv = mul(td.projMatrix, float4(worldPos, 1.0f)).xy;
+        projSample = sampleMatTex(td.projTexIdx, puv);
+    }
+
+    float outAlpha = saturate(mat.opacity);
+    if (td.opacitySource == 1 && mat.opacityTexIdx >= 0) {
+        outAlpha = saturate(sampleMatTex(mat.opacityTexIdx, uv).r);
+    } else if (td.opacitySource == 2 && td.projTexIdx >= 0) {
+        outAlpha = saturate(projSample.a);
+    }
+    if (outAlpha < 0.004f) {
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    // Fast path for pure unlit surfaceShader (sky dome, clouds, HUD cards, engine flames -> zero shadow rays!)
+    if (td.toonMode == 3) {
+        float3 col = mat.emissionColor * mat.emissionWeight;
+        if (td.highlightTexIdx >= 0) {
+            col *= sampleMatTex(td.highlightTexIdx, uv).rgb;
+        } else if (mat.baseTexIdx >= 0) {
+            col *= sampleMatTex(mat.baseTexIdx, uv).rgb;
+        }
+        if (td.clampOutput != 0) col = saturate(col);
+        return float4(max(col, float3(0.0f, 0.0f, 0.0f)), outAlpha);
+    }
+
+    const bool pureFlatUnlit = (td.toonMode == 1)
+        && (td.highlightMix >= 0.999f)
+        && (td.highlightSource == 2)
+        && (td.highlightFacingTexIdx < 0)
+        && (td.rimWeight <= 0.0f);
+    if (pureFlatUnlit) {
+        float3 hiCol = mat.specColor;
+        if (td.highlightTexIdx >= 0) {
+            hiCol *= sampleMatTex(td.highlightTexIdx, uv).rgb;
+        }
+        if (mat.emissionWeight > 0.0f) {
+            hiCol += mat.emissionColor * mat.emissionWeight;
+        }
+        if (td.clampOutput != 0) hiCol = saturate(hiCol);
+        return float4(max(hiCol, float3(0.0f, 0.0f, 0.0f)), outAlpha);
+    }
+
+    float effRough = (td.projTarget == 2 && td.projTexIdx >= 0) ? projSample.r : mat.specRoughness;
+    float3 keyCol = mat.baseColor;
+    if (mat.baseTexIdx >= 0) {
+        keyCol *= sampleMatTex(mat.baseTexIdx, uv).rgb;
+    }
+
+    uint count = min(gToonLightCount, 4u);
+    float3 diffAccum = float3(0.0f, 0.0f, 0.0f);
+    float3 specAccum = float3(0.0f, 0.0f, 0.0f);
+    float maxLitNdotL = 0.0f;
+
+    const bool needLighting = !((td.toonMode == 1) && (td.shadowMix <= 0.0f) && (td.rimWeight <= 0.0f) &&
+                                (td.highlightMix <= 0.0f || td.highlightSource == 2 || td.highlightSource == 3));
+    if (needLighting) {
+        if (count > 0u) {
+            [unroll]
+            for (uint i = 0u; i < 4u; ++i) {
+                if (i >= count) break;
+                float4 df = gToonLightDirFlags[i];
+                float4 cl = gToonLightColorLum[i];
+                float3 L = normalize(df.xyz);
+                uint lFlags = (uint)(df.w + 0.5f);
+                float ndotl = max(dot(N, L), 0.0f);
+
+                float shadowVis = 1.0f;
+                if (i == 0u && ndotl > 0.0f && gToonCastShadows != 0u && gToonShadowDensity > 0.0f) {
+                    float3 shdOrig = worldPos + gN * max(2e-3f, hitT * 1.5e-4f) + L * 1e-3f;
+                    float vis = traceToonShadowFast(shdOrig, L);
+                    shadowVis = lerp(1.0f, vis, saturate(gToonShadowDensity));
+                }
+
+                float litNdotL = ndotl * shadowVis;
+                maxLitNdotL = max(maxLitNdotL, litNdotL);
+
+                if ((lFlags & 1u) != 0u) {
+                    float diffScale = (gToonEnergyConserving != 0u) ? INV_PI : 1.0f;
+                    float3 tone = evalToonBaseTonemap(td, litNdotL * diffScale * cl.a);
+                    diffAccum += tone * cl.rgb;
+                }
+                if ((lFlags & 2u) != 0u && mat.specWeight > 0.0f) {
+                    float sVal = evalToonSpecLobe(td, N, L, V, effRough) * shadowVis * cl.a;
+                    float3 sTone = evalToonSpecTonemap(td, sVal);
+                    specAccum += sTone * cl.rgb;
+                }
+            }
+        } else {
+            float ndotl = max(dot(N, V), 0.0f);
+            diffAccum = evalToonBaseTonemap(td, ndotl);
+            maxLitNdotL = ndotl;
+            if (mat.specWeight > 0.0f) {
+                specAccum = evalToonSpecTonemap(td, evalToonSpecLobe(td, N, V, V, effRough));
+            }
+        }
+    }
+
+    float3 result = float3(0.0f, 0.0f, 0.0f);
+    if (td.toonMode == 1) {
+        float ndotv = saturate(dot(N, V));
+        float3 shdCol = td.shadowColor;
+        if (td.shadowTexIdx >= 0) {
+            shdCol *= sampleMatTex(td.shadowTexIdx, uv).rgb;
+        }
+        float litMask = saturate(diffAccum.r * mat.baseWeight);
+        float shdMask = (td.shadowInvert != 0) ? (1.0f - litMask) : litMask;
+        if (td.shadowFacingTexIdx >= 0) {
+            shdMask *= sampleLut1D(td.shadowFacingTexIdx, ndotv).r;
+        }
+        result = lerp(keyCol, shdCol, saturate(shdMask * td.shadowMix));
+
+        if (td.rimWeight > 0.0f && td.rimWidth < 0.0f) {
+            float rimMask = (td.shadowFacingTexIdx >= 0) ? sampleLut1D(td.shadowFacingTexIdx, ndotv).g : 0.0f;
+            result = lerp(result, td.rimColor, saturate(rimMask * td.rimWeight));
+        }
+
+        if (td.highlightMix > 0.0f) {
+            float hiMask = 0.0f;
+            if (td.highlightSource == 3) {
+                hiMask = (td.projTexIdx >= 0) ? saturate(projSample.r) : 0.0f;
+            } else if (td.highlightSource == 2) {
+                hiMask = 1.0f;
+            } else if (td.highlightSource == 1) {
+                hiMask = litMask;
+            } else if (mat.specWeight > 0.0f) {
+                hiMask = saturate(specAccum.r * mat.specWeight);
+            }
+            if (td.highlightFacingTexIdx >= 0) {
+                hiMask *= sampleLut1D(td.highlightFacingTexIdx, ndotv).r;
+            }
+            float3 hiCol = mat.specColor;
+            if (td.highlightTexIdx >= 0) {
+                hiCol *= sampleMatTex(td.highlightTexIdx, uv).rgb;
+            }
+            result = lerp(result, hiCol, saturate(hiMask * td.highlightMix));
+        }
+    } else {
+        float3 diffTerm = keyCol * mat.baseWeight * (diffAccum + float3(td.indirectDiffuse, td.indirectDiffuse, td.indirectDiffuse));
+        float3 specTerm = mat.specColor * mat.specWeight * specAccum;
+        result = diffTerm + specTerm;
+    }
+
+    if (td.rimWeight > 0.0f && td.rimWidth > 0.0f) {
+        float ndotv = saturate(dot(N, V));
+        float fresnel = 1.0f - ndotv;
+        float edge = 1.0f - clamp(td.rimWidth, 0.001f, 0.999f);
+        float rimMask = smoothstep(edge - 0.02f, edge + 0.02f, fresnel) * step(0.001f, maxLitNdotL);
+        float3 rCol = lerp(td.rimColor, td.rimColor * keyCol, saturate(td.rimTint));
+        result += rCol * td.rimWeight * rimMask;
+    }
+
+    if (mat.emissionWeight > 0.0f) {
+        result += mat.emissionColor * mat.emissionWeight;
+    }
+
+    if (td.clampOutput != 0) {
+        result = saturate(result);
+    }
+
+    return float4(max(result, float3(0.0f, 0.0f, 0.0f)), outAlpha);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= gWidth || tid.y >= gHeight) return;
@@ -3030,6 +3363,14 @@ void main(uint3 tid : SV_DispatchThreadID) {
         bool crossedPrimaryVolMesh = false;
         float4 sampleVolFog = float4(0.0f, 0.0f, 0.0f, 1.0f);
         bool sampleDidVolFog = false;
+        float3 toonColorAccum = float3(0.0f, 0.0f, 0.0f);
+        float toonTransRemain = 1.0f;
+        float3 foldedToonColor = float3(0.0f, 0.0f, 0.0f);
+        float foldedToonTrans = 1.0f;
+        bool hasToonDepth = false;
+        bool sampleWasPureToon = false;
+        uint toonTransLayers = 0u;
+        const uint maxToonTransLayers = ((gSceneFlags & 2u) != 0u) ? 4u : 8u;
         if ((gSceneFlags & 8u) != 0u) {
             inVolMesh = detectInitialMeshVolume(rayOrig, volMeshMatId);
         }
@@ -3171,14 +3512,19 @@ void main(uint3 tid : SV_DispatchThreadID) {
                             visibleSkyHit = true;
                             float skyPdf;
                             float3 skyCol = evalSkyRadiance(rayDir, skyPdf);
-                            radDiff += throughput * skyCol;
+                            if (toonTransRemain < 0.999f) {
+                                radDiff = toonColorAccum + toonTransRemain * skyCol;
+                                toonTransRemain = 1.0f;
+                            } else {
+                                radDiff += throughput * skyCol;
+                            }
                             hitAlpha = 1.0f;
                             sampleAlpha = 1.0f;
                             if (dofActive) {
                                 sampleAlbedo = max(skyCol, float3(0.05f, 0.05f, 0.05f));
                                 sampleNormal = -rayDir;
                             }
-                            if (s == 0u) {
+                            if (s == 0u && !hasToonDepth) {
                                 firstNdcDepth = 1.0f;  // True far-plane depth for DLSS / DLSS-RR
                                 firstCompDepth = 2.0f; // Unambiguous visible SkyDome sentinel (never collides with distant geometry!)
                                 firstAlbedo = max(skyCol, float3(0.05f, 0.05f, 0.05f));
@@ -3221,6 +3567,19 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     hitAlpha = 0.0f;
                     sampleAlpha = 0.0f;
                 }
+                if (bounce == 0u && !visibleSkyHit && toonTransRemain < 0.999f) {
+                    float ta = saturate(1.0f - toonTransRemain);
+                    radDiff = toonColorAccum;
+                    radSpec = float3(0.0f, 0.0f, 0.0f);
+                    hitAlpha = max(hitAlpha, ta);
+                    sampleAlpha = max(sampleAlpha, ta);
+                    if (s == 0u) {
+                        firstAlbedo = max(toonColorAccum, float3(0.05f, 0.05f, 0.05f));
+                        firstRoughness = 1.0f;
+                    }
+                    toonTransRemain = 1.0f;
+                    sampleWasPureToon = true;
+                }
                 break;
             }
 
@@ -3229,6 +3588,72 @@ void main(uint3 tid : SV_DispatchThreadID) {
             }
 
             RtxMaterial mat = gMaterials[hit.matId];
+
+            // Unified DX12 primary-ray shading for aiToon / layered aiLayerRgba / Lambert / surfaceShader
+            // (eliminates VP2 BaseNonToonPass + ToonSinglePass + MultiShaderToonPass + ShadowDepthPass!)
+            if (bounce == 0u && ((mat.flags & 256u) != 0u)) {
+                RtxToonData td = gToonData[hit.matId];
+                float hitDistFromCam = length(hit.pos - camRayOrig);
+                float4 toonRes = evalToonSurface(mat, td, hit.pos, hit.shadN, hit.geomN, hit.uv, -rayDir, hitDistFromCam);
+                if (toonRes.a < 0.004f) {
+                    if (toonTransLayers < maxToonTransLayers + 2u) {
+                        ++toonTransLayers;
+                        rayOrig = hit.pos + rayDir * max(1e-3f, hitDistFromCam * 1e-4f);
+                        justCrossedVol = true;
+                        continue;
+                    }
+                    break;
+                }
+                if (!hasToonDepth && (toonRes.a >= 0.35f || toonTransRemain < 0.5f)) {
+                    hasToonDepth = true;
+                    if (s == 0u) {
+                        firstNormal = hit.shadN;
+                        firstLinDepth = hitDistFromCam;
+                        float4 clipP = mul(gViewProj, float4(hit.pos, 1.0f));
+                        float rawNdcDepth = saturate((clipP.z / max(clipP.w, 1e-6f)) * 0.5f + 0.5f);
+                        firstNdcDepth = rawNdcDepth;
+                        firstCompDepth = rawNdcDepth;
+                        if (gUseDlss != 0u) {
+                            float4 prevClip = mul(gPrevViewProj, float4(hit.pos, 1.0f));
+                            float2 curNdc = clipP.xy / max(abs(clipP.w), 1e-6f);
+                            float2 prevNdc = prevClip.xy / max(abs(prevClip.w), 1e-6f);
+                            firstMotionVec = (prevNdc - curNdc) * 0.5f * float2(float(gWidth), float(gHeight));
+                        }
+                    }
+                }
+                toonColorAccum += toonTransRemain * toonRes.a * toonRes.rgb;
+                toonTransRemain *= (1.0f - toonRes.a);
+                if (toonTransRemain > 0.01f && toonTransLayers < maxToonTransLayers) {
+                    ++toonTransLayers;
+                    rayOrig = hit.pos + rayDir * max(1e-3f, hitDistFromCam * 1e-4f);
+                    justCrossedVol = true;
+                    continue;
+                }
+                // Fully opaque (or saturated alpha stack): output crisp noise-free toon pixel & stop immediately!
+                float finalToonA = saturate(1.0f - toonTransRemain);
+                hitAlpha = max(hitAlpha, finalToonA);
+                sampleAlpha = finalToonA;
+                radDiff = toonColorAccum;
+                radSpec = float3(0.0f, 0.0f, 0.0f);
+                if (s == 0u) {
+                    firstAlbedo = max(toonColorAccum, float3(0.05f, 0.05f, 0.05f));
+                    firstRoughness = 1.0f;
+                    firstRrDiffAlbedo = saturate(toonColorAccum);
+                    firstRrSpecAlbedo = float3(0.0f, 0.0f, 0.0f);
+                }
+                toonTransRemain = 1.0f; // already folded into radDiff
+                sampleWasPureToon = true;
+                break;
+            }
+
+            if (bounce == 0u && toonTransRemain < 0.999f) {
+                foldedToonColor = toonColorAccum;
+                foldedToonTrans = toonTransRemain;
+                radDiff += toonColorAccum;
+                throughput *= toonTransRemain;
+                toonTransRemain = 1.0f;
+            }
+
             float hitFacingRatio = saturate(abs(dot(hit.shadN, -rayDir)));
             EvalMat em = evaluateMaterial(mat, hit.pos, hit.shadN, hit.frontFace, hit.uv, hit.uv1, hitFacingRatio, rng);
 
@@ -3297,6 +3722,17 @@ void main(uint3 tid : SV_DispatchThreadID) {
                                      (em.thinWalled || em.specIOR <= 1.001f || em.transAlpha < 0.04f));
             if (bounce == 0u || (passGuideThrough && s == 0u && !skipGuideThisHit)) {
                 if (bounce == 0u && gOnlyArnoldPrimary != 0u && ((mat.flags & 2u) == 0u)) {
+                    if (foldedToonTrans < 0.999f) {
+                        float ta = saturate(1.0f - foldedToonTrans);
+                        hitAlpha = max(hitAlpha, ta);
+                        sampleAlpha = max(sampleAlpha, ta);
+                        if (s == 0u) {
+                            firstAlbedo = max(foldedToonColor, float3(0.05f, 0.05f, 0.05f));
+                            firstRrDiffAlbedo = saturate(foldedToonColor);
+                            firstRrSpecAlbedo = float3(0.0f, 0.0f, 0.0f);
+                            firstRoughness = 1.0f;
+                        }
+                    }
                     break;
                 }
                 if (bounce == 0u) {
@@ -3306,26 +3742,30 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     if (dofActive) {
                         float3 guideAlbDof = em.diffAlbedo + em.sssCol * em.sssWeight + em.transColor * em.transmission;
                         if (em.metalness > 0.5f) guideAlbDof = lerp(guideAlbDof, em.baseCol, em.metalness);
-                        sampleAlbedo = em.unlit ? em.emission : max(guideAlbDof, float3(0.05f, 0.05f, 0.05f));
-                        sampleNormal = hit.shadN;
+                        float3 baseDofAlb = em.unlit ? em.emission : guideAlbDof;
+                        sampleAlbedo = max(foldedToonColor + baseDofAlb * foldedToonTrans, float3(0.05f, 0.05f, 0.05f));
+                        if (!hasToonDepth) sampleNormal = hit.shadN;
                     }
                 }
                 // Preserve sharp refracted details (e.g. lantern bulbs / plastic wrap / outdoor views) through clear glass/plastic
                 float guideRough = ((em.transmission > 0.25f && em.specIOR <= 1.001f) || (em.transmission > 0.35f && em.transAlpha < 0.04f))
                     ? min(primaryRough, 0.01f) : (em.unlit ? 1.0f : em.rough);
                 if (s == 0u) {
-                    // Effective surface guide albedo for OIDN / A-Trous / DLSS-RR (includes SSS & Transmission color!)
+                    // Effective surface guide albedo for OIDN / A-Trous / DLSS-RR (includes SSS, Transmission & front toon alpha!)
                     float3 guideAlb = em.diffAlbedo + em.sssCol * em.sssWeight + em.transColor * em.transmission;
                     if (em.metalness > 0.5f) guideAlb = lerp(guideAlb, em.baseCol, em.metalness);
-                    firstAlbedo = em.unlit ? em.emission : max(guideAlb, float3(0.05f, 0.05f, 0.05f));
-                    firstRoughness = guideRough;
-                    firstNormal = hit.shadN;
-                    if (bounce == 0u) {
-                        firstLinDepth = hit.t;
+                    float3 pbrAlb = em.unlit ? em.emission : guideAlb;
+                    firstAlbedo = max(foldedToonColor + pbrAlb * foldedToonTrans, float3(0.05f, 0.05f, 0.05f));
+                    firstRoughness = (foldedToonTrans < 0.999f) ? lerp(1.0f, guideRough, foldedToonTrans) : guideRough;
+                    if (!hasToonDepth) {
+                        firstNormal = hit.shadN;
+                        if (bounce == 0u) {
+                            firstLinDepth = hit.t;
+                        }
                     }
                     if (em.unlit) {
-                        firstRrDiffAlbedo = saturate(em.emission);
-                        firstRrSpecAlbedo = (bounce > 0u && pathIsPrimarySpec) ? saturate(em.emission) : float3(0.0f, 0.0f, 0.0f);
+                        firstRrDiffAlbedo = saturate(foldedToonColor + em.emission * foldedToonTrans);
+                        firstRrSpecAlbedo = (bounce > 0u && pathIsPrimarySpec) ? saturate(em.emission * foldedToonTrans) : float3(0.0f, 0.0f, 0.0f);
                     } else {
                         float3 nRr = hit.shadN;
                         if (dot(nRr, -rayDir) < 0.0f) nRr = hit.geomN;
@@ -3348,14 +3788,14 @@ void main(uint3 tid : SV_DispatchThreadID) {
                         }
                         if (bounce > 0u && pathIsPrimarySpec) {
                             // Background surface seen through clear/thin-walled glass feeds radSpec -> match DLSS-RR spec albedo!
-                            firstRrDiffAlbedo = float3(0.0f, 0.0f, 0.0f);
-                            firstRrSpecAlbedo = max(specAlb, max(diffBase, float3(0.15f, 0.15f, 0.15f)));
+                            firstRrDiffAlbedo = saturate(foldedToonColor);
+                            firstRrSpecAlbedo = max(specAlb, max(diffBase, float3(0.15f, 0.15f, 0.15f))) * foldedToonTrans;
                         } else {
-                            firstRrDiffAlbedo = diffBase;
-                            firstRrSpecAlbedo = specAlb;
+                            firstRrDiffAlbedo = saturate(foldedToonColor + diffBase * foldedToonTrans);
+                            firstRrSpecAlbedo = specAlb * foldedToonTrans;
                         }
                     }
-                    if (bounce == 0u) {
+                    if (bounce == 0u && !hasToonDepth) {
                         float4 clipP = mul(gViewProj, float4(hit.pos, 1.0f));
                         float rawNdcDepth = saturate((clipP.z / max(clipP.w, 1e-6f)) * 0.5f + 0.5f);
                         firstNdcDepth = rawNdcDepth;
@@ -3605,6 +4045,21 @@ void main(uint3 tid : SV_DispatchThreadID) {
             rayDir = nextDir;
         }
 
+        // Composite any semi-transparent front-to-back toon layers (clouds/glass/flames/decals)
+        // that passed through to a PBR surface or background sky!
+        if (toonTransRemain < 0.999f) {
+            radDiff = toonColorAccum + toonTransRemain * radDiff;
+            radSpec = toonTransRemain * radSpec;
+            float outA = saturate((1.0f - toonTransRemain) + toonTransRemain * sampleAlpha);
+            sampleAlpha = outA;
+            hitAlpha = max(hitAlpha, outA);
+            if (s == 0u && !hasToonDepth && outA > 0.01f) {
+                firstAlbedo = max(radDiff, float3(0.05f, 0.05f, 0.05f));
+                firstRoughness = 1.0f;
+                firstRrDiffAlbedo = saturate(radDiff);
+            }
+        }
+
         // Guard against NaN/Inf and extreme single-ray fireflies
         if (any(isnan(radDiff)) || any(isinf(radDiff))) radDiff = float3(0, 0, 0);
         if (any(isnan(radSpec)) || any(isinf(radSpec))) radSpec = float3(0, 0, 0);
@@ -3622,6 +4077,13 @@ void main(uint3 tid : SV_DispatchThreadID) {
         if (dofActive) {
             sumAlbedo += sampleAlbedo;
             sumNormal += sampleNormal;
+        }
+        // Deterministic noise-free aiToon pixel: skip redundant samples s=1..spp-1!
+        if (s == 0u && spp > 1u && sampleWasPureToon && !dofActive && !sampleDidVolFog) {
+            sumDiff *= float(spp);
+            sumSpec *= float(spp);
+            sumAlpha *= float(spp);
+            break;
         }
     }
 

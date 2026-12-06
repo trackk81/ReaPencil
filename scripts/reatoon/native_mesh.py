@@ -97,7 +97,7 @@ def evaluate(path,divisions=0,output_path=None,purpose='render',uniform=False,ex
     if output_path is None:
         pointer,size,timings=json.loads(cmds.revToonExportMesh(mesh=name,divisions=int(divisions),purpose=purpose,uniform=bool(uniform),memory=True))
         if not 80<=size<=1024*1024*1024 or pointer<=0:raise ValueError('Invalid native mesh buffer')
-        result=_decode(ctypes.string_at(pointer,size),packed_faces=purpose=='render')
+        result=_decode(ctypes.string_at(pointer,size),packed_faces=purpose in ('render','viewport'))
     else:
         timings=cmds.revToonExportMesh(mesh=name,divisions=int(divisions),output=str(output_path),purpose=purpose,uniform=bool(uniform),profile=True)
         result=read(output_path,packed_faces=purpose=='render')

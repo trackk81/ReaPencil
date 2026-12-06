@@ -91,10 +91,10 @@ def _warn(error):
         if len(_warnings)>256:_warnings.clear()
         _warnings.add(text);om.MGlobal.displayWarning('ReaPencil automatic viewport alpha: '+text)
 
-def sources(shape):
+def sources(shape, engines=None):
     global _discoveries
     _discoveries+=1
-    return alpha.material_sources(shape)
+    return alpha.material_sources(shape, engines=engines)
 
 def dependencies(shape, sg_cache=None):
     # Watch graphs once, not per camera frame. Include all shaders so adding
@@ -123,7 +123,7 @@ def dependencies(shape, sg_cache=None):
         result.update(sg_deps)
     return result
 
-def configuration(shape, dependency_node=None):
+def configuration(shape, dependency_node=None, engines=None):
     global _configurations
     _configurations+=1
     # Explicit settings (including a disabled setting) keep their original meaning.
@@ -143,7 +143,7 @@ def configuration(shape, dependency_node=None):
         return config
     if not enabled():return None
     try:
-        found=sources(shape)
+        found=sources(shape, engines=engines)
         if not found:return None
         # Skip Arnold aiToon/aiMatte decal/glass overlays (handled natively by ToonTransparentPass;
         # CPU marching-squares cutout slicing on smooth-lv2 dirt decals burns ~9s on startup).

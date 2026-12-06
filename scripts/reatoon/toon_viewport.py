@@ -1018,28 +1018,30 @@ def _on_time_changed(*_):
     except Exception:
         is_playing = False
     try:
-        cur_t = cmds.currentTime(q=True)
-        if _last_proxy_sync_time is not None and abs(float(cur_t) - float(_last_proxy_sync_time)) < 1e-4:
-            if is_playing:
-                _invalidate_shadows_playback()
-            else:
-                _invalidate_shadows()
-            return
-        has_anim_proxy = False
-        existing = set(cmds.allNodeTypes() or [])
-        if 'aiStandIn' in existing:
-            for n in cmds.ls(type='aiStandIn') or []:
-                try:
-                    if cmds.getAttr(f'{n}.useFrameExtension'):
-                        has_anim_proxy = True
-                        break
-                except Exception:
-                    pass
-        if not has_anim_proxy and ('gpuCache' in existing and cmds.ls(type='gpuCache')):
-            has_anim_proxy = True
-        if has_anim_proxy:
-            _last_proxy_sync_time = cur_t
-            mark_dirty()
+        # Skip expensive cmds.allNodeTypes() / cmds.ls() every playback frame when scene has no proxy nodes!
+        if _last_proxy_sig:
+            cur_t = cmds.currentTime(q=True)
+            if _last_proxy_sync_time is not None and abs(float(cur_t) - float(_last_proxy_sync_time)) < 1e-4:
+                if is_playing:
+                    _invalidate_shadows_playback()
+                else:
+                    _invalidate_shadows()
+                return
+            has_anim_proxy = False
+            existing = set(cmds.allNodeTypes() or [])
+            if 'aiStandIn' in existing:
+                for n in cmds.ls(type='aiStandIn') or []:
+                    try:
+                        if cmds.getAttr(f'{n}.useFrameExtension'):
+                            has_anim_proxy = True
+                            break
+                    except Exception:
+                        pass
+            if not has_anim_proxy and ('gpuCache' in existing and cmds.ls(type='gpuCache')):
+                has_anim_proxy = True
+            if has_anim_proxy:
+                _last_proxy_sync_time = cur_t
+                mark_dirty()
     except Exception:
         pass
     if is_playing:
@@ -1551,17 +1553,21 @@ def _watch_toon_nodes():
         _sg_snapshots.clear()
         _watched_node_keys.clear()
     existing_types = set(cmds.allNodeTypes() or [])
-    for ntype in _TOON_NODE_TYPES:
-        if ntype not in existing_types:
-            continue
-        for name in cmds.ls(type=ntype) or []:
-            try:
-                sel = om.MSelectionList()
-                sel.add(name)
-                obj = sel.getDependNode(0)
-                _watch_single_obj(obj)
-            except RuntimeError:
-                continue
+    active_types = [t for t in _TOON_NODE_TYPES if t in existing_types]
+    if active_types:
+        names = cmds.ls(type=active_types) or []
+        if names:
+            sel = om.MSelectionList()
+            for name in names:
+                try:
+                    sel.add(name)
+                except RuntimeError:
+                    continue
+            for idx in range(sel.length()):
+                try:
+                    _watch_single_obj(sel.getDependNode(idx))
+                except RuntimeError:
+                    continue
     _watchers_stale = False
 
 

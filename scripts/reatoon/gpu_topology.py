@@ -9,6 +9,10 @@ def prepare(mesh):
         counts=np.full(num_faces,k,np.int64)
         flat=np.asarray(faces,np.int32).reshape(-1)
         uniform_k=k
+    elif hasattr(faces,'flat_indices') and hasattr(faces,'counts'):
+        counts=np.asarray(faces.counts,np.int64)
+        flat=np.asarray(faces.flat_indices,np.int32)
+        uniform_k=int(counts[0]) if len(counts) and np.all(counts==counts[0]) else 0
     else:
         counts=np.asarray([len(face) for face in faces],np.int64)
         try:flat=np.asarray(faces,np.int32).reshape(-1)

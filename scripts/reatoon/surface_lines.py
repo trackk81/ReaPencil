@@ -25,6 +25,8 @@ def preview_revision():return _live_revision
 
 def sync_preview(scene):
     """Inject GPU-only feedback into an exported scene, never into Maya/DG."""
+    if _live is None and scene.get('_sync_preview_rev')==_live_revision:
+        return set()
     dirty=set()
     for index,mesh in enumerate(scene['meshes']):
         previous=mesh.get('_drawing_revision',-1)
@@ -36,6 +38,10 @@ def sync_preview(scene):
         if values:mesh['_surface_strokes']=values
         else:mesh.pop('_surface_strokes',None)
         mesh['_drawing_revision']=_live_revision
+    if _live is None:
+        scene['_sync_preview_rev']=_live_revision
+    else:
+        scene.pop('_sync_preview_rev',None)
     return dirty
 
 def _freeze_brush(line_set,options):

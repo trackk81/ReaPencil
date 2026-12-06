@@ -11,6 +11,70 @@ from . import maya_scene
 from .gpu_geometry import GPUScene
 
 
+_DRIVEN_XFORM_PLUGS = (
+    'translate', 'translateX', 'translateY', 'translateZ',
+    'rotate', 'rotateX', 'rotateY', 'rotateZ',
+    'scale', 'scaleX', 'scaleY', 'scaleZ',
+    'offsetParentMatrix',
+)
+_DRIVEN_VIS_PLUGS = ('visibility', 'lodVisibility', 'overrideVisibility')
+
+
+def _is_uniform_scale(m3):
+    """True if 3x3 linear matrix is orthogonal with uniform scale (preserves dihedral angles)."""
+    r0 = m3[0]; r1 = m3[1]; r2 = m3[2]
+    l0 = float(r0[0]*r0[0] + r0[1]*r0[1] + r0[2]*r0[2])
+    if l0 < 1e-12:
+        return False
+    l1 = float(r1[0]*r1[0] + r1[1]*r1[1] + r1[2]*r1[2])
+    l2 = float(r2[0]*r2[0] + r2[1]*r2[1] + r2[2]*r2[2])
+    tol = 1e-4 * l0
+    if abs(l1 - l0) > tol or abs(l2 - l0) > tol:
+        return False
+    if abs(float(r0[0]*r1[0] + r0[1]*r1[1] + r0[2]*r1[2])) > tol:
+        return False
+    if abs(float(r0[0]*r2[0] + r0[1]*r2[1] + r0[2]*r2[2])) > tol:
+        return False
+    if abs(float(r1[0]*r2[0] + r1[1]*r2[1] + r1[2]*r2[2])) > tol:
+        return False
+    return True
+
+
+def _node_driven_flags(node, cache):
+    """Cached (xform_driven, vis_driven) check for a DAG ancestor node."""
+    key = om.MObjectHandle(node).hashCode()
+    res = cache.get(key)
+    if res is not None:
+        return res
+    xform_driven = False
+    vis_driven = False
+    try:
+        dep = om.MFnDependencyNode(node)
+        if node.hasFn(om.MFn.kJoint):
+            xform_driven = True
+        elif node.hasFn(om.MFn.kTransform):
+            for pname in _DRIVEN_XFORM_PLUGS:
+                try:
+                    if dep.findPlug(pname, False).isDestination:
+                        xform_driven = True
+                        break
+                except RuntimeError:
+                    pass
+        for pname in _DRIVEN_VIS_PLUGS:
+            try:
+                if dep.findPlug(pname, False).isDestination:
+                    vis_driven = True
+                    break
+            except RuntimeError:
+                pass
+    except RuntimeError:
+        xform_driven = True
+        vis_driven = True
+    res = (xform_driven, vis_driven)
+    cache[key] = res
+    return res
+
+
 def _raw_local(fn):
     """Copy Maya-owned float/double storage before the mesh owner can expire."""
     try:
@@ -161,6 +225,8 @@ class LiveScene:
         constructed=time.perf_counter()
         self.paths, self.functions = [], []
         self.counts = []
+        self.topo_counts = []
+        self.mesh_index_by_node = {}
         self.smooth_levels=[]
         self.smooth_plugs=[]
         self.smooth_inputs=[]
@@ -169,14 +235,29 @@ class LiveScene:
         self.level_plugs=[]
         self.world_matrices=[]
         self.deformable=[]
+        self.dynamic_indices=[]
+        self.static_indices=[]
+        self.dynamic_set=set()
+        self.anim_vis_indices=[]
+        self.retained_blocks=None
+        self._gpu_vertices_stale_meshes=set()
+        self._deferred_rigid_vertex_meshes=set()
         self.dirty_dependencies={}
         self.export_inputs=[]
+        driven_cache={}
         for mesh in self.scene['meshes']:
+            idx = len(self.paths)
             path = maya_scene._dag(mesh['name'])
             parent=om.MDagPath(path)
+            xform_driven=False
+            vis_driven=False
             while parent.length():
-                key=om.MObjectHandle(parent.node()).hashCode()
-                self.dirty_dependencies.setdefault(key,set()).add(len(self.paths))
+                p_node=parent.node()
+                key=om.MObjectHandle(p_node).hashCode()
+                self.dirty_dependencies.setdefault(key,set()).add(idx)
+                xf_d, vs_d = _node_driven_flags(p_node, driven_cache)
+                if xf_d: xform_driven = True
+                if vs_d: vis_driven = True
                 parent.pop()
             selection=om1.MSelectionList();selection.add(mesh['name'])
             old_path=om1.MDagPath();selection.getDagPath(0,old_path)
@@ -191,9 +272,21 @@ class LiveScene:
             except RuntimeError:
                 is_def=True
             self.deformable.append(is_def)
+            mesh['_world_matrix']=cur_mat
+            mesh['_deformable']=is_def
+            if is_def or xform_driven:
+                self.dynamic_indices.append(idx)
+                self.dynamic_set.add(idx)
+            else:
+                self.static_indices.append(idx)
+            if vis_driven:
+                self.anim_vis_indices.append(idx)
+            self.mesh_index_by_node.setdefault(om.MObjectHandle(path.node()).hashCode(), idx)
             self.paths.append(path)
             self.functions.append(fn)
-            self.counts.append((fn.numVertices(),fn.numPolygons()))
+            nv, nf = fn.numVertices(), fn.numPolygons()
+            self.counts.append((nv, nf))
+            self.topo_counts.append((nv, nf, fn2.numEdges))
             self.smooth_levels.append(int(mesh.get('smooth_level',0)))
             # Defer outSmoothMesh plug verification until the first frame this deformable
             # smooth mesh actually updates, avoiding expensive DG evaluation at startup.
@@ -202,7 +295,7 @@ class LiveScene:
             sm_in=_smooth_input(fn,path,fn2) if (self.smooth_levels[-1] and is_def) else None
             self.smooth_inputs.append(sm_in)
             self.smooth_local.append(None)
-            self.export_inputs.append(sm_in if sm_in is not None else (None if self.smooth_levels[-1] else _raw_local(fn),cur_mat,None))
+            self.export_inputs.append(sm_in if sm_in is not None else (None if (self.smooth_levels[-1] or not is_def) else _raw_local(fn),cur_mat,None))
         self.positions = np.concatenate([np.asarray(m['vertices'],np.float64) for m in self.scene['meshes']])
         self.generation = -1
         self.cache_key = None
@@ -214,11 +307,52 @@ class LiveScene:
             gpu_scene_build_ms=(constructed-exported)*1000,
             live_binding_ms=(time.perf_counter()-constructed)*1000,
             construction_ms=(time.perf_counter()-started)*1000,
-            cached_preview_meshes=sum(p is not None and p!='unprobed' for p in self.smooth_plugs))
+            cached_preview_meshes=sum(p is not None and p!='unprobed' for p in self.smooth_plugs),
+            dynamic_mesh_count=len(self.dynamic_indices),
+            static_mesh_count=len(self.static_indices))
         self.startup_report['reused_mesh_exports']=len(geometry_cache or {})
         from . import viewport
         viewport._geometry_dirty_objects.clear()
         viewport._geometry_dirty_all=False
+        viewport._time_changed_only=False
+
+    def mark_dynamic_node(self, node_hash):
+        added = False
+        for idx in self.dirty_dependencies.get(node_hash, ()):
+            if idx not in self.dynamic_set:
+                self.dynamic_set.add(idx)
+                self.dynamic_indices.append(idx)
+                added = True
+        if added:
+            self.static_indices = [i for i in self.static_indices if i not in self.dynamic_set]
+            self.retained_blocks = None
+
+    def sync_gpu_vertices(self):
+        """Flush any deferred rigid vertex transforms and OpenCL BVH updates before intersections."""
+        if self._deferred_rigid_vertex_meshes:
+            for i in sorted(self._deferred_rigid_vertex_meshes):
+                path = self.paths[i]; fn = self.functions[i]
+                cur_m = self.world_matrices[i]
+                if self.smooth_levels[i]:
+                    local = self.smooth_local[i]
+                    if local is not None:
+                        world = local @ cur_m[:3, :3] + cur_m[3, :3]
+                    else:
+                        fn.syncObject()
+                        world = _smooth_world(fn, path, self.smooth_levels[i])
+                else:
+                    fn.syncObject()
+                    world = _raw_world(fn, path)
+                start, end = self.gpu.offsets[i:i + 2]
+                if len(world) == end - start:
+                    self.positions[start:end] = world
+                    self.scene['meshes'][i]['vertices'] = self.positions[start:end]
+                self._gpu_vertices_stale_meshes.add(i)
+            self._deferred_rigid_vertex_meshes.clear()
+        if self._gpu_vertices_stale_meshes:
+            stale = sorted(self._gpu_vertices_stale_meshes)
+            self._gpu_vertices_stale_meshes.clear()
+            self.gpu.update(self.positions, changed_meshes=stale)
 
     def finish_topology_precompute(self):
         futures = getattr(self, '_topo_futures', None)
@@ -262,32 +396,57 @@ class LiveScene:
                 cache[mesh['name']]=dict(geometry=mesh['_native_evaluated'],topology=mesh.get('_gpu_topology'))
         return cache
 
-    def update(self):
+    def update(self, defer_gpu_sync=False):
         """Borrow raw doubles only while copying; never retain Maya-owned pointers."""
         changed = []
         from . import viewport
         dirty_all=viewport._geometry_dirty_all
         viewport._geometry_dirty_all=False
+        time_only=viewport._time_changed_only
+        viewport._time_changed_only=False
         dirty=set(viewport._geometry_dirty_objects);viewport._geometry_dirty_objects.clear()
+        explicit_dirty=set().union(*(self.dirty_dependencies.get(k,set()) for k in dirty)) if dirty else set()
         if dirty_all:
             indices=None
-        elif dirty:
-            indices=set().union(*(self.dirty_dependencies.get(k,set()) for k in dirty))
+            iter_indices=range(len(self.paths))
+        elif time_only:
+            indices=self.dynamic_set | explicit_dirty
             if not indices:
                 self.changed_meshes=[]
                 return False
+            iter_indices=sorted(indices)
+        elif dirty:
+            indices=explicit_dirty
+            if not indices:
+                self.changed_meshes=[]
+                return False
+            iter_indices=sorted(indices)
         else:
             indices=None
-        for i,(path,fn,counts) in enumerate(zip(self.paths,self.functions,self.counts)):
-            if indices is not None and i not in indices:continue
+            iter_indices=range(len(self.paths))
+        for i in iter_indices:
+            path=self.paths[i];fn=self.functions[i];counts=self.counts[i]
+            mesh_dict=self.scene['meshes'][i]
             cur_m=np.asarray(path.inclusiveMatrix(),np.float64).reshape(4,4)
             mat_same=np.array_equal(cur_m,self.world_matrices[i])
             is_def=self.deformable[i]
             # Fast path for rigid meshes during rig/timeline scan: unchanged matrix -> 0.008ms skip!
-            if indices is None and not is_def and mat_same:
+            if not is_def and mat_same and (indices is None or (time_only and i not in explicit_dirty)):
+                continue
+            # Ultra-fast path for rigid-animated meshes with cached local edge templates:
+            # skip reading/transforming all vertices when intersections are deferred/off!
+            if (defer_gpu_sync and not is_def and not mat_same
+                    and mesh_dict.get('_has_rigid_edge_template')
+                    and not mesh_dict.get('alpha_boundary')
+                    and not mesh_dict.get('_surface_strokes')
+                    and (not mesh_dict.get('_rigid_needs_uniform_scale') or _is_uniform_scale(cur_m[:3,:3]))):
+                self.world_matrices[i]=cur_m
+                mesh_dict['_world_matrix']=cur_m
+                self._deferred_rigid_vertex_meshes.add(i)
+                changed.append(i)
                 continue
             # Fast affine-transform path for rigid smooth meshes (e.g. mech armor driven by constraints/joints)
-            if not is_def and not mat_same and self.smooth_levels[i] and not self.scene['meshes'][i].get('alpha_boundary'):
+            if not is_def and not mat_same and self.smooth_levels[i] and not mesh_dict.get('alpha_boundary'):
                 prev_m=self.world_matrices[i]
                 local=self.smooth_local[i]
                 if local is None and abs(float(np.linalg.det(prev_m[:3,:3])))>1e-12:
@@ -297,11 +456,13 @@ class LiveScene:
                 if local is not None:
                     world=local@cur_m[:3,:3]+cur_m[3,:3]
                     self.world_matrices[i]=cur_m
+                    mesh_dict['_world_matrix']=cur_m
+                    self._deferred_rigid_vertex_meshes.discard(i)
                     if self.smooth_inputs[i] is not None:
                         self.smooth_inputs[i]=(self.smooth_inputs[i][0],cur_m,self.smooth_inputs[i][2])
-                    if self.scene['meshes'][i].get('_surface_strokes'):
+                    if mesh_dict.get('_surface_strokes'):
                         from .surface_strokes import update
-                        update(self.scene['meshes'][i],world)
+                        update(mesh_dict,world)
                     start,end=self.gpu.offsets[i:i+2]
                     if len(world)==end-start and not np.array_equal(world,self.positions[start:end]):
                         self.positions[start:end]=world
@@ -320,9 +481,10 @@ class LiveScene:
                             np.array_equal(current[0],previous[0]))
                 if same_local and np.array_equal(current[1],previous[1]):
                     self.world_matrices[i]=cur_m
+                    mesh_dict['_world_matrix']=cur_m
                     continue
                 world=None
-                if same_local and not self.scene['meshes'][i].get('alpha_boundary'):
+                if same_local and not mesh_dict.get('alpha_boundary'):
                     # Subdivision is affine-invariant: rigid/affine transforms only
                     # need a matrix multiply on the cached subdivided local vertices.
                     local=self.smooth_local[i]
@@ -343,7 +505,7 @@ class LiveScene:
                             candidate=om1.MFnDependencyNode(fn.object()).findPlug('outSmoothMesh',False)
                             p2=om.MFnDependencyNode(path.node()).findPlug('outSmoothMesh',False).asMObject()
                             _,tri2=om.MFnMesh(p2).getTriangles()
-                            plug=candidate if np.array_equal(np.asarray(tri2).reshape(-1,3),self.scene['meshes'][i]['triangles']) else None
+                            plug=candidate if np.array_equal(np.asarray(tri2).reshape(-1,3),mesh_dict['triangles']) else None
                         except RuntimeError:
                             plug=None
                         self.smooth_plugs[i]=plug
@@ -354,15 +516,18 @@ class LiveScene:
                         world=_smooth_world(fn,path,self.smooth_levels[i])
                 self.smooth_inputs[i]=current
                 self.world_matrices[i]=cur_m
+                mesh_dict['_world_matrix']=cur_m
             else:
                 world=_raw_world(fn,path)
                 self.world_matrices[i]=cur_m
-            if self.scene['meshes'][i].get('_surface_strokes'):
+                mesh_dict['_world_matrix']=cur_m
+            self._deferred_rigid_vertex_meshes.discard(i)
+            if mesh_dict.get('_surface_strokes'):
                 from .surface_strokes import update
-                update(self.scene['meshes'][i],world)
-            if self.scene['meshes'][i].get('alpha_boundary'):
+                update(mesh_dict,world)
+            if mesh_dict.get('alpha_boundary'):
                 from .alpha_boundary import deform
-                world=deform(self.scene['meshes'][i],world)
+                world=deform(mesh_dict,world)
             start,end=self.gpu.offsets[i:i+2]
             if len(world)!=end-start:
                 raise ValueError('Smoothed GPU topology changed; rebuild required')
@@ -370,7 +535,18 @@ class LiveScene:
                 self.positions[start:end]=world
                 changed.append(i)
         if changed:
-            self.gpu.update(self.positions,changed_meshes=changed)
+            if defer_gpu_sync:
+                for idx in changed:
+                    if idx not in self._deferred_rigid_vertex_meshes:
+                        start,end=self.gpu.offsets[idx:idx+2]
+                        self.scene['meshes'][idx]['vertices']=self.positions[start:end]
+                    self._gpu_vertices_stale_meshes.add(idx)
+            else:
+                if self._deferred_rigid_vertex_meshes or self._gpu_vertices_stale_meshes:
+                    self._gpu_vertices_stale_meshes.update(changed)
+                    self.sync_gpu_vertices()
+                else:
+                    self.gpu.update(self.positions,changed_meshes=changed)
         self.changed_meshes=changed
         return bool(changed)
 

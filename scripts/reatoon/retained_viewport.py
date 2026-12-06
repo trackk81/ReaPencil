@@ -26,6 +26,28 @@ _fixed_segments=0
 _fixed_batches=0
 _intersections_deferred=False
 _flush_intersections=False
+_visibility_dirty_deferred=False
+_cand_pool=None
+
+
+def _get_cand_pool():
+    global _cand_pool
+    if _cand_pool is None:
+        _cand_pool = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+    return _cand_pool
+
+
+def _is_playback_or_scrub():
+    if getattr(vp, '_in_playback', False):
+        return True
+    try:
+        if cmds.play(q=True, state=True):
+            return True
+    except Exception:
+        pass
+    if getattr(vp, '_time_change_burst', 0) >= 2 and (time.perf_counter() - getattr(vp, '_last_time_change_ts', 0.0)) < 0.45:
+        return True
+    return False
 
 
 def viewport_intersections_enabled():
@@ -59,6 +81,8 @@ def _defer_intersections_active():
             return False
     except Exception:
         pass
+    if _is_playback_or_scrub():
+        return True
     try:
         from maya.api import OpenMayaRender as omr
         return bool(omr.MFrameContext.inUserInteraction())
@@ -73,6 +97,20 @@ def on_drag_release(*_):
     _intersections_deferred=False
     _flush_intersections=True
     vp.request_refresh()
+
+
+def on_playback_stop(*_):
+    global _visibility_dirty_deferred
+    need_refresh = False
+    if _visibility_dirty_deferred:
+        _visibility_dirty_deferred = False
+        vp._visibility_dirty = True
+        need_refresh = True
+    if _intersections_deferred:
+        on_drag_release()
+        need_refresh = False
+    if need_refresh:
+        vp.request_refresh()
 _group_segment_counts={}
 MAX_RETAINED_GROUP_SEGMENTS=262144
 _profile_payload=None
@@ -205,6 +243,15 @@ def bind(lib):
         lib.rt_reuse.argtypes=[c.c_uint,c.c_uint];lib.rt_reuse.restype=None
         lib.rt_group_count.argtypes=[];lib.rt_group_count.restype=c.c_uint
         lib.rt_edge_positions.argtypes=[c.c_void_p,c.c_void_p,c.c_uint,c.c_void_p,c.c_void_p];lib.rt_edge_positions.restype=None
+    if hasattr(lib,'rt_transform_edges'):
+        lib.rt_transform_edges.argtypes=[c.c_void_p,c.c_void_p,c.c_uint,c.c_void_p,c.c_void_p,c.c_void_p]
+        lib.rt_transform_edges.restype=None
+    if hasattr(lib,'rt_edge_positions_crease'):
+        lib.rt_edge_positions_crease.argtypes=[
+            c.c_void_p,c.c_void_p,c.c_void_p,c.c_void_p,c.c_uint,
+            c.c_void_p,c.c_void_p,c.c_void_p,c.c_void_p,c.c_void_p,c.c_void_p,
+            c.c_uint,c.c_void_p,c.c_void_p,c.c_void_p,c.c_void_p]
+        lib.rt_edge_positions_crease.restype=None
     lib.rt_add.argtypes=[c.c_void_p,c.c_uint,c.c_float,c.POINTER(c.c_float),c.c_int,c.POINTER(c.c_float),c.c_int]
     lib.rt_add.restype=c.c_int
     lib.rt_style_profiles.argtypes=[c.c_uint,c.c_int,c.c_void_p,c.c_uint,c.c_uint,c.POINTER(c.c_double),c.c_int]
@@ -234,6 +281,29 @@ def bind(lib):
 def _evaluate_edges(mesh,data):
     v=np.ascontiguousarray(mesh['vertices'],np.float64)
     _library.rt_edge_positions(v.ctypes.data,data['topology'].ctypes.data,len(data['owners']),data['points'].ctypes.data,data['parameters'].ctypes.data)
+
+
+def _evaluate_rigid(mesh,data):
+    mat=mesh['_world_matrix']
+    if not mat.flags.c_contiguous or mat.dtype!=np.float64:
+        mat=np.ascontiguousarray(mat,np.float64)
+    _library.rt_transform_edges(
+        data['local_points'].ctypes.data,data['local_params'].ctypes.data,
+        len(data['owners']),mat.ctypes.data,
+        data['points'].ctypes.data,data['parameters'].ctypes.data)
+
+
+def _evaluate_crease(mesh,data):
+    v=np.ascontiguousarray(mesh['vertices'],np.float64)
+    _library.rt_edge_positions_crease(
+        v.ctypes.data,
+        data['face_starts'].ctypes.data,data['face_counts'].ctypes.data,data['face_flat'].ctypes.data,
+        len(data['face_counts']),
+        data['topology10'].ctypes.data,data['static_base'].ctypes.data,data['crease_eligible'].ctypes.data,
+        data['owners'].ctypes.data,data['cos_min'].ctypes.data,data['cos_max'].ctypes.data,
+        len(data['owners']),
+        data['points'].ctypes.data,data['parameters'].ctypes.data,
+        data['static_flags'].ctypes.data,data['dynamic'].ctypes.data)
 
 def _switch(mode):
     global _mode,_key,_passes,_geometry_style_key,_deferred_entries,_deferred_camera_key
@@ -280,7 +350,7 @@ def _has_newly_visible_mesh():
 
 
 def prepare(camera_name,aspect,draw_api=4,destination=''):
-    global _last_api,_fallback_generation
+    global _last_api,_fallback_generation,_visibility_dirty_deferred
     api_changed=_last_api!=draw_api
     if api_changed:_fallback_generation=-1;_last_api=draw_api
     if not camera_name or not cmds.objExists(camera_name):
@@ -291,9 +361,12 @@ def prepare(camera_name,aspect,draw_api=4,destination=''):
         vp._visibility_dirty=False
         if _mode=='legacy':
             vp._gpu_rebuild=True
-        elif vp._gpu_scene is not None and not vp._gpu_rebuild and _has_newly_visible_mesh():
-            vp._smooth_rebuild_only=True
-            vp._gpu_rebuild=True
+        elif vp._gpu_scene is not None and not vp._gpu_rebuild:
+            if _is_playback_or_scrub():
+                _visibility_dirty_deferred=True
+            elif _has_newly_visible_mesh():
+                vp._smooth_rebuild_only=True
+                vp._gpu_rebuild=True
     # Vertex animation does not turn non-manifold topology into manifold
     # topology. Keep its live GPU scene instead of rebuilding both backends.
     if _mode=='legacy' and not api_changed and not (vp._gpu_rebuild or vp._gpu_graph_dirty or vp._gpu_style_dirty):
@@ -302,8 +375,14 @@ def prepare(camera_name,aspect,draw_api=4,destination=''):
     try:
         _prepare(camera_name,aspect,destination)
         if hasattr(_library,'rt_scope') and vp._gpu_scene is not None:
+            t_sc0=time.perf_counter()
             from . import view_scope
-            vp._last_report['view_scopes']=view_scope.sync(_library,[m['name'] for m in vp._gpu_scene.scene['meshes']],destination)
+            names_tuple=getattr(vp._gpu_scene,'_mesh_name_tuple',None)
+            if names_tuple is None:
+                names_tuple=tuple(m['name'] for m in vp._gpu_scene.scene['meshes'])
+                vp._gpu_scene._mesh_name_tuple=names_tuple
+            vp._last_report['view_scopes']=view_scope.sync(_library,names_tuple,destination,live=vp._gpu_scene)
+            vp._last_report['t_scope_ms']=(time.perf_counter()-t_sc0)*1000.0
             vp._last_report['draw_destination']=destination
         if hasattr(_library,'rt_set_dirty'):
             clean_static = (
@@ -315,7 +394,7 @@ def prepare(camera_name,aspect,draw_api=4,destination=''):
                 and not vp._gpu_style_dirty
                 and not vp._visibility_dirty
                 and not (_key and _key[-1] is not None)
-                and not (vp._gpu_scene and any(m.get('_surface_strokes') for m in vp._gpu_scene.scene['meshes']))
+                and not (vp._gpu_scene and getattr(vp._gpu_scene, '_has_surface_strokes', False))
             )
             if clean_static:
                 _library.rt_set_dirty(0)
@@ -444,19 +523,31 @@ def _prepare(camera_name,aspect,destination=""):
         vp._gpu_rebuild=False;vp._gpu_graph_dirty=False
         vp._smooth_rebuild_only=False
     live=vp._gpu_scene
+    if getattr(live, '_stats_cached', None) is None:
+        live._total_triangles = sum(len(m['triangles']) for m in live.scene['meshes'])
+        live._smooth_mesh_count = sum(m.get('smooth_level', 0) > 0 for m in live.scene['meshes'])
+        live._has_surface_strokes = any(m.get('_surface_strokes') for m in live.scene['meshes'])
+        live._stats_cached = True
     changed=False
+    t_update_ms=0.0
     if not live.empty and live.generation!=vp._generation:
-        for mesh in live.scene['meshes']:
-            mesh['_surface_strokes']=[v for v in mesh.get('_surface_strokes',[]) if not v.get('_drawing_feedback')]
-            mesh.pop('_drawing_revision',None)
+        if live._has_surface_strokes:
+            for mesh in live.scene['meshes']:
+                if mesh.get('_surface_strokes'):
+                    mesh['_surface_strokes']=[v for v in mesh['_surface_strokes'] if not v.get('_drawing_feedback')]
+                    mesh.pop('_drawing_revision',None)
+        intersections_active = viewport_intersections_enabled() and hasattr(live.gpu, 'intersections')
+        defer_gpu_sync = (not intersections_active) or (not flushing and _defer_intersections_active())
+        t_u0=time.perf_counter()
         try:
-            changed=live.update();live.generation=vp._generation
+            changed=live.update(defer_gpu_sync=defer_gpu_sync);live.generation=vp._generation
         except ValueError:
             # Topology or smooth level changed (e.g. via Undo); rebuild cleanly.
             if vp._gpu_scene is not None:vp._gpu_scene.close()
             vp._gpu_scene=LiveScene(path,settings,camera,retained=True)
             vp._gpu_scene.generation=vp._generation;_passes=None
             live=vp._gpu_scene;rebuilt=True;changed=False
+        t_update_ms=(time.perf_counter()-t_u0)*1000.0
     graph_dirty=vp._gpu_graph_dirty
     if graph_dirty:
         line_graph.refresh_scene(live.scene);_passes=None;vp._gpu_graph_dirty=False
@@ -478,6 +569,7 @@ def _prepare(camera_name,aspect,destination=""):
         vp._gpu_style_dirty=False
     drawing_dirty=surface_lines.sync_preview(live.scene)
     if drawing_dirty:
+        live._has_surface_strokes = True
         previous_passes=_passes;_passes=None
     else:previous_passes=None
     if _passes is None:
@@ -519,19 +611,33 @@ def _prepare(camera_name,aspect,destination=""):
         return
     partial=hasattr(_library,'rt_reuse')
     # Large scenes reuse bounded blocks without retaining a second CPU copy
-    # of every mesh's topology. Blocks preserve draw-call consolidation.
-    cache_topology=len(live.scene['meshes'])<=256
-    block_size=1 if cache_topology else (8 if len(live.scene['meshes'])<=1024 else 64)
+    # of every mesh's topology. Static and dynamic meshes are separated into
+    # disjoint blocks so moving meshes never force static blocks to rebuild.
+    meshes=live.scene['meshes']
+    cache_topology=len(meshes)<=256
+    block_size=1 if cache_topology else (8 if len(meshes)<=1024 else 64)
+    blocks=getattr(live,'retained_blocks',None)
+    if blocks is None:
+        static_idx=getattr(live,'static_indices',None)
+        dyn_idx=getattr(live,'dynamic_indices',None)
+        if static_idx is not None and dyn_idx is not None and not cache_topology:
+            dyn_block_size=1 if len(dyn_idx)<=32 else 512
+            blocks=[static_idx[k:k+block_size] for k in range(0,len(static_idx),block_size)]
+            blocks.extend(dyn_idx[k:k+dyn_block_size] for k in range(0,len(dyn_idx),dyn_block_size))
+        else:
+            blocks=[list(range(b,min(b+block_size,len(meshes)))) for b in range(0,len(meshes),block_size)]
+        live.retained_blocks=blocks
+    blocks_id=id(blocks)
     dirty=set(getattr(live,'changed_meshes',[]))|drawing_dirty
     # Style refresh can replace pass dictionaries while retaining the same
     # geometry signature. Those fresh passes have no native range/cache map.
     reuse=(partial and (changed or bool(drawing_dirty) or flushing) and not rebuilt and not graph_dirty and not preset_motion and geometry_style_key==_geometry_style_key
-           and all(all(k in p for k in ('edge_cache','edge_ranges','edge_counts','deferred_cache')) for p in _passes if p['styles']))
+           and all(p.get('_blocks_id')==blocks_id and all(k in p for k in ('edge_cache','edge_ranges','edge_counts','deferred_cache')) for p in _passes if p['styles']))
     # A camera-only worker result uses the same immutable inputs and pass order.
     # Surface strokes also carry transient neighbor data and use normal replay.
     cached_passes = (_passes if preset_motion and not (rebuilt or changed or graph_dirty or drawing_dirty)
                      and key[:-1] == _key[:-1] and navigation.ready_for(key)
-                     and not any(m.get('_surface_strokes') for m in live.scene['meshes']) else None)
+                     and not getattr(live, '_has_surface_strokes', False) else None)
     previous_deferred = _deferred_entries
     navigation.begin(key,_passes)
     _library.rt_begin();total=0;edge_total=0;cross_total=0;batch_count=0;pass_reports=[]
@@ -542,17 +648,34 @@ def _prepare(camera_name,aspect,destination=""):
         nonlocal total,batch_count
         if map_uv is not None:
             points,parameters,owners,vertices,flags,outline_eligible,preset_u,map_uv=preview_maps.expand_presets(points,parameters,owners,styles,preset_camera,vertices,flags,outline_eligible,map_uv,_fixed_profile_payload,_preview_preset_active)
-        else:
+        elif preset_camera is not None:
             points,parameters,owners,vertices,flags,outline_eligible,preset_u=navigation.expansion(_expand_presets,(points,parameters,owners,styles,preset_camera,vertices,flags,outline_eligible),_fixed_profile_payload)
-        unique=np.unique(owners)
+        else:
+            preset_u=None
+        if not len(owners):
+            return
+        if len(styles)==1:
+            unique=(0,)
+        else:
+            o_min=int(owners.min());o_max=int(owners.max())
+            unique=(o_min,) if o_min==o_max else np.unique(owners)
+        style_colors=item.get('_cached_colors')
+        style_widths=item.get('_cached_widths')
+        style_prof_flags=item.get('_cached_prof_flags')
         for owner in unique:
-            style=styles[int(owner)]
-            selected=owners==owner
-            p=np.ascontiguousarray(points if len(unique)==1 else points[selected],np.float64)
-            q=np.ascontiguousarray(parameters if len(unique)==1 else parameters[selected],np.float32)
-            color=(c.c_float*3)(*style.get('line_color',[.04,.04,.07]))
-            _set_style(item['retained_style_offset']+int(owner),float(style.get('line_width',1.5)),color)
-            active=not _gpu_brush(style) and bool(style.get('width_profile') or style.get('alpha_profile') or style.get('line_opacity',1.)!=1.)
+            oi=int(owner)
+            style=styles[oi]
+            if len(unique)==1:
+                p=points if (points.flags.c_contiguous and points.dtype==np.float64) else np.ascontiguousarray(points,np.float64)
+                q=parameters if (parameters.flags.c_contiguous and parameters.dtype==np.float32) else np.ascontiguousarray(parameters,np.float32)
+            else:
+                selected=owners==owner
+                p=np.ascontiguousarray(points[selected],np.float64)
+                q=np.ascontiguousarray(parameters[selected],np.float32)
+            color=style_colors[oi] if style_colors is not None else (c.c_float*3)(*style.get('line_color',[.04,.04,.07]))
+            width=style_widths[oi] if style_widths is not None else float(style.get('line_width',1.5))
+            _library.rt_style(item['retained_style_offset']+oi,width,color)
+            active=style_prof_flags[oi] if style_prof_flags is not None else (not _gpu_brush(style) and bool(style.get('width_profile') or style.get('alpha_profile') or style.get('line_opacity',1.)!=1.))
             if active:
                 # A single incident face is an open edge, not a silhouette.
                 # Repeat its plane in this profiled batch so both GPU facing
@@ -573,16 +696,27 @@ def _prepare(camera_name,aspect,destination=""):
             if preset_u is not None:
                 _surface_neighbor_payload=None
                 _fixed_profile_payload=np.ascontiguousarray(preset_u if len(unique)==1 else preset_u[selected],np.float64) if active else None
-            try:_add_bounded(p,q,item['retained_style_offset']+int(owner),float(style.get('line_width',1.5)),color)
+            try:_add_bounded(p,q,item['retained_style_offset']+oi,width,color)
             finally:_profile_payload=None;_surface_neighbor_payload=old_neighbors;_fixed_profile_payload=old_fixed;_map_uv_payload=None
             total+=len(p);batch_count+=1
     _fixed_pass_ranges=[]
     deferred_count=deferred_batches=0
+    t_cand_ms=0.0;t_submit_ms=0.0
     if not live.empty:
+        from .surface_strokes import for_pass
+        from . import viewport_alpha_gpu
+        dyn_set=getattr(live,'dynamic_set',())
+        has_eval=hasattr(_library,'rt_edge_positions')
+        has_rigid_eval=hasattr(_library,'rt_transform_edges')
+        has_crease_eval=hasattr(_library,'rt_edge_positions_crease')
+        defer_nm=hasattr(_library,'rt_reuse')
         for item in _passes:
             _begin_pass()
             styles=item['styles']
             if not styles:continue
+            item['_cached_colors']=[(c.c_float*3)(*s.get('line_color',[.04,.04,.07])) for s in styles]
+            item['_cached_widths']=[float(s.get('line_width',1.5)) for s in styles]
+            item['_cached_prof_flags']=[not _gpu_brush(s) and bool(s.get('width_profile') or s.get('alpha_profile') or s.get('line_opacity',1.)!=1.) for s in styles]
             pass_first=_library.rt_group_count()
             deferred_first=len(_deferred_entries)
             if cached_passes is not None and 'brush_request_range' in item:
@@ -601,6 +735,7 @@ def _prepare(camera_name,aspect,destination=""):
                 item['edge_ranges'].clear();item.pop('cross_ranges',None)
                 continue
             if not reuse:item['edge_cache']={};item['edge_ranges']={};item['edge_counts']={};item['deferred_cache']={};item.pop('cross_ranges',None)
+            item['_blocks_id']=blocks_id
             first_request=navigation.request_count()
             first_edge=edge_total
             intersections_on = viewport_intersections_enabled() and hasattr(live.gpu, 'intersections')
@@ -617,7 +752,7 @@ def _prepare(camera_name,aspect,destination=""):
             elif defer_cross:
                 cross_owners_count=0;report={}
                 if changed:
-                    # Geometry moved during active drag: omit stale old-pose intersections until DragRelease.
+                    # Geometry moved during active drag/playback: omit stale old-pose intersections until stop.
                     if 'cross_ranges' in item:
                         report=item['cross_ranges'][5]
                         item.pop('cross_ranges',None)
@@ -632,6 +767,8 @@ def _prepare(camera_name,aspect,destination=""):
                     pass_reports.append(report)
                 _intersections_deferred=True
             else:
+                if hasattr(live, 'sync_gpu_vertices'):
+                    live.sync_gpu_vertices()
                 gpu=live.gpu;gpu.configure_face_styles(item['face_style_ids'],len(styles),item.get('selected_edges'))
                 gpu.set_camera(camera) # No viewport_clip: retain ALL pages and future views.
                 cross,owners,report=gpu.intersections(styles,settings.get('intersection_tolerance',1e-7))
@@ -648,66 +785,72 @@ def _prepare(camera_name,aspect,destination=""):
                                           total-cross_total_before,batch_count-cross_batches_before,
                                           cross_owners_count,report)
                 _intersections_deferred=False
-            meshes=live.scene['meshes']
             if hasattr(live, 'finish_topology_precompute'):
                 live.finish_topology_precompute()
             # Pre-compute retained_geometry.candidates in parallel across dirty blocks
-            # when rebuilding >= 8 meshes (NumPy releases GIL -> ~3.7x faster startup!).
+            # when rebuilding >= 8 meshes (NumPy/C++ release GIL -> multi-core speed!).
             precomputed_candidates={}
             dirty_mesh_jobs=[]
-            has_eval=hasattr(_library,'rt_edge_positions')
-            defer_nm=hasattr(_library,'rt_reuse')
-            for block in range(0,len(meshes),block_size):
-                stop=min(block+block_size,len(meshes))
-                if partial and reuse and dirty.isdisjoint(range(block,stop)) and block in item['edge_ranges']:
+            has_profile_style=any(s.get('width_profile') or s.get('alpha_profile') or s.get('line_opacity',1.)!=1. for s in styles)
+            for block_id,block_meshes in enumerate(blocks):
+                if partial and reuse and dirty.isdisjoint(block_meshes) and block_id in item['edge_ranges']:
                     continue
-                for i in range(block,stop):
+                for i in block_meshes:
                     mesh=meshes[i]
                     faces=item['face_style_ids'][i]
                     selected=item.get('selected_edges')
                     selected=None if selected is None else selected[i]
                     if not np.any(faces>=0) and not selected and not mesh.get('_gpu_alpha'):
                         continue
-                    lazy_cache=partial and (cache_topology or (reuse and (i in item['edge_cache'] or len(item['edge_cache'])<64)))
+                    lazy_cache=partial and (cache_topology or (i in dyn_set and len(item['edge_cache'])<4096) or (reuse and (i in item['edge_cache'] or len(item['edge_cache'])<1024)))
                     cache=item['edge_cache'].setdefault(i,{}) if lazy_cache else None
-                    if cache is not None and has_eval:cache['evaluate']=_evaluate_edges
+                    if cache is not None:
+                        if has_eval:cache['evaluate']=_evaluate_edges
+                        if has_rigid_eval:cache['evaluate_rigid']=_evaluate_rigid
+                        if has_crease_eval:cache['evaluate_crease']=_evaluate_crease
                     f_arg=faces
                     if mesh.get('_gpu_alpha'):
                         f_arg=np.array(faces,copy=True);f_arg[mesh['_gpu_alpha']['faces']]=-1
                     dirty_mesh_jobs.append((i,mesh,f_arg,selected,cache))
-            if len(dirty_mesh_jobs)>=2 and (len(dirty_mesh_jobs)>=8 or sum(len(job[1]['triangles']) for job in dirty_mesh_jobs)>=8192):
-                def _run_cand(job):
-                    idx,m,f_arg,sel,c_dict=job
-                    return idx,retained_geometry.candidates(m,f_arg,styles,sel,cache=c_dict,defer_nonmanifold=defer_nm)
-                workers=min(8,os.cpu_count() or 4,len(dirty_mesh_jobs))
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    for idx,data in pool.map(_run_cand,dirty_mesh_jobs):
+            t_c0=time.perf_counter()
+            n_jobs=len(dirty_mesh_jobs)
+            if n_jobs>=2 and (n_jobs>=8 or sum(len(job[1]['triangles']) for job in dirty_mesh_jobs)>=8192):
+                def _run_cand_chunk(chunk):
+                    out=[]
+                    for idx,m,f_arg,sel,c_dict in chunk:
+                        out.append((idx,retained_geometry.candidates(m,f_arg,styles,sel,cache=c_dict,defer_nonmanifold=defer_nm)))
+                    return out
+                pool=_get_cand_pool()
+                n_chunks=min(8,n_jobs)
+                chunks=[dirty_mesh_jobs[k::n_chunks] for k in range(n_chunks)]
+                for batch in pool.map(_run_cand_chunk,chunks):
+                    for idx,data in batch:
                         precomputed_candidates[idx]=data
-            for block in range(0,len(meshes),block_size):
-                stop=min(block+block_size,len(meshes))
+            t_cand_ms+=(time.perf_counter()-t_c0)*1000.0
+            t_s0=time.perf_counter()
+            for block_id,block_meshes in enumerate(blocks):
                 if partial:
                     _begin_pass();first=_library.rt_group_count()
-                    if reuse and dirty.isdisjoint(range(block,stop)) and block in item['edge_ranges']:
-                        old,count,segments=item['edge_ranges'][block];_library.rt_reuse(old,count)
-                        item['edge_ranges'][block]=(first,count,segments)
-                        edges,batches=item['edge_counts'][block]
+                    if reuse and dirty.isdisjoint(block_meshes) and block_id in item['edge_ranges']:
+                        old,count,segments=item['edge_ranges'][block_id];_library.rt_reuse(old,count)
+                        item['edge_ranges'][block_id]=(first,count,segments)
+                        edges,batches=item['edge_counts'][block_id]
                         total+=segments;edge_total+=edges;batch_count+=batches
-                        reused_meshes+=stop-block
-                        for i in range(block,stop):
+                        reused_meshes+=len(block_meshes)
+                        for i in block_meshes:
                             if i in item['deferred_cache']:
                                 _deferred_entries.append((item['deferred_cache'][i],styles,item['retained_style_offset'],i))
                         continue
                 block_total,block_edges,block_batches=total,edge_total,batch_count
-                rebuilt_meshes+=stop-block
-                for i in range(block,stop):
+                rebuilt_meshes+=len(block_meshes)
+                for i in block_meshes:
                     mesh=meshes[i]
                     faces=item['face_style_ids'][i];selected=item.get('selected_edges')
                     selected=None if selected is None else selected[i]
-                    from .surface_strokes import for_pass
-                    strokes=for_pass(mesh,item)
+                    strokes=for_pass(mesh,item) if mesh.get('_surface_strokes') else ()
                     if not np.any(faces>=0) and not selected and not strokes and not mesh.get('_gpu_alpha'):continue
-                    from . import viewport_alpha_gpu
-                    viewport_alpha_gpu.submit(mesh,faces,styles,item['retained_style_offset'],i,_set_style,item)
+                    if mesh.get('_gpu_alpha'):
+                        viewport_alpha_gpu.submit(mesh,faces,styles,item['retained_style_offset'],i,_set_style,item)
                     stroke_offset=len(mesh['vertices'])
                     for stroke,owner in strokes:
                         from .surface_strokes import neighbor_points,preview_samples
@@ -727,9 +870,12 @@ def _prepare(camera_name,aspect,destination=""):
                     if i in precomputed_candidates:
                         data=precomputed_candidates.pop(i)
                     else:
-                        lazy_cache=partial and (cache_topology or (reuse and (i in item['edge_cache'] or len(item['edge_cache'])<64)))
+                        lazy_cache=partial and (cache_topology or (i in dyn_set and len(item['edge_cache'])<4096) or (reuse and (i in item['edge_cache'] or len(item['edge_cache'])<1024)))
                         cache=item['edge_cache'].setdefault(i,{}) if lazy_cache else None
-                        if cache is not None and has_eval:cache['evaluate']=_evaluate_edges
+                        if cache is not None:
+                            if has_eval:cache['evaluate']=_evaluate_edges
+                            if has_rigid_eval:cache['evaluate_rigid']=_evaluate_rigid
+                            if has_crease_eval:cache['evaluate_crease']=_evaluate_crease
                         if mesh.get('_gpu_alpha'):
                             faces=np.array(faces,copy=True);faces[mesh['_gpu_alpha']['faces']]=-1
                         try:data=retained_geometry.candidates(mesh,faces,styles,selected,cache=cache,
@@ -742,7 +888,7 @@ def _prepare(camera_name,aspect,destination=""):
                         parameters[:,0,:3]=data['normal0'];parameters[:,1,:3]=data['normal1']
                     parameters[:,0,3]=2*(i+1)+data['dynamic'];parameters[:,1,3]=2*(i+1)
                     vertex_ids=None
-                    if any(s.get('width_profile') or s.get('alpha_profile') or s.get('line_opacity',1.)!=1. for s in styles):
+                    if has_profile_style:
                         from .gpu_topology import prepare as topology
                         top=topology(mesh);vertex_ids=np.concatenate((top['pairs'],top['diagonal_pairs']))[data['edge_ids']]
                     if item.get('_maps_configured'):
@@ -758,8 +904,9 @@ def _prepare(camera_name,aspect,destination=""):
                         item['deferred_cache'][i]=data['deferred']
                         _deferred_entries.append((data['deferred'],styles,item['retained_style_offset'],i))
                 if partial:
-                    item['edge_ranges'][block]=(first,_library.rt_group_count()-first,total-block_total)
-                    item['edge_counts'][block]=(edge_total-block_edges,batch_count-block_batches)
+                    item['edge_ranges'][block_id]=(first,_library.rt_group_count()-first,total-block_total)
+                    item['edge_counts'][block_id]=(edge_total-block_edges,batch_count-block_batches)
+            t_submit_ms+=(time.perf_counter()-t_s0)*1000.0
             item['brush_request_range']=(first_request,navigation.request_count(),cross_owners_count,edge_total-first_edge,report)
             offset=item['retained_style_offset']
             _fixed_pass_ranges.append((pass_first,_library.rt_group_count()-pass_first,offset))
@@ -768,8 +915,10 @@ def _prepare(camera_name,aspect,destination=""):
                 deferred_count+=added;deferred_batches+=draws
     _fixed_segments=total;_fixed_batches=batch_count
     if not live.empty and not cache_topology:
-        for m in live.scene['meshes']:
-            m.pop('_gpu_topology', None)
+        dyn_set=getattr(live,'dynamic_set',())
+        for idx,m in enumerate(live.scene['meshes']):
+            if idx not in dyn_set:
+                m.pop('_gpu_topology', None)
     total+=deferred_count;batch_count+=deferred_batches;edge_total+=deferred_count
     _deferred_camera_key=camera_key
     native_groups=_library.rt_group_count();_library.rt_end()
@@ -780,9 +929,10 @@ def _prepare(camera_name,aspect,destination=""):
     navigation.end(_key,complete=not reuse)
     vp._last_report=dict(state='ready',backend='retained_gpu',segments=total,submitted_segments=total,
         edge_candidates=edge_total,intersection_segments=cross_total,batches=batch_count,
-        mesh_count=len(live.scene['meshes']),triangles=sum(len(m['triangles']) for m in live.scene['meshes']),
-        smooth_mesh_count=sum(m.get('smooth_level',0)>0 for m in live.scene['meshes']),
+        mesh_count=len(live.scene['meshes']),triangles=live._total_triangles,
+        smooth_mesh_count=live._smooth_mesh_count,
         geometry_generation=vp._generation,geometry_updated=changed,reused_mesh_passes=reused_meshes,rebuilt_mesh_passes=rebuilt_meshes,update_block_size=block_size,prepare_ms=(time.perf_counter()-started)*1000,
+        t_update_ms=t_update_ms,t_cand_ms=t_cand_ms,t_submit_ms=t_submit_ms,
         camera_classification='GPU shader on every frame',intersection_diagnostics=pass_reports,
         brush_detail_state='exact',brush_navigation_statistics=dict(navigation.stats),brush_map_statistics=dict(preview_maps.stats))
     if any(s.get(k,0) for item in _passes for s in item['styles'] for k in ('taper','width_variation')):

@@ -38,7 +38,8 @@ namespace {
 
 constexpr uint32_t kMaxBindlessTextures = 2048;
 constexpr uint32_t kMaxLights = 256;
-constexpr uint32_t kMaxLightLinkObjs = 8192;
+constexpr uint32_t kMaxLightLinkObjs = 32768;
+constexpr uint32_t kMaxToonData = 4096;
 constexpr uint32_t kLightLinkWordsPerObj = kMaxLights / 32u; // 8 uint32s = 256 bits per object
 constexpr uint32_t kMaxLightBlockers = 64;
 constexpr uint32_t kMaxProjLayers = 512;
@@ -108,6 +109,7 @@ constexpr uint32_t kDescLightLinkMasks = 38;
 constexpr uint32_t kDescLightBlockers = 39;
 constexpr uint32_t kDescProjLayers = 40;
 constexpr uint32_t kDescInstanceFirstTri = 41;
+constexpr uint32_t kDescToonData = 42;
 constexpr uint32_t kDescBindlessBase = 48;
 constexpr uint32_t kDescHeapSize = kDescBindlessBase + kMaxBindlessTextures;
 
@@ -167,6 +169,13 @@ struct alignas(256) FrameCBData {
     float dofCurvature;
     float dofAspectRatio;
     float camNear;
+    // Unified DX12 aiToon / Lambert / surfaceShader lighting parameters
+    uint32_t toonLightCount;
+    uint32_t toonEnergyConserving;
+    float toonShadowDensity;
+    uint32_t toonCastShadows;
+    float toonLightDirFlags[4][4];
+    float toonLightColorLum[4][4];
 };
 
 inline float haltonSeq(uint32_t index, uint32_t base) {
@@ -1167,6 +1176,7 @@ struct DlssFgBackend {
     uint32_t lastGeneratedCount = 0;
     uint32_t lastGeneratedW = 0;
     uint32_t lastGeneratedH = 0;
+    std::string lastDiag = "uncalled";
     std::vector<uint16_t> hostGenFrames[kMaxGeneratedFrames];
 
     HMODULE hD3dCompiler = nullptr;
@@ -2095,14 +2105,17 @@ void main(uint3 tid : SV_DispatchThreadID) {
         fgParams->Set("DLSSG.UISubrectHeight", static_cast<unsigned int>(0u));
 
         // 3. Evaluate DLSS-G for each intermediate frame idx = 1 .. K (or 1 history-priming call on reset)
+        auto tFgStart = std::chrono::steady_clock::now();
         const uint32_t evalLoops = doReset ? 1u : numGenWanted;
         bool evalOk = true;
+        NVSDK_NGX_Result lastEr = NVSDK_NGX_Result_Success;
         for (uint32_t idx = 1u; idx <= evalLoops; ++idx) {
             fgParams->Set("DLSSG.MultiFrameCount", static_cast<unsigned int>(doReset ? 1u : numGenWanted));
             fgParams->Set("DLSSG.MultiFrameIndex", static_cast<unsigned int>(idx));
             fgParams->Set("DLSSG.Reset", static_cast<unsigned int>(doReset ? 1u : 0u));
 
             NVSDK_NGX_Result er = NVSDK_NGX_D3D12_EvaluateFeature(cmdList, fgHandle, fgParams, nullptr);
+            lastEr = er;
             if (NVSDK_NGX_FAILED(er)) {
                 evalOk = false;
                 break;
@@ -2177,6 +2190,18 @@ void main(uint3 tid : SV_DispatchThreadID) {
         if (params.hasViewProjMatrices) {
             std::memcpy(prevVpD3d, curVpD3d, sizeof(prevVpD3d));
             hasPrevVpD3d = true;
+        }
+        const double fgEvalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tFgStart).count();
+        const uint32_t disFlag = disableInterpRbPtr ? static_cast<uint32_t>(disableInterpRbPtr[0]) : 0u;
+        {
+            char dbuf[192] = {};
+            std::snprintf(
+                dbuf, sizeof(dbuf),
+                "reset=%d(f=%d,p=%d,vp=%d,mat=%d) evalOk=%d er=0x%X dis=%u fgMs=%.1f",
+                doReset ? 1 : 0, forceReset ? 1 : 0, resetPending ? 1 : 0, hasPrevVpD3d ? 1 : 0, matricesOk ? 1 : 0,
+                evalOk ? 1 : 0, static_cast<unsigned>(lastEr), disFlag, fgEvalMs
+            );
+            lastDiag = dbuf;
         }
         resetPending = false;
 
@@ -2443,6 +2468,8 @@ struct RtxEngine::Impl {
     uint8_t* lightBlockerBufPtr = nullptr;
     ComPtr<ID3D12Resource> projLayerBuf;
     uint8_t* projLayerBufPtr = nullptr;
+    ComPtr<ID3D12Resource> toonDataBuf;
+    uint8_t* toonDataBufPtr = nullptr;
 
     // Scene geometry & BVH (Static + Dynamic ALLOW_UPDATE BLASes)
     struct DynBlasRecord {
@@ -2504,6 +2531,7 @@ struct RtxEngine::Impl {
     bool pendingMatUpload = false;
     uint32_t pendingMatCount = 0;
     bool pendingDynRefit = false;
+    bool pendingInstTlas = false;
     bool pendingDynUvOnly = false;
     uint32_t pendingDynStart = 0;
     uint32_t pendingDynCount = 0;
@@ -2648,6 +2676,7 @@ struct RtxEngine::Impl {
     std::vector<RtxLight> lastLights;
     uint32_t lastVolFogMode = 0u;
     float lastVolFogSig[15] = {};
+    uint64_t lastToonLightHash = 0ull;
     bool lastDofActive = false;
     float lastDofSig[6] = {};
 
@@ -3189,7 +3218,7 @@ struct RtxEngine::Impl {
 
         D3D12_DESCRIPTOR_RANGE1 rLightLink = {};
         rLightLink.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        rLightLink.NumDescriptors = 4; // t9=gLightLinkMasks, t10=gLightBlockers, t11=gProjLayers, t12=gInstanceFirstTri
+        rLightLink.NumDescriptors = 5; // t9=gLightLinkMasks, t10=gLightBlockers, t11=gProjLayers, t12=gInstanceFirstTri, t13=gToonData
         rLightLink.BaseShaderRegister = 9;
         rLightLink.RegisterSpace = 0;
         rLightLink.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
@@ -3310,6 +3339,8 @@ struct RtxEngine::Impl {
         if (!createUploadBuffer(nullptr, blkBytes, lightBlockerBuf)) return false;
         const size_t plBytes = static_cast<size_t>(kMaxProjLayers) * sizeof(RtxWorldProjLayer);
         if (!createUploadBuffer(nullptr, plBytes, projLayerBuf)) return false;
+        const size_t tdBytes = static_cast<size_t>(kMaxToonData) * sizeof(RtxToonData);
+        if (!createUploadBuffer(nullptr, tdBytes, toonDataBuf)) return false;
         D3D12_RANGE zeroRange = { 0, 0 };
         frameCbBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&frameCbPtr));
         denoiseCbBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&denoiseCbPtr));
@@ -3317,13 +3348,16 @@ struct RtxEngine::Impl {
         lightLinkBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&lightLinkBufPtr));
         lightBlockerBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&lightBlockerBufPtr));
         projLayerBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&projLayerBufPtr));
+        toonDataBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&toonDataBufPtr));
         if (lightLinkBufPtr) std::memset(lightLinkBufPtr, 0xFF, llBytes);
         if (lightBlockerBufPtr) std::memset(lightBlockerBufPtr, 0, blkBytes);
         if (projLayerBufPtr) std::memset(projLayerBufPtr, 0, plBytes);
+        if (toonDataBufPtr) std::memset(toonDataBufPtr, 0, tdBytes);
         writeBufferSrv(kDescLights, lightBuf.Get(), kMaxLights, sizeof(RtxLight));
         writeBufferSrv(kDescLightLinkMasks, lightLinkBuf.Get(), kMaxLightLinkObjs * kLightLinkWordsPerObj, sizeof(uint32_t));
         writeBufferSrv(kDescLightBlockers, lightBlockerBuf.Get(), kMaxLightBlockers, sizeof(RtxLightBlocker));
         writeBufferSrv(kDescProjLayers, projLayerBuf.Get(), kMaxProjLayers, sizeof(RtxWorldProjLayer));
+        writeBufferSrv(kDescToonData, toonDataBuf.Get(), kMaxToonData, sizeof(RtxToonData));
         // Pre-allocate small initial instanceFirstTriBuf so t12 SRV is always valid immediately
         if (createUploadBuffer(nullptr, 64u * sizeof(uint32_t), instanceFirstTriBuf)) {
             D3D12_RANGE zIft = { 0, 0 };
@@ -3389,6 +3423,7 @@ struct RtxEngine::Impl {
         if (lightLinkBuf && lightLinkBufPtr) { lightLinkBuf->Unmap(0, nullptr); lightLinkBufPtr = nullptr; }
         if (lightBlockerBuf && lightBlockerBufPtr) { lightBlockerBuf->Unmap(0, nullptr); lightBlockerBufPtr = nullptr; }
         if (projLayerBuf && projLayerBufPtr) { projLayerBuf->Unmap(0, nullptr); projLayerBufPtr = nullptr; }
+        if (toonDataBuf && toonDataBufPtr) { toonDataBuf->Unmap(0, nullptr); toonDataBufPtr = nullptr; }
         if (dynVbStaging && dynVbStagingPtr) { dynVbStaging->Unmap(0, nullptr); dynVbStagingPtr = nullptr; }
         if (ovVbStaging && ovVbStagingPtr) { ovVbStaging->Unmap(0, nullptr); ovVbStagingPtr = nullptr; }
         if (matStagingBuf && matStagingPtr) { matStagingBuf->Unmap(0, nullptr); matStagingPtr = nullptr; }
@@ -3402,6 +3437,7 @@ struct RtxEngine::Impl {
         staticBlasRecords.clear(); staticBlasScratch.Reset();
         staticTlasInstances.clear(); staticTlasFirstTri.clear(); dynTlasInstances.clear(); dynTlasFirstTri.clear();
         pendingDynRefit = false; pendingDynUvOnly = false; pendingDynStart = pendingDynCount = 0;
+        pendingInstTlas = false;
         pendingOvRefit = false; pendingOvUvOnly = false; pendingOvStart = pendingOvCount = 0;
         pendingMatUpload = false; pendingMatCount = 0; matStagingCap = 0;
         pendingStaticUvPatches.clear(); staticUvStaging.Reset(); staticUvStagingCap = 0;
@@ -3418,7 +3454,7 @@ struct RtxEngine::Impl {
         overlayTlasInstances.clear(); overlayTlasFirstTri.clear();
         vbBuf.Reset(); ibBuf.Reset(); triMatBuf.Reset(); matBuf.Reset();
         totalVertCount = staticVertCount = dynVertCount = 0;
-        frameCbBuf.Reset(); denoiseCbBuf.Reset(); lightBuf.Reset(); lightLinkBuf.Reset(); lightBlockerBuf.Reset(); projLayerBuf.Reset();
+        frameCbBuf.Reset(); denoiseCbBuf.Reset(); lightBuf.Reset(); lightLinkBuf.Reset(); lightBlockerBuf.Reset(); projLayerBuf.Reset(); toonDataBuf.Reset();
         ptPso.Reset(); ptRootSig.Reset(); denoisePso.Reset(); denoiseRootSig.Reset();
         descHeap.Reset();
         if (fenceEvent) { CloseHandle(fenceEvent); fenceEvent = nullptr; }
@@ -4448,6 +4484,7 @@ struct RtxEngine::Impl {
         cmdList->ResourceBarrier(1, &tlasBar);
         tlasSupportsRefit = true;
         tlasRefitCount = 0u;
+        pendingInstTlas = false;
 
         cmdList->Close();
         ID3D12CommandList* lists[] = { cmdList.Get() };
@@ -4469,6 +4506,7 @@ struct RtxEngine::Impl {
         hasScene = true;
         pendingMatUpload = false;
         pendingDynRefit = false; pendingDynUvOnly = false; pendingDynStart = pendingDynCount = 0;
+        pendingInstTlas = false;
         pendingOvRefit = false; pendingOvUvOnly = false; pendingOvStart = pendingOvCount = 0;
         pendingStaticUvPatches.clear();
         overlayVertCount = 0;
@@ -4854,6 +4892,7 @@ struct RtxEngine::Impl {
         cmdList->ResourceBarrier(1, &tlasBar);
         tlasSupportsRefit = true;
         tlasRefitCount = 0u;
+        pendingInstTlas = false;
 
         cmdList->Close();
         ID3D12CommandList* lists[] = { cmdList.Get() };
@@ -5466,6 +5505,7 @@ struct RtxEngine::Impl {
         cmdList->ResourceBarrier(1, &tlasBar);
         tlasSupportsRefit = true;
         tlasRefitCount = 0u;
+        pendingInstTlas = false;
 
         cmdList->Close();
         ID3D12CommandList* lists[] = { cmdList.Get() };
@@ -5864,6 +5904,7 @@ struct RtxEngine::Impl {
                 allFirstTris.push_back(part.firstTri);
             }
         }
+        const uint32_t prevTlasCount = tlasInstanceCount;
         if (allInsts.empty() || !stageTlasInstances(allInsts, allFirstTris, true)) return false;
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlasIn = {};
@@ -5900,40 +5941,22 @@ struct RtxEngine::Impl {
             tlasBufChanged = true;
         }
 
-        cmdAlloc->Reset();
-        cmdList->Reset(cmdAlloc.Get(), nullptr);
-
-        if (pendingDynRefit) {
-            recordPendingDynRefit(cmdList.Get(), false);
-        }
-
-        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tlasBuild = {};
-        tlasBuild.Inputs = tlasIn;
-        tlasBuild.ScratchAccelerationStructureData = tlasScratch->GetGPUVirtualAddress();
-        tlasBuild.DestAccelerationStructureData = tlasBuf->GetGPUVirtualAddress();
-        cmdList->BuildRaytracingAccelerationStructure(&tlasBuild, 0, nullptr);
-        auto tlasBar = makeUavBarrier(tlasBuf.Get());
-        cmdList->ResourceBarrier(1, &tlasBar);
-        tlasSupportsRefit = true;
-        tlasRefitCount = 0u;
-
-        cmdList->Close();
-        ID3D12CommandList* lists[] = { cmdList.Get() };
-        queue->ExecuteCommandLists(1, lists);
-        waitGpu();
-
         if (tlasBufChanged) {
             D3D12_SHADER_RESOURCE_VIEW_DESC tlasSrv = {};
             tlasSrv.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
             tlasSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             tlasSrv.RaytracingAccelerationStructure.Location = tlasBuf->GetGPUVirtualAddress();
             device->CreateShaderResourceView(nullptr, &tlasSrv, cpuHandle(kDescTlas));
+            tlasSupportsRefit = false;
+        } else if (tlasInstanceCount != prevTlasCount) {
+            tlasSupportsRefit = false;
         }
 
+        // Fuse TLAS refit/rebuild into the upcoming renderFrame() GPU submit (zero extra waitGpu() stall!)
+        pendingInstTlas = true;
         sampleIdx = 0;
         oidnAuxDirty = true;
         nextCpuOidnTarget = 16u;
-        dlssResetPending = true;
         return true;
     }
 
@@ -6055,6 +6078,23 @@ struct RtxEngine::Impl {
             static_cast<float>(params.dofBlades), params.dofRotationRad,
             params.dofCurvature, params.dofAspectRatio
         };
+        uint64_t curToonLightHash = (static_cast<uint64_t>(params.toonLightCount) << 32)
+                                  ^ (static_cast<uint64_t>(params.toonEnergyConserving) << 16)
+                                  ^ (static_cast<uint64_t>(params.toonCastShadows) << 8);
+        {
+            uint32_t sdBits = 0u;
+            std::memcpy(&sdBits, &params.toonShadowDensity, 4u);
+            curToonLightHash ^= static_cast<uint64_t>(sdBits) * 0x9e3779b97f4a7c15ULL;
+            for (uint32_t li = 0u; li < std::min(params.toonLightCount, 4u); ++li) {
+                for (int ci = 0; ci < 4; ++ci) {
+                    uint32_t b1 = 0u, b2 = 0u;
+                    std::memcpy(&b1, &params.toonLightDirFlags[li][ci], 4u);
+                    std::memcpy(&b2, &params.toonLightColorLum[li][ci], 4u);
+                    curToonLightHash ^= (static_cast<uint64_t>(b1) | (static_cast<uint64_t>(b2) << 32)) * 0xbf58476d1ce4e5b9ULL;
+                    curToonLightHash = (curToonLightHash << 13) | (curToonLightHash >> 51);
+                }
+            }
+        }
         if (!changed) {
             if (std::fabs(params.skyIntensity - lastSkyInt) > 1e-4f ||
                 std::fabs(params.skyColorTint[0] - lastSkyTint[0]) > 1e-4f ||
@@ -6063,6 +6103,7 @@ struct RtxEngine::Impl {
                 params.onlyArnoldPrimary != lastOnlyArnold ||
                 params.volFogMode != lastVolFogMode ||
                 raytracedDofActive != lastDofActive ||
+                curToonLightHash != lastToonLightHash ||
                 lights.size() != lastLights.size()) {
                 changed = true;
             } else if (params.volFogMode != 0u) {
@@ -6094,6 +6135,7 @@ struct RtxEngine::Impl {
             std::memcpy(lastVolFogSig, curVolSig, sizeof(lastVolFogSig));
             lastDofActive = raytracedDofActive;
             std::memcpy(lastDofSig, curDofSig, sizeof(lastDofSig));
+            lastToonLightHash = curToonLightHash;
             lastLights = lights;
         }
 
@@ -6185,6 +6227,12 @@ struct RtxEngine::Impl {
         cb.dofCurvature = std::clamp(params.dofCurvature, -20.0f, 20.0f);
         cb.dofAspectRatio = std::clamp(params.dofAspectRatio, 0.1f, 10.0f);
         cb.camNear = std::max(params.camNear, 1e-4f);
+        cb.toonLightCount = std::min(params.toonLightCount, 4u);
+        cb.toonEnergyConserving = params.toonEnergyConserving;
+        cb.toonShadowDensity = std::clamp(params.toonShadowDensity, 0.0f, 1.0f);
+        cb.toonCastShadows = params.toonCastShadows;
+        std::memcpy(cb.toonLightDirFlags, params.toonLightDirFlags, sizeof(cb.toonLightDirFlags));
+        std::memcpy(cb.toonLightColorLum, params.toonLightColorLum, sizeof(cb.toonLightColorLum));
         std::memcpy(frameCbPtr, &cb, sizeof(cb));
 
         uint32_t newSampleCount = sampleIdx + spp;
@@ -6252,6 +6300,10 @@ struct RtxEngine::Impl {
         }
         if (pendingOvRefit) {
             needTlasAfterRefit |= recordPendingOvRefit(cmdList.Get(), false);
+        }
+        if (pendingInstTlas) {
+            needTlasAfterRefit = true;
+            pendingInstTlas = false;
         }
         if (needTlasAfterRefit) {
             recordTlasRebuildInline(cmdList.Get());
@@ -6926,7 +6978,7 @@ struct RtxEngine::Impl {
                     device.Get(), hD3d12, cmdAlloc.Get(), cmdList.Get(), queue.Get(),
                     [&]() { waitGpu(); },
                     width, height, displayWidth, displayHeight)) {
-                const bool fgReset = params.dlssFgReset || params.forceResetAccum || !hasPrevFrame;
+                const bool fgReset = params.dlssFgReset || !hasPrevFrame;
                 dlssFg.evaluateMultiFrame(
                     device.Get(), cmdAlloc.Get(), cmdList.Get(), queue.Get(),
                     [&]() { waitGpu(); },
@@ -7173,6 +7225,10 @@ int RtxEngine::dlssFgMaxMultiplier() const {
     return 1;
 }
 const std::string& RtxEngine::dlssFgStatusString() const { return m_impl->dlssFg.status; }
+const std::string& RtxEngine::dlssFgLastDiag() const {
+    static const std::string kNoImpl = "no_impl";
+    return m_impl ? m_impl->dlssFg.lastDiag : kNoImpl;
+}
 bool RtxEngine::probeDlssFgInstalled(const std::string& hintDir) { return !findDlssFgDllDir(hintDir).empty(); }
 uint32_t RtxEngine::generatedFrameCount() const { return m_impl ? m_impl->dlssFg.lastGeneratedCount : 0u; }
 const uint16_t* RtxEngine::getGeneratedFrame(uint32_t idx, uint32_t& outW, uint32_t& outH) const {
@@ -7279,6 +7335,13 @@ void RtxEngine::uploadProjLayers(const RtxWorldProjLayer* layers, uint32_t count
     if (m_impl->dx12InFlight) m_impl->waitGpu();
     uint32_t clamped = std::min(count, kMaxProjLayers);
     std::memcpy(m_impl->projLayerBufPtr, layers, static_cast<size_t>(clamped) * sizeof(RtxWorldProjLayer));
+}
+
+void RtxEngine::uploadToonData(const RtxToonData* data, uint32_t count) {
+    if (!m_impl || !m_impl->available || !m_impl->toonDataBufPtr || !data || count == 0u) return;
+    if (m_impl->dx12InFlight) m_impl->waitGpu();
+    uint32_t clamped = std::min(count, kMaxToonData);
+    std::memcpy(m_impl->toonDataBufPtr, data, static_cast<size_t>(clamped) * sizeof(RtxToonData));
 }
 
 void RtxEngine::resetAccumulation() {

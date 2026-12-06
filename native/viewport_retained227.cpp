@@ -219,6 +219,154 @@ extern "C" __declspec(dllexport) void rt_edge_positions(const double* vertices,c
         }
     }
 }
+extern "C" __declspec(dllexport) void rt_transform_edges(
+    const double* localPoints,
+    const float* localParams,
+    unsigned count,
+    const double* mat4x4,
+    double* outPoints,
+    float* outParams)
+{
+    const double m00 = mat4x4[0], m01 = mat4x4[1], m02 = mat4x4[2];
+    const double m10 = mat4x4[4], m11 = mat4x4[5], m12 = mat4x4[6];
+    const double m20 = mat4x4[8], m21 = mat4x4[9], m22 = mat4x4[10];
+    const double tx  = mat4x4[12], ty = mat4x4[13], tz = mat4x4[14];
+    // Exact 3x3 cofactor matrix = det(M3) * inv(M3)^T (automatically preserves winding sign under reflection).
+    const float n00 = float(m11 * m22 - m12 * m21);
+    const float n01 = float(m12 * m20 - m10 * m22);
+    const float n02 = float(m10 * m21 - m11 * m20);
+    const float n10 = float(m21 * m02 - m22 * m01);
+    const float n11 = float(m22 * m00 - m20 * m02);
+    const float n12 = float(m20 * m01 - m21 * m00);
+    const float n20 = float(m01 * m12 - m02 * m11);
+    const float n21 = float(m02 * m10 - m00 * m12);
+    const float n22 = float(m00 * m11 - m01 * m10);
+    for (unsigned i = 0; i < count; ++i) {
+        const double* lp = localPoints + size_t(i) * 6;
+        double* op = outPoints + size_t(i) * 6;
+        const float* ln = localParams + size_t(i) * 8;
+        float* on = outParams + size_t(i) * 8;
+        for (int e = 0; e < 2; ++e) {
+            const double x = lp[e * 3 + 0], y = lp[e * 3 + 1], z = lp[e * 3 + 2];
+            op[e * 3 + 0] = x * m00 + y * m10 + z * m20 + tx;
+            op[e * 3 + 1] = x * m01 + y * m11 + z * m21 + ty;
+            op[e * 3 + 2] = x * m02 + y * m12 + z * m22 + tz;
+            const float nx = ln[e * 4 + 0], ny = ln[e * 4 + 1], nz = ln[e * 4 + 2];
+            const float rx = nx * n00 + ny * n10 + nz * n20;
+            const float ry = nx * n01 + ny * n11 + nz * n21;
+            const float rz = nx * n02 + ny * n12 + nz * n22;
+            const float lenSq = rx * rx + ry * ry + rz * rz;
+            if (lenSq > 1e-24f) {
+                const float invLen = 1.0f / std::sqrt(lenSq);
+                on[e * 4 + 0] = rx * invLen;
+                on[e * 4 + 1] = ry * invLen;
+                on[e * 4 + 2] = rz * invLen;
+            } else {
+                on[e * 4 + 0] = 0.0f;
+                on[e * 4 + 1] = 0.0f;
+                on[e * 4 + 2] = 0.0f;
+            }
+        }
+    }
+}
+extern "C" __declspec(dllexport) void rt_edge_positions_crease(
+    const double* vertices,
+    const int* faceStarts,
+    const int* faceCounts,
+    const int* faceFlat,
+    unsigned numFaces,
+    const int* topology,
+    const int* staticBase,
+    const uint8_t* creaseEligible,
+    const int* owners,
+    const double* cosMin,
+    const double* cosMax,
+    unsigned count,
+    double* outPoints,
+    float* outParams,
+    int* outStaticFlags,
+    uint8_t* outDynamic)
+{
+    std::vector<double> fn(size_t(numFaces) * 3, 0.0);
+    for (unsigned f = 0; f < numFaces; ++f) {
+        const int s = faceStarts[f];
+        const int k = faceCounts[f];
+        double nx = 0.0, ny = 0.0, nz = 0.0;
+        if (k == 4) {
+            const double* p0 = vertices + size_t(faceFlat[s + 0]) * 3;
+            const double* p1 = vertices + size_t(faceFlat[s + 1]) * 3;
+            const double* p2 = vertices + size_t(faceFlat[s + 2]) * 3;
+            const double* p3 = vertices + size_t(faceFlat[s + 3]) * 3;
+            const double ux = p2[0] - p0[0], uy = p2[1] - p0[1], uz = p2[2] - p0[2];
+            const double vx = p3[0] - p1[0], vy = p3[1] - p1[1], vz = p3[2] - p1[2];
+            nx = uy * vz - uz * vy;
+            ny = uz * vx - ux * vz;
+            nz = ux * vy - uy * vx;
+        } else if (k == 3) {
+            const double* p0 = vertices + size_t(faceFlat[s + 0]) * 3;
+            const double* p1 = vertices + size_t(faceFlat[s + 1]) * 3;
+            const double* p2 = vertices + size_t(faceFlat[s + 2]) * 3;
+            const double ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+            const double vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+            nx = uy * vz - uz * vy;
+            ny = uz * vx - ux * vz;
+            nz = ux * vy - uy * vx;
+        } else if (k > 2) {
+            for (int j = 0; j < k; ++j) {
+                const double* a = vertices + size_t(faceFlat[s + j]) * 3;
+                const double* b = vertices + size_t(faceFlat[s + ((j + 1) % k)]) * 3;
+                nx += a[1] * b[2] - a[2] * b[1];
+                ny += a[2] * b[0] - a[0] * b[2];
+                nz += a[0] * b[1] - a[1] * b[0];
+            }
+        }
+        const double len = std::max(1e-30, std::sqrt(nx * nx + ny * ny + nz * nz));
+        fn[size_t(f) * 3 + 0] = nx / len;
+        fn[size_t(f) * 3 + 1] = ny / len;
+        fn[size_t(f) * 3 + 2] = nz / len;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const int* ids = topology + size_t(i) * 10;
+        for (int endpoint = 0; endpoint < 2; ++endpoint) {
+            const double* p = vertices + size_t(ids[endpoint]) * 3;
+            double* op = outPoints + size_t(i) * 6 + endpoint * 3;
+            op[0] = p[0]; op[1] = p[1]; op[2] = p[2];
+            float* n = outParams + size_t(i) * 8 + endpoint * 4;
+            const int* tri = ids + 2 + endpoint * 3;
+            if (tri[0] < 0) {
+                n[0] = n[1] = n[2] = 0.0f;
+                continue;
+            }
+            const double* a = vertices + size_t(tri[0]) * 3;
+            const double* b = vertices + size_t(tri[1]) * 3;
+            const double* c = vertices + size_t(tri[2]) * 3;
+            const double ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+            const double vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+            const double qx = uy * vz - uz * vy;
+            const double qy = uz * vx - ux * vz;
+            const double qz = ux * vy - uy * vx;
+            const double length = std::max(1e-30, std::sqrt(qx * qx + qy * qy + qz * qz));
+            n[0] = float(qx / length);
+            n[1] = float(qy / length);
+            n[2] = float(qz / length);
+        }
+        int sf = staticBase[i];
+        if (creaseEligible[i]) {
+            const int f0 = ids[8], f1 = ids[9];
+            if (f0 >= 0 && f1 >= 0) {
+                const double* n0 = fn.data() + size_t(f0) * 3;
+                const double* n1 = fn.data() + size_t(f1) * 3;
+                const double d = n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2];
+                const int own = owners[i];
+                if (d < cosMin[own] && d >= cosMax[own]) {
+                    sf |= 8;
+                }
+            }
+        }
+        outStaticFlags[i] = sf;
+        outDynamic[i] = (sf == 0) ? 1 : 0;
+    }
+}
 struct Scope {std::vector<float> values;unsigned revision=0,uploaded=~0u;MTexture* texture=nullptr;bool restrictive=false;};
 static std::unordered_map<std::string,Scope> scopes;
 static bool checkCenterDepth=true;
@@ -368,7 +516,11 @@ extern "C" __declspec(dllexport) void rt_reuse(unsigned first,unsigned count){fo
 extern "C" __declspec(dllexport) void rt_begin_pass(){passBegin=groups.size();}
 extern "C" __declspec(dllexport) void rt_style(unsigned id,float width,const float* color){
     if(styles.size()<=id)styles.resize(size_t(id)+1);activeStyle=id;
-    auto& s=styles[id];if(s.width!=width)++profileBoundsVersion;s.width=width;for(int k=0;k<3;k++)s.color[k]=color[k];s.color[3]=1;++styleVersion;
+    auto& s=styles[id];
+    if(s.width!=width){++profileBoundsVersion;s.width=width;++styleVersion;}
+    if(s.color[0]!=color[0]||s.color[1]!=color[1]||s.color[2]!=color[2]||s.color[3]!=1.f){
+        for(int k=0;k<3;k++)s.color[k]=color[k];s.color[3]=1.f;++styleVersion;
+    }
 }
 extern "C" __declspec(dllexport) void rt_style_surface(unsigned id,int enabled){if(styles.size()<=id)styles.resize(size_t(id)+1);styles[id].surface=enabled!=0;}
 extern "C" __declspec(dllexport) void rt_surface_neighbors(const double* points,unsigned count){
@@ -376,11 +528,13 @@ extern "C" __declspec(dllexport) void rt_surface_neighbors(const double* points,
 }
 extern "C" __declspec(dllexport) void rt_style_depth(unsigned id,const float* parameters){
     if(styles.size()<=id)styles.resize(size_t(id)+1);
-    for(int k=0;k<4;k++)styles[id].depth[k]=parameters[k];++styleVersion;
+    auto& d=styles[id].depth;
+    if(std::memcmp(d,parameters,4*sizeof(float))){for(int k=0;k<4;k++)d[k]=parameters[k];++styleVersion;}
 }
 extern "C" __declspec(dllexport) void rt_style_alpha_depth(unsigned id,const float* parameters){
     if(styles.size()<=id)styles.resize(size_t(id)+1);
-    for(int k=0;k<4;k++)styles[id].alphaDepth[k]=parameters[k];++styleVersion;
+    auto& d=styles[id].alphaDepth;
+    if(std::memcmp(d,parameters,4*sizeof(float))){for(int k=0;k<4;k++)d[k]=parameters[k];++styleVersion;}
 }
 extern "C" __declspec(dllexport) int rt_add_retained(const double* points,const float* normals,unsigned count,float width,const float* color){
     if(!count)return 1;
@@ -418,11 +572,47 @@ extern "C" __declspec(dllexport) void rt_end(){legacyCurrent=legacyPending;legac
 struct GPUGroup {
     std::vector<std::pair<MString,MVertexBuffer*>> streams;
     std::vector<std::unique_ptr<MVertexBuffer>> vertices;
-    std::unique_ptr<MIndexBuffer> indices;MShaderInstance* shader=nullptr;
+    std::unique_ptr<MIndexBuffer> indices;
+    std::shared_ptr<MShaderInstance> shaderOwner;
+    MShaderInstance* shader=nullptr;
     std::atomic<bool> coordinatesDirty{false};ProfileData profile;std::vector<float> profileValues;size_t slowCount=0;MVertexBuffer* profileBuffer=nullptr;
     int alpha=-1;unsigned style=0,count=0,revision=0;MBoundingBox box;
-    ~GPUGroup(){auto renderer=MRenderer::theRenderer();if(renderer&&shader)renderer->getShaderManager()->releaseShader(shader);}
+    ~GPUGroup()=default;
 };
+struct CachedShader {std::shared_ptr<MShaderInstance> shader;unsigned style=0;int alpha=-1;unsigned styleRev=~0u;};
+static std::unordered_map<std::string,CachedShader> shaderCache;
+static std::shared_ptr<MShaderInstance> acquireGroupShader(const MShaderManager* manager,const Group& g){
+    const auto& s=styles[g.style];
+    std::string fx=mapEffect((g.alpha>=0?alphaEffect:(s.surface?(s.profiled?surfaceProfileEffect:surfaceEffect):(s.profiled?profileEffect:((s.brushParams[0]>0||s.patternParams[0]>0)?brushEffect:effect)))),s);
+    std::string key=fx+"|"+std::to_string(g.style)+"|"+std::to_string(g.alpha);
+    auto it=shaderCache.find(key);
+    if(it!=shaderCache.end() && it->second.shader){
+        auto& entry=it->second;
+        if(entry.styleRev!=styleVersion){
+            profileUniforms(entry.shader.get(),styles[g.style]);brushUniforms(entry.shader.get(),styles[g.style]);mapUniforms(entry.shader.get(),styles[g.style]);
+            entry.shader->setParameter("lineColor",styles[g.style].color);entry.shader->setParameter("lineWidth",styles[g.style].width);
+            entry.shader->setParameter("widthDepthReduction",styles[g.style].depth);entry.shader->setParameter("alphaDepthReduction",styles[g.style].alphaDepth);
+            if(g.alpha>=0){MTextureAssignment a;a.texture=alphaMasks[g.alpha].texture;entry.shader->setParameter("alphaTexture",a);entry.shader->setParameter("lineOpacity",styles[g.style].brushOpacity);}
+            entry.styleRev=styleVersion;
+        }
+        return entry.shader;
+    }
+    auto* raw=manager->getEffectsFileShader(fx.c_str(),"Main",nullptr,0,true,preDraw,postDraw);
+    if(!raw)throw std::runtime_error("Line shader allocation failed");
+    std::shared_ptr<MShaderInstance> shader(raw,[](MShaderInstance* p){
+        if(!p)return;
+        auto* r=MRenderer::theRenderer();
+        if(!r)return;
+        auto* sm=r->getShaderManager();
+        if(sm)sm->releaseShader(p);
+    });
+    profileUniforms(raw,styles[g.style]);brushUniforms(raw,styles[g.style]);mapUniforms(raw,styles[g.style]);
+    raw->setParameter("lineColor",styles[g.style].color);raw->setParameter("lineWidth",styles[g.style].width);
+    raw->setParameter("widthDepthReduction",styles[g.style].depth);raw->setParameter("alphaDepthReduction",styles[g.style].alphaDepth);
+    if(g.alpha>=0){MTextureAssignment a;a.texture=alphaMasks[g.alpha].texture;raw->setParameter("alphaTexture",a);raw->setParameter("lineOpacity",styles[g.style].brushOpacity);}
+    shaderCache[key]={shader,g.style,g.alpha,styleVersion};
+    return shader;
+}
 struct GPUFrame {
     unsigned revision=~0u,styleRevision=~0u;
     std::vector<std::shared_ptr<GPUGroup>> groups;
@@ -590,11 +780,9 @@ public:
                 auto& g=groups[j];
                 if(g.reuse>=0){if(!frameCache||unsigned(g.reuse)>=frameCache->groups.size())throw std::runtime_error("Invalid retained group reuse");next->groups.push_back(frameCache->groups[g.reuse]);continue;}
                 unsigned n=unsigned(g.positions.size()/3);if(!n)continue;
-                auto shader=manager->getEffectsFileShader(mapEffect((g.alpha>=0?alphaEffect:(styles[g.style].surface?(styles[g.style].profiled?surfaceProfileEffect:surfaceEffect):(styles[g.style].profiled?profileEffect:((styles[g.style].brushParams[0]>0||styles[g.style].patternParams[0]>0)?brushEffect:effect)))),styles[g.style]).c_str(),"Main",nullptr,0,true,preDraw,postDraw);
-                if(!shader)throw std::runtime_error("Line shader allocation failed");
-                auto block=std::make_shared<GPUGroup>();auto& gpu=*block;gpu.shader=shader;gpu.alpha=g.alpha;gpu.style=g.style;gpu.box=g.box;gpu.count=n;gpu.revision=version;gpu.profile=std::move(g.profile);gpu.slowCount=std::count_if(gpu.profile.flags.begin(),gpu.profile.flags.end(),[](int64_t f){return !(f&(512|1024));});profileUniforms(shader,styles[g.style]);brushUniforms(shader,styles[g.style]);mapUniforms(shader,styles[g.style]);
-                shader->setParameter("lineColor",g.color);shader->setParameter("lineWidth",g.width);if(g.style<styles.size())shader->setParameter("widthDepthReduction",styles[g.style].depth);if(g.style<styles.size())shader->setParameter("alphaDepthReduction",styles[g.style].alphaDepth);
-                if(g.alpha>=0){MTextureAssignment a;a.texture=alphaMasks[g.alpha].texture;shader->setParameter("alphaTexture",a);shader->setParameter("lineOpacity",styles[g.style].brushOpacity);}
+                auto shaderOwner=acquireGroupShader(manager,g);
+                auto* shader=shaderOwner.get();
+                auto block=std::make_shared<GPUGroup>();auto& gpu=*block;gpu.shaderOwner=std::move(shaderOwner);gpu.shader=shader;gpu.alpha=g.alpha;gpu.style=g.style;gpu.box=g.box;gpu.count=n;gpu.revision=version;gpu.profile=std::move(g.profile);gpu.slowCount=std::count_if(gpu.profile.flags.begin(),gpu.profile.flags.end(),[](int64_t f){return !(f&(512|1024));});
                 MVertexBufferDescriptorList descriptors;shader->requiredVertexBuffers(descriptors);
                 for(int i=0;i<descriptors.length();i++){
                     MVertexBufferDescriptor descriptor;descriptors.getDescriptor(i,descriptor);
@@ -649,9 +837,17 @@ public:
             }
             MGlobal::executePythonCommand("import reatoon.viewport as v; v._retained_probe_ready=True",false,false);
         }
-        if(resources->styleRevision!=styleVersion){for(auto& block:resources->groups)if(block->style<styles.size()){
-            auto& s=styles[block->style];profileUniforms(block->shader,s);brushUniforms(block->shader,s);mapUniforms(block->shader,s);block->shader->setParameter("lineColor",s.color);block->shader->setParameter("lineWidth",s.width);block->shader->setParameter("widthDepthReduction",s.depth);block->shader->setParameter("alphaDepthReduction",s.alphaDepth);
-        }resources->styleRevision=styleVersion;}
+        if(resources->styleRevision!=styleVersion){
+            for(auto& kv:shaderCache){auto& entry=kv.second;if(!entry.shader||entry.style>=styles.size())continue;
+                auto& s=styles[entry.style];auto* sh=entry.shader.get();
+                profileUniforms(sh,s);brushUniforms(sh,s);mapUniforms(sh,s);
+                sh->setParameter("lineColor",s.color);sh->setParameter("lineWidth",s.width);
+                sh->setParameter("widthDepthReduction",s.depth);sh->setParameter("alphaDepthReduction",s.alphaDepth);
+                if(entry.alpha>=0 && size_t(entry.alpha)<alphaMasks.size()){MTextureAssignment a;a.texture=alphaMasks[entry.alpha].texture;sh->setParameter("alphaTexture",a);sh->setParameter("lineOpacity",s.brushOpacity);}
+                entry.styleRev=styleVersion;
+            }
+            resources->styleRevision=styleVersion;
+        }
     }
     ~Draw()=default;
 };
@@ -666,7 +862,9 @@ MStatus uninitializePlugin(MObject){
     MStateManager::releaseBlendState(lineBlend);MStateManager::releaseRasterizerState(lineRaster);MStateManager::releaseDepthStencilState(lineDepth);MStateManager::releaseDepthStencilState(lineDepthManual);
     lineBlend=nullptr;lineRaster=nullptr;lineDepth=nullptr;lineDepthManual=nullptr;
     legacyCurrent.reset();legacyPending.reset();groups.clear();
-    auto renderer=MRenderer::theRenderer();if(renderer){auto manager=renderer->getTextureManager();for(auto& pair:scopes)if(pair.second.texture)manager->releaseTexture(pair.second.texture);}
+    shaderCache.clear();
+    auto renderer=MRenderer::theRenderer();
+    if(renderer){auto manager=renderer->getTextureManager();for(auto& pair:scopes)if(pair.second.texture)manager->releaseTexture(pair.second.texture);}
     for(auto& s:styles)if(renderer){if(s.texture)renderer->getTextureManager()->releaseTexture(s.texture);if(s.brushTexture)renderer->getTextureManager()->releaseTexture(s.brushTexture);}
     for(auto& m:brushMaps)if(renderer&&m.texture)renderer->getTextureManager()->releaseTexture(m.texture);brushMaps.clear();
     for(auto& a:alphaMasks)if(renderer&&a.texture)renderer->getTextureManager()->releaseTexture(a.texture);alphaMasks.clear();
