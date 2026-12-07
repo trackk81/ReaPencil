@@ -69,9 +69,15 @@ _visibility_dirty=False
 
 _fast_target_revision=0
 _alpha_dependency_hashes=set()
+_alpha_shader_hashes=set()
 _sg_member_snapshots={}
 _scene_mesh_paths=set()
+_watched_node_hashes=set()
 _watched_display_set_hashes=set()
+_incremental_mesh_dirty=False
+_pending_watch_handles=[]
+_incremental_changed_hashes=set()
+_incremental_reexport_hashes=set()
 _last_time_change_ts=0.0
 _time_change_burst=0
 _time_changed_only=False
@@ -251,7 +257,9 @@ def _on_playback_changed(state, *_):
 
 
 def _poly_topology_changed(node, *_):
-    """Guard against false-positive polyTopologyChanged on skinned/deforming meshes."""
+    """Guard against false-positive polyTopologyChanged on skinned/deforming meshes,
+    and handle single-mesh topology edits / construction-history teardown incrementally."""
+    global _incremental_mesh_dirty, _fast_target_revision
     if _gpu_scene is not None and not _gpu_rebuild and node is not None and not node.isNull():
         try:
             key = om.MObjectHandle(node).hashCode()
@@ -263,8 +271,18 @@ def _poly_topology_changed(node, *_):
                     if _gpu_scene.deformable[idx] or _in_playback or (time.perf_counter() - _last_time_change_ts) < 0.5:
                         _invalidate(node)
                         return
+            if _can_incremental_mesh_update():
+                _incremental_reexport_hashes.add(key)
+                _fast_target_revision += 1
+                _incremental_mesh_dirty = True
+                _invalidate()
+                return
         except RuntimeError:
-            pass
+            if _can_incremental_mesh_update():
+                _fast_target_revision += 1
+                _incremental_mesh_dirty = True
+                _invalidate()
+                return
     _scene_changed()
 
 
@@ -313,7 +331,16 @@ _IGNORED_NODE_TYPES = frozenset((
 ))
 _IGNORED_ATTR_NAMES = frozenset((
     'caching', 'frozen', 'nodeState', 'isHistoricallyInteresting', 'binMembership',
-    'message', 'hyperLayout', 'swatch', 'selectionChildHighlighting', 'template',
+    'message', 'hyperLayout', 'swatch', 'hardwareShader', 'materialInfo',
+    'raySampler', 'pointCamera', 'pointCameraX', 'pointCameraY', 'pointCameraZ',
+    'normalCamera', 'normalCameraX', 'normalCameraY', 'normalCameraZ',
+    'triangleNormalCamera', 'refPointCamera', 'rayDirection', 'rayOrigin',
+    'rayDepth', 'lightData', 'lightDataArray', 'tangentUCamera', 'tangentVCamera',
+    'objectId', 'pixelCenter', 'matrixEyeToWorld', 'matrixWorldToEye',
+    'uvCoord', 'uvFilterSize', 'outColor', 'outColorR', 'outColorG', 'outColorB',
+    'outTransparency', 'outTransparencyR', 'outTransparencyG', 'outTransparencyB',
+    'outAlpha', 'outValue',
+    'selectionChildHighlighting', 'template',
     'drawOverride', 'overrideEnabled', 'overrideDisplayType', 'overrideColor',
     'overrideRGBColors', 'overrideColorRGB', 'overrideShading', 'overrideTexturing',
     'overridePlayback', 'overrideVisibility', 'ghosting', 'useObjectColor', 'wireColorRGB',
@@ -327,6 +354,11 @@ _IGNORED_ATTR_NAMES = frozenset((
     'displayTangent', 'displaySubdComps', 'displayImmediate',
     'backfaceCulling', 'vertexSize', 'normalSize', 'normalType',
     'borderWidth', 'edgeWidth', 'activeComponentsXray',
+))
+_ALPHA_SHADER_ATTRS = frozenset((
+    'opacity', 'opacityR', 'opacityG', 'opacityB',
+    'transparency', 'transparencyR', 'transparencyG', 'transparencyB',
+    'cutoutOpacity', 'alpha',
 ))
 
 
@@ -369,12 +401,109 @@ def _is_non_geometry_node(node, kind):
     return False
 
 
-def _parent_changed(child, parent, *_):
+def _can_incremental_mesh_update():
+    return bool(_retained_native and _gpu_scene is not None and not _gpu_rebuild and not _gpu_scene.empty)
+
+
+def _record_incremental_mesh_change(node, added=False):
+    global _incremental_mesh_dirty, _fast_target_revision
+    _fast_target_revision += 1
+    _incremental_mesh_dirty = True
     try:
-        if child.isValid() and (_is_internal_preview_geom(child.node()) or not _has_mesh_descendant(child.node())):
-            return
+        _incremental_changed_hashes.add(om.MObjectHandle(node).hashCode())
+        if node.hasFn(om.MFn.kDagNode):
+            it = om.MItDag(om.MItDag.kDepthFirst, om.MFn.kMesh)
+            it.reset(node, om.MItDag.kDepthFirst, om.MFn.kMesh)
+            while not it.isDone():
+                _incremental_changed_hashes.add(om.MObjectHandle(it.currentItem()).hashCode())
+                it.next()
     except RuntimeError:
         pass
+    if added:
+        try:
+            _pending_watch_handles.append(om.MObjectHandle(node))
+        except RuntimeError:
+            pass
+    _invalidate()
+
+
+def _flush_incremental_watchers():
+    """Attach lightweight callbacks to newly added meshes/ancestors without tearing down all scene watchers."""
+    handles = _pending_watch_handles[:]
+    _pending_watch_handles.clear()
+    if not handles:
+        return
+    from .mesh_surface import mesh_function, surface_input_changed
+    large_scene = len(_watched_node_hashes) > 1024
+    new_names = set()
+    for handle in handles:
+        try:
+            if not handle.isValid() or not handle.isAlive():
+                continue
+            obj = handle.object()
+            if obj.isNull() or _is_internal_preview_geom(obj) or not obj.hasFn(om.MFn.kDagNode):
+                continue
+            it = om.MItDag(om.MItDag.kDepthFirst, om.MFn.kMesh)
+            it.reset(obj, om.MItDag.kDepthFirst, om.MFn.kMesh)
+            while not it.isDone():
+                try:
+                    m_path = it.getPath()
+                    m_node = m_path.node()
+                    if not _is_internal_preview_geom(m_node):
+                        fp = m_path.fullPathName()
+                        _scene_mesh_paths.add(fp)
+                        new_names.add(fp)
+                        parent = fp.rsplit("|", 1)[0]
+                        while parent:
+                            new_names.add(parent)
+                            parent = parent.rsplit("|", 1)[0]
+                except RuntimeError:
+                    pass
+                it.next()
+        except RuntimeError:
+            continue
+    for name in new_names:
+        try:
+            sel = om.MSelectionList()
+            sel.add(name)
+            obj = sel.getDependNode(0)
+            key = om.MObjectHandle(obj).hashCode()
+            if key in _watched_node_hashes:
+                continue
+            _watched_node_hashes.add(key)
+            if (not large_scene) or _node_needs_dirty_plug_cb(obj):
+                _node_callbacks.append(om.MNodeMessage.addNodeDirtyPlugCallback(obj, _node_dirty_plug))
+            _node_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(obj, _attribute_changed))
+            if obj.hasFn(om.MFn.kMesh):
+                _node_callbacks.append(om.MPolyMessage.addPolyTopologyChangedCallback(obj, _poly_topology_changed))
+                if mesh_function(om.MDagPath.getAPathTo(obj)) is None:
+                    _node_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(obj, surface_input_changed))
+        except RuntimeError:
+            continue
+
+
+def _parent_changed(child, parent, *_):
+    global _incremental_mesh_dirty, _fast_target_revision
+    try:
+        if child.isValid():
+            if _is_internal_preview_geom(child.node()) or not _has_mesh_descendant(child.node()):
+                return
+            if _can_incremental_mesh_update():
+                _record_incremental_mesh_change(child.node(), added=True)
+                return
+        elif _can_incremental_mesh_update():
+            # Top-level DAG node removed from world during Delete (child already invalid):
+            # let incremental mesh sync tombstone the deleted mesh without rebuilding the whole scene!
+            _fast_target_revision += 1
+            _incremental_mesh_dirty = True
+            _invalidate()
+            return
+    except RuntimeError:
+        if _can_incremental_mesh_update():
+            _fast_target_revision += 1
+            _incremental_mesh_dirty = True
+            _invalidate()
+            return
     _scene_changed()
 
 
@@ -426,21 +555,31 @@ def _node_changed(node,*_,added=False):
         try:
             key = om.MObjectHandle(node).hashCode()
             if added:
-                _sg_member_snapshots[key] = _sg_real_members(node) or ()
+                snap = _sg_real_members(node)
+                _sg_member_snapshots[key] = snap if snap is not None else frozenset()
                 _node_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(node, _attribute_changed))
                 _node_callbacks.append(om.MObjectSetMessage.addSetMembersModifiedCallback(node, _targets_changed))
                 return
             prev_snap = _sg_member_snapshots.pop(key, None)
-            if prev_snap == ():
+            if prev_snap is not None and not prev_snap:
                 return
         except RuntimeError:
             pass
         _scene_changed()
         return
-    if kind in ('mesh','instancer','polyCrease','polySoftEdge') or node.hasFn(om.MFn.kMesh):
+    if kind=='mesh' or node.hasFn(om.MFn.kMesh):
+        if _can_incremental_mesh_update():
+            _record_incremental_mesh_change(node, added=added)
+            return
+        _scene_changed()
+        return
+    if kind in ('instancer','polyCrease','polySoftEdge'):
         _scene_changed()
         return
     if kind=='transform' and _has_mesh_descendant(node):
+        if _can_incremental_mesh_update():
+            _record_incremental_mesh_change(node, added=added)
+            return
         _scene_changed()
         return
     if kind=='network':
@@ -451,8 +590,21 @@ def _node_changed(node,*_,added=False):
             pass
 
 
+def _line_graph_uses_shader_targets():
+    """True only when at least one revToonLineSet explicitly targets a shader via .shaderTargets."""
+    try:
+        if 'revToonLineSet' not in (cmds.allNodeTypes() or ()):
+            return False
+        for node in cmds.ls(type='revToonLineSet') or ():
+            if cmds.listConnections(node + '.shaderTargets', source=True, destination=False):
+                return True
+    except RuntimeError:
+        return True
+    return False
+
+
 def _attribute_changed(message, *args):
-    global _gpu_rebuild, _gpu_graph_dirty,_smooth_rebuild_only
+    global _gpu_rebuild, _gpu_graph_dirty, _smooth_rebuild_only, _incremental_mesh_dirty, _fast_target_revision
     flags = (om.MNodeMessage.kAttributeSet | om.MNodeMessage.kConnectionMade |
              om.MNodeMessage.kConnectionBroken | om.MNodeMessage.kAttributeArrayAdded |
              om.MNodeMessage.kAttributeArrayRemoved | om.MNodeMessage.kAttributeAdded |
@@ -483,12 +635,49 @@ def _attribute_changed(message, *args):
                 # Real membership edits are safely handled by _targets_changed (addSetMembersModifiedCallback).
                 return
             if kind=='shadingEngine':
+                node_hash = None
                 try:
-                    if _sg_member_snapshots.get(om.MObjectHandle(plug.node()).hashCode()) == ():
+                    node_hash = om.MObjectHandle(plug.node()).hashCode()
+                    prev_sg_snap = _sg_member_snapshots.get(node_hash)
+                    if prev_sg_snap is not None and not prev_sg_snap:
                         # Unassigned shadingEngine being wired in Hypershade: zero scene impact!
                         return
                 except RuntimeError:
                     pass
+                is_conn = bool(message & (om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken))
+                if node_hash is not None and node_hash in _alpha_dependency_hashes:
+                    _invalidate(plug.node())
+                    _gpu_rebuild=True;_smooth_rebuild_only=False
+                    if is_conn:_scene_changed()
+                    request_refresh()
+                    return
+                if name=='revToonMergeGroup':
+                    _invalidate(plug.node())
+                    _gpu_graph_dirty=True
+                    request_refresh(graph_changed=True)
+                    return
+                if base_name=='surfaceShader' and is_conn and _line_graph_uses_shader_targets():
+                    # line_graph.refresh_scene updates per-shader LineSet targets in-place
+                    # without rebuilding all scene meshes / subdivision buffers.
+                    _invalidate(plug.node())
+                    _gpu_graph_dirty=True
+                    request_refresh(graph_changed=True)
+                    return
+                # All other shadingEngine edits/connections (aiSurfaceShader, volumeShader,
+                # displacementShader, Hypershade Solo, materialInfo, etc.) do not change
+                # polygon geometry or per-face SG assignments — skip costly line rebuilds!
+                return
+            node_hash = om.MObjectHandle(plug.node()).hashCode()
+            if node_hash in _alpha_shader_hashes and node_hash not in _alpha_dependency_hashes:
+                # Surface shaders are watched solely to detect opacity/transparency edits or connections.
+                # Ignore all non-opacity plugs (raySampler swatch eval, color, diffuse, outColor, etc.)!
+                if base_name not in _ALPHA_SHADER_ATTRS:
+                    return
+                _invalidate(plug.node())
+                _gpu_rebuild=True;_smooth_rebuild_only=False
+                if message & (om.MNodeMessage.kConnectionMade|om.MNodeMessage.kConnectionBroken):_scene_changed()
+                request_refresh()
+                return
             _invalidate(plug.node())
             if (message & om.MNodeMessage.kConnectionMade) and (base_name in _DRIVEN_TRANSFORM_PLUGS or base_name == 'inMesh'):
                 try:
@@ -498,17 +687,17 @@ def _attribute_changed(message, *args):
                     _node_callbacks.append(om.MNodeMessage.addNodeDirtyPlugCallback(n_obj, _node_dirty_plug))
                 except RuntimeError:
                     pass
-            if om.MObjectHandle(plug.node()).hashCode() in _alpha_dependency_hashes:
+            if node_hash in _alpha_dependency_hashes:
                 _gpu_rebuild=True;_smooth_rebuild_only=False
                 if message & (om.MNodeMessage.kConnectionMade|om.MNodeMessage.kConnectionBroken):_scene_changed()
                 request_refresh()
             if kind in ('revToonLine','revToonLineSet') and name=='overrides':
                 request_refresh(style_changed=True)
-            elif kind in ('revToonLine','revToonLineSet','revToonRenderElement','objectSet','shadingEngine') or name=='revToonMergeGroup':
+            elif kind in ('revToonLine','revToonLineSet','revToonRenderElement','objectSet') or name=='revToonMergeGroup':
                 _gpu_graph_dirty=True
                 request_refresh(graph_changed=True)
             if kind=='network' and cmds.attributeQuery('reaPencilSurfaceStroke',node=om.MFnDependencyNode(plug.node()).name(),exists=True):_scene_changed()
-            if (kind=='shadingEngine' and (message & (om.MNodeMessage.kConnectionMade|om.MNodeMessage.kConnectionBroken))) or (kind=='objectSet' and cmds.attributeQuery('reaToonKind',node=om.MFnDependencyNode(plug.node()).name(),exists=True)):
+            if kind=='objectSet' and cmds.attributeQuery('reaToonKind',node=om.MFnDependencyNode(plug.node()).name(),exists=True):
                 _gpu_rebuild=True;_smooth_rebuild_only=False
             if kind in ('polyCrease','polySoftEdge') or 'crease' in name.lower():
                 _gpu_rebuild=True;_smooth_rebuild_only=False
@@ -517,6 +706,13 @@ def _attribute_changed(message, *args):
                         'displaySmoothMesh','smoothLevel','renderSmoothLevel','useSmoothPreviewForRender',
                         'smoothDrawType','useGlobalSmoothDrawType','boundaryRule','keepHardEdge',
                         'keepBorder','propagateEdgeHardness','keepMapBorders','smoothUVs') or name.startswith(('osd','uvSet')):
+                if kind == 'mesh' and name != 'reaPencilAlphaBoundary' and _can_incremental_mesh_update():
+                    # Single-mesh uvSet/smooth/hard-edge edit (or polyCube history disconnect during Delete):
+                    # handle incrementally instead of rebuilding all 1,000+ scene meshes!
+                    _incremental_reexport_hashes.add(node_hash)
+                    _fast_target_revision += 1
+                    _incremental_mesh_dirty = True
+                    return
                 smooth_change=name in ('displaySmoothMesh','smoothLevel','renderSmoothLevel','useSmoothPreviewForRender','smoothDrawType','useGlobalSmoothDrawType','boundaryRule','keepHardEdge','keepBorder','propagateEdgeHardness','keepMapBorders','smoothUVs') or name.startswith('osd')
                 if not _gpu_rebuild:_smooth_rebuild_only=smooth_change
                 elif not smooth_change:_smooth_rebuild_only=False
@@ -533,12 +729,16 @@ _target_flush_scheduled = False
 def _flush_targets_changed():
     global _target_flush_scheduled
     global _fast_target_revision
-    global _gpu_rebuild,_gpu_graph_dirty,_smooth_rebuild_only
+    global _gpu_rebuild,_gpu_graph_dirty,_smooth_rebuild_only,_incremental_mesh_dirty
     _target_flush_scheduled = False
     handles = _pending_target_handles[:]
     _pending_target_handles.clear()
     changed = False
+    inc_reexport = set()
     seen = set()
+    inc_hashes = _incremental_changed_hashes
+    can_inc = _can_incremental_mesh_update()
+    inc_active = bool(inc_hashes and can_inc)
     for handle in handles:
         try:
             if not handle.isValid() or not handle.isAlive():
@@ -556,10 +756,31 @@ def _flush_targets_changed():
                     continue
                 if cur_members is not None:
                     _sg_member_snapshots[sg_key] = cur_members
+                if prev_members is not None and cur_members is not None:
+                    diff = prev_members ^ cur_members
+                    diff_hashes = {m[0] for m in diff}
+                    if inc_active and diff_hashes and diff_hashes.issubset(inc_hashes):
+                        # Only newly duplicated/added or deleted meshes entered/left this set:
+                        # incremental mesh sync handles them without a full 1000+ mesh rebuild!
+                        continue
+                    if (can_inc and obj.hasFn(om.MFn.kShadingEngine)
+                            and diff_hashes and len(diff_hashes) <= 32
+                            and _gpu_scene is not None
+                            and all(h in _gpu_scene.mesh_index_by_node or h in inc_hashes for h in diff_hashes)):
+                        # Small shader reassignment on 1..32 meshes: tombstone & re-export only those meshes!
+                        inc_reexport.update(h for h in diff_hashes if h in _gpu_scene.mesh_index_by_node)
+                        continue
             changed = True
         except (RuntimeError, TypeError):
             changed = True
+    if not _incremental_mesh_dirty:
+        _incremental_changed_hashes.clear()
     if not changed:
+        if inc_reexport:
+            _incremental_reexport_hashes.update(inc_reexport)
+            _fast_target_revision += 1
+            _incremental_mesh_dirty = True
+            request_refresh()
         return
     _fast_target_revision += 1
     _gpu_rebuild = True
@@ -657,10 +878,14 @@ def _watch_scene():
         _protect_helper_selection(helper)
     names = set()
     _scene_mesh_paths.clear()
+    _watched_node_hashes.clear()
+    _pending_watch_handles.clear()
     _sg_member_snapshots.clear()
     _watched_display_set_hashes.clear()
     _alpha_dependency_hashes.clear()
+    _alpha_shader_hashes.clear()
     alpha_names=set()
+    alpha_shader_names=set()
     from . import alpha_boundary, viewport_alpha
     va_enabled = viewport_alpha.enabled()
     va_sg_cache = {}
@@ -683,13 +908,17 @@ def _watch_scene():
                     seen_mesh_nodes.add(h_key)
                     if not om.MFnDagNode(m_path).isIntermediateObject:
                         if va_enabled:
-                            try:alpha_names.update(viewport_alpha.dependencies(mesh, sg_cache=va_sg_cache))
+                            try:
+                                s_deps, o_deps = viewport_alpha.split_dependencies(mesh, sg_cache=va_sg_cache)
+                                alpha_shader_names.update(s_deps)
+                                alpha_names.update(o_deps)
                             except RuntimeError:pass
                         elif om.MFnDependencyNode(m_node).hasAttribute(alpha_boundary.ATTRIBUTE):
                             try:sources=alpha_boundary.material_sources(mesh)
                             except (ValueError,RuntimeError):sources={}
                             for source in sources.values():
-                                alpha_names.update((source['file_node'],source['shader']))
+                                alpha_shader_names.add(source['shader'])
+                                alpha_names.add(source['file_node'])
                                 alpha_names.update(cmds.listConnections(source['file_node'],source=True,destination=False,type='place2dTexture') or [])
         except RuntimeError:
             pass
@@ -697,6 +926,7 @@ def _watch_scene():
     from . import surface_lines
     surface_nodes=set(surface_lines.nodes())
     names.update(surface_nodes)
+    names.update(alpha_shader_names)
     names.update(alpha_names)
     names.update(cmds.ls(type="shadingEngine") or [])
     # A merge group can contain existing/nested sets whose membership changes
@@ -729,9 +959,11 @@ def _watch_scene():
             if key in seen:
                 continue
             seen.add(key)
+            _watched_node_hashes.add(key)
+            if name in alpha_shader_names:_alpha_shader_hashes.add(key)
             if name in alpha_names:_alpha_dependency_hashes.add(key)
             if name in surface_nodes:_node_callbacks.append(om.MNodeMessage.addNodePreRemovalCallback(obj,_scene_changed))
-            if not obj.hasFn(om.MFn.kShadingEngine):
+            if not obj.hasFn(om.MFn.kShadingEngine) and (name not in alpha_shader_names or name in alpha_names):
                 if (not large_scene) or (name in alpha_names) or (name in surface_nodes) or _node_needs_dirty_plug_cb(obj):
                     _node_callbacks.append(om.MNodeMessage.addNodeDirtyPlugCallback(obj, _node_dirty_plug))
             _node_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(obj, _attribute_changed))
@@ -754,6 +986,7 @@ def _watch_scene():
             if key in seen:
                 continue
             seen.add(key)
+            _watched_node_hashes.add(key)
             _node_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(dl_obj, _attribute_changed))
         except RuntimeError:
             continue
@@ -872,11 +1105,15 @@ def _start_callbacks():
 
 
 def _release_gpu_scene(*_):
-    global _gpu_scene,_gpu_rebuild,_native_last_groups,_graph_mode,_visibility_dirty
+    global _gpu_scene,_gpu_rebuild,_native_last_groups,_graph_mode,_visibility_dirty,_incremental_mesh_dirty
     from . import preview_maps, retained_viewport, view_scope
     preview_maps.reset_scene()
     view_scope.reset()
     _visibility_dirty = False
+    _incremental_mesh_dirty = False
+    _pending_watch_handles.clear()
+    _incremental_changed_hashes.clear()
+    _incremental_reexport_hashes.clear()
     retained_viewport._intersections_deferred = False
     retained_viewport._flush_intersections = False
     scene=_gpu_scene;_gpu_scene=None;_gpu_rebuild=True;_native_last_groups=None

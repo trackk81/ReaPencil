@@ -106,12 +106,15 @@ def sync(lib,names,destination='',live=None):
             for idx in getattr(live, 'anim_vis_indices', ()):
                 p=paths[idx]
                 try:
-                    dag_visible[idx]=bool(p.isValid() and p.isVisible())
+                    dag_visible[idx]=bool(p is not None and p.isValid() and p.isVisible())
                 except RuntimeError:
                     dag_visible[idx]=False
         else:
             out=np.ones(len(signature), bool)
             for idx, p in enumerate(paths):
+                if p is None:
+                    out[idx]=False
+                    continue
                 try:
                     if not p.isValid() or not p.isVisible():
                         out[idx]=False

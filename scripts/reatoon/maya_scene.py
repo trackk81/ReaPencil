@@ -420,14 +420,25 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
     native_ready=False;shader_cache={}
     global_smooth_type=cmds.optionVar(query='globalPolyDefaultSmoothDrawType') if geometry_purpose=='render' else None
     mesh_entries = []
-    it_meshes = om.MItDag(om.MItDag.kDepthFirst, om.MFn.kMesh)
-    while not it_meshes.isDone():
-        try:
-            p = it_meshes.getPath()
-            mesh_entries.append((p, p.fullPathName()))
-        except RuntimeError:
-            pass
-        it_meshes.next()
+    if geometry_purpose == 'viewport' and mesh_filter is not None and len(mesh_filter) <= 64:
+        for fname in mesh_filter:
+            try:
+                sel_f = om.MSelectionList()
+                sel_f.add(fname)
+                p = sel_f.getDagPath(0)
+                if p.isValid() and p.node().hasFn(om.MFn.kMesh):
+                    mesh_entries.append((p, p.fullPathName()))
+            except RuntimeError:
+                pass
+    else:
+        it_meshes = om.MItDag(om.MItDag.kDepthFirst, om.MFn.kMesh)
+        while not it_meshes.isDone():
+            try:
+                p = it_meshes.getPath()
+                mesh_entries.append((p, p.fullPathName()))
+            except RuntimeError:
+                pass
+            it_meshes.next()
     vis_driven_cache = {}
     def _has_driven_visibility(dag_path):
         cur = om.MDagPath(dag_path)

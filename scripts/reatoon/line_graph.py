@@ -411,6 +411,10 @@ def refresh_scene(scene):
     scene["line_sets"] = ({target["node"]: target["settings"] for line in graph for target in line["sets"]}
                           if enabled else {node: values for node, _, values in legacy})
     for mesh in scene["meshes"]:
+        if mesh.get("_tombstone"):
+            mesh["line_passes"] = []
+            mesh["selected_edges"] = []
+            continue
         path = _dag(mesh["name"])
         if enabled:
             shading_engines, ids = om.MFnMesh(path).getConnectedShaders(path.instanceNumber())

@@ -96,32 +96,43 @@ def sources(shape, engines=None):
     _discoveries+=1
     return alpha.material_sources(shape, engines=engines)
 
-def dependencies(shape, sg_cache=None):
-    # Watch graphs once, not per camera frame. Include all shaders so adding
-    # a new opacity connection to an initially opaque material is detected.
-    result=set()
+def split_dependencies(shape, sg_cache=None):
+    """Return (surface_shaders, opacity_upstream_nodes) for a mesh shape."""
+    shaders_out=set()
+    opacity_out=set()
     from .mesh_surface import mesh_function
     path=om.MSelectionList().add(shape).getDagPath(0)
     fn=mesh_function(path)
-    if fn is None:return result
+    if fn is None:return shaders_out, opacity_out
     engines,_=fn.getConnectedShaders(path.instanceNumber())
     for engine in engines:
         sg_name=om.MFnDependencyNode(engine).name()
         if sg_cache is not None and sg_name in sg_cache:
-            result.update(sg_cache[sg_name])
+            s_set, o_set = sg_cache[sg_name]
+            shaders_out.update(s_set)
+            opacity_out.update(o_set)
             continue
-        sg_deps=set()
+        s_set=set()
+        o_set=set()
         shaders=cmds.listConnections(sg_name+'.surfaceShader',s=True,d=False) or []
         for shader in shaders:
-            sg_deps.add(shader)
+            s_set.add(shader)
             for attr in ('opacity','transparency'):
                 if not cmds.attributeQuery(attr,node=shader,exists=True):continue
                 for root in cmds.listConnections(shader+'.'+attr,s=True,d=False) or []:
-                    sg_deps.add(root);sg_deps.update(cmds.listHistory(root,pruneDagObjects=True) or [])
+                    o_set.add(root);o_set.update(cmds.listHistory(root,pruneDagObjects=True) or [])
         if sg_cache is not None:
-            sg_cache[sg_name]=sg_deps
-        result.update(sg_deps)
-    return result
+            sg_cache[sg_name]=(s_set, o_set)
+        shaders_out.update(s_set)
+        opacity_out.update(o_set)
+    return shaders_out, opacity_out
+
+
+def dependencies(shape, sg_cache=None):
+    # Watch graphs once, not per camera frame. Include all shaders so adding
+    # a new opacity connection to an initially opaque material is detected.
+    s_set, o_set = split_dependencies(shape, sg_cache=sg_cache)
+    return s_set | o_set
 
 def configuration(shape, dependency_node=None, engines=None):
     global _configurations

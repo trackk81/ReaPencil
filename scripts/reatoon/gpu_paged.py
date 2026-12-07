@@ -197,6 +197,7 @@ class PagedGPUScene:
         self._face_styles=None;self._selected=None;self._style_count=0;self._style_version=0
         self._cross_by_page={};self._cross_between={}
         self._pass_caches=OrderedDict();self._pass_cache=None
+        self._tombstones=set()
         self.camera={};self.active=np.arange(len(self.pages));self.last_edge_meta=None
         self.merge_diagnostics={};self.page_loads=0;self.peak_resident_bytes=0
 
@@ -269,6 +270,60 @@ class PagedGPUScene:
         self._pass_cache=self._pass_caches[key]
         self._cross_by_page=self._pass_cache['within'];self._cross_between=self._pass_cache['between']
         self._cross_key=self._pass_cache['key']
+
+    def apply_incremental_meshes(self, removed_indices, added_indices):
+        """Incrementally tombstone deleted meshes and append a small new page for added meshes."""
+        if not self.retain_planes:
+            return False
+        if removed_indices:
+            self._tombstones.update(int(i) for i in removed_indices)
+            rem_list = [int(i) for i in removed_indices]
+            for cache in self._pass_caches.values():
+                for k, prev in list(cache['within'].items()):
+                    if prev is not None and len(prev) >= 4 and len(prev[1]):
+                        keep = ~np.isin(prev[3][:, :, 3], rem_list).any(axis=1)
+                        if not np.all(keep):
+                            cache['within'][k] = (
+                                prev[0].reshape(-1, 2, 4)[keep].reshape(-1, 4),
+                                prev[1][keep],
+                                prev[2],
+                                prev[3][keep],
+                            )
+                for pair, prev in list(cache['between'].items()):
+                    if prev is not None and len(prev) >= 4 and len(prev[1]):
+                        keep = ~np.isin(prev[3][:, :, 3], rem_list).any(axis=1)
+                        if not np.all(keep):
+                            cache['between'][pair] = (
+                                prev[0].reshape(-1, 2, 4)[keep].reshape(-1, 4),
+                                prev[1][keep],
+                                prev[2],
+                                prev[3][keep],
+                            )
+                cache.pop('mode_masks', None)
+        if added_indices:
+            new_bounds = np.asarray(
+                [[np.min(self.meshes[i]['vertices'], axis=0), np.max(self.meshes[i]['vertices'], axis=0)]
+                 for i in added_indices],
+                np.float64,
+            )
+            self.bounds = np.concatenate([self.bounds, new_bounds], axis=0)
+            self.offsets = np.cumsum([0] + [len(m['vertices']) for m in self.meshes])
+            new_page = _Page(
+                [int(i) for i in added_indices],
+                self.meshes,
+                Path(self._temp.name) / str(len(self.pages)),
+                intersections_only=self.retain_planes,
+            )
+            self.pages.append(new_page)
+            self._update_bounds()
+            self.active = np.arange(len(self.pages))
+            for cache in self._pass_caches.values():
+                cache.pop('mode_masks', None)
+                if 'edge_pages' in cache:
+                    cache['edge_pages'] = np.r_[cache['edge_pages'], True]
+        self.triangle_count = sum(len(m['triangles']) for m in self.meshes if not m.get('_tombstone'))
+        self.cross_cache = None
+        return True
 
     def update(self,vertices,changed_meshes=None):
         changed=set(range(len(self.meshes)) if changed_meshes is None else changed_meshes)

@@ -227,6 +227,9 @@ class LiveScene:
         self.counts = []
         self.topo_counts = []
         self.mesh_index_by_node = {}
+        self.deleted_slots = set()
+        self.node_handle_by_idx = []
+        self.active_name_to_idx = {}
         self.smooth_levels=[]
         self.smooth_plugs=[]
         self.smooth_inputs=[]
@@ -282,6 +285,8 @@ class LiveScene:
             if vis_driven:
                 self.anim_vis_indices.append(idx)
             self.mesh_index_by_node.setdefault(om.MObjectHandle(path.node()).hashCode(), idx)
+            self.node_handle_by_idx.append(om.MObjectHandle(path.node()))
+            self.active_name_to_idx[mesh['name']] = idx
             self.paths.append(path)
             self.functions.append(fn)
             nv, nf = fn.numVertices(), fn.numPolygons()
@@ -319,6 +324,8 @@ class LiveScene:
     def mark_dynamic_node(self, node_hash):
         added = False
         for idx in self.dirty_dependencies.get(node_hash, ()):
+            if idx in self.deleted_slots:
+                continue
             if idx not in self.dynamic_set:
                 self.dynamic_set.add(idx)
                 self.dynamic_indices.append(idx)
@@ -327,11 +334,204 @@ class LiveScene:
             self.static_indices = [i for i in self.static_indices if i not in self.dynamic_set]
             self.retained_blocks = None
 
+    def apply_incremental_mesh_changes(self, camera_path, settings, camera):
+        """Incrementally tombstone deleted meshes and append newly duplicated/created visible meshes
+        without re-exporting or subdividing unchanged scene meshes."""
+        if (self.empty or not (isinstance(self.gpu, _NullRetainedGPU) or hasattr(self.gpu, 'apply_incremental_meshes'))
+                or self.scene.get('merge_groups') or self.retained_blocks is None):
+            return None
+        from . import viewport as vp, viewport_alpha, retained_geometry
+
+        reexport_hashes = set(vp._incremental_reexport_hashes)
+        vp._incremental_reexport_hashes.clear()
+        removed_indices = []
+        for i in range(len(self.paths)):
+            if i in self.deleted_slots:
+                continue
+            p = self.paths[i]
+            h = self.node_handle_by_idx[i] if i < len(self.node_handle_by_idx) else None
+            alive = False
+            if p is not None and h is not None and h.isValid() and h.isAlive():
+                try:
+                    if h.hashCode() in reexport_hashes:
+                        alive = False
+                    elif p.isValid() and p.fullPathName() == self.scene['meshes'][i]['name']:
+                        if not om.MFnDagNode(p).isIntermediateObject and om.MFnMesh(p).numPolygons > 0:
+                            alive = True
+                except RuntimeError:
+                    alive = False
+            if not alive:
+                removed_indices.append(i)
+
+        if len(self.deleted_slots) + len(removed_indices) > 256:
+            return None
+
+        # Scan live DAG for newly added/unhidden visible meshes not currently active
+        active_names = set(self.active_name_to_idx.keys())
+        for i in removed_indices:
+            active_names.discard(self.scene['meshes'][i]['name'])
+        added_names = []
+        it_dag = om.MItDag(om.MItDag.kDepthFirst, om.MFn.kMesh)
+        while not it_dag.isDone():
+            try:
+                d_path = it_dag.getPath()
+                d_node = d_path.node()
+                if not vp._is_internal_preview_geom(d_node):
+                    d_name = d_path.fullPathName()
+                    if d_name not in active_names:
+                        if not om.MFnDagNode(d_path).isIntermediateObject and d_path.isVisible():
+                            if om.MFnMesh(d_path).numPolygons > 0:
+                                added_names.append(d_name)
+                                active_names.add(d_name)
+            except RuntimeError:
+                pass
+            it_dag.next()
+
+        if len(added_names) > 64:
+            return None
+        if not removed_indices and not added_names:
+            return ('noop', [], [])
+
+        # Export ONLY newly added meshes first (before mutating self, so fallback is clean!)
+        new_meshes = []
+        if added_names:
+            try:
+                sub_scene = maya_scene.export_scene(
+                    camera_path.fullPathName(), settings, camera_override=camera,
+                    include_normals=False, geometry_purpose='viewport',
+                    include_materials=False, as_arrays=True,
+                    mesh_filter=set(added_names),
+                    alpha_configuration=viewport_alpha.configuration,
+                    alpha_transform=viewport_alpha.transform_mesh,
+                )
+            except Exception:
+                return None
+            if sub_scene.get('merge_groups'):
+                return None
+            new_meshes = sub_scene.get('meshes') or []
+            for m in new_meshes:
+                if m.get('_gpu_alpha') or m.get('alpha_boundary') or m.get('_surface_strokes'):
+                    return None
+                if '_gpu_topology' not in m and len(m.get('triangles', ())) > 0:
+                    retained_geometry.prepare_retained_topology(m)
+
+        # Apply tombstones for removed meshes (preserving vertex offsets & existing mesh IDs!)
+        for i in removed_indices:
+            self.deleted_slots.add(i)
+            m = self.scene['meshes'][i]
+            old_name = m['name']
+            m['_tombstone'] = True
+            self.active_name_to_idx.pop(old_name, None)
+            vp._scene_mesh_paths.discard(old_name)
+            h = self.node_handle_by_idx[i] if i < len(self.node_handle_by_idx) else None
+            if h is not None:
+                try:
+                    self.mesh_index_by_node.pop(h.hashCode(), None)
+                except RuntimeError:
+                    pass
+            self.paths[i] = None
+            self.functions[i] = None
+            self.fast_functions[i] = None
+            self.dynamic_set.discard(i)
+            self._deferred_rigid_vertex_meshes.discard(i)
+            self._gpu_vertices_stale_meshes.discard(i)
+            if hasattr(self, '_total_triangles'):
+                self._total_triangles = max(0, self._total_triangles - len(m.get('triangles', ())))
+
+        # Append newly exported meshes at stable new indices
+        added_indices = []
+        if new_meshes:
+            driven_cache = {}
+            new_verts = []
+            for mesh in new_meshes:
+                idx = len(self.paths)
+                path = maya_scene._dag(mesh['name'])
+                parent = om.MDagPath(path)
+                xform_driven = False
+                vis_driven = False
+                while parent.length():
+                    p_node = parent.node()
+                    key = om.MObjectHandle(p_node).hashCode()
+                    self.dirty_dependencies.setdefault(key, set()).add(idx)
+                    xf_d, vs_d = _node_driven_flags(p_node, driven_cache)
+                    if xf_d:
+                        xform_driven = True
+                    if vs_d:
+                        vis_driven = True
+                    parent.pop()
+                selection = om1.MSelectionList()
+                selection.add(mesh['name'])
+                old_path = om1.MDagPath()
+                selection.getDagPath(0, old_path)
+                fn = om1.MFnMesh(old_path)
+                fn2 = om.MFnMesh(path)
+                self.fast_functions.append(fn2)
+                dep = om.MFnDependencyNode(path.node())
+                self.level_plugs.append((dep.findPlug('displaySmoothMesh', False), dep.findPlug('smoothLevel', False)))
+                cur_mat = np.asarray(path.inclusiveMatrix(), np.float64).reshape(4, 4)
+                self.world_matrices.append(cur_mat)
+                try:
+                    is_def = bool(dep.findPlug('inMesh', False).isDestination)
+                except RuntimeError:
+                    is_def = True
+                self.deformable.append(is_def)
+                mesh['_world_matrix'] = cur_mat
+                mesh['_deformable'] = is_def
+                if is_def or xform_driven:
+                    self.dynamic_indices.append(idx)
+                    self.dynamic_set.add(idx)
+                else:
+                    self.static_indices.append(idx)
+                if vis_driven:
+                    self.anim_vis_indices.append(idx)
+                node_h = om.MObjectHandle(path.node())
+                self.mesh_index_by_node[node_h.hashCode()] = idx
+                self.node_handle_by_idx.append(node_h)
+                self.active_name_to_idx[mesh['name']] = idx
+                self.paths.append(path)
+                self.functions.append(fn)
+                nv, nf = fn.numVertices(), fn.numPolygons()
+                self.counts.append((nv, nf))
+                self.topo_counts.append((nv, nf, fn2.numEdges))
+                self.smooth_levels.append(int(mesh.get('smooth_level', 0)))
+                plug = 'unprobed' if (self.smooth_levels[-1] and is_def) else None
+                self.smooth_plugs.append(plug)
+                sm_in = _smooth_input(fn, path, fn2) if (self.smooth_levels[-1] and is_def) else None
+                self.smooth_inputs.append(sm_in)
+                self.smooth_local.append(None)
+                self.export_inputs.append(sm_in if sm_in is not None else (None if (self.smooth_levels[-1] or not is_def) else _raw_local(fn), cur_mat, None))
+                self.scene['meshes'].append(mesh)
+                new_verts.append(np.asarray(mesh['vertices'], np.float64))
+                added_indices.append(idx)
+                vp._scene_mesh_paths.add(mesh['name'])
+                if hasattr(self, '_total_triangles'):
+                    self._total_triangles += len(mesh.get('triangles', ()))
+                if hasattr(self, '_smooth_mesh_count') and mesh.get('smooth_level', 0) > 0:
+                    self._smooth_mesh_count += 1
+            self.positions = np.concatenate([self.positions] + new_verts)
+            # Append new block(s) IN-PLACE so id(self.retained_blocks) stays identical for rt_reuse!
+            for b_start in range(0, len(added_indices), 8):
+                self.retained_blocks.append(added_indices[b_start:b_start + 8])
+        if isinstance(self.gpu, _NullRetainedGPU):
+            self.gpu.meshes = self.scene['meshes']
+            self.gpu.offsets = np.cumsum([0] + [len(m['vertices']) for m in self.scene['meshes']])
+            self.gpu.triangle_count = sum(len(m['triangles']) for m in self.scene['meshes'] if not m.get('_tombstone'))
+        elif hasattr(self.gpu, 'apply_incremental_meshes'):
+            if not self.gpu.apply_incremental_meshes(removed_indices, added_indices):
+                return None
+
+        self.mesh_names = frozenset(self.active_name_to_idx.keys())
+        self.initially_visible_meshes = (self.initially_visible_meshes - {self.scene['meshes'][i]['name'] for i in removed_indices}) | {self.scene['meshes'][i]['name'] for i in added_indices}
+        self._mesh_name_tuple = None
+        return ('appended' if added_indices else 'delete_only', removed_indices, added_indices)
+
     def sync_gpu_vertices(self):
         """Flush any deferred rigid vertex transforms and OpenCL BVH updates before intersections."""
         if self._deferred_rigid_vertex_meshes:
             for i in sorted(self._deferred_rigid_vertex_meshes):
                 path = self.paths[i]; fn = self.functions[i]
+                if path is None or fn is None:
+                    continue
                 cur_m = self.world_matrices[i]
                 if self.smooth_levels[i]:
                     local = self.smooth_local[i]
@@ -378,7 +578,7 @@ class LiveScene:
         """
         cache={}
         for i,mesh in enumerate(self.scene['meshes']):
-            if '_native_evaluated' not in mesh or mesh.get('alpha_boundary'):continue
+            if i in self.deleted_slots or self.paths[i] is None or '_native_evaluated' not in mesh or mesh.get('alpha_boundary'):continue
             fn=self.functions[i];path=self.paths[i];fn.syncObject()
             display,level=self.level_plugs[i]
             current_level=max(0,level.asInt()) if display.asInt() else 0
@@ -426,6 +626,8 @@ class LiveScene:
             iter_indices=range(len(self.paths))
         for i in iter_indices:
             path=self.paths[i];fn=self.functions[i];counts=self.counts[i]
+            if path is None or fn is None:
+                continue
             mesh_dict=self.scene['meshes'][i]
             cur_m=np.asarray(path.inclusiveMatrix(),np.float64).reshape(4,4)
             mat_same=np.array_equal(cur_m,self.world_matrices[i])

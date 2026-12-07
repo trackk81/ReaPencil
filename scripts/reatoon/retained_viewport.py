@@ -365,8 +365,12 @@ def prepare(camera_name,aspect,draw_api=4,destination=''):
             if _is_playback_or_scrub():
                 _visibility_dirty_deferred=True
             elif _has_newly_visible_mesh():
-                vp._smooth_rebuild_only=True
-                vp._gpu_rebuild=True
+                if vp._retained_native and not vp._gpu_scene.empty and _passes is not None:
+                    vp._incremental_mesh_dirty=True
+                    vp._generation+=1
+                else:
+                    vp._smooth_rebuild_only=True
+                    vp._gpu_rebuild=True
     # Vertex animation does not turn non-manifold topology into manifold
     # topology. Keep its live GPU scene instead of rebuilding both backends.
     if _mode=='legacy' and not api_changed and not (vp._gpu_rebuild or vp._gpu_graph_dirty or vp._gpu_style_dirty):
@@ -393,6 +397,7 @@ def prepare(camera_name,aspect,draw_api=4,destination=''):
                 and not vp._gpu_graph_dirty
                 and not vp._gpu_style_dirty
                 and not vp._visibility_dirty
+                and not vp._incremental_mesh_dirty
                 and not (_key and _key[-1] is not None)
                 and not (vp._gpu_scene and getattr(vp._gpu_scene, '_has_surface_strokes', False))
             )
@@ -430,6 +435,58 @@ def _draw_deferred(camera, entries):
             finally:_profile_payload=None;_map_uv_payload=None
             total+=len(points);batches+=1
     return total,batches
+
+
+def _extend_passes_for_new_meshes(passes_list, live, added_indices):
+    """Extend existing retained style passes in-place for newly appended meshes."""
+    if not passes_list or not added_indices:
+        return False
+    if any(p.get('line') is None or any(s.get('_preset_child') for s in p.get('styles', ())) for p in passes_list):
+        return False
+    known_lines = {p['line'] for p in passes_list}
+    meshes = live.scene['meshes']
+    # Pre-validate that all newly added meshes only reference existing lines & style nodes
+    per_pass_add = []
+    for p_item in passes_list:
+        line_name = p_item['line']
+        style_nodes = p_item.get('style_nodes') or []
+        # Use first (base) index for each style_node key (preview_maps.expand_passes appends child copies)
+        indices = {}
+        for i, key in enumerate(style_nodes):
+            if key not in indices:
+                indices[key] = i
+        new_fsids = []
+        new_sels = []
+        for idx in added_indices:
+            mesh = meshes[idx]
+            for lp in mesh.get('line_passes', ()):
+                if lp['line'] not in known_lines:
+                    return False
+            faces = len(mesh.get('faces', mesh.get('triangles', ())))
+            lp = next((x for x in mesh.get('line_passes', ()) if x['line'] == line_name), None)
+            values = lp['face_line_sets'] if lp else [None] * faces
+            if len(values) != faces:
+                return False
+            unique = set(values)
+            for k in unique:
+                if k is not None and k not in indices:
+                    return False
+            sel_map = lp.get('selected_edges', {}) if lp else {}
+            for k, pairs in sel_map.items():
+                if pairs and k not in indices:
+                    return False
+            if len(unique) == 1:
+                fsid = np.full(faces, indices.get(next(iter(unique)), -1), np.int32)
+            else:
+                fsid = np.asarray([indices.get(k, -1) for k in values], dtype=np.int32)
+            new_fsids.append(fsid)
+            new_sels.append({indices[k]: pairs for k, pairs in sel_map.items() if k in indices})
+        per_pass_add.append((p_item, new_fsids, new_sels))
+    for p_item, new_fsids, new_sels in per_pass_add:
+        p_item['face_style_ids'].extend(new_fsids)
+        if 'selected_edges' in p_item and p_item['selected_edges'] is not None:
+            p_item['selected_edges'].extend(new_sels)
+    return True
 
 
 def _prepare(camera_name,aspect,destination=""):
@@ -502,6 +559,48 @@ def _prepare(camera_name,aspect,destination=""):
     if vp._watchers_stale:vp._watch_scene()
     from . import preview_settings
     settings=preview_settings.load()
+    inc_added = []
+    inc_removed = []
+    inc_delete_only = False
+    if vp._incremental_mesh_dirty and not vp._gpu_rebuild:
+        vp._incremental_mesh_dirty = False
+        if not vp._pending_target_handles:
+            vp._incremental_changed_hashes.clear()
+        vp._flush_incremental_watchers()
+        if vp._gpu_scene is not None and not vp._gpu_scene.empty and _passes is not None and not vp._gpu_graph_dirty:
+            inc = vp._gpu_scene.apply_incremental_mesh_changes(path, settings, camera)
+            if inc is None:
+                vp._gpu_rebuild = True
+                vp._gpu_graph_dirty = True
+                vp._watchers_stale = True
+            else:
+                inc_kind, inc_removed, inc_added = inc
+                if inc_removed:
+                    rem_set = set(inc_removed)
+                    _deferred_entries = [e for e in _deferred_entries if e[3] not in rem_set]
+                    for p_item in _passes:
+                        dc = p_item.get('deferred_cache')
+                        if dc:
+                            for r_id in inc_removed:
+                                dc.pop(r_id, None)
+                        fsids = p_item.get('face_style_ids')
+                        if fsids:
+                            for r_id in inc_removed:
+                                if 0 <= r_id < len(fsids):
+                                    fsids[r_id] = np.full(len(fsids[r_id]), -1, np.int32)
+                if inc_kind == 'appended':
+                    if not _extend_passes_for_new_meshes(_passes, vp._gpu_scene, inc_added):
+                        vp._gpu_rebuild = True
+                        vp._gpu_graph_dirty = True
+                        vp._watchers_stale = True
+                        inc_added = []
+                elif inc_kind == 'delete_only':
+                    inc_delete_only = True
+        else:
+            vp._gpu_rebuild = True
+            vp._gpu_graph_dirty = True
+            vp._watchers_stale = True
+    if vp._watchers_stale:vp._watch_scene()
     if vp._gpu_graph_dirty:
         from .surface_lines import nodes
         if nodes():vp._gpu_rebuild=True
@@ -548,6 +647,24 @@ def _prepare(camera_name,aspect,destination=""):
             vp._gpu_scene.generation=vp._generation;_passes=None
             live=vp._gpu_scene;rebuilt=True;changed=False
         t_update_ms=(time.perf_counter()-t_u0)*1000.0
+    if inc_added and not rebuilt:
+        changed = True
+        live.changed_meshes = list(set(getattr(live, 'changed_meshes', ())) | set(inc_added))
+    has_active_cross = (
+        viewport_intersections_enabled()
+        and hasattr(live.gpu, 'intersections')
+        and _passes is not None
+        and any(s.get('intersections') or s.get('self_intersections') for p in _passes for s in p.get('styles', ()))
+    )
+    if inc_delete_only and has_active_cross and not rebuilt:
+        changed = True
+        live.changed_meshes = list(getattr(live, 'changed_meshes', ()))
+    if inc_delete_only and not has_active_cross and not rebuilt and not changed and not vp._gpu_graph_dirty and not vp._gpu_style_dirty and not _deferred_entries:
+        _key=(vp._generation,vp._gpu_rebuild,vp._gpu_graph_dirty,vp._gpu_style_dirty,surface_lines.preview_revision(),_preset_token(camera_name,aspect,destination))
+        vp._last_report.update(geometry_generation=vp._generation,geometry_updated=False,retained_geometry_reused=True,
+                              mesh_count=len(live.active_name_to_idx),triangles=live._total_triangles,
+                              prepare_ms=(time.perf_counter()-started)*1000)
+        return
     graph_dirty=vp._gpu_graph_dirty
     if graph_dirty:
         line_graph.refresh_scene(live.scene);_passes=None;vp._gpu_graph_dirty=False
@@ -797,6 +914,8 @@ def _prepare(camera_name,aspect,destination=""):
                     continue
                 for i in block_meshes:
                     mesh=meshes[i]
+                    if mesh.get('_tombstone'):
+                        continue
                     faces=item['face_style_ids'][i]
                     selected=item.get('selected_edges')
                     selected=None if selected is None else selected[i]
@@ -845,6 +964,8 @@ def _prepare(camera_name,aspect,destination=""):
                 rebuilt_meshes+=len(block_meshes)
                 for i in block_meshes:
                     mesh=meshes[i]
+                    if mesh.get('_tombstone'):
+                        continue
                     faces=item['face_style_ids'][i];selected=item.get('selected_edges')
                     selected=None if selected is None else selected[i]
                     strokes=for_pass(mesh,item) if mesh.get('_surface_strokes') else ()

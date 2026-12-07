@@ -85,7 +85,14 @@ _last_summary = {}
 _IGNORED_ATTRS = frozenset((
     'caching', 'frozen', 'nodeState', 'isHistoricallyInteresting', 'binMembership',
     'message', 'outColor', 'outColorR', 'outColorG', 'outColorB', 'outAlpha',
-    'outTransparency', 'outValue', 'hardwareShader', 'swatch', 'hyperLayout',
+    'outTransparency', 'outTransparencyR', 'outTransparencyG', 'outTransparencyB',
+    'outValue', 'hardwareShader', 'swatch', 'hyperLayout', 'materialInfo',
+    'raySampler', 'pointCamera', 'pointCameraX', 'pointCameraY', 'pointCameraZ',
+    'normalCamera', 'normalCameraX', 'normalCameraY', 'normalCameraZ',
+    'triangleNormalCamera', 'refPointCamera', 'rayDirection', 'rayOrigin',
+    'rayDepth', 'lightData', 'lightDataArray', 'tangentUCamera', 'tangentVCamera',
+    'objectId', 'pixelCenter', 'matrixEyeToWorld', 'matrixWorldToEye',
+    'uvCoord', 'uvFilterSize',
 ))
 
 _TOON_NODE_TYPES = (
@@ -789,6 +796,48 @@ def _pause_rtx_refine(ms=160):
     _rtx_refine_pending = False
 
 
+_NON_VP_EDITOR_TOKENS = (
+    'hypershade', 'nodeeditor', 'materialviewer', 'shaderball',
+    'renderview', 'arnoldrenderview', 'polytextureplacement', 'grapheditor',
+)
+
+
+def _is_non_viewport_editor_focused():
+    """True when the user is actively focused inside Hypershade, Node Editor, Render View, etc.
+    Used to yield background RTX progressive accumulation so shader graph editing never stutters."""
+    try:
+        try:
+            from PySide6 import QtWidgets
+        except ImportError:
+            from PySide2 import QtWidgets
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            for start_w in (app.focusWidget(), app.activeWindow()):
+                w = start_w
+                for _ in range(14):
+                    if w is None:
+                        break
+                    oname = (w.objectName() or '').lower()
+                    if oname:
+                        if 'modelpanel' in oname and 'shaderball' not in oname and 'materialviewer' not in oname:
+                            return False
+                        if any(tok in oname for tok in _NON_VP_EDITOR_TOKENS):
+                            return True
+                    wtitle = (w.windowTitle() or '').lower()
+                    if wtitle and any(tok in wtitle for tok in ('hypershade', 'node editor', 'render view', 'uv editor', 'graph editor')):
+                        return True
+                    w = w.parentWidget()
+    except Exception:
+        pass
+    try:
+        foc = (cmds.getPanel(withFocus=True) or '').lower()
+        if foc and any(tok in foc for tok in _NON_VP_EDITOR_TOKENS):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _schedule_rtx_refine(delay_ms=16):
     """Drive smooth interactive RTX progressive accumulation via debounced Qt QTimer + forced refresh."""
     global _rtx_refine_pending, _rtx_refine_timer
@@ -798,9 +847,12 @@ def _schedule_rtx_refine(delay_ms=16):
         return
     import time as _time
     delay = max(int(delay_ms), 16)
-    # Yield breathing room to Maya UI/Hypershade/evalDeferred when individual refine frames are heavy (>25ms)
-    if _rtx_last_refine_ms > 25.0:
-        delay = max(delay, min(int(_rtx_last_refine_ms * 0.65), 110))
+    # Yield breathing room to Maya UI/Hypershade/evalDeferred when individual refine frames are heavy (>18ms)
+    if _rtx_last_refine_ms > 18.0:
+        delay = max(delay, min(int(_rtx_last_refine_ms * 1.15), 180))
+    if _is_non_viewport_editor_focused():
+        cur_spp_sched = int(_library.rp_toon_rtx_samples()) if hasattr(_library, 'rp_toon_rtx_samples') else 0
+        delay = max(delay, 450 if cur_spp_sched >= 4 else 90)
     rem_cool = (_rtx_edit_cooldown_until - _time.perf_counter()) * 1000.0
     if rem_cool > delay:
         delay = int(rem_cool)
@@ -837,6 +889,24 @@ def _schedule_rtx_refine(delay_ms=16):
             if not preview_renderers.any_override_active():
                 return
             if not _library.rp_toon_rtx_needs_refine():
+                return
+            # When the user is actively working inside Hypershade / Node Editor / Render View,
+            # render up to 4 quick preview samples (for live shader-edit feedback) and then pause
+            # background progressive accumulation so Hypershade UI, Swatches & Material Viewer never freeze!
+            if _is_non_viewport_editor_focused():
+                cur_spp = int(_library.rp_toon_rtx_samples()) if hasattr(_library, 'rp_toon_rtx_samples') else 0
+                if cur_spp >= 4:
+                    _schedule_rtx_refine(450)
+                    return
+                t0 = _time.perf_counter()
+                cmds.refresh(currentView=True, force=True)
+                _rtx_last_refine_ms = (_time.perf_counter() - t0) * 1000.0
+                new_spp = int(_library.rp_toon_rtx_samples()) if hasattr(_library, 'rp_toon_rtx_samples') else cur_spp
+                if _library.rp_toon_rtx_needs_refine():
+                    if new_spp <= cur_spp or new_spp >= 4:
+                        _schedule_rtx_refine(450)
+                    else:
+                        _schedule_rtx_refine(max(90, int(_rtx_last_refine_ms * 1.5)))
                 return
             t0 = _time.perf_counter()
             cmds.refresh(currentView=True, force=True)
@@ -1060,6 +1130,13 @@ def _invalidate_shadows(*_):
         _schedule_rtx_refine(80)
 
 
+def _on_drag_release_shadows(*_):
+    """Reset shadows/RTX on 3D viewport drag release, but ignore drags inside Hypershade / Node Editor."""
+    if _is_non_viewport_editor_focused():
+        return
+    _invalidate_shadows()
+
+
 def _invalidate_lights_only(*_):
     """Non-blocking light-only invalidation (light add/delete/undo): refreshes C++ light scan & resets samples
     without blocking on waitIdle() or forcing full geometry/bucket rebuilds."""
@@ -1188,9 +1265,13 @@ def _node_added(node, *_):
         mark_dirty()
         return
     if t in _MAYA_LIGHT_TYPES:
+        if _is_internal_preview_geom(node):
+            return
         _invalidate_lights_only()
         return
     if t in _TOON_NODE_TYPES:
+        if _is_internal_preview_geom(node):
+            return
         _watch_single_obj(node)
         if t == 'aiSkyDomeLight':
             _sky_dirty = True
@@ -1235,9 +1316,13 @@ def _node_removed(node, *_):
         mark_dirty()
         return
     if t in _MAYA_LIGHT_TYPES:
+        if _is_internal_preview_geom(node):
+            return
         _invalidate_lights_only()
         return
     if t in _TOON_NODE_TYPES:
+        if _is_internal_preview_geom(node):
+            return
         if t == 'aiSkyDomeLight':
             _sky_dirty = True
             mark_dirty()
@@ -1350,6 +1435,13 @@ def _on_sg_members_modified(sg_obj, *_):
         utils.executeDeferred(_flush_sg_checks)
 
 
+_SG_SHADER_PLUGS = frozenset((
+    'surfaceShader', 'aiSurfaceShader', 'ai_surface_shader',
+    'volumeShader', 'aiVolumeShader', 'displacementShader', 'aiDisplacementShader',
+    'miMaterialShader', 'imageShader',
+))
+
+
 def _attr_changed(msg, plug, other_plug=None, *_):
     flags = (
         om.MNodeMessage.kAttributeSet
@@ -1370,13 +1462,11 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             # color/texture connection or visibility changes require instant Python IBL reload.
             if not (msg & (om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken)) and attr_name != 'visibility':
                 return
-        if node_obj.hasFn(om.MFn.kShadingEngine) and attr_name in ('dagSetMembers', 'dnSetMembers', 'groupNodes', 'memberWireframeColor'):
-            # Never call MFnSet.getMembers() synchronously inside addAttributeChangedCallback:
-            # Maya's `sets -e -fe` splits whole-mesh assignments into per-face groupParts mid-command,
-            # and querying getMembers() here corrupts the active `sets` command with
-            # "Error while parsing arguments". Membership edits are safely tracked by
-            # MObjectSetMessage.addSetMembersModifiedCallback (_on_sg_members_modified).
-            return
+        if node_obj.hasFn(om.MFn.kShadingEngine):
+            # Ignore set membership (handled safely by _on_sg_members_modified) and non-shader
+            # Hypershade UI/partition/materialInfo plugs on shadingEngines.
+            if attr_name not in _SG_SHADER_PLUGS:
+                return
     except Exception:
         pass
     global _watchers_stale, _geom_dirty, _sky_dirty
@@ -1536,7 +1626,7 @@ def _start_scene_callbacks():
         _callbacks.append(om.MEventMessage.addEventCallback('playbackModeChanged', _on_playback_mode_changed))
     except Exception:
         pass
-    _callbacks.append(om.MEventMessage.addEventCallback('DragRelease', _invalidate_shadows))
+    _callbacks.append(om.MEventMessage.addEventCallback('DragRelease', _on_drag_release_shadows))
     for ev in ('displayLayerVisibilityChanged', 'displayLayerChange', 'displayLayerManagerChange'):
         try:
             _callbacks.append(om.MEventMessage.addEventCallback(ev, _invalidate_shadows))
