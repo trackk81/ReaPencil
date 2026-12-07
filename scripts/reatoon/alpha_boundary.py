@@ -107,8 +107,11 @@ def selected_meshes():
             result.extend(cmds.listRelatives(node,allDescendents=True,type='mesh',fullPath=True) or [])
         elif cmds.nodeType(node) in ('lambert','blinn','phong','phongE','aiStandardSurface','standardSurface','rampShader'):
             for sg in cmds.listConnections(node,type='shadingEngine') or []:
+                seen_bases=set()
                 for member in cmds.sets(sg,q=True) or []:
-                    base=member.split('.')[0]
+                    base=member.split('.',1)[0]
+                    if base in seen_bases:continue
+                    seen_bases.add(base)
                     result.extend(cmds.ls(base,type='mesh',long=True) or
                                   cmds.listRelatives(base,shapes=True,noIntermediate=True,fullPath=True,type='mesh') or [])
     return sorted(set(n for n in result if not cmds.getAttr(n+'.intermediateObject')))
@@ -177,10 +180,10 @@ def end_export_cache():
 def material_sources(shape, engines=None):
     if engines is None:
         from .maya_scene import _dag
-        from .mesh_surface import mesh_function
+        from .mesh_surface import mesh_function, connected_shaders
         path=_dag(shape);fn=mesh_function(path)
         if fn is None:return {}
-        engines,ids=fn.getConnectedShaders(path.instanceNumber())
+        engines,_=connected_shaders(path, fn, need_face_ids=False)
     sources={}
     cache=_sg_source_cache
     for index,sg in enumerate(engines):
@@ -300,7 +303,8 @@ def transform_mesh(mesh,path,evaluated,config,_cell_cache=None,_triangle_budget=
     uvset=fn.currentUVSetName();uvs=[];maps={};face_cells={};face_sources={};stats=[]
     sources=config['sources']
     if 'all' not in sources:
-        current={};engines,_=om.MFnMesh(path).getConnectedShaders(path.instanceNumber())
+        from .mesh_surface import connected_shaders
+        current={};engines,_=connected_shaders(path, need_face_ids=False)
         for index,sg in enumerate(engines):
             shaders=cmds.listConnections(om.MFnDependencyNode(sg).name()+'.surfaceShader',s=True,d=False) or []
             if not shaders:continue

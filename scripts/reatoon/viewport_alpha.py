@@ -100,11 +100,11 @@ def split_dependencies(shape, sg_cache=None):
     """Return (surface_shaders, opacity_upstream_nodes) for a mesh shape."""
     shaders_out=set()
     opacity_out=set()
-    from .mesh_surface import mesh_function
+    from .mesh_surface import mesh_function, connected_shaders
     path=om.MSelectionList().add(shape).getDagPath(0)
     fn=mesh_function(path)
     if fn is None:return shaders_out, opacity_out
-    engines,_=fn.getConnectedShaders(path.instanceNumber())
+    engines,_=connected_shaders(path, fn, need_face_ids=False)
     for engine in engines:
         sg_name=om.MFnDependencyNode(engine).name()
         if sg_cache is not None and sg_name in sg_cache:
@@ -159,10 +159,13 @@ def configuration(shape, dependency_node=None, engines=None):
         # Skip Arnold aiToon/aiMatte decal/glass overlays (handled natively by ToonTransparentPass;
         # CPU marching-squares cutout slicing on smooth-lv2 dirt decals burns ~9s on startup).
         from .maya_scene import _dag
-        from .mesh_surface import mesh_function
-        _p=_dag(shape);_fn=mesh_function(_p)
-        if _fn is not None:
-            _engines,_=_fn.getConnectedShaders(_p.instanceNumber())
+        from .mesh_surface import mesh_function, connected_shaders
+        _engines = engines
+        if _engines is None:
+            _p=_dag(shape);_fn=mesh_function(_p)
+            if _fn is not None:
+                _engines,_=connected_shaders(_p, _fn, need_face_ids=False)
+        if _engines is not None:
             filtered={}
             for k,v in found.items():
                 idx=int(k)

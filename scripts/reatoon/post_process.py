@@ -1132,8 +1132,13 @@ def find_selected_volume_box():
                 sgs = cmds.listConnections(obj, source=False, destination=True, type='shadingEngine') or []
                 for sg in sgs:
                     members = cmds.sets(sg, query=True) or []
+                    seen_bases = set()
                     for m in members:
-                        m_long = (cmds.ls(m, long=True) or [m])[0]
+                        base = m.split('.', 1)[0]
+                        if base in seen_bases:
+                            continue
+                        seen_bases.add(base)
+                        m_long = (cmds.ls(base, long=True) or [base])[0]
                         if cmds.nodeType(m_long) == 'mesh':
                             pars = cmds.listRelatives(m_long, parent=True, fullPath=True) or []
                             return (pars[0] if pars else m_long), m_long, obj.split('|')[-1]

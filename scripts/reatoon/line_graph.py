@@ -417,7 +417,8 @@ def refresh_scene(scene):
             continue
         path = _dag(mesh["name"])
         if enabled:
-            shading_engines, ids = om.MFnMesh(path).getConnectedShaders(path.instanceNumber())
+            from .mesh_surface import connected_shaders
+            shading_engines, ids = connected_shaders(path, need_face_ids=True)
             shaders = []
             for sg in shading_engines:
                 incoming = _incoming(om.MFnDependencyNode(sg).name() + ".surfaceShader")

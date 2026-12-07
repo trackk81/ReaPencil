@@ -3,7 +3,7 @@ import ctypes
 import numpy as np
 from maya import cmds
 from maya.api import OpenMaya as om
-from .mesh_surface import mesh_function,surface_input_changed
+from .mesh_surface import mesh_function,surface_input_changed,connected_shaders
 _key=None
 rebuilds=0
 _watching=False
@@ -46,7 +46,7 @@ def sync():
         # these placeholders raise kFailure, including their instance paths.
         if fn is None:
             empty_meshes.append(name);continue
-        engines,ids=fn.getConnectedShaders(path.instanceNumber());shaders=[]
+        engines,ids=connected_shaders(path, fn, need_face_ids=True);shaders=[]
         for engine in engines:
             source=cmds.listConnections(om.MFnDependencyNode(engine).name()+'.surfaceShader',source=True,destination=False) or []
             shaders.append(source[0] if source else '')

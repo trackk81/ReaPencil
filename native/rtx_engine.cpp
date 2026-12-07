@@ -2424,6 +2424,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         lastGeneratedCount = 0;
         return false;
     }
+    void releaseFeature() {}
     void shutdown() {
         available = false;
         maxMultiplier = 1;

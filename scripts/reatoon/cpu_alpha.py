@@ -147,7 +147,8 @@ def transform_mesh(mesh,path,evaluated,config):
     else:good[:]=False
     sources=config['sources']
     if 'all' not in sources:
-        current={};engines,_=om.MFnMesh(path).getConnectedShaders(path.instanceNumber())
+        from .mesh_surface import connected_shaders
+        current={};engines,_=connected_shaders(path, need_face_ids=False)
         for i,sg in enumerate(engines):
             shaders=cmds.listConnections(om.MFnDependencyNode(sg).name()+'.surfaceShader',s=True,d=False) or []
             if not shaders:continue

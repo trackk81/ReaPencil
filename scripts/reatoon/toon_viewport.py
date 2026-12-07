@@ -1380,6 +1380,28 @@ def _sg_real_members(sg_obj):
     return viewport._sg_real_members(sg_obj)
 
 
+def _sync_pending_sg_snapshots():
+    """Update cached SG member snapshots for any pending handles already reflected in a full sync()."""
+    if not _pending_sg_handles:
+        return
+    seen = set()
+    for handle in list(_pending_sg_handles):
+        try:
+            if not handle.isValid() or not handle.isAlive():
+                continue
+            key = handle.hashCode()
+            if key in seen:
+                continue
+            seen.add(key)
+            sg_obj = handle.object()
+            if sg_obj.hasFn(om.MFn.kShadingEngine):
+                cur = _sg_real_members(sg_obj)
+                if cur is not None:
+                    _sg_snapshots[key] = cur
+        except RuntimeError:
+            continue
+
+
 def _flush_sg_checks():
     global _sg_flush_scheduled
     _sg_flush_scheduled = False
@@ -9232,6 +9254,7 @@ def sync(force=False):
             sg_uv1_nodes.clear()
 
     if native_mesh_records is None:
+        from .mesh_surface import connected_shaders
         it = om.MItDag(om.MItDag.kDepthFirst, om.MFn.kMesh)
         while not it.isDone():
             try:
@@ -9240,7 +9263,7 @@ def sync(force=False):
                     fn = om.MFnMesh(path)
                     n_poly = fn.numPolygons
                     if n_poly > 0:
-                        engines, face_sg_ids = fn.getConnectedShaders(path.instanceNumber())
+                        engines, face_sg_ids = connected_shaders(path, fn, need_face_ids=True)
                         sg_names = [om.MFnDependencyNode(e).name() for e in engines]
                         used_sgs.update(sg_names)
                         fp_name = path.fullPathName()
@@ -9443,6 +9466,7 @@ def sync(force=False):
         proxy_sig,
     )
     if (not force) and (_library is not None) and (cur_cpp_sig == _last_cpp_sync_sig):
+        _sync_pending_sg_snapshots()
         _dirty = False
         return _last_summary
 
@@ -9511,6 +9535,7 @@ def sync(force=False):
         _library.rp_toon_end()
         _last_cpp_sync_sig = cur_cpp_sig
 
+    _sync_pending_sg_snapshots()
     _dirty = False
     _last_summary = dict(
         enabled=enabled(),

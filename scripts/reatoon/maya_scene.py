@@ -479,7 +479,8 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
         # query can fail even though the shape node itself still exists.
         if source_fn is None:
             continue
-        shading_engines, ids = source_fn.getConnectedShaders(path.instanceNumber())
+        from .mesh_surface import connected_shaders
+        shading_engines, ids = connected_shaders(path, source_fn, need_face_ids=True)
         if as_arrays:ids=np.asarray(ids,dtype=np.int64)
         if alpha_configuration is not None:
             try:
