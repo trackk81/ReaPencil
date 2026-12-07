@@ -42,7 +42,7 @@ def prepare_intersections_arrays(meshes):
     """Pure-NumPy (GIL-releasing) CPU prep for an intersections_only GPUScene page."""
     offsets = np.cumsum([0] + [len(m['vertices']) for m in meshes])
     vertices = np.concatenate([np.asarray(m['vertices'], np.float64) for m in meshes])
-    triangles, owners, triangle_faces, global_faces = [], [], [], []
+    triangles, owners, triangle_faces, global_faces, local_tids = [], [], [], [], []
     face_offset = 0
     for mi, mesh in enumerate(meshes):
         offset = offsets[mi]
@@ -59,6 +59,7 @@ def prepare_intersections_arrays(meshes):
         owners.append(np.full(len(tris), mi, np.int32))
         triangle_faces.append(tfaces)
         global_faces.append(tfaces + face_offset)
+        local_tids.append(np.arange(len(tris), dtype=np.int32))
         face_offset += len(faces)
     triangles = np.concatenate(triangles).astype(np.int32)
     centroids = vertices[triangles[:, 0]] + vertices[triangles[:, 1]] + vertices[triangles[:, 2]]
@@ -71,6 +72,7 @@ def prepare_intersections_arrays(meshes):
         ordered_owners=np.concatenate(owners).astype(np.int32)[order],
         ordered_tfaces=np.concatenate(triangle_faces).astype(np.int32)[order],
         ordered_gfaces=np.concatenate(global_faces).astype(np.int32)[order],
+        ordered_local_tids=np.concatenate(local_tids).astype(np.int32)[order],
         face_offset=face_offset,
         mesh_face_offsets=np.cumsum([0] + [len(m['faces']) for m in meshes]),
         face_style_values=np.concatenate([np.full(len(m['faces']), i, np.int32) for i, m in enumerate(meshes)]),
@@ -101,6 +103,7 @@ class GPUScene:
             ordered_owners = precomputed['ordered_owners']
             ordered_tfaces = precomputed['ordered_tfaces']
             ordered_gfaces = precomputed['ordered_gfaces']
+            ordered_local_tids = precomputed['ordered_local_tids']
             face_offset = precomputed['face_offset']
             self._mesh_face_offsets = precomputed['mesh_face_offsets']
             self._face_style_values = precomputed['face_style_values']
@@ -110,7 +113,7 @@ class GPUScene:
         else:
             self.offsets = np.cumsum([0]+[len(m['vertices']) for m in meshes])
             vertices = np.concatenate([np.asarray(m['vertices'], np.float64) for m in meshes])
-            triangles, owners, triangle_faces, global_faces = [], [], [], []
+            triangles, owners, triangle_faces, global_faces, local_tids = [], [], [], [], []
             topology_start=time.perf_counter()
             face_offset = 0
             if self.intersections_only:
@@ -130,6 +133,7 @@ class GPUScene:
                     owners.append(np.full(len(tris), mi, np.int32))
                     triangle_faces.append(tfaces)
                     global_faces.append(tfaces + face_offset)
+                    local_tids.append(np.arange(len(tris), dtype=np.int32))
                     face_offset += len(faces)
                 self.topology_ms=(time.perf_counter()-topology_start)*1000
             else:
@@ -150,6 +154,7 @@ class GPUScene:
                     owners.append(np.full(len(tris),mi,np.int32))
                     triangle_faces.append(tfaces)
                     global_faces.append(tfaces+face_offset)
+                    local_tids.append(np.arange(len(tris), dtype=np.int32))
                     pairs.append(p['pairs']+offset)
                     ranges.append(np.column_stack((p['starts']+edge_offset,p['counts'])))
                     adjacent.append(p['owners']+face_offset)
@@ -180,8 +185,10 @@ class GPUScene:
             ordered_owners = np.concatenate(owners).astype(np.int32)[order]
             ordered_tfaces = np.concatenate(triangle_faces).astype(np.int32)[order]
             ordered_gfaces = np.concatenate(global_faces).astype(np.int32)[order]
+            ordered_local_tids = np.concatenate(local_tids).astype(np.int32)[order]
             self._mesh_face_offsets = np.cumsum([0]+[len(m['faces']) for m in meshes])
             self._face_style_values = np.concatenate([np.full(len(m['faces']),i,np.int32) for i,m in enumerate(meshes)])
+        self._triangle_local_ids = ordered_local_tids
         self.base = 1 << (self.triangle_count-1).bit_length()
         if self.base > 2**24:
             raise ValueError('GPU BVH allocation exceeds viewport budget')
@@ -240,6 +247,8 @@ class GPUScene:
             self.cross_output_owners = shared_scratch['cross_output_owners']
             self.cross_mesh_pairs = shared_scratch['cross_mesh_pairs']
             self.cross_sourceplanes = shared_scratch['cross_sourceplanes']
+            if 'cross_source_tris' in shared_scratch:
+                self.cross_source_tris = shared_scratch['cross_source_tris']
             self.counter = shared_scratch['counter']
             self.candidates = shared_scratch['candidates']
             self.modes = shared_scratch['modes']

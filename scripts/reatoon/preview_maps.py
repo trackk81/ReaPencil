@@ -186,29 +186,80 @@ def edge_uv(mesh,data,style):
 def route_edges(item,mesh,data):
     """Partition static flags once; GPU resolves silhouette priority per view."""
     from .brush_channels import FEATURES,PRIORITY
-    for owner in np.unique(data['owners']):
-        selected=np.flatnonzero(data['owners']==owner);routes=item.get('_map_routes',{}).get(int(owner))
+    owners=data['owners']
+    n_total=len(owners)
+    if not n_total:
+        return
+    o_min=int(owners.min());o_max=int(owners.max())
+    uniq_owners=(o_min,) if o_min==o_max else np.unique(owners)
+    has_vids='vertex_ids' in data
+    for owner in uniq_owners:
+        oi=int(owner)
+        full_owner=(len(uniq_owners)==1)
+        selected=None if full_owner else np.flatnonzero(owners==owner)
+        routes=item.get('_map_routes',{}).get(oi)
         groups=[]
-        if not routes:groups=[(selected,int(owner),None)]
+        if not routes:
+            groups=[(selected,oi,None)]
         else:
-            base=item['styles'][int(owner)];flags=data['static_flags'][selected]
-            eligible=data['outline_eligible'][selected]
-            boundary=(flags&2)!=0
+            base=item['styles'][oi]
+            flags=data['static_flags'] if full_owner else data['static_flags'][selected]
+            eligible=data['outline_eligible'] if full_owner else data['outline_eligible'][selected]
+            any_bits=int(np.bitwise_or.reduce(flags)) if len(flags) else 0
+            has_boundary=(any_bits&2)!=0
+            boundary=((flags&2)!=0) if has_boundary else None
             if base.get('outline'):
-                groups.append((selected[eligible & ~boundary],routes['outline'],False))
-            if base.get('open_edges'):groups.append((selected[boundary],routes['open'],False))
-            remaining=~boundary
-            for name in PRIORITY:
-                if name in ('outline','open','intersection'):continue
-                chosen=remaining & ((flags & (1<<FEATURES.index(name)))!=0)
-                if chosen.any():groups.append((selected[chosen],routes[name],False))
-                remaining[chosen]=False
+                out_mask=(eligible & ~boundary) if has_boundary else eligible
+                if full_owner and bool(out_mask.all()):
+                    groups.append((None,routes['outline'],False))
+                else:
+                    sub_ids=np.flatnonzero(out_mask) if full_owner else selected[out_mask]
+                    groups.append((sub_ids,routes['outline'],False))
+            if base.get('open_edges') and has_boundary:
+                sub_ids=np.flatnonzero(boundary) if full_owner else selected[boundary]
+                groups.append((sub_ids,routes['open'],False))
+            if any_bits & ~2:
+                remaining=(~boundary) if has_boundary else None
+                for name in PRIORITY:
+                    if name in ('outline','open','intersection'):continue
+                    bit=1<<FEATURES.index(name)
+                    if not (any_bits & bit):continue
+                    hit=(flags & bit)!=0
+                    chosen=(remaining & hit) if remaining is not None else hit
+                    if chosen.any():
+                        sub_ids=np.flatnonzero(chosen) if full_owner else selected[chosen]
+                        groups.append((sub_ids,routes[name],False))
+                        if remaining is None:
+                            remaining=~chosen
+                        else:
+                            remaining[chosen]=False
         for ids,target,dynamic in groups:
-            if not len(ids):continue
-            subset={k:(v[ids] if isinstance(v,np.ndarray) and len(v)==len(data['owners']) else v) for k,v in data.items()}
-            if dynamic is not None:subset['dynamic']=np.zeros(len(ids),bool)
+            if ids is not None and not len(ids):continue
             style=item['styles'][target]
-            try:uv=edge_uv(mesh,subset,style)
+            need_uv=geo.active(style)
+            if ids is None:
+                subset={
+                    'points':data['points'],
+                    'parameters':data['parameters'],
+                    'static_flags':data['static_flags'],
+                    'outline_eligible':data['outline_eligible'],
+                    '_dynamic_zero':dynamic is False,
+                    'dynamic':data['dynamic'] if dynamic is None else None,
+                }
+                if has_vids:subset['vertex_ids']=data['vertex_ids']
+                if need_uv:subset['edge_ids']=data['edge_ids']
+            else:
+                subset={
+                    'points':data['points'][ids],
+                    'parameters':data['parameters'][ids],
+                    'static_flags':data['static_flags'][ids],
+                    'outline_eligible':data['outline_eligible'][ids],
+                    '_dynamic_zero':dynamic is False,
+                    'dynamic':data['dynamic'][ids] if dynamic is None else None,
+                }
+                if has_vids:subset['vertex_ids']=data['vertex_ids'][ids]
+                if need_uv:subset['edge_ids']=data['edge_ids'][ids]
+            try:uv=edge_uv(mesh,subset,style) if need_uv else None
             except (ValueError,RuntimeError) as e:
                 warn(e);uv=None
                 # Per-mesh invalid UVs must not paint an arbitrary texel.
@@ -255,28 +306,51 @@ def triangle_uv(mesh,indices,style):
     return values
 
 
-def cross_uv(item,scene,points,parameters,owners):
+def cross_uv(item,scene,points,parameters,owners,sources=None):
     output=[]
+    use_sources=(sources is not None and len(sources)==len(owners))
     for owner in np.unique(owners):
         ids=np.flatnonzero(owners==owner);target=item.get('_map_routes',{}).get(int(owner),{}).get('intersection',int(owner))
         style=item['styles'][target]
         if not geo.active(style):output.append((ids,target,None));continue
         # Match the actual incident polygon's line set, not an unrelated
         # polygon on the same mesh. Stable mesh order resolves shared owners.
-        mesh_ids=(parameters[ids,:,3]/2-1).astype(int)
         chosen=np.full(len(ids),-1,np.int32);triangles=np.zeros(len(ids),np.int64)
-        for mesh_id in np.unique(mesh_ids):
-            face_styles=np.asarray(item['face_style_ids'][mesh_id])
-            if not np.any(face_styles==owner):continue
-            rows=np.flatnonzero(np.any(mesh_ids==mesh_id,axis=1) & (chosen<0))
-            if not len(rows):continue
-            mesh=scene['meshes'][mesh_id]
-            try:
-                tids=closest_triangles(mesh,points[ids[rows]])
-                faces=np.asarray(mesh.get('triangle_faces',np.arange(len(mesh['triangles']))))[tids]
-                match=face_styles[faces]==owner
-                chosen[rows[match]]=mesh_id;triangles[rows[match]]=tids[match]
-            except (ValueError,RuntimeError) as e:warn(e)
+        if use_sources:
+            src=sources[ids]
+            swap=src[:,1,0]<src[:,0,0]
+            m0=np.where(swap,src[:,1,0],src[:,0,0]);t0=np.where(swap,src[:,1,1],src[:,0,1])
+            m1=np.where(swap,src[:,0,0],src[:,1,0]);t1=np.where(swap,src[:,0,1],src[:,1,1])
+            for m_arr,t_arr in ((m0,t0),(m1,t1)):
+                rem=np.flatnonzero(chosen<0)
+                if not len(rem):break
+                sub_m=m_arr[rem]
+                for mesh_id in np.unique(sub_m):
+                    mid=int(mesh_id)
+                    face_styles=np.asarray(item['face_style_ids'][mid])
+                    if not np.any(face_styles==owner):continue
+                    rows=rem[sub_m==mid]
+                    mesh=scene['meshes'][mid]
+                    tids=t_arr[rows]
+                    tf=mesh.get('triangle_faces')
+                    faces=np.asarray(tf)[tids] if tf is not None else tids
+                    match=face_styles[faces]==owner
+                    if np.any(match):
+                        chosen[rows[match]]=mid;triangles[rows[match]]=tids[match]
+        else:
+            mesh_ids=(parameters[ids,:,3]/2-1).astype(int)
+            for mesh_id in np.unique(mesh_ids):
+                face_styles=np.asarray(item['face_style_ids'][mesh_id])
+                if not np.any(face_styles==owner):continue
+                rows=np.flatnonzero(np.any(mesh_ids==mesh_id,axis=1) & (chosen<0))
+                if not len(rows):continue
+                mesh=scene['meshes'][mesh_id]
+                try:
+                    tids=closest_triangles(mesh,points[ids[rows]])
+                    faces=np.asarray(mesh.get('triangle_faces',np.arange(len(mesh['triangles']))))[tids]
+                    match=face_styles[faces]==owner
+                    chosen[rows[match]]=mesh_id;triangles[rows[match]]=tids[match]
+                except (ValueError,RuntimeError) as e:warn(e)
         for mesh_id in np.unique(chosen):
             rows=np.flatnonzero(chosen==mesh_id);sel=ids[rows];draw_target=target
             try:

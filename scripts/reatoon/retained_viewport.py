@@ -861,8 +861,7 @@ def _prepare(camera_name,aspect,destination=""):
             first_edge=edge_total
             intersections_on = viewport_intersections_enabled() and hasattr(live.gpu, 'intersections')
             defer_cross=(intersections_on and reuse and not flushing and not drawing_dirty
-                         and _defer_intersections_active()
-                         and not item.get('_maps_configured'))
+                         and _defer_intersections_active())
             cross_first=_library.rt_group_count()
             cross_total_before=total;cross_batches_before=batch_count
             if not intersections_on:
@@ -896,7 +895,7 @@ def _prepare(camera_name,aspect,destination=""):
                 parameters=gpu.cross_planes.copy();parameters[:,:,3]=(parameters[:,:,3]+1)*2
                 cross_points=cross.reshape(-1,2,4)[:,:,:3]
                 if item.get('_maps_configured'):
-                    for ids,target,uv in preview_maps.cross_uv(item,live.scene,cross_points,parameters,owners):
+                    for ids,target,uv in preview_maps.cross_uv(item,live.scene,cross_points,parameters,owners,sources=getattr(gpu,'cross_sources',None)):
                         submit(cross_points[ids],parameters[ids],styles,np.full(len(ids),target,np.int32),map_uv=uv)
                 else:submit(cross_points,parameters,styles,owners)
                 cross_owners_count=len(owners)
@@ -1020,7 +1019,8 @@ def _prepare(camera_name,aspect,destination=""):
                         data['parameters']=parameters
                         if vertex_ids is not None:data['vertex_ids']=vertex_ids
                         for subset,target,uv in preview_maps.route_edges(item,mesh,data):
-                            q=subset['parameters'].copy();q[:,0,3]=2*(i+1)+subset['dynamic']
+                            q=subset['parameters']
+                            q[:,0,3]=2*(i+1) if subset.get('_dynamic_zero') else 2*(i+1)+subset['dynamic']
                             submit(subset['points'],q,styles,np.full(len(q),target,np.int32),subset.get('vertex_ids'),subset['static_flags'],subset['outline_eligible'],map_uv=uv)
                     else:submit(data['points'],parameters,styles,data['owners'],vertex_ids,data['static_flags'],data['outline_eligible'])
                     edge_total+=len(data['owners'])

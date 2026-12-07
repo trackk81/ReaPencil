@@ -732,8 +732,27 @@ class LiveScene:
                         try:
                             candidate=om1.MFnDependencyNode(fn.object()).findPlug('outSmoothMesh',False)
                             p2=om.MFnDependencyNode(path.node()).findPlug('outSmoothMesh',False).asMObject()
-                            _,tri2=om.MFnMesh(p2).getTriangles()
-                            plug=candidate if np.array_equal(np.asarray(tri2).reshape(-1,3),mesh_dict['triangles']) else None
+                            fn_sm=om.MFnMesh(p2)
+                            expected_verts=self.gpu.offsets[i+1]-self.gpu.offsets[i]
+                            ok=(fn_sm.numVertices==expected_verts)
+                            if ok:
+                                # Compare polygon face topology rather than getTriangles(), because Maya
+                                # dynamically flips internal quad triangulation diagonals as vertices deform.
+                                topo=mesh_dict.get('_gpu_topology')
+                                if topo is not None and 'face_counts' in topo and 'flat' in topo:
+                                    fc2,fv2=fn_sm.getVertices()
+                                    ok=(np.array_equal(np.asarray(fc2,np.int32),topo['face_counts'])
+                                        and np.array_equal(np.asarray(fv2,np.int32),topo['flat']))
+                                elif 'faces' in mesh_dict and len(mesh_dict['faces']):
+                                    fc2,fv2=fn_sm.getVertices()
+                                    faces=mesh_dict['faces']
+                                    ok=(len(fc2)==len(faces)
+                                        and np.array_equal(np.asarray(fc2,np.int32),
+                                                           np.fromiter((len(f) for f in faces),np.int32,count=len(faces))))
+                                else:
+                                    _,tri2=fn_sm.getTriangles()
+                                    ok=np.array_equal(np.asarray(tri2).reshape(-1,3),mesh_dict['triangles'])
+                            plug=candidate if ok else None
                         except RuntimeError:
                             plug=None
                         self.smooth_plugs[i]=plug
