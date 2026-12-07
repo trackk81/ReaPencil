@@ -1,5 +1,5 @@
-"""Detached update installer: waits for Maya, never terminates it."""
-import ctypes,importlib.util,json,os,sys,time,traceback
+"""Detached update installer: waits for Maya, installs, and optionally restarts Maya."""
+import ctypes,importlib.util,json,os,subprocess,sys,time,traceback
 from pathlib import Path
 
 def maya_running():
@@ -24,7 +24,29 @@ def maya_running():
                 return False
     finally:k.CloseHandle(handle)
 
-def main(job_path,running=maya_running,sleep=time.sleep,notify=True):
+def _launch_maya(maya_exe,env_restore=None,launcher=None):
+    exe=Path(maya_exe)
+    if not exe.is_file() or exe.name.casefold()!='maya.exe':
+        return False
+    launch_env=dict(os.environ)
+    if isinstance(env_restore,dict):
+        for key,val in env_restore.items():
+            if val is None:launch_env.pop(key,None)
+            else:launch_env[key]=str(val)
+    else:
+        launch_env.pop('MAYA_SKIP_USERSETUP_PY',None)
+        launch_env.pop('PYTHONNOUSERSITE',None)
+    if launcher is not None:
+        launcher(str(exe),launch_env)
+        return True
+    flags=0
+    if sys.platform=='win32':
+        flags=getattr(subprocess,'DETACHED_PROCESS',0)|getattr(subprocess,'CREATE_NEW_PROCESS_GROUP',0)
+    subprocess.Popen([str(exe)],env=launch_env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL,creationflags=flags,close_fds=True)
+    return True
+
+def main(job_path,running=maya_running,sleep=time.sleep,notify=True,launcher=None):
     if __package__:
         from .update_core import verify_payload
     else:
@@ -37,7 +59,10 @@ def main(job_path,running=maya_running,sleep=time.sleep,notify=True):
         while running():
             if job_path.with_name('cancel').exists():report('cancelled');return
             if time.monotonic()>deadline:raise RuntimeError('24시간 내 Maya가 종료되지 않아 설치를 취소했습니다.')
-            sleep(2)
+            sleep(0.5)
+        if job_path.with_name('cancel').exists():report('cancelled');return
+        # Allow Windows a brief moment to release plugin/DLL handles after process exit.
+        sleep(0.5)
         if job_path.with_name('cancel').exists():report('cancelled');return
         root=Path(job['payload']);verify_payload(root,job['version'])
         target=Path(job['install_dir']);previous=json.loads((target/'reatoon-install.json').read_text())
@@ -45,10 +70,26 @@ def main(job_path,running=maya_running,sleep=time.sleep,notify=True):
         report('installing')
         spec=importlib.util.spec_from_file_location('reapencil_update_installer',root/'tools/install.py')
         installer=importlib.util.module_from_spec(spec);spec.loader.exec_module(installer)
-        installer.install(modules_dir=job['modules_dir'],install_dir=target)
-        report('installed',message='Maya를 다시 실행하세요.')
-        if notify and sys.platform=='win32':
-            ctypes.windll.user32.MessageBoxW(None,'ReaPencil '+job['version']+' 업데이트 설치가 완료되었습니다.\nMaya를 다시 실행하세요.','ReaPencil 업데이트',0x40)
+        for attempt in range(4):
+            try:
+                installer.install(modules_dir=job['modules_dir'],install_dir=target)
+                break
+            except PermissionError:
+                if attempt>=3:raise
+                sleep(1.0)
+        restarted=False
+        if job.get('restart_maya') and job.get('maya_exe'):
+            try:
+                restarted=_launch_maya(job['maya_exe'],env_restore=job.get('env_restore'),launcher=launcher)
+            except Exception:
+                traceback.print_exc()
+                restarted=False
+        if restarted:
+            report('installed',restarted=True,message='업데이트가 완료되어 Maya를 다시 실행했습니다.')
+        else:
+            report('installed',restarted=False,message='Maya를 다시 실행하세요.')
+            if notify and sys.platform=='win32':
+                ctypes.windll.user32.MessageBoxW(None,'ReaPencil '+job['version']+' 업데이트 설치가 완료되었습니다.\nMaya를 다시 실행하세요.','ReaPencil 업데이트',0x40)
     except Exception:
         report('error',error=traceback.format_exc())
         if notify and sys.platform=='win32':

@@ -78,8 +78,7 @@ def install_menu(_attempt=0):
     def updates():
         from . import update_ui
         return update_ui.show()
-    cmds.menuItem(label=tr("업데이트 확인…"),command=lambda *_:_safe(updates))
-    cmds.menuItem(label=tr("업데이트 설치…"),command=lambda *_:_safe(updates))
+    cmds.menuItem(label=tr("업데이트"),command=lambda *_:_safe(updates))
     from . import i18n
     cmds.menuItem(divider=True)
     cmds.menuItem(label=tr('ReaPencil Settings…'),command=lambda *_:i18n.show_settings())

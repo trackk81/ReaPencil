@@ -74,6 +74,68 @@ class UpdateTests(unittest.TestCase):
             info=core.release_info(self.release(),'0.8.4');info['size']=3
             with self.assertRaisesRegex(ValueError,'SHA-256'):core.stage(info,Path(d))
 
+    def test_stage_reports_progress_and_supports_cancel(self):
+        import io,threading
+        class Response(io.BytesIO):
+            def geturl(self):return 'https://release-assets.githubusercontent.com/file'
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);archive=self.make_zip(p);raw=archive.read_bytes()
+            rel=self.release('0.8.5')
+            rel['assets'][0]['size']=len(raw)
+            rel['assets'][0]['digest']='sha256:'+hashlib.sha256(raw).hexdigest()
+            info=core.release_info(rel,'0.8.4')
+            events=[]
+            with patch.object(core,'urlopen',return_value=Response(raw)):
+                root=core.stage(info,p,progress=lambda ph,cur,tot:events.append((ph,cur,tot)))
+            self.assertTrue((root/'SHA256SUMS.json').is_file())
+            phases=[e[0] for e in events]
+            self.assertIn('download',phases);self.assertIn('extract',phases);self.assertIn('verify',phases)
+            dl=[e for e in events if e[0]=='download']
+            self.assertEqual(dl[-1][1],len(raw));self.assertEqual(dl[-1][2],len(raw))
+            cancel=threading.Event();cancel.set()
+            before=set(p.iterdir())
+            with patch.object(core,'urlopen',return_value=Response(raw)):
+                with self.assertRaises(core.CancelledError):core.stage(info,p,cancel=cancel)
+            self.assertEqual(set(p.iterdir()),before)
+
+    def test_worker_installs_and_restarts_maya_with_clean_env(self):
+        from reatoon import update_worker as worker
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);payload=p/'payload';target=p/'target';modules=p/'modules';bin_dir=p/'maya_bin'
+            bin_dir.mkdir();maya_exe=bin_dir/'maya.exe';maya_exe.write_bytes(b'MZ')
+            # Copy real tools/install.py into payload and build valid manifest
+            install_py=(Path(__file__).resolve().parents[1]/'tools/install.py').read_bytes()
+            files={
+                'tools/install.py':install_py,
+                'plug-ins/reaPencil.py':b'# entry 0.8.5',
+                'scripts/reatoon/__init__.py':b'__version__ = "0.8.5"\n',
+                'rendererDesc/renderer.xml':b'<xml/>',
+            }
+            for rel_name,data in files.items():
+                f=payload/rel_name;f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(data)
+            manifest=dict(product='ReaPencil',version='0.8.5',platform='Windows x64',maya='2025',update_protocol=1,
+                          dependencies=core.DEPENDENCIES,files={n:hashlib.sha256(v).hexdigest() for n,v in files.items()})
+            (payload/'SHA256SUMS.json').write_text(json.dumps(manifest),encoding='utf-8')
+            target.mkdir();(target/'reatoon-install.json').write_text('{"version":"0.8.4"}',encoding='utf-8')
+            modules.mkdir()
+            job_file=p/'job.json'
+            job=dict(version='0.8.5',previous_version='0.8.4',payload=str(payload),install_dir=str(target),
+                     modules_dir=str(modules),restart_maya=True,maya_exe=str(maya_exe),
+                     env_restore={'MAYA_SKIP_USERSETUP_PY':None,'PYTHONNOUSERSITE':None})
+            job_file.write_text(json.dumps(job),encoding='utf-8')
+            launched=[]
+            def fake_launcher(exe_path,env):launched.append((exe_path,env))
+            with patch.dict(os.environ,{'MAYA_SKIP_USERSETUP_PY':'1','PYTHONNOUSERSITE':'1'}):
+                worker.main(job_file,running=lambda:False,sleep=lambda _:None,notify=False,launcher=fake_launcher)
+            status=json.loads((p/'status.json').read_text(encoding='utf-8'))
+            self.assertEqual(status['state'],'installed')
+            self.assertTrue(status['restarted'])
+            self.assertEqual(len(launched),1)
+            self.assertEqual(Path(launched[0][0]),maya_exe)
+            self.assertNotIn('MAYA_SKIP_USERSETUP_PY',launched[0][1])
+            self.assertNotIn('PYTHONNOUSERSITE',launched[0][1])
+            self.assertEqual(json.loads((target/'reatoon-install.json').read_text(encoding='utf-8'))['version'],'0.8.5')
+
     def test_transactional_install_rolls_back_and_reinstalls(self):
         spec=importlib.util.spec_from_file_location('checked_install',Path(__file__).resolve().parents[1]/'tools/install.py')
         mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)

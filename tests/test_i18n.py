@@ -5,6 +5,8 @@ class LanguageTests(unittest.TestCase):
     def test_both_languages_and_legacy_mixed_labels(self):
         with patch.object(i18n,'language',return_value='en'):
             self.assertEqual(i18n.tr('업데이트 확인…'),'Check for Updates…')
+            self.assertEqual(i18n.tr('업데이트'),'Update')
+            self.assertEqual(i18n.tr('지금 Maya 재실행'),'Restart Maya Now')
             self.assertEqual(i18n.tr('Alpha Boundary / 알파 경계선'),'Alpha Boundary')
             self.assertEqual(i18n.tr('장면 기본값'),'Scene defaults')
         with patch.object(i18n,'language',return_value='ko'):
