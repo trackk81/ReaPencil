@@ -196,6 +196,20 @@ struct RtxLightBlocker {
 };
 static_assert(sizeof(RtxLightBlocker) == 96, "RtxLightBlocker size mismatch");
 
+struct RtxMeshLightTri {
+    float p0[3];            // world-space vertex 0
+    float cdf;              // cumulative area probability in (0, 1]
+    float p1[3];            // world-space vertex 1
+    float area;             // exact triangle area
+    float p2[3];            // world-space vertex 2
+    uint32_t lightIdx;      // owning gLights[] index
+    uint32_t uv0;           // packed half2(u0, v0)
+    uint32_t uv1;           // packed half2(u1, v1)
+    uint32_t uv2;           // packed half2(u2, v2)
+    uint32_t pad;
+};
+static_assert(sizeof(RtxMeshLightTri) == 64, "RtxMeshLightTri size mismatch");
+
 struct RtxTextureUpload {
     int width = 0;
     int height = 0;
@@ -454,6 +468,7 @@ public:
     void uploadLightBlockers(const RtxLightBlocker* blockers, uint32_t count);
     void uploadProjLayers(const RtxWorldProjLayer* layers, uint32_t count);
     void uploadToonData(const RtxToonData* data, uint32_t count);
+    void uploadMeshLightTris(const RtxMeshLightTri* tris, uint32_t count);
     void resetAccumulation();
     void resetSamplesOnly();
     void resetFrameGen();

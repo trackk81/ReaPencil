@@ -99,12 +99,12 @@ struct RtxWorldProjLayer {
 
 struct RtxLight {
     float3 pos;
-    uint type;         // 0=dir, 1=point, 2=spot, 3=quadArea
+    uint type;         // 0=dir, 1=point, 2=spot, 3=quadArea, 4=meshLight
     float3 dir;        // dir: toward light; spot/quad: emit direction
-    uint flags;        // bit0=emitDiff, bit1=emitSpec, bit2=normalize, bit3=castShadows, bit4=castVolShadows
+    uint flags;        // bit0=emitDiff, bit1=emitSpec, bit2=normalize, bit3=castShadows, bit4=castVolShadows, bit5=lightVisible, bit6=hasTlasSurface
     float3 colorInt;   // color * intensity * 2^exposure
-    float radius;      // point/spot radius or quad area
-    float4 extra;      // spot:(cosOuter,cosInner,dropoff,0) quad:(halfW,halfH,spread,area)
+    float radius;      // point/spot radius, quad area, or meshLight bounding radius
+    float4 extra;      // spot:(cosOuter,cosInner,dropoff,0) quad:(halfW,halfH,spread,area) mesh:(asfloat(firstTri),asfloat(triCount),0,totalArea)
     float3 axisU;
     float diffScale;
     float3 axisV;
@@ -112,12 +112,25 @@ struct RtxLight {
     float4 decay;      // aiLightDecay: nearStart, nearEnd, farStart, farEnd
     float volumeScale; // Arnold aiVolume contribution multiplier (default 1.0)
     float indirectScale; // Arnold aiIndirect contribution multiplier for bounce > 0 (default 1.0)
-    int goboTexIdx;    // bindless gTextures[] index for Arnold aiGobo slidemap (-1 = none)
+    int goboTexIdx;    // bindless gTextures[] index for Arnold aiGobo slidemap or textured color (-1 = none)
     float goboDensity; // Arnold aiGobo density (0 = full slidemap, 1 = black)
     uint blockerMaskLo;
     uint blockerMaskHi;
     float shadowDensity;
     uint quadShapePacked; // low16=aiRoundness (UNORM16), high16=aiSoftEdge (UNORM16)
+};
+
+struct RtxMeshLightTri {
+    float3 p0;
+    float cdf;
+    float3 p1;
+    float area;
+    float3 p2;
+    uint lightIdx;
+    uint uv0;
+    uint uv1;
+    uint uv2;
+    uint pad;
 };
 
 struct RtxLightBlocker {
@@ -239,6 +252,7 @@ StructuredBuffer<RtxLightBlocker> gLightBlockers : register(t10);
 StructuredBuffer<RtxWorldProjLayer> gProjLayers : register(t11);
 StructuredBuffer<uint> gInstanceFirstTri : register(t12);
 StructuredBuffer<RtxToonData> gToonData : register(t13);
+StructuredBuffer<RtxMeshLightTri> gMeshLightTris : register(t14);
 
 bool isLightLinked(uint objId, uint lightIdx) {
     if (gLightLinkObjCount == 0u || objId >= gLightLinkObjCount) return true;
@@ -1880,6 +1894,54 @@ float3 evalQuadColorTex(RtxLight lt, float su, float sv) {
     return max(sampleMatTex(lt.goboTexIdx, float2(u, v)).rgb, float3(0.0f, 0.0f, 0.0f));
 }
 
+// Exact area-weighted triangle CDF sampler for Arnold aiMeshLight / mesh_light (type == 4u)
+bool sampleMeshLight(RtxLight lt, float3 pos, float3 xi, out float3 outL, out float outDist, out float3 outLi, out float outPdf) {
+    outL = float3(0.0f, 1.0f, 0.0f);
+    outDist = 1e15f;
+    outLi = float3(0.0f, 0.0f, 0.0f);
+    outPdf = 0.0f;
+    uint firstTri = (uint)(lt.extra.x + 0.5f);
+    uint triCount = (uint)(lt.extra.y + 0.5f);
+    if (triCount == 0u) return false;
+    uint lo = 0u;
+    uint hi = triCount - 1u;
+    float target = clamp(xi.z, 0.0f, 0.9999999f);
+    [loop]
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (gMeshLightTris[firstTri + mid].cdf < target) lo = mid + 1u;
+        else hi = mid;
+    }
+    RtxMeshLightTri tri = gMeshLightTris[firstTri + lo];
+    float su = sqrt(max(xi.x, 0.0f));
+    float b0 = 1.0f - su;
+    float b1 = xi.y * su;
+    float b2 = max(0.0f, 1.0f - b0 - b1);
+    float3 sp = tri.p0 * b0 + tri.p1 * b1 + tri.p2 * b2;
+    float3 rawN = cross(tri.p1 - tri.p0, tri.p2 - tri.p0);
+    float lenN = length(rawN);
+    if (lenN <= 1e-10f) return false;
+    float3 triN = rawN / lenN;
+    float3 toL = sp - pos;
+    float d2 = max(dot(toL, toL), 1e-6f);
+    float dist = sqrt(d2);
+    float3 L = toL / dist;
+    float cosL = dot(-L, triN);
+    if (cosL <= 1e-5f) return false;
+    float3 texCol = float3(1.0f, 1.0f, 1.0f);
+    if (lt.goboTexIdx >= 0) {
+        float2 uv = unpackHalf2(tri.uv0) * b0 + unpackHalf2(tri.uv1) * b1 + unpackHalf2(tri.uv2) * b2;
+        texCol = max(sampleMatTex(lt.goboTexIdx, uv).rgb, float3(0.0f, 0.0f, 0.0f));
+    }
+    float totalArea = max(lt.extra.w, 1e-4f);
+    bool isNorm = ((lt.flags & 4u) != 0u);
+    outL = L;
+    outDist = dist;
+    outLi = texCol * (isNorm ? (cosL / d2) : (totalArea * cosL / d2));
+    outPdf = d2 / max(totalArea * cosL, 1e-8f);
+    return true;
+}
+
 // Urena et al. (EGSR 2013) solid-angle spherical-rectangle sampler for planar quad lights:
 // eliminates extreme 1/d^2 fireflies & bias when a large area light sits millimeters above a surface.
 struct SphQuad {
@@ -1957,62 +2019,82 @@ float3 sampleSphQuad(SphQuad sq, float2 xi, float halfW, float halfH, out float 
 }
 
 // --- Direct Analytical Light Evaluation (Exact Arnold Units + Quad Area MIS + Zero-Spill Stratified Ring Sampling) ---
+float evalLightImportanceW(RtxLight cand, float3 pos, float3 N, bool isPrimary) {
+    if (!isPrimary && cand.indirectScale <= 1e-5f) return 0.0f;
+    float ds = ((cand.flags & 1u) != 0u) ? cand.diffScale : 0.0f;
+    float ss = ((cand.flags & 2u) != 0u) ? cand.specScale : 0.0f;
+    if (ds <= 1e-5f && ss <= 1e-5f) return 0.0f;
+    float basePower = luminance(cand.colorInt) * (isPrimary ? 1.0f : cand.indirectScale) * max(ds, ss);
+    if (basePower <= 1e-7f) return 0.0f;
+    if (cand.type == 0u) {
+        float nd = dot(N, normalize(cand.dir));
+        return (nd > 0.0f) ? (basePower * nd) : 0.0f;
+    }
+    float3 toC = cand.pos - pos;
+    float d2 = max(dot(toC, toC), 1e-3f);
+    if (cand.decay.w > cand.decay.z + 1e-5f) {
+        float farB = cand.decay.w + ((cand.type == 3u) ? (cand.extra.x + cand.extra.y) : ((cand.type == 4u) ? cand.radius : 0.0f));
+        if (d2 >= farB * farB) return 0.0f;
+    }
+    float invD = rsqrt(d2);
+    float3 lDirApprox = toC * invD;
+    float nd = dot(N, lDirApprox);
+    if (cand.type == 3u) {
+        float3 qN = normalize(cand.dir);
+        float h = dot(pos - cand.pos, qN);
+        if (h <= 1e-4f) return 0.0f;
+        nd = max(nd, 0.1f);
+        bool isNorm = ((cand.flags & 4u) != 0u);
+        float areaMul = isNorm ? 1.0f : max(cand.extra.w, 1e-4f);
+        return basePower * areaMul * nd / max(d2, max(cand.extra.w, 1e-2f));
+    }
+    if (cand.type == 4u) {
+        nd = max(nd, 0.15f);
+        bool isNorm = ((cand.flags & 4u) != 0u);
+        float areaMul = isNorm ? 1.0f : max(cand.extra.w, 1e-4f);
+        return basePower * areaMul * nd / max(d2, max(cand.radius * cand.radius, 1e-2f));
+    }
+    if (nd <= 0.0f) return 0.0f;
+    if (cand.type == 2u && dot(-lDirApprox, normalize(cand.dir)) <= cand.extra.x) return 0.0f;
+    return basePower * nd / max(d2, cand.radius * cand.radius + 1e-3f);
+}
+
 void evalAnalyticalLightsSplit(
     EvalMat em, float3 pos, float3 geomN, float3 N, float3 V, uint objId,
-    float2 qmcAreaXi, bool useQmc, bool evalAllPrimary, inout uint rng,
+    float2 qmcAreaXi, bool useQmc, bool evalAllPrimary, bool canBounceDiff, bool canBounceSpec, inout uint rng,
     out float3 outDiff, out float3 outSpec
 ) {
     outDiff = float3(0, 0, 0);
     outSpec = float3(0, 0, 0);
     if (gLightCount == 0u) return;
 
-    // Zero-spill Weighted Reservoir Importance Sampling (RIS) for indirect bounces when >2 lights exist:
-    // Evaluates power * 1/d^2 * facing weight in pure ALU and traces ONLY 1 unbiased shadow ray instead of 4!
+    uint maxEval = evalAllPrimary
+        ? (((gSceneFlags & 2u) != 0u) ? 4u : ((gSppThisFrame >= 4u) ? 6u : 8u))
+        : 2u;
+
+    // Compact evaluation list:
+    //  - Small light counts (<= maxEval): evaluate ALL lights directly (scale = 1.0)
+    //  - Primary bounce with many lights (> maxEval, e.g. 43 corridor lamps):
+    //      Top-4 highest power/distance/angle lights evaluated DETERMINISTICALLY (scale = 1.0, zero variance!)
+    //      + 2 independent weighted RIS reservoirs over all remaining lights (100% unbiased!)
+    //  - Indirect bounce with >2 lights: single weighted RIS reservoir (1 shadow ray!)
     bool useIndirectRis = (!evalAllPrimary && gLightCount > 2u);
-    uint risWinner = 0u;
-    float risWeightScale = 1.0f;
+    bool usePrimaryRis  = (evalAllPrimary && gLightCount > maxEval);
+
+    uint evalIds[8];
+    float evalScales[8];
+    uint evalCount = 0u;
+    uint bestPrimaryIdx = 0xFFFFFFFFu;
+
     if (useIndirectRis) {
         float wSum = 0.0f;
         float wPicked = 0.0f;
+        uint risWinner = 0u;
         bool hasWinner = false;
         [loop]
         for (uint li = 0u; li < gLightCount; ++li) {
             if (!isLightLinked(objId, li)) continue;
-            RtxLight cand = gLights[li];
-            if (cand.indirectScale <= 1e-5f) continue;
-            float ds = ((cand.flags & 1u) != 0u) ? cand.diffScale : 0.0f;
-            float ss = ((cand.flags & 2u) != 0u) ? cand.specScale : 0.0f;
-            if (ds <= 1e-5f && ss <= 1e-5f) continue;
-            float basePower = luminance(cand.colorInt) * cand.indirectScale * max(ds, ss);
-            if (basePower <= 1e-7f) continue;
-            float w = 0.0f;
-            if (cand.type == 0u) {
-                float nd = dot(N, normalize(cand.dir));
-                if (nd > 0.0f) w = basePower * nd;
-            } else {
-                float3 toC = cand.pos - pos;
-                float d2 = max(dot(toC, toC), 1e-3f);
-                if (cand.decay.w > cand.decay.z + 1e-5f) {
-                    float farB = cand.decay.w + ((cand.type == 3u) ? (cand.extra.x + cand.extra.y) : 0.0f);
-                    if (d2 >= farB * farB) continue;
-                }
-                float invD = rsqrt(d2);
-                float3 lDirApprox = toC * invD;
-                float nd = dot(N, lDirApprox);
-                if (cand.type == 3u) {
-                    float3 qN = normalize(cand.dir);
-                    float h = dot(pos - cand.pos, qN);
-                    if (h <= 1e-4f) continue;
-                    nd = max(nd, 0.1f); // Large quad can straddle horizon
-                    bool isNorm = ((cand.flags & 4u) != 0u);
-                    float areaMul = isNorm ? 1.0f : max(cand.extra.w, 1e-4f);
-                    w = basePower * areaMul * nd / max(d2, max(cand.extra.w, 1e-2f));
-                } else {
-                    if (nd <= 0.0f) continue;
-                    if (cand.type == 2u && dot(-lDirApprox, normalize(cand.dir)) <= cand.extra.x) continue;
-                    w = basePower * nd / max(d2, cand.radius * cand.radius + 1e-3f);
-                }
-            }
+            float w = evalLightImportanceW(gLights[li], pos, N, false);
             if (w > 1e-8f) {
                 wSum += w;
                 if (rand01(rng) * wSum < w) {
@@ -2023,36 +2105,97 @@ void evalAnalyticalLightsSplit(
             }
         }
         if (!hasWinner || wPicked <= 1e-8f) return;
-        risWeightScale = wSum / wPicked;
+        evalIds[0] = risWinner;
+        evalScales[0] = wSum / wPicked;
+        evalCount = 1u;
+    } else if (usePrimaryRis) {
+        uint topIdx[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+        float topW[4]  = { 0.0f, 0.0f, 0.0f, 0.0f };
+        uint resIdx0 = 0xFFFFFFFFu, resIdx1 = 0xFFFFFFFFu;
+        float resW0 = 0.0f, resW1 = 0.0f;
+        float wSumRest = 0.0f;
+        uint restCount = 0u;
+
+        [loop]
+        for (uint li = 0u; li < gLightCount; ++li) {
+            if (!isLightLinked(objId, li)) continue;
+            float w = evalLightImportanceW(gLights[li], pos, N, true);
+            if (w <= 1e-8f) continue;
+
+            // Find current minimum slot in Top-4
+            uint minK = 0u;
+            float minW = topW[0];
+            if (topW[1] < minW) { minK = 1u; minW = topW[1]; }
+            if (topW[2] < minW) { minK = 2u; minW = topW[2]; }
+            if (topW[3] < minW) { minK = 3u; minW = topW[3]; }
+
+            uint feedIdx = li;
+            float feedW = w;
+            if (w > minW) {
+                feedIdx = topIdx[minK];
+                feedW = minW;
+                topIdx[minK] = li;
+                topW[minK] = w;
+            }
+            if (feedW > 1e-8f && feedIdx != 0xFFFFFFFFu) {
+                wSumRest += feedW;
+                ++restCount;
+                if (rand01(rng) * wSumRest < feedW) { resIdx0 = feedIdx; resW0 = feedW; }
+                if (rand01(rng) * wSumRest < feedW) { resIdx1 = feedIdx; resW1 = feedW; }
+            }
+        }
+
+        float bestW = 0.0f;
+        [unroll]
+        for (uint tk = 0u; tk < 4u; ++tk) {
+            if (topIdx[tk] != 0xFFFFFFFFu) {
+                if (topW[tk] > bestW) { bestW = topW[tk]; bestPrimaryIdx = topIdx[tk]; }
+                evalIds[evalCount] = topIdx[tk];
+                evalScales[evalCount] = 1.0f;
+                ++evalCount;
+            }
+        }
+        if (wSumRest > 1e-8f && restCount > 0u) {
+            if (restCount == 1u) {
+                if (resIdx0 != 0xFFFFFFFFu && resW0 > 1e-8f) {
+                    evalIds[evalCount] = resIdx0;
+                    evalScales[evalCount] = wSumRest / resW0;
+                    ++evalCount;
+                }
+            } else {
+                if (resIdx0 != 0xFFFFFFFFu && resW0 > 1e-8f) {
+                    evalIds[evalCount] = resIdx0;
+                    evalScales[evalCount] = 0.5f * (wSumRest / resW0);
+                    ++evalCount;
+                }
+                if (resIdx1 != 0xFFFFFFFFu && resW1 > 1e-8f) {
+                    evalIds[evalCount] = resIdx1;
+                    evalScales[evalCount] = 0.5f * (wSumRest / resW1);
+                    ++evalCount;
+                }
+            }
+        }
+        if (evalCount == 0u) return;
+    } else {
+        evalCount = min(gLightCount, 8u);
+        [loop]
+        for (uint li = 0u; li < evalCount; ++li) {
+            evalIds[li] = li;
+            evalScales[li] = 1.0f;
+        }
     }
 
-    uint maxEval = evalAllPrimary
-        ? (((gSceneFlags & 2u) != 0u) ? 4u : ((gSppThisFrame >= 4u) ? 6u : 8u))
-        : 2u;
-    uint nEval = min(gLightCount, maxEval);
-    bool stratified = (!useIndirectRis) && (gLightCount > maxEval);
-    uint ringOffset = stratified ? min((uint)(rand01(rng) * float(gLightCount)), gLightCount - 1u) : 0u;
-    float basePickScale = stratified ? (float(gLightCount) / float(nEval)) : 1.0f;
-
     float3 shadowOrig = pos + geomN * 2e-3f;
-    uint loopStart = useIndirectRis ? risWinner : 0u;
-    uint loopEnd = useIndirectRis ? (risWinner + 1u) : gLightCount;
 
     [loop]
-    for (uint i = loopStart; i < loopEnd; ++i) {
+    for (uint ei = 0u; ei < evalCount; ++ei) {
+        uint i = evalIds[ei];
         RtxLight lt = gLights[i];
-        bool isBoundedLocal = (!useIndirectRis) && ((lt.type == 1u || lt.type == 2u) && (lt.decay.w > lt.decay.z + 1e-5f));
-        float lightPickScale = useIndirectRis ? risWeightScale : 1.0f;
-        if (isBoundedLocal) {
-            float3 dpChk = lt.pos - pos;
-            if (dot(dpChk, dpChk) >= lt.decay.w * lt.decay.w) continue;
-        } else if (stratified) {
-            uint d = (i + gLightCount - ringOffset) % gLightCount;
-            if (((d * nEval) % gLightCount) >= nEval) continue;
-            lightPickScale = basePickScale;
+        float lightPickScale = evalScales[ei];
+        if (!useIndirectRis && !usePrimaryRis) {
+            if (!isLightLinked(objId, i)) continue;
+            if (!evalAllPrimary && lt.indirectScale <= 1e-5f) continue;
         }
-        if (!isLightLinked(objId, i)) continue;
-        if (!evalAllPrimary && lt.indirectScale <= 1e-5f) continue;
         float dScale = ((lt.flags & 1u) != 0u) ? lt.diffScale : 0.0f;
         float sScale = ((lt.flags & 2u) != 0u) ? lt.specScale : 0.0f;
         if (dScale <= 1e-5f && sScale <= 1e-5f) continue;
@@ -2061,6 +2204,60 @@ void evalAnalyticalLightsSplit(
         float dist = 1e15f;
         float3 Li = lt.colorInt * (evalAllPrimary ? 1.0f : lt.indirectScale);
         float quadLightPdf = 0.0f;
+
+        if (lt.type == 4u) {
+            if (lt.decay.w > lt.decay.z + 1e-5f) {
+                float3 dPosC = pos - lt.pos;
+                float farBound = lt.decay.w + lt.radius;
+                if (dot(dPosC, dPosC) >= farBound * farBound) continue;
+            }
+            uint nMl = (evalAllPrimary && (gLightCount <= 4u || i == bestPrimaryIdx)) ? 2u : 1u;
+            float invNMl = 1.0f / float(nMl);
+            float baseTriU = rand01(rng);
+            bool hasTlasSurf = ((lt.flags & 64u) != 0u);
+            bool diffHasMis = hasTlasSurf && canBounceDiff;
+            bool specHasMis = hasTlasSurf && canBounceSpec;
+            [loop]
+            for (uint mk = 0u; mk < nMl; ++mk) {
+                float2 xi2 = (useQmc && mk == 0u) ? frac(qmcAreaXi + float(i) * float2(0.381966f, 0.618034f)) : rand2(rng);
+                float triU = frac(baseTriU + float(mk) * invNMl);
+                float3 mlL;
+                float mlDist;
+                float3 mlLiFactor;
+                float mlPdf;
+                if (!sampleMeshLight(lt, pos, float3(xi2.x, xi2.y, triU), mlL, mlDist, mlLiFactor, mlPdf)) continue;
+                float ndotl = dot(N, mlL);
+                if (ndotl <= 0.0f) continue;
+                float dec = evalLightDecay(lt.decay, mlDist);
+                if (dec <= 1e-5f) continue;
+                float3 mlLi = Li * mlLiFactor * dec;
+                if (gLightBlockerCount != 0u && (lt.blockerMaskLo != 0u || lt.blockerMaskHi != 0u)) {
+                    float blkA = evalLightBlockers(lt, pos, pos + mlL * mlDist);
+                    if (blkA <= 1e-5f) continue;
+                    mlLi *= blkA;
+                }
+                float3 specT, diffT;
+                float bsdfPdf;
+                evalBSDFSplit(em, N, V, mlL, specT, diffT, bsdfPdf);
+                float3 fD = diffT * dScale;
+                float3 fS = specT * sScale;
+                if (luminance(fD + fS) <= 1e-7f) continue;
+                float3 vis = float3(1.0f, 1.0f, 1.0f);
+                if ((lt.flags & 8u) != 0u) {
+                    vis = traceShadowTransmittanceRGB(shadowOrig, mlL, mlDist);
+                    vis = lerp(float3(1.0f, 1.0f, 1.0f), vis, saturate(lt.shadowDensity));
+                }
+                if (any(vis > 0.0f)) {
+                    float wMisBase = misWeight(mlPdf / lightPickScale, bsdfPdf);
+                    float wMisD = diffHasMis ? wMisBase : 1.0f;
+                    float wMisS = specHasMis ? wMisBase : 1.0f;
+                    float3 baseLi = mlLi * vis * (ndotl * lightPickScale * invNMl);
+                    outDiff += fD * baseLi * wMisD;
+                    outSpec += fS * baseLi * wMisS;
+                }
+            }
+            continue;
+        }
 
         if (lt.type == 0u) {
             L = normalize(lt.dir);
@@ -2252,6 +2449,12 @@ float3 evalSssExitDirect(float3 pos, float3 outGeomN, float3 outN, uint objId, i
                     if (lt.extra.z > 1e-4f) atten *= pow(max(cosT, 0.0f), lt.extra.z);
                     Li *= atten;
                 }
+            } else if (lt.type == 4u) {
+                float3 mlLiF;
+                float mlPdf;
+                if (!sampleMeshLight(lt, pos, float3(rand2(rng), rand01(rng)), L, dist, mlLiF, mlPdf)) continue;
+                Li *= mlLiF;
+                quadLightPdf = ((lt.flags & 64u) != 0u) ? (mlPdf / lightPickScale) : 0.0f;
             } else {
                 float2 xi = rand2(rng);
                 float3 sp = lt.pos + lt.axisU * ((xi.x * 2.0f - 1.0f) * lt.extra.x) + lt.axisV * ((xi.y * 2.0f - 1.0f) * lt.extra.y);
@@ -2333,6 +2536,11 @@ float3 evalVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout uint
                     if (lt.extra.z > 1e-4f) atten *= pow(max(cosT, 0.0f), lt.extra.z);
                     Li *= atten;
                 }
+            } else if (lt.type == 4u) {
+                float3 mlLiF;
+                float mlPdf;
+                if (!sampleMeshLight(lt, pos, float3(rand2(rng), rand01(rng)), L, dist, mlLiF, mlPdf)) continue;
+                Li *= mlLiF;
             } else {
                 float2 xi = rand2(rng);
                 float3 sp = lt.pos + lt.axisU * ((xi.x * 2.0f - 1.0f) * lt.extra.x) + lt.axisV * ((xi.y * 2.0f - 1.0f) * lt.extra.y);
@@ -2442,6 +2650,13 @@ float3 evalMeshVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout 
                     if (lt.extra.z > 1e-4f) atten *= pow(max(cosT, 0.0f), lt.extra.z);
                     Li *= atten * evalSpotGobo(lt, -L);
                 }
+            } else if (lt.type == 4u) {
+                float3 mlLiF;
+                float mlPdf;
+                if (!sampleMeshLight(lt, pos, float3(rand2(rng), rand01(rng)), L, dist, mlLiF, mlPdf)) continue;
+                float dec = evalLightDecay(lt.decay, dist);
+                if (dec <= 1e-5f) continue;
+                Li *= mlLiF * dec;
             } else {
                 float2 xi = rand2(rng);
                 float3 sp = lt.pos + lt.axisU * ((xi.x * 2.0f - 1.0f) * lt.extra.x) + lt.axisV * ((xi.y * 2.0f - 1.0f) * lt.extra.y);
@@ -2740,7 +2955,8 @@ float4 evalAtmosphericVolume(float3 camPos, float3 rayDir, float tGeom, bool has
                 float t0 = 0.0f;
                 float t1 = tEnd;
                 if (lt.decay.w > lt.decay.z + 1e-4f) {
-                    if (!clipRaySphereInterval(camPos, rayDir, lt.pos, lt.decay.w, t0, t1)) continue;
+                    float clipR = lt.decay.w + ((lt.type == 4u) ? lt.radius : 0.0f);
+                    if (!clipRaySphereInterval(camPos, rayDir, lt.pos, clipR, t0, t1)) continue;
                 }
                 if (lt.type == 2u) {
                     if (!clipRaySpotCone(camPos, rayDir, lt.pos, normalize(lt.dir), lt.extra.x, t0, t1)) continue;
@@ -2785,6 +3001,13 @@ float4 evalAtmosphericVolume(float3 camPos, float3 rayDir, float tGeom, bool has
                             if (lt.extra.z > 1e-4f) atten *= pow(max(cosT, 0.0f), lt.extra.z);
                             Li *= atten * evalSpotGobo(lt, -L);
                         }
+                    } else if (lt.type == 4u) {
+                        float3 mlLiF;
+                        float mlPdf;
+                        if (!sampleMeshLight(lt, pos, float3(rand2(rng), rand01(rng)), L, dist, mlLiF, mlPdf)) continue;
+                        float dec = evalLightDecay(lt.decay, dist);
+                        if (dec <= 1e-5f) continue;
+                        Li *= mlLiF * dec;
                     } else {
                         float2 xi = rand2(rng);
                         float3 sp = lt.pos
@@ -3335,6 +3558,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         float prevBsdfPdf = -1.0f;
         bool prevSampledSpec = false;
         uint prevObjId = 0u;
+        float3 prevN = float3(0, 1, 0);
         bool pathIsPrimarySpec = false;
         float primaryRough = 1.0f;
         uint diffDepth = 0u;
@@ -3589,6 +3813,116 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
             RtxMaterial mat = gMaterials[hit.matId];
 
+            // Arnold aiMeshLight / mesh_light emissive surface (flags bit 9 = 512u):
+            //   - bounce == 0 (camera ray, mask 0x01 only when lightVisible=True): glowing light surface!
+            //   - bounce > 0  (glossy/mirror/glass/GI ray, mask 0x04): exact MIS contribution with zero double counting!
+            if ((mat.flags & 512u) != 0u) {
+                uint mlIdx = (uint)(mat.pad2 + 0.5f);
+                if (mlIdx < gLightCount) {
+                    RtxLight lt = gLights[mlIdx];
+                    float3 texCol = (lt.goboTexIdx >= 0) ? max(sampleMatTex(lt.goboTexIdx, hit.uv).rgb, float3(0.0f, 0.0f, 0.0f)) : float3(1.0f, 1.0f, 1.0f);
+                    float totalArea = max(lt.extra.w, 1e-4f);
+                    bool isNorm = ((lt.flags & 4u) != 0u);
+                    float3 Le = lt.colorInt * texCol / (isNorm ? totalArea : 1.0f);
+                    if (bounce == 0u) {
+                        float3 surfCol = hit.frontFace ? Le : float3(0.0f, 0.0f, 0.0f);
+                        if (toonTransRemain < 0.999f) {
+                            radDiff = toonColorAccum + toonTransRemain * surfCol;
+                            toonTransRemain = 1.0f;
+                        } else {
+                            radDiff += throughput * surfCol;
+                        }
+                        hitAlpha = 1.0f;
+                        sampleAlpha = 1.0f;
+                        primaryRough = 1.0f;
+                        if (dofActive) {
+                            sampleAlbedo = max(surfCol, float3(0.05f, 0.05f, 0.05f));
+                            if (!hasToonDepth) sampleNormal = hit.shadN;
+                        }
+                        if (s == 0u && !hasToonDepth) {
+                            float4 clipP = mul(gViewProj, float4(hit.pos, 1.0f));
+                            float rawNdcDepth = saturate((clipP.z / max(clipP.w, 1e-6f)) * 0.5f + 0.5f);
+                            firstNdcDepth = rawNdcDepth;
+                            firstCompDepth = rawNdcDepth;
+                            firstLinDepth = hit.t;
+                            firstNormal = hit.shadN;
+                            firstAlbedo = max(surfCol, float3(0.05f, 0.05f, 0.05f));
+                            firstRrDiffAlbedo = saturate(surfCol);
+                            firstRrSpecAlbedo = float3(0.0f, 0.0f, 0.0f);
+                            firstRoughness = 1.0f;
+                            if (gUseDlss != 0u) {
+                                float4 prevClip = mul(gPrevViewProj, float4(hit.pos, 1.0f));
+                                float2 curNdc = clipP.xy / max(abs(clipP.w), 1e-6f);
+                                float2 prevNdc = prevClip.xy / max(abs(prevClip.w), 1e-6f);
+                                firstMotionVec = (prevNdc - curNdc) * 0.5f * float2(float(gWidth), float(gHeight));
+                            }
+                        }
+                    } else if (!hit.frontFace) {
+                        // Single-sided Arnold mesh light back-face is transparent to secondary GI/reflection rays
+                        // (e.g. inner bulb inside a lamp cylinder seeing the reflector wall behind the mesh light!).
+                        if (volCrossings < 8u) {
+                            ++volCrossings;
+                            rayOrig = hit.pos + rayDir * 1e-3f;
+                            justCrossedVol = true;
+                            continue;
+                        }
+                    } else if (isLightLinked(prevObjId, mlIdx)) {
+                        float lobeScale = prevSampledSpec
+                            ? (((lt.flags & 2u) != 0u) ? lt.specScale : 0.0f)
+                            : (((lt.flags & 1u) != 0u) ? lt.diffScale : 0.0f);
+                        float indScale = (bounce == 1u) ? 1.0f : lt.indirectScale;
+                        if (lobeScale > 1e-5f && indScale > 1e-5f) {
+                            float dec = evalLightDecay(lt.decay, hit.t);
+                            float blk = (gLightBlockerCount != 0u && (lt.blockerMaskLo != 0u || lt.blockerMaskHi != 0u))
+                                ? evalLightBlockers(lt, rayOrig, hit.pos) : 1.0f;
+                            if (dec > 1e-5f && blk > 1e-5f) {
+                                float cosL = max(dot(-rayDir, hit.geomN), 1e-5f);
+                                uint maxEval = (bounce == 1u)
+                                    ? (((gSceneFlags & 2u) != 0u) ? 4u : ((gSppThisFrame >= 4u) ? 6u : 8u))
+                                    : 2u;
+                                float pickInv = 1.0f;
+                                if (gLightCount > maxEval) {
+                                    float wMl = evalLightImportanceW(lt, rayOrig, prevN, bounce == 1u);
+                                    if (bounce == 1u) {
+                                        uint nHigher = 0u;
+                                        float wSumRest = 0.0f;
+                                        [loop]
+                                        for (uint li = 0u; li < gLightCount; ++li) {
+                                            if (li == mlIdx || !isLightLinked(prevObjId, li)) continue;
+                                            float wj = evalLightImportanceW(gLights[li], rayOrig, prevN, true);
+                                            if (wj > wMl) ++nHigher;
+                                            else wSumRest += wj;
+                                        }
+                                        pickInv = (nHigher < 4u) ? 1.0f : saturate(2.0f * wMl / max(wSumRest + wMl, 1e-8f));
+                                    } else {
+                                        float wSumAll = wMl;
+                                        [loop]
+                                        for (uint li = 0u; li < gLightCount; ++li) {
+                                            if (li == mlIdx || !isLightLinked(prevObjId, li)) continue;
+                                            wSumAll += evalLightImportanceW(gLights[li], rayOrig, prevN, false);
+                                        }
+                                        pickInv = saturate(wMl / max(wSumAll, 1e-8f));
+                                    }
+                                }
+                                float lightPdf = (hit.t * hit.t / max(totalArea * cosL, 1e-8f)) * pickInv;
+                                float wMis = (prevBsdfPdf < 0.0f) ? 1.0f : misWeight(prevBsdfPdf, lightPdf);
+                                float3 contrib = throughput * Le * (lobeScale * indScale * dec * blk * wMis);
+                                // On bounce == 1 (direct BSDF hit on emissive mesh light), allow full direct HDR range
+                                // matching NEE (dPeak clamp 25.0) instead of aggressive indirect clamp!
+                                float mlClamp = (bounce == 1u) ? (prevSampledSpec ? 50.0f : 25.0f) : effClamp;
+                                if (mlClamp > 0.0f) {
+                                    float peak = max(contrib.r, max(contrib.g, contrib.b));
+                                    if (peak > mlClamp) contrib *= mlClamp / peak;
+                                }
+                                if (pathIsPrimarySpec) radSpec += contrib;
+                                else radDiff += contrib;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+
             // Unified DX12 primary-ray shading for aiToon / layered aiLayerRgba / Lambert / surfaceShader
             // (eliminates VP2 BaseNonToonPass + ToonSinglePass + MultiShaderToonPass + ShadowDepthPass!)
             if (bounce == 0u && ((mat.flags & 256u) != 0u)) {
@@ -3830,7 +4164,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
             // 1. Direct Analytical Lights (NEE + Quad Area MIS + Colored Transmissive Shadows)
             float3 directD, directS;
-            evalAnalyticalLightsSplit(em, hit.pos, hit.geomN, N, V, hit.objId, qmcAreaXi, pureTransPath, pureTransPath, rng, directD, directS);
+            bool canBounceDiff = ((bounce + 1u) < gMaxBounces) && (diffDepth < gMaxDiffDepth);
+            bool canBounceSpec = ((bounce + 1u) < gMaxBounces) && (specDepth < gMaxSpecDepth);
+            evalAnalyticalLightsSplit(em, hit.pos, hit.geomN, N, V, hit.objId, qmcAreaXi, pureTransPath, pureTransPath, canBounceDiff, canBounceSpec, rng, directD, directS);
             if (bounce == 0u) {
                 radDiff += throughput * directD;
                 radSpec += throughput * directS;
@@ -4033,6 +4369,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             prevBsdfPdf = bsdfPdf;
             prevSampledSpec = sampledSpec;
             prevObjId = hit.objId;
+            prevN = N;
 
             // Russian Roulette after bounce 1
             if (bounce >= 1u) {

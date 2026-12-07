@@ -626,6 +626,11 @@ struct PbrLightSlot {
     uint32_t blockerMaskLo = 0u;  // aiLightBlocker bitmask 0..31
     uint32_t blockerMaskHi = 0u;  // aiLightBlocker bitmask 32..63
     MDagPath dagPath;             // Maya light shape DAG path (for MLightLinks)
+    float meshLightRadius = 0.0f; // World bounding radius for aiMeshLight / mesh_light
+    bool meshLightVisible = false; // Arnold aiMeshLight.lightVisible (camera visibility)
+    bool meshLightShowOrig = false; // Arnold aiMeshLight.showOriginalMesh
+    bool meshLightHasTlasSurface = false; // True if TLAS has emissive surface for camera/glossy MIS
+    MDagPath meshLightMeshPath;   // Source polygon mesh DAG path for aiMeshLight / mesh_light
 };
 
 struct ShadowSlotState {
@@ -737,6 +742,16 @@ static int gPbrLightCount = 0;
 static PbrLightSlot gPbrLights[kMaxPbrLights];
 static std::unordered_map<std::string, std::pair<int, float>> gLightGoboMap;
 static std::vector<reatoon_rtx::RtxLightBlocker> gRtxLightBlockers;
+static std::vector<reatoon_rtx::RtxMeshLightTri> gRtxMeshLightTris;
+struct RtxLiveMeshLight {
+    MDagPath meshPath;
+    uint32_t instMeshIdx = 0u;
+    int32_t matIdx = -1;
+    int lightSlotIdx = -1;
+};
+static std::vector<RtxLiveMeshLight> gRtxLiveMeshLights;
+static uint64_t gRtxUploadedMeshLightSig = 0ull;
+static uint64_t gRtxUploadedMeshLightLiveSig = 0ull;
 
 static bool gSkyIblUploaded = false;
 static bool gSkyDomeActive = false;
@@ -1690,6 +1705,7 @@ struct RtxAsyncJob {
     reatoon_rtx::RtxFrameParams fp = {};
     std::vector<reatoon_rtx::RtxLight> lights;
     std::vector<reatoon_rtx::RtxLightBlocker> blockers;
+    std::vector<reatoon_rtx::RtxMeshLightTri> meshLightTris;
     uint32_t vw = 0, vh = 0, rw = 0, rh = 0;
     bool dlssActive = false;
     uint64_t sceneGen = 0;
@@ -1786,6 +1802,7 @@ private:
             if (job.fp.lightBlockerCount > 0u && !job.blockers.empty()) {
                 gRtxEngine.uploadLightBlockers(job.blockers.data(), job.fp.lightBlockerCount);
             }
+            gRtxEngine.uploadMeshLightTris(job.meshLightTris.data(), static_cast<uint32_t>(job.meshLightTris.size()));
             const uint16_t* rgba16f = nullptr;
             const float* depth32f = nullptr;
             const uint16_t* volPtr = nullptr;
@@ -2030,6 +2047,8 @@ static bool checkMayaHasCustomLightLinking(uint64_t& outLinkerHash) {
     return hasCustom;
 }
 
+static bool isLegacyMeshLightNode(const MObject& node);
+
 static void updateRtxLightLinkMasks() {
     const uint32_t objCount = static_cast<uint32_t>(std::min<size_t>(gRtxLightLinkObjPaths.size(), kMaxRtxLightLinkObjs));
     if (objCount <= 1u || gPbrLightCount <= 0) {
@@ -2107,8 +2126,14 @@ static void updateRtxLightLinkMasks() {
     }
 
     uint32_t fullMask[kRtxLightLinkWordsPerObj] = {};
+    uint32_t legacyMeshLightMask[kRtxLightLinkWordsPerObj] = {};
     for (int li = 0; li < gPbrLightCount; ++li) {
-        fullMask[static_cast<uint32_t>(li) >> 5u] |= (1u << (static_cast<uint32_t>(li) & 31u));
+        const uint32_t word = static_cast<uint32_t>(li) >> 5u;
+        const uint32_t bit = 1u << (static_cast<uint32_t>(li) & 31u);
+        fullMask[word] |= bit;
+        if (gPbrLights[li].type == 4 && gPbrLights[li].dagPath.isValid() && isLegacyMeshLightNode(gPbrLights[li].dagPath.node())) {
+            legacyMeshLightMask[word] |= bit;
+        }
     }
 
     // Slot 0 (fallback for proxies/instances): lights in defaultLightSet (or all lights if set missing)
@@ -2142,6 +2167,10 @@ static void updateRtxLightLinkMasks() {
     }
     if (!gotDefaultSet) {
         std::memcpy(defaultSlot0, fullMask, sizeof(fullMask));
+    } else {
+        for (uint32_t w = 0; w < kRtxLightLinkWordsPerObj; ++w) {
+            defaultSlot0[w] |= legacyMeshLightMask[w];
+        }
     }
 
     gRtxLightLinkMasks.assign(static_cast<size_t>(objCount) * kRtxLightLinkWordsPerObj, 0u);
@@ -2168,6 +2197,9 @@ static void updateRtxLightLinkMasks() {
                     int li = it->second;
                     dst[static_cast<uint32_t>(li) >> 5u] |= (1u << (static_cast<uint32_t>(li) & 31u));
                 }
+            }
+            for (uint32_t w = 0; w < kRtxLightLinkWordsPerObj; ++w) {
+                dst[w] |= legacyMeshLightMask[w];
             }
             if (!anyCustom) {
                 for (uint32_t w = 0; w < kRtxLightLinkWordsPerObj; ++w) {
@@ -2691,9 +2723,203 @@ static void readColorPlug(const MFnDependencyNode& fn, const char* name, float& 
     b = plug.child(2).asFloat();
 }
 
+static bool isLegacyMeshLightNode(const MObject& node) {
+    if (!node.hasFn(MFn::kMesh)) return false;
+    MStatus st;
+    MFnDagNode fnDag(node, &st);
+    if (!st || fnDag.isIntermediateObject()) return false;
+    MFnDependencyNode fnDep(node, &st);
+    if (!st) return false;
+    MPlug trPlug = fnDep.findPlug("aiTranslator", true, &st);
+    if (!st) return false;
+    return trPlug.asString() == "mesh_light";
+}
+
+static bool isLegacyMeshLightPath(const MDagPath& path) {
+    if (!path.isValid()) return false;
+    if (isLegacyMeshLightNode(path.node())) return true;
+    MDagPath sp = path;
+    if (sp.extendToShape() == MS::kSuccess && sp.isValid()) {
+        return isLegacyMeshLightNode(sp.node());
+    }
+    return false;
+}
+
+static uint32_t packHalf2Vp(float u, float v) {
+    return static_cast<uint32_t>(floatToHalf(u)) | (static_cast<uint32_t>(floatToHalf(v)) << 16u);
+}
+
+static bool extractMeshLightTriangles(
+    const MDagPath& meshPath,
+    uint32_t lightIdx,
+    std::vector<reatoon_rtx::RtxMeshLightTri>& outTris,
+    uint32_t& outFirstTri,
+    uint32_t& outTriCount,
+    float& outTotalArea,
+    float outCenter[3],
+    float& outRadius
+) {
+    outFirstTri = static_cast<uint32_t>(outTris.size());
+    outTriCount = 0u;
+    outTotalArea = 0.0f;
+    outCenter[0] = outCenter[1] = outCenter[2] = 0.0f;
+    outRadius = 0.0f;
+    constexpr size_t kMaxMeshLightTris = 262144u;
+    if (!meshPath.isValid() || outTris.size() >= kMaxMeshLightTris) return false;
+
+    MStatus st;
+    MFnMesh fnMesh(meshPath, &st);
+    if (!st) return false;
+    const int numPolys = fnMesh.numPolygons(&st);
+    const unsigned nPts = static_cast<unsigned>(fnMesh.numVertices(&st));
+    const float* rawPts = fnMesh.getRawPoints(&st);
+    if (!st || numPolys <= 0 || nPts == 0u || !rawPts) return false;
+
+    MMatrix worldMat = meshPath.inclusiveMatrix(&st);
+    if (!st) worldMat.setToIdentity();
+    const bool flipWinding = (worldMat.det4x4() < 0.0);
+
+    const double* wm = &worldMat.matrix[0][0];
+    const float m00 = static_cast<float>(wm[0]), m01 = static_cast<float>(wm[1]), m02 = static_cast<float>(wm[2]);
+    const float m10 = static_cast<float>(wm[4]), m11 = static_cast<float>(wm[5]), m12 = static_cast<float>(wm[6]);
+    const float m20 = static_cast<float>(wm[8]), m21 = static_cast<float>(wm[9]), m22 = static_cast<float>(wm[10]);
+    const float tx  = static_cast<float>(wm[12]), ty = static_cast<float>(wm[13]), tz = static_cast<float>(wm[14]);
+
+    std::vector<float> wPts(static_cast<size_t>(nPts) * 3u);
+    for (unsigned i = 0; i < nPts; ++i) {
+        float x = rawPts[i * 3 + 0], y = rawPts[i * 3 + 1], z = rawPts[i * 3 + 2];
+        wPts[i * 3 + 0] = x * m00 + y * m10 + z * m20 + tx;
+        wPts[i * 3 + 1] = x * m01 + y * m11 + z * m21 + ty;
+        wPts[i * 3 + 2] = x * m02 + y * m12 + z * m22 + tz;
+    }
+
+    MIntArray polyCounts, polyVerts;
+    if (!fnMesh.getVertices(polyCounts, polyVerts)) return false;
+
+    MFloatArray uArr, vArr;
+    MIntArray uvCounts, uvIds;
+    bool hasUvs = static_cast<bool>(fnMesh.getUVs(uArr, vArr)) &&
+                  static_cast<bool>(fnMesh.getAssignedUVs(uvCounts, uvIds)) &&
+                  uArr.length() > 0 && uvIds.length() > 0 &&
+                  uvCounts.length() == static_cast<unsigned>(numPolys);
+
+    bool hasNgon = false;
+    for (unsigned f = 0; f < polyCounts.length(); ++f) {
+        if (polyCounts[f] > 4) { hasNgon = true; break; }
+    }
+    MIntArray triCounts, triVerts;
+    if (hasNgon) {
+        if (!fnMesh.getTriangles(triCounts, triVerts) || triVerts.length() < 3) return false;
+    }
+
+    float bMin[3] = { 1e30f, 1e30f, 1e30f };
+    float bMax[3] = { -1e30f, -1e30f, -1e30f };
+    double totalAreaD = 0.0;
+
+    auto emitTri = [&](int v0, int v1, int v2, uint32_t hUv0, uint32_t hUv1, uint32_t hUv2) {
+        if (outTris.size() >= kMaxMeshLightTris) return;
+        if (v0 < 0 || v1 < 0 || v2 < 0 ||
+            static_cast<unsigned>(v0) >= nPts || static_cast<unsigned>(v1) >= nPts || static_cast<unsigned>(v2) >= nPts) return;
+        if (flipWinding) {
+            std::swap(v1, v2);
+            std::swap(hUv1, hUv2);
+        }
+        const float* p0 = &wPts[static_cast<size_t>(v0) * 3u];
+        const float* p1 = &wPts[static_cast<size_t>(v1) * 3u];
+        const float* p2 = &wPts[static_cast<size_t>(v2) * 3u];
+        float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+        float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+        float cx = e1y * e2z - e1z * e2y;
+        float cy = e1z * e2x - e1x * e2z;
+        float cz = e1x * e2y - e1y * e2x;
+        float area = 0.5f * std::sqrt(cx * cx + cy * cy + cz * cz);
+        if (area <= 1e-10f) return;
+
+        for (int c = 0; c < 3; ++c) {
+            bMin[c] = std::min(bMin[c], std::min(p0[c], std::min(p1[c], p2[c])));
+            bMax[c] = std::max(bMax[c], std::max(p0[c], std::max(p1[c], p2[c])));
+        }
+        totalAreaD += static_cast<double>(area);
+
+        reatoon_rtx::RtxMeshLightTri t = {};
+        t.p0[0] = p0[0]; t.p0[1] = p0[1]; t.p0[2] = p0[2];
+        t.p1[0] = p1[0]; t.p1[1] = p1[1]; t.p1[2] = p1[2];
+        t.p2[0] = p2[0]; t.p2[1] = p2[1]; t.p2[2] = p2[2];
+        t.area = area;
+        t.cdf = static_cast<float>(totalAreaD);
+        t.lightIdx = lightIdx;
+        t.uv0 = hUv0;
+        t.uv1 = hUv1;
+        t.uv2 = hUv2;
+        outTris.push_back(t);
+    };
+
+    const uint32_t kZeroUv = packHalf2Vp(0.0f, 0.0f);
+    unsigned vOff = 0u, uvOff = 0u, tvOff = 0u;
+    for (int f = 0; f < numPolys; ++f) {
+        const unsigned pc = static_cast<unsigned>(polyCounts[f]);
+        const unsigned uvc = hasUvs ? static_cast<unsigned>(uvCounts[f]) : 0u;
+        auto cornerUv = [&](unsigned ci) -> uint32_t {
+            if (!hasUvs || uvc != pc || ci >= uvc) return kZeroUv;
+            int uid = uvIds[uvOff + ci];
+            if (uid < 0 || static_cast<unsigned>(uid) >= uArr.length()) return kZeroUv;
+            return packHalf2Vp(uArr[uid], vArr[uid]);
+        };
+        if (!hasNgon) {
+            if (pc == 3u) {
+                emitTri(polyVerts[vOff], polyVerts[vOff + 1], polyVerts[vOff + 2],
+                        cornerUv(0), cornerUv(1), cornerUv(2));
+            } else if (pc == 4u) {
+                emitTri(polyVerts[vOff], polyVerts[vOff + 1], polyVerts[vOff + 2],
+                        cornerUv(0), cornerUv(1), cornerUv(2));
+                emitTri(polyVerts[vOff], polyVerts[vOff + 2], polyVerts[vOff + 3],
+                        cornerUv(0), cornerUv(2), cornerUv(3));
+            }
+        } else {
+            const unsigned tc = static_cast<unsigned>(triCounts[f]);
+            auto findUvForVert = [&](int vid) -> uint32_t {
+                if (!hasUvs || uvc != pc) return kZeroUv;
+                for (unsigned ci = 0; ci < pc; ++ci) {
+                    if (polyVerts[vOff + ci] == vid) return cornerUv(ci);
+                }
+                return kZeroUv;
+            };
+            for (unsigned ti = 0; ti < tc; ++ti) {
+                int a = triVerts[tvOff + ti * 3 + 0];
+                int b = triVerts[tvOff + ti * 3 + 1];
+                int c = triVerts[tvOff + ti * 3 + 2];
+                emitTri(a, b, c, findUvForVert(a), findUvForVert(b), findUvForVert(c));
+            }
+            tvOff += tc * 3u;
+        }
+        vOff += pc;
+        uvOff += uvc;
+    }
+
+    outTriCount = static_cast<uint32_t>(outTris.size()) - outFirstTri;
+    if (outTriCount == 0u || totalAreaD <= 1e-10) {
+        outTris.resize(outFirstTri);
+        outTriCount = 0u;
+        return false;
+    }
+    const double invTotal = 1.0 / totalAreaD;
+    for (uint32_t i = 0; i < outTriCount; ++i) {
+        outTris[outFirstTri + i].cdf = static_cast<float>(static_cast<double>(outTris[outFirstTri + i].cdf) * invTotal);
+    }
+    outTris[outFirstTri + outTriCount - 1u].cdf = 1.0f;
+    outTotalArea = static_cast<float>(totalAreaD);
+    outCenter[0] = 0.5f * (bMin[0] + bMax[0]);
+    outCenter[1] = 0.5f * (bMin[1] + bMax[1]);
+    outCenter[2] = 0.5f * (bMin[2] + bMax[2]);
+    float dx = bMax[0] - outCenter[0], dy = bMax[1] - outCenter[1], dz = bMax[2] - outCenter[2];
+    outRadius = std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 1e-3f);
+    return true;
+}
+
 static void updatePbrLightsAndSky() {
     gPbrLightCount = 0;
     gRtxLightBlockers.clear();
+    gRtxMeshLightTris.clear();
     std::unordered_map<std::string, uint32_t> blockerNameToIdx;
     gSkyDomeActive = false;
     gSkyVolumeScale = 0.0f;
@@ -2716,14 +2942,16 @@ static void updatePbrLightsAndSky() {
                                 || node.hasFn(MFn::kSpotLight) || node.hasFn(MFn::kAreaLight);
                 bool isAiLight = false;
                 if (!isMayaLight) {
-                    // Fast reject 99% of DAG nodes (transforms/meshes/joints/cameras) without allocating MString typeName!
-                    if (node.hasFn(MFn::kTransform) || node.hasFn(MFn::kMesh) || node.hasFn(MFn::kJoint) || node.hasFn(MFn::kCamera)) {
+                    if (node.hasFn(MFn::kMesh)) {
+                        isAiLight = isLegacyMeshLightNode(node);
+                    } else if (node.hasFn(MFn::kTransform) || node.hasFn(MFn::kJoint) || node.hasFn(MFn::kCamera)) {
                         continue;
-                    }
-                    MFnDependencyNode fnDep(node, &status);
-                    if (status) {
-                        MString tn = fnDep.typeName();
-                        isAiLight = (tn == "aiSkyDomeLight" || tn == "aiAreaLight");
+                    } else {
+                        MFnDependencyNode fnDep(node, &status);
+                        if (status) {
+                            MString tn = fnDep.typeName();
+                            isAiLight = (tn == "aiSkyDomeLight" || tn == "aiAreaLight" || tn == "aiMeshLight");
+                        }
                     }
                 }
                 if (isMayaLight || isAiLight) {
@@ -2749,11 +2977,14 @@ static void updatePbrLightsAndSky() {
 
         bool isSky = (tname == "aiSkyDomeLight");
         bool isAiArea = (tname == "aiAreaLight");
+        bool isAiMeshLight = (tname == "aiMeshLight");
+        bool isLegacyMeshLight = (!isAiMeshLight && isLegacyMeshLightNode(node));
+        bool isMeshLight = (isAiMeshLight || isLegacyMeshLight);
         bool isMayaDir = node.hasFn(MFn::kDirectionalLight);
         bool isMayaPt = node.hasFn(MFn::kPointLight);
         bool isMayaSpot = node.hasFn(MFn::kSpotLight);
         bool isMayaArea = node.hasFn(MFn::kAreaLight);
-        if (!isSky && !isAiArea && !isMayaDir && !isMayaPt && !isMayaSpot && !isMayaArea) continue;
+        if (!isSky && !isAiArea && !isMeshLight && !isMayaDir && !isMayaPt && !isMayaSpot && !isMayaArea) continue;
         if (!path.isVisible()) continue;
 
         if (isSky) {
@@ -2812,7 +3043,7 @@ static void updatePbrLightsAndSky() {
         if (gPbrLightCount >= kMaxPbrLights) continue;
 
         float intensity = readFloatPlug(fnDep, "intensity", 1.0f);
-        float expVal = isAiArea
+        float expVal = (isAiArea || isMeshLight)
             ? readFloatPlug(fnDep, "exposure", readFloatPlug(fnDep, "aiExposure", 0.0f))
             : readFloatPlug(fnDep, "aiExposure", 0.0f);
         float effInt = intensity * std::pow(2.0f, expVal);
@@ -2826,8 +3057,8 @@ static void updatePbrLightsAndSky() {
             cr *= kr; cg *= kg; cb *= kb;
         }
 
-        bool emitDiff = readBoolPlug(fnDep, "emitDiffuse", true);
-        bool emitSpec = readBoolPlug(fnDep, "emitSpecular", true);
+        bool emitDiff = readBoolPlug(fnDep, "emitDiffuse", readBoolPlug(fnDep, "lightDiffuse", true));
+        bool emitSpec = readBoolPlug(fnDep, "emitSpecular", readBoolPlug(fnDep, "lightSpecular", true));
         float aiDiff = readFloatPlug(fnDep, "aiDiffuse", 1.0f);
         float aiSpec = readFloatPlug(fnDep, "aiSpecular", 1.0f);
         float aiVol = std::max(0.0f, readFloatPlug(fnDep, "aiVolume", 1.0f));
@@ -2922,6 +3153,71 @@ static void updatePbrLightsAndSky() {
                 if (itG != gLightGoboMap.end()) {
                     slot.goboTexId = itG->second.first;
                     slot.goboDensity = itG->second.second;
+                }
+            }
+        } else if (isMeshLight) {
+            // Arnold aiMeshLight or legacy mesh.aiTranslator == "mesh_light"
+            MDagPath srcMeshPath;
+            bool hasMesh = false;
+            if (isLegacyMeshLight) {
+                srcMeshPath = path;
+                hasMesh = true;
+            } else {
+                MStatus imSt;
+                MPlug inMeshPlug = fnDep.findPlug("inMesh", true, &imSt);
+                if (imSt) {
+                    MPlugArray imConns;
+                    if (inMeshPlug.connectedTo(imConns, true, false) && imConns.length() > 0) {
+                        MObject srcNode = imConns[0].node();
+                        if (srcNode.hasFn(MFn::kMesh) && MDagPath::getAPathTo(srcNode, srcMeshPath) == MS::kSuccess && srcMeshPath.isValid()) {
+                            hasMesh = true;
+                        }
+                    }
+                }
+            }
+            if (!hasMesh) continue;
+
+            uint32_t firstTri = 0u, triCount = 0u;
+            float totalArea = 0.0f, bRadius = 0.0f;
+            float bCenter[3] = { 0.0f, 0.0f, 0.0f };
+            if (!extractMeshLightTriangles(srcMeshPath, static_cast<uint32_t>(gPbrLightCount), gRtxMeshLightTris, firstTri, triCount, totalArea, bCenter, bRadius)) {
+                continue;
+            }
+
+            bool lightVis = readBoolPlug(fnDep, "lightVisible", false);
+            bool showOrig = isAiMeshLight ? readBoolPlug(fnDep, "showOriginalMesh", false) : false;
+
+            slot.type = 4;
+            slot.posType[0] = bCenter[0];
+            slot.posType[1] = bCenter[1];
+            slot.posType[2] = bCenter[2];
+            slot.posType[3] = 4.0f;
+            slot.dirFlags[0] = 0.0f;
+            slot.dirFlags[1] = 1.0f;
+            slot.dirFlags[2] = 0.0f;
+            slot.extra[0] = static_cast<float>(firstTri);
+            slot.extra[1] = static_cast<float>(triCount);
+            slot.extra[2] = 0.0f;
+            slot.extra[3] = totalArea;
+            slot.meshLightRadius = bRadius;
+            slot.meshLightVisible = lightVis;
+            slot.meshLightShowOrig = showOrig;
+            slot.meshLightHasTlasSurface = (lightVis || !showOrig);
+            slot.meshLightMeshPath = srcMeshPath;
+            slot.axisU[3] = aiDiff;
+            slot.axisV[3] = aiSpec;
+            if (!gLightGoboMap.empty()) {
+                auto itG = gLightGoboMap.find(path.fullPathName().asChar());
+                if (itG != gLightGoboMap.end() && itG->second.first >= 0) {
+                    slot.goboTexId = itG->second.first;
+                    slot.goboDensity = itG->second.second;
+                    float ktR = 1.0f, ktG = 1.0f, ktB = 1.0f;
+                    if (readBoolPlug(fnDep, "aiUseColorTemperature", false)) {
+                        kelvinToLinearRgb(readFloatPlug(fnDep, "aiColorTemperature", 6500.0f), ktR, ktG, ktB);
+                    }
+                    slot.colorInt[0] = ktR * effInt;
+                    slot.colorInt[1] = ktG * effInt;
+                    slot.colorInt[2] = ktB * effInt;
                 }
             }
         } else {
@@ -3046,9 +3342,9 @@ static void updatePbrLightsAndSky() {
             }
         }
 
-        // Assign VP2 2D shadow map slot (0..3) — skip omnidirectional pointLights (handled natively in DXR)
+        // Assign VP2 2D shadow map slot (0..3) — skip omnidirectional pointLights & meshLights (handled natively in DXR)
         int assignedSlot = -1;
-        if (gShadowsEnabled && slot.castShadows && slot.type != 1) {
+        if (gShadowsEnabled && slot.castShadows && slot.type != 1 && slot.type != 4) {
             if (hasDir0 && slot.type == 0 && nextShadowSlot == 0) {
                 assignedSlot = 0;
                 nextShadowSlot = 1;
@@ -3655,6 +3951,18 @@ static void bindFrameUniforms(const MDrawContext& context, MShaderInstance* shad
             std::memcpy(extBuf + i * 4, gPbrLights[i].extra, 4 * sizeof(float));
             std::memcpy(axUBuf + i * 4, gPbrLights[i].axisU, 4 * sizeof(float));
             std::memcpy(axVBuf + i * 4, gPbrLights[i].axisV, 4 * sizeof(float));
+            if (gPbrLights[i].type == 4) {
+                // VP2 OpenGL fallback approximation: treat mesh light as an omnidirectional area sphere at its center
+                posBuf[i * 4 + 3] = 1.0f;
+                extBuf[i * 4 + 3] = gPbrLights[i].meshLightRadius;
+                bool isNorm = ((static_cast<int>(gPbrLights[i].dirFlags[3] + 0.5f) & 4) != 0);
+                if (!isNorm) {
+                    float a = std::max(gPbrLights[i].extra[3], 1e-4f);
+                    colBuf[i * 4 + 0] *= a;
+                    colBuf[i * 4 + 1] *= a;
+                    colBuf[i * 4 + 2] *= a;
+                }
+            }
         }
         shader->setArrayParameter("pbrLightPosType", posBuf, kMaxVp2PbrLights);
         shader->setArrayParameter("pbrLightDirFlags", dirBuf, kMaxVp2PbrLights);
@@ -3996,7 +4304,7 @@ static bool syncBucketsToGpu() {
     if (gHasNonToonObjects) {
         for (unsigned i = 0; i < gNonToonObjects.length(); ++i) {
             MDagPath dp;
-            if (gNonToonObjects.getDagPath(i, dp) && dp.isValid() && castsShadowMesh(dp)) {
+            if (gNonToonObjects.getDagPath(i, dp) && dp.isValid() && castsShadowMesh(dp) && !isLegacyMeshLightPath(dp)) {
                 gShadowCasterObjects.add(dp, MObject::kNullObj, true);
             }
         }
@@ -8865,6 +9173,27 @@ static void collectLiveInstances(
         outInsts.push_back(desc);
     }
 
+    for (const auto& ml : gRtxLiveMeshLights) {
+        if (!ml.meshPath.isValid() || ml.lightSlotIdx < 0 || ml.lightSlotIdx >= gPbrLightCount || gPbrLights[ml.lightSlotIdx].type != 4) {
+            outUnknownProto = true;
+            return;
+        }
+        const auto& sl = gPbrLights[ml.lightSlotIdx];
+        uint8_t mask = sl.meshLightVisible ? 0x05u : (!sl.meshLightShowOrig ? 0x04u : 0x00u);
+        reatoon_rtx::RtxInstanceDesc desc = {};
+        desc.meshIdx = ml.instMeshIdx;
+        desc.instanceMask = mask;
+        desc.overrideMatIdx = ml.matIdx;
+        if (mask != 0x00u) {
+            MStatus st;
+            MMatrix wm = ml.meshPath.inclusiveMatrix(&st);
+            if (!st) wm.setToIdentity();
+            mayaMatrixToDxr3x4(wm, desc.transform);
+        }
+        outHash = hashDxr3x4(outHash ^ (static_cast<uint64_t>(desc.meshIdx) * 0x517cc1b727220a95ULL) ^ (static_cast<uint64_t>(mask) << 48), desc.transform);
+        outInsts.push_back(desc);
+    }
+
     const double curTimeVal = MAnimControl::currentTime().value();
     for (auto& li : gRtxLiveInstancers) {
         if (!li.instancerPath.isValid()) { outUnknownProto = true; return; }
@@ -9101,6 +9430,22 @@ static void buildRtxMaterialsAndTextures(
     }
 }
 
+static void appendLiveMeshLightMaterials(std::vector<reatoon_rtx::RtxMaterial>& mats) {
+    for (const auto& lml : gRtxLiveMeshLights) {
+        if (lml.matIdx < 0) continue;
+        if (static_cast<size_t>(lml.matIdx) >= mats.size()) {
+            mats.resize(static_cast<size_t>(lml.matIdx) + 1u);
+        }
+        reatoon_rtx::RtxMaterial mlMat = {};
+        mlMat.opacity = 1.0f;
+        mlMat.flags = 2u | 8u | 512u; // arnoldOwned | isUnlitEmission | isMeshLightSurface
+        mlMat.baseTexIdx = mlMat.pbrTexIdx = mlMat.opacityTexIdx = mlMat.normalTexIdx = mlMat.emissionTexIdx = -1;
+        mlMat.detailTexIdx = mlMat.sssTexIdx = mlMat.transTexIdx = mlMat.coatTexIdx = mlMat.transProjLayer = -1;
+        mlMat.pad2 = static_cast<float>(lml.lightSlotIdx);
+        mats[static_cast<size_t>(lml.matIdx)] = mlMat;
+    }
+}
+
 static bool ensureRtxEngineInitialized() {
     waitRtxPreinit();
     if (!gRtxInitTried) {
@@ -9292,8 +9637,23 @@ static bool syncRtxSceneFromMaya(
             }
         }
     }
+    uint64_t curMeshLightLiveSig = 14695981039346656037ULL;
+    for (int mli = 0; mli < gPbrLightCount; ++mli) {
+        const auto& sl = gPbrLights[mli];
+        if (sl.type != 4 || !sl.meshLightMeshPath.isValid()) continue;
+        unsigned long long mk = dagPathKey(sl.meshLightMeshPath);
+        uint64_t flagsBits = (sl.meshLightVisible ? 1ULL : 0ULL) | (sl.meshLightShowOrig ? 2ULL : 0ULL);
+        int32_t qx = static_cast<int32_t>(std::llround(static_cast<double>(sl.posType[0]) * 100.0));
+        int32_t qy = static_cast<int32_t>(std::llround(static_cast<double>(sl.posType[1]) * 100.0));
+        int32_t qz = static_cast<int32_t>(std::llround(static_cast<double>(sl.posType[2]) * 100.0));
+        int32_t qr = static_cast<int32_t>(std::llround(static_cast<double>(sl.meshLightRadius) * 100.0));
+        curMeshLightLiveSig = hashMix(curMeshLightLiveSig, (mk * 1099511628211ULL) ^ (static_cast<uint64_t>(mli) << 40) ^ (flagsBits << 32));
+        curMeshLightLiveSig = hashMix(curMeshLightLiveSig, (static_cast<uint64_t>(static_cast<uint32_t>(qx)) << 32) ^ static_cast<uint64_t>(static_cast<uint32_t>(qy)));
+        curMeshLightLiveSig = hashMix(curMeshLightLiveSig, (static_cast<uint64_t>(static_cast<uint32_t>(qz)) << 32) ^ static_cast<uint64_t>(static_cast<uint32_t>(qr)));
+    }
     if (cleanThrottleEligible && !playingNow && !timeChangedNow &&
         curSelHash == 0ull && gLastRtxSyncSelHash == 0ull &&
+        curMeshLightLiveSig == gRtxUploadedMeshLightLiveSig &&
         (gFrameCounter - gLastRtxSyncFrame) < 120u) {
         gRtxDeformedThisFrame = false;
         gFrameProf.visHashMs = 0.0;
@@ -9399,9 +9759,42 @@ static bool syncRtxSceneFromMaya(
 
     gRtxDeformedThisFrame = false;
 
+    uint64_t curMeshLightSig = 14695981039346656037ULL;
+    std::unordered_set<unsigned long long> hiddenMeshLightSrcKeys;
+    for (int mli = 0; mli < gPbrLightCount; ++mli) {
+        if (gPbrLights[mli].type != 4 || !gPbrLights[mli].meshLightMeshPath.isValid()) continue;
+        unsigned long long mk = dagPathKey(gPbrLights[mli].meshLightMeshPath);
+        if (!gPbrLights[mli].meshLightShowOrig) {
+            hiddenMeshLightSrcKeys.insert(mk);
+        }
+        uint32_t mPts = 0u, mPolys = 0u;
+        MStatus mlSt;
+        MFnMesh fnMl(gPbrLights[mli].meshLightMeshPath, &mlSt);
+        if (mlSt) {
+            mPts = static_cast<uint32_t>(fnMl.numVertices(&mlSt));
+            mPolys = static_cast<uint32_t>(fnMl.numPolygons(&mlSt));
+            const float* rawP = fnMl.getRawPoints(&mlSt);
+            if (mlSt && rawP && mPts > 0u) {
+                const uint32_t idxs[3] = { 0u, mPts / 2u, mPts - 1u };
+                for (uint32_t si : idxs) {
+                    for (int c = 0; c < 3; ++c) {
+                        uint32_t bits = 0u;
+                        std::memcpy(&bits, &rawP[si * 3u + c], sizeof(uint32_t));
+                        curMeshLightSig ^= bits;
+                        curMeshLightSig *= 1099511628211ULL;
+                    }
+                }
+            }
+        }
+        const uint64_t showOrigBit = gPbrLights[mli].meshLightShowOrig ? (1ULL << 56) : 0ULL;
+        curMeshLightSig ^= (mk * 1099511628211ULL) ^ showOrigBit ^ (static_cast<uint64_t>(mli) << 40) ^ (static_cast<uint64_t>(mPts) << 16) ^ mPolys;
+        curMeshLightSig *= 1099511628211ULL;
+    }
+
     bool fullRebuildNeeded = (gRtxUploadedRev != gBucketRevision)
                           || (gRtxUploadedVisHash != visHash)
-                          || (gRtxUploadedProxyRev != gRtxProxyRevision);
+                          || (gRtxUploadedProxyRev != gRtxProxyRevision)
+                          || (gRtxUploadedMeshLightSig != curMeshLightSig);
 
     // Avoid infinite 300ms+ re-extraction loop if a previous uploadScene failed (e.g. VRAM OOM)
     // until scene revision / visibility / proxy revision actually changes!
@@ -9420,6 +9813,7 @@ static bool syncRtxSceneFromMaya(
         std::vector<reatoon_rtx::RtxMaterial> mats;
         std::vector<reatoon_rtx::RtxTextureUpload> texs;
         buildRtxMaterialsAndTextures(mats, texs);
+        appendLiveMeshLightMaterials(mats);
         if (gRtxEngine.updateMaterials(mats, texs)) {
             auto tMatEnd = std::chrono::steady_clock::now();
             auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -9645,8 +10039,8 @@ static bool syncRtxSceneFromMaya(
             }
             auto tInstStart = std::chrono::steady_clock::now();
             double instUpdateMs = 0.0;
-            if (!fullRebuildNeeded && (!gRtxLiveProxies.empty() || !gRtxLiveInstancers.empty() || !gRtxLiveRigidMeshes.empty())) {
-                const bool skipStaticInstancers = gRtxLiveProxies.empty() && gRtxLiveRigidMeshes.empty() && allLiveInstancersConfirmedStatic();
+            if (!fullRebuildNeeded && (!gRtxLiveProxies.empty() || !gRtxLiveInstancers.empty() || !gRtxLiveRigidMeshes.empty() || !gRtxLiveMeshLights.empty())) {
+                const bool skipStaticInstancers = gRtxLiveProxies.empty() && gRtxLiveRigidMeshes.empty() && gRtxLiveMeshLights.empty() && allLiveInstancersConfirmedStatic();
                 if (!skipStaticInstancers) {
                     std::vector<reatoon_rtx::RtxInstanceDesc> liveInsts;
                     uint64_t instHash = 0ull;
@@ -9658,10 +10052,13 @@ static bool syncRtxSceneFromMaya(
                         gRtxAsync.waitIdle();
                         if (gRtxEngine.updateInstances(liveInsts)) {
                             gRtxUploadedInstHash = instHash;
+                            gRtxUploadedMeshLightLiveSig = curMeshLightLiveSig;
                             gRtxDeformedThisFrame = true;
                         } else {
                             fullRebuildNeeded = true;
                         }
+                    } else {
+                        gRtxUploadedMeshLightLiveSig = curMeshLightLiveSig;
                     }
                 }
                 instUpdateMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tInstStart).count();
@@ -9757,6 +10154,7 @@ static bool syncRtxSceneFromMaya(
     //                 or deleting/hiding a static mesh — ZERO Base Static BLAS rebuild!
     if (gRtxUploadedHasAnyMesh && gRtxHasBaseLayout && !gRtxBaseStaticMeshes.empty()
         && gRtxUploadedProxyRev == gRtxProxyRevision
+        && gRtxUploadedMeshLightSig == curMeshLightSig
         && !(gRtxUploadedHasIso && !hasIsoFilter)) {
         const unsigned curNonToonCount = gHasNonToonObjects ? gNonToonObjects.length() : 0u;
         bool canUseFastBase = (curNonToonCount == gRtxBaseNonToonCount)
@@ -9778,6 +10176,7 @@ static bool syncRtxSceneFromMaya(
             std::vector<reatoon_rtx::RtxMaterial> mats;
             std::vector<reatoon_rtx::RtxTextureUpload> texs;
             buildRtxMaterialsAndTextures(mats, texs);
+            appendLiveMeshLightMaterials(mats);
 
             auto isBucketNonOpaque = [&](int bIdx) -> bool {
                 if (bIdx < 0 || static_cast<size_t>(bIdx) >= mats.size()) return false;
@@ -9946,6 +10345,8 @@ static bool syncRtxSceneFromMaya(
                 for (auto& kv : gActiveMeshMap) {
                     if (gRtxBaseStaticMeshes.count(kv.first) > 0 || gRtxBaseDynKeys.count(kv.first) > 0 || gRtxRigidAnimKeys.count(kv.first) > 0) continue;
                     auto& entry = kv.second;
+                    if (isLegacyMeshLightPath(entry.dagPath)) continue;
+                    if (hiddenMeshLightSrcKeys.count(kv.first) > 0) continue;
                     bool v = false, pv = false, cs = false;
                     readVisFlagsCached(entry, v, pv, cs);
                     if (!v) continue;
@@ -10115,6 +10516,8 @@ static bool syncRtxSceneFromMaya(
                     if (reuseExistingDyn && isBaseDyn) continue;
 
                     auto& entry = kv.second;
+                    if (isLegacyMeshLightPath(entry.dagPath)) continue;
+                    if (hiddenMeshLightSrcKeys.count(kv.first) > 0) continue;
                     bool v = false, pv = false, cs = false;
                     readVisFlagsCached(entry, v, pv, cs);
                     if (!v || (!pv && !cs)) continue;
@@ -10357,6 +10760,7 @@ static bool syncRtxSceneFromMaya(
     gRtxBaseDynKeys.clear();
     gRtxOverlayPoseHashes.clear();
     gRtxLiveRigidMeshes.clear();
+    gRtxLiveMeshLights.clear();
     gRtxRigidAnimKeys.clear();
     resetRtxLightLinkObjs();
     gRtxHasBaseLayout = false;
@@ -10370,6 +10774,8 @@ static bool syncRtxSceneFromMaya(
     for (const auto& kv : gActiveMeshMap) {
         const auto& entry = kv.second;
         if (hasIsoFilter && !isPathInIsoKeys(entry.dagPath, isoKeys)) continue;
+        if (isLegacyMeshLightPath(entry.dagPath)) continue;
+        if (hiddenMeshLightSrcKeys.count(kv.first) > 0) continue;
 
         int motionClass = (gRtxDynamicMeshKeys.count(kv.first) > 0) ? 2 : classifyMeshMotion(entry.dagPath);
         if (motionClass == 1) {
@@ -10648,8 +11054,10 @@ static bool syncRtxSceneFromMaya(
                 MFnDagNode fnD(dp, &mItSt);
                 if (!mItSt || fnD.isIntermediateObject()) continue;
                 if (!isDagPathShadedVisible(dp)) continue;
+                if (isLegacyMeshLightPath(dp)) continue;
                 if (hasIsoFilter && !isPathInIsoKeys(dp, isoKeys)) continue;
                 unsigned long long k = dagPathKey(dp);
+                if (hiddenMeshLightSrcKeys.count(k) > 0) continue;
                 if (visited.count(k)) continue;
                 bool isDyn = (gRtxDynamicMeshKeys.count(k) > 0) || isMeshAutoDeforming(dp);
                 if (isDyn) gRtxDynamicMeshKeys.insert(k);
@@ -10681,8 +11089,10 @@ static bool syncRtxSceneFromMaya(
         for (unsigned i = 0; i < gNonToonObjects.length(); ++i) {
             MDagPath dp;
             if (!gNonToonObjects.getDagPath(i, dp) || !isDagPathShadedVisible(dp)) continue;
+            if (isLegacyMeshLightPath(dp)) continue;
             if (hasIsoFilter && !isPathInIsoKeys(dp, isoKeys)) continue;
             unsigned long long k = dagPathKey(dp);
+            if (hiddenMeshLightSrcKeys.count(k) > 0) continue;
             if (visited.count(k)) continue;
 
             bool isDyn = false; // Keep non-Arnold/unassigned meshes static so they never poison FAST_BASE!
@@ -11132,6 +11542,37 @@ static bool syncRtxSceneFromMaya(
         }
     }
 
+    // 6. Arnold Mesh Light emissive TLAS surfaces (mask 0x05 when lightVisible=True, 0x04 for glossy/mirror reflections!)
+    for (int mli = 0; mli < gPbrLightCount; ++mli) {
+        const auto& sl = gPbrLights[mli];
+        if (sl.type != 4 || !sl.meshLightMeshPath.isValid()) continue;
+        reatoon_rtx::RtxMaterial mlMat = {};
+        mlMat.opacity = 1.0f;
+        mlMat.flags = 2u | 8u | 512u; // arnoldOwned | isUnlitEmission | isMeshLightSurface
+        mlMat.baseTexIdx = mlMat.pbrTexIdx = mlMat.opacityTexIdx = mlMat.normalTexIdx = mlMat.emissionTexIdx = -1;
+        mlMat.detailTexIdx = mlMat.sssTexIdx = mlMat.transTexIdx = mlMat.coatTexIdx = mlMat.transProjLayer = -1;
+        mlMat.pad2 = static_cast<float>(mli);
+        int32_t mlMatIdx = static_cast<int32_t>(upload.materials.size());
+        upload.materials.push_back(mlMat);
+        while (gRtxActiveToonData.size() < upload.materials.size()) {
+            gRtxActiveToonData.push_back(reatoon_rtx::RtxToonData{});
+        }
+        reatoon_rtx::RtxInstanceMesh im;
+        if (extractMeshToRtxGroup(sl.meshLightMeshPath, mlMatIdx, nullptr, upload.materials, im.geom, nullptr, &kIdentityMtx, 0u) &&
+            (!im.geom.opaqueIndices.empty() || !im.geom.nonOpaqueIndices.empty())) {
+            uint32_t imIdx = static_cast<uint32_t>(upload.instanceMeshes.size());
+            upload.instanceMeshes.push_back(std::move(im));
+            RtxLiveMeshLight lml;
+            lml.meshPath = sl.meshLightMeshPath;
+            lml.instMeshIdx = imIdx;
+            lml.matIdx = mlMatIdx;
+            lml.lightSlotIdx = mli;
+            gRtxLiveMeshLights.push_back(std::move(lml));
+            ++visibleArnoldMeshes;
+        }
+    }
+    gRtxUploadedMeshLightSig = curMeshLightSig;
+
     uint64_t curInstHash = 0ull;
     bool unusedUnknownProto = false;
     collectLiveInstances(upload.instances, curInstHash, unusedUnknownProto);
@@ -11227,6 +11668,8 @@ static bool syncRtxSceneFromMaya(
         << " dynMeshes=" << gRtxDynBindings.size()
         << " instMeshes=" << upload.instanceMeshes.size()
         << " instances=" << upload.instances.size()
+        << " ml=" << gRtxLiveMeshLights.size()
+        << " mlTris=" << gRtxMeshLightTris.size()
         << " tex=" << upload.textures.size();
     gRtxPerfLog = oss.str();
     gRtxUploadedRev = gBucketRevision;
@@ -11235,6 +11678,7 @@ static bool syncRtxSceneFromMaya(
     gRtxUploadedHasIso = hasIsoFilter;
     gRtxUploadedProxyRev = gRtxProxyRevision;
     gRtxUploadedInstHash = curInstHash;
+    gRtxUploadedMeshLightLiveSig = curMeshLightLiveSig;
     gRtxUploadedMatRev = gMaterialRevision;
     gRtxBaseNonToonCount = gHasNonToonObjects ? gNonToonObjects.length() : 0u;
     gRtxBaseNonToonHash = curNonToonHash;
@@ -11543,9 +11987,10 @@ public:
                 rl.type = static_cast<uint32_t>(sl.type);
                 rl.dir[0] = sl.dirFlags[0]; rl.dir[1] = sl.dirFlags[1]; rl.dir[2] = sl.dirFlags[2];
                 uint32_t baseFlags = static_cast<uint32_t>(static_cast<int>(sl.dirFlags[3] + 0.5f)) & 7u;
-                rl.flags = baseFlags | (sl.castShadows ? 8u : 0u) | (sl.castVolShadows ? 16u : 0u);
+                rl.flags = baseFlags | (sl.castShadows ? 8u : 0u) | (sl.castVolShadows ? 16u : 0u)
+                         | (sl.meshLightVisible ? 32u : 0u) | (sl.meshLightHasTlasSurface ? 64u : 0u);
                 rl.colorInt[0] = sl.colorInt[0]; rl.colorInt[1] = sl.colorInt[1]; rl.colorInt[2] = sl.colorInt[2];
-                rl.radius = sl.extra[3];
+                rl.radius = (sl.type == 4) ? sl.meshLightRadius : sl.extra[3];
                 rl.extra[0] = sl.extra[0]; rl.extra[1] = sl.extra[1]; rl.extra[2] = sl.extra[2]; rl.extra[3] = sl.extra[3];
                 rl.axisU[0] = sl.axisU[0]; rl.axisU[1] = sl.axisU[1]; rl.axisU[2] = sl.axisU[2];
                 rl.diffScale = sl.axisU[3];
@@ -11653,6 +12098,7 @@ public:
                     if (fp.lightBlockerCount > 0u) {
                         job.blockers.assign(gRtxLightBlockers.begin(), gRtxLightBlockers.begin() + fp.lightBlockerCount);
                     }
+                    job.meshLightTris = gRtxMeshLightTris;
                     job.vw = static_cast<uint32_t>(vw);
                     job.vh = static_cast<uint32_t>(vh);
                     job.rw = rw;
@@ -11674,6 +12120,7 @@ public:
                 if (fp.lightBlockerCount > 0u) {
                     gRtxEngine.uploadLightBlockers(gRtxLightBlockers.data(), fp.lightBlockerCount);
                 }
+                gRtxEngine.uploadMeshLightTris(gRtxMeshLightTris.data(), static_cast<uint32_t>(gRtxMeshLightTris.size()));
                 gRtxVolFogPtr = nullptr;
                 gRtxVolFogW = 0;
                 gRtxVolFogH = 0;
@@ -15168,6 +15615,7 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gRtxLiveProxies.clear();
     gRtxLiveInstancers.clear();
     gRtxLiveRigidMeshes.clear();
+    gRtxLiveMeshLights.clear();
     gRtxRigidAnimKeys.clear();
     gRtxActiveToonData.clear();
     gRtxEngine.resetAccumulation();
@@ -15879,12 +16327,16 @@ extern "C" __declspec(dllexport) void rp_toon_rtx_proxy_begin() {
 }
 
 extern "C" __declspec(dllexport) void rp_toon_clear_light_gobos() {
-    gLightGoboMap.clear();
+    if (!gLightGoboMap.empty()) {
+        gLightGoboMap.clear();
+        ++gMaterialRevision;
+    }
 }
 
 extern "C" __declspec(dllexport) void rp_toon_set_light_gobo(const char* lightFullPath, int texId, float density) {
     if (!lightFullPath || !lightFullPath[0] || texId < 0) return;
     gLightGoboMap[lightFullPath] = { texId, std::clamp(density, 0.0f, 1.0f) };
+    ++gMaterialRevision;
 }
 
 extern "C" __declspec(dllexport) int rp_toon_rtx_proxy_reuse_asset(const char* assetKey) {

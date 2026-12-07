@@ -110,6 +110,7 @@ constexpr uint32_t kDescLightBlockers = 39;
 constexpr uint32_t kDescProjLayers = 40;
 constexpr uint32_t kDescInstanceFirstTri = 41;
 constexpr uint32_t kDescToonData = 42;
+constexpr uint32_t kDescMeshLightTris = 43;
 constexpr uint32_t kDescBindlessBase = 48;
 constexpr uint32_t kDescHeapSize = kDescBindlessBase + kMaxBindlessTextures;
 
@@ -2470,6 +2471,10 @@ struct RtxEngine::Impl {
     uint8_t* projLayerBufPtr = nullptr;
     ComPtr<ID3D12Resource> toonDataBuf;
     uint8_t* toonDataBufPtr = nullptr;
+    ComPtr<ID3D12Resource> meshLightTriBuf;
+    uint8_t* meshLightTriBufPtr = nullptr;
+    uint32_t meshLightTriCap = 0;
+    uint64_t lastMeshLightTriHash = 0;
 
     // Scene geometry & BVH (Static + Dynamic ALLOW_UPDATE BLASes)
     struct DynBlasRecord {
@@ -3218,7 +3223,7 @@ struct RtxEngine::Impl {
 
         D3D12_DESCRIPTOR_RANGE1 rLightLink = {};
         rLightLink.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        rLightLink.NumDescriptors = 5; // t9=gLightLinkMasks, t10=gLightBlockers, t11=gProjLayers, t12=gInstanceFirstTri, t13=gToonData
+        rLightLink.NumDescriptors = 6; // t9=gLightLinkMasks, t10=gLightBlockers, t11=gProjLayers, t12=gInstanceFirstTri, t13=gToonData, t14=gMeshLightTris
         rLightLink.BaseShaderRegister = 9;
         rLightLink.RegisterSpace = 0;
         rLightLink.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
@@ -3358,6 +3363,15 @@ struct RtxEngine::Impl {
         writeBufferSrv(kDescLightBlockers, lightBlockerBuf.Get(), kMaxLightBlockers, sizeof(RtxLightBlocker));
         writeBufferSrv(kDescProjLayers, projLayerBuf.Get(), kMaxProjLayers, sizeof(RtxWorldProjLayer));
         writeBufferSrv(kDescToonData, toonDataBuf.Get(), kMaxToonData, sizeof(RtxToonData));
+        // Pre-allocate initial meshLightTriBuf (4096 tris = 256 KB; grows dynamically on demand up to 262144 tris)
+        meshLightTriCap = 4096u;
+        if (createUploadBuffer(nullptr, static_cast<size_t>(meshLightTriCap) * sizeof(RtxMeshLightTri), meshLightTriBuf)) {
+            D3D12_RANGE zMl = { 0, 0 };
+            if (SUCCEEDED(meshLightTriBuf->Map(0, &zMl, reinterpret_cast<void**>(&meshLightTriBufPtr)))) {
+                std::memset(meshLightTriBufPtr, 0, static_cast<size_t>(meshLightTriCap) * sizeof(RtxMeshLightTri));
+            }
+            writeBufferSrv(kDescMeshLightTris, meshLightTriBuf.Get(), meshLightTriCap, sizeof(RtxMeshLightTri));
+        }
         // Pre-allocate small initial instanceFirstTriBuf so t12 SRV is always valid immediately
         if (createUploadBuffer(nullptr, 64u * sizeof(uint32_t), instanceFirstTriBuf)) {
             D3D12_RANGE zIft = { 0, 0 };
@@ -5948,7 +5962,7 @@ struct RtxEngine::Impl {
             tlasSrv.RaytracingAccelerationStructure.Location = tlasBuf->GetGPUVirtualAddress();
             device->CreateShaderResourceView(nullptr, &tlasSrv, cpuHandle(kDescTlas));
             tlasSupportsRefit = false;
-        } else if (tlasInstanceCount != prevTlasCount) {
+        } else if (tlasInstanceCount != prevTlasCount || allInsts.size() <= 512u) {
             tlasSupportsRefit = false;
         }
 
@@ -7342,6 +7356,52 @@ void RtxEngine::uploadToonData(const RtxToonData* data, uint32_t count) {
     if (m_impl->dx12InFlight) m_impl->waitGpu();
     uint32_t clamped = std::min(count, kMaxToonData);
     std::memcpy(m_impl->toonDataBufPtr, data, static_cast<size_t>(clamped) * sizeof(RtxToonData));
+}
+
+void RtxEngine::uploadMeshLightTris(const RtxMeshLightTri* tris, uint32_t count) {
+    if (!m_impl || !m_impl->available) return;
+    constexpr uint32_t kMaxMeshLightTris = 262144u;
+    uint32_t clamped = (tris && count > 0u) ? std::min(count, kMaxMeshLightTris) : 0u;
+    // Fast FNV-1a hash to skip redundant uploads & accumulation resets when mesh light geometry is unchanged
+    uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(clamped);
+    if (clamped > 0u) {
+        const uint64_t* q = reinterpret_cast<const uint64_t*>(tris);
+        const size_t nWords = (static_cast<size_t>(clamped) * sizeof(RtxMeshLightTri)) / sizeof(uint64_t);
+        for (size_t i = 0; i < nWords; ++i) {
+            h ^= q[i];
+            h *= 1099511628211ULL;
+        }
+    }
+    if (h == m_impl->lastMeshLightTriHash) return;
+    if (m_impl->dx12InFlight) m_impl->waitGpu();
+    if (clamped > m_impl->meshLightTriCap) {
+        uint32_t newCap = std::max(clamped, m_impl->meshLightTriCap * 2u);
+        newCap = std::min(newCap, kMaxMeshLightTris);
+        if (m_impl->meshLightTriBuf && m_impl->meshLightTriBufPtr) {
+            D3D12_RANGE zMl = { 0, 0 };
+            m_impl->meshLightTriBuf->Unmap(0, &zMl);
+            m_impl->meshLightTriBufPtr = nullptr;
+        }
+        m_impl->meshLightTriBuf.Reset();
+        if (!m_impl->createUploadBuffer(nullptr, static_cast<size_t>(newCap) * sizeof(RtxMeshLightTri), m_impl->meshLightTriBuf)) {
+            m_impl->meshLightTriCap = 0;
+            return;
+        }
+        D3D12_RANGE zMl = { 0, 0 };
+        if (FAILED(m_impl->meshLightTriBuf->Map(0, &zMl, reinterpret_cast<void**>(&m_impl->meshLightTriBufPtr)))) {
+            m_impl->meshLightTriBufPtr = nullptr;
+            m_impl->meshLightTriCap = 0;
+            return;
+        }
+        m_impl->meshLightTriCap = newCap;
+        m_impl->writeBufferSrv(kDescMeshLightTris, m_impl->meshLightTriBuf.Get(), newCap, sizeof(RtxMeshLightTri));
+    }
+    if (clamped > 0u && m_impl->meshLightTriBufPtr) {
+        std::memcpy(m_impl->meshLightTriBufPtr, tris, static_cast<size_t>(clamped) * sizeof(RtxMeshLightTri));
+    }
+    m_impl->lastMeshLightTriHash = h;
+    m_impl->sampleIdx = 0;
+    m_impl->oidnAuxDirty = true;
 }
 
 void RtxEngine::resetAccumulation() {

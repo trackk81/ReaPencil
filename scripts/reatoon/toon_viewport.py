@@ -90,7 +90,8 @@ _IGNORED_ATTRS = frozenset((
 
 _TOON_NODE_TYPES = (
     'aiToon', 'aiStandardSurface', 'aiStandardVolume', 'aiLayerRgba', 'aiLayerShader', 'aiLayerFloat', 'aiMatte',
-    'aiMixShader', 'aiFlat', 'aiRampRgb', 'aiRampFloat', 'aiSkyDomeLight',
+    'aiMixShader', 'aiFlat', 'aiRampRgb', 'aiRampFloat',
+    'aiSkyDomeLight', 'aiAreaLight', 'aiMeshLight', 'aiPhotometricLight',
     'lambert', 'blinn', 'phong', 'phongE', 'standardSurface', 'surfaceShader',
     'aiStandIn', 'gpuCache', 'mayaUsdProxyShape', 'instancer', 'MASH_Waiter', 'MASH_Repro',
     'aiColorCorrect', 'aiRange', 'aiComposite', 'aiMixRgba', 'aiAdd', 'aiSubtract', 'aiMultiply',
@@ -1443,8 +1444,9 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             if is_conn and other_plug is not None and not other_plug.isNull:
                 try:
                     o_obj = other_plug.node()
-                    _watch_single_obj(o_obj)
-                    _light_tex_nodes.add(om.MFnDependencyNode(o_obj).name())
+                    if not o_obj.hasFn(om.MFn.kMesh):
+                        _watch_single_obj(o_obj)
+                        _light_tex_nodes.add(om.MFnDependencyNode(o_obj).name())
                 except Exception:
                     _watchers_stale = True
             if ntype == 'aiSkyDomeLight' or is_conn:
@@ -1468,7 +1470,7 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             try:
                 fut = cmds.listHistory(nname, future=True) or []
                 for fn_d in fut:
-                    if cmds.objExists(fn_d) and cmds.nodeType(fn_d) in ('aiSkyDomeLight', 'aiAreaLight', 'areaLight', 'spotLight', 'aiGobo'):
+                    if cmds.objExists(fn_d) and cmds.nodeType(fn_d) in ('aiSkyDomeLight', 'aiAreaLight', 'aiMeshLight', 'areaLight', 'spotLight', 'aiGobo'):
                         _light_tex_nodes.add(nname)
                         _sky_dirty = True
                         mark_dirty()
@@ -6413,8 +6415,14 @@ def _sync_light_gobos():
                     _library.rp_toon_set_light_gobo(sp.encode('utf-8'), int(tex_id), float(density))
             break
 
-    # Also evaluate textured .color connections on Arnold aiAreaLight / Maya areaLight nodes
-    area_lights = cmds.ls(type=['aiAreaLight', 'areaLight'], long=True) or []
+    # Also evaluate textured .color connections on Arnold aiAreaLight / aiMeshLight / Maya areaLight nodes
+    area_lights = cmds.ls(type=['aiAreaLight', 'aiMeshLight', 'areaLight'], long=True) or []
+    for m_sh in (cmds.ls(type='mesh', long=True, noIntermediate=True) or []):
+        try:
+            if cmds.attributeQuery('aiTranslator', node=m_sh, exists=True) and cmds.getAttr(m_sh + '.aiTranslator') == 'mesh_light':
+                area_lights.append(m_sh)
+        except Exception:
+            pass
     for al in area_lights:
         src_n, src_plug = _source_node(al, 'color')
         if not src_n or not cmds.objExists(src_n):
