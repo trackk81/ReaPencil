@@ -583,6 +583,10 @@ def _prepare(camera_name,aspect,destination=""):
                         if dc:
                             for r_id in inc_removed:
                                 dc.pop(r_id, None)
+                        ec = p_item.get('edge_cache')
+                        if ec:
+                            for r_id in inc_removed:
+                                ec.pop(r_id, None)
                         fsids = p_item.get('face_style_ids')
                         if fsids:
                             for r_id in inc_removed:

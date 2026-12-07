@@ -456,6 +456,8 @@ public:
     // so worker threads can scatter dirty 4K-vert chunks straight into staging with zero extra main-thread memcpy!
     RtxVertex* beginDynamicStaging(const RtxVertex* seedVerts, uint32_t expectedCount);
     bool commitDynamicStaging(uint32_t expectedCount, uint32_t dirtyStart, uint32_t dirtyCount, bool uvOnly = false);
+    RtxVertex* beginOverlayStaging(const RtxVertex* seedVerts, uint32_t expectedCount);
+    bool commitOverlayStaging(uint32_t expectedCount, uint32_t dirtyStart, uint32_t dirtyCount, bool uvOnly = false);
     bool updateOverlayVertices(const RtxVertex* ovVerts, uint32_t ovVertCount, uint32_t dirtyStart = 0u, uint32_t dirtyCount = 0u, bool uvOnly = false);
     // Zero-BLAS-refit in-place static VB range update (e.g. UV editing on a static mesh without promoting or retiring it!)
     bool updateStaticVerticesRange(uint32_t firstVert, const RtxVertex* verts, uint32_t vertCount);

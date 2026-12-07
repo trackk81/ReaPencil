@@ -85,11 +85,12 @@ def prepare_retained_topology(mesh):
 def candidates(mesh,face_styles,styles,selected_edges=None,cache=None,defer_nonmanifold=False):
     if cache is not None:
         if 'rigid_template' in cache and 'evaluate_rigid' in cache:
-            data=cache['rigid_template']
-            cur_m=mesh.get('_world_matrix')
-            if cur_m is not None and (not data['needs_uniform_scale'] or _is_uniform_scale(cur_m[:3,:3])):
-                cache['evaluate_rigid'](mesh,data)
-                return data
+            if not mesh.get('_deformable', True):
+                data=cache['rigid_template']
+                cur_m=mesh.get('_world_matrix')
+                if cur_m is not None and (not data['needs_uniform_scale'] or _is_uniform_scale(cur_m[:3,:3])):
+                    cache['evaluate_rigid'](mesh,data)
+                    return data
             cache.pop('rigid_template',None)
             mesh['_has_rigid_edge_template']=False
         if 'crease_template' in cache and 'evaluate_crease' in cache:

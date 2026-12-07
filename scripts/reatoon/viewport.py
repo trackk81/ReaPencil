@@ -306,6 +306,9 @@ def _node_dirty_plug(node, plug, *_):
             if om.MFnDependencyNode(node).typeName in ('polyCrease', 'polySoftEdge') or 'crease' in base_name.lower():
                 _gpu_rebuild = True
                 _smooth_rebuild_only = False
+            if node.hasFn(om.MFn.kMesh) and base_name in ('pnts', 'pt', 'outMesh', 'inMesh', 'tweaks'):
+                if _gpu_scene is not None and hasattr(_gpu_scene, 'mark_deformable_node'):
+                    _gpu_scene.mark_deformable_node(om.MObjectHandle(node).hashCode())
     except RuntimeError:
         pass
     _invalidate(node)
@@ -679,6 +682,9 @@ def _attribute_changed(message, *args):
                 request_refresh()
                 return
             _invalidate(plug.node())
+            if kind == 'mesh' and base_name in ('pnts', 'pt', 'outMesh', 'inMesh', 'tweaks'):
+                if _gpu_scene is not None and hasattr(_gpu_scene, 'mark_deformable_node'):
+                    _gpu_scene.mark_deformable_node(node_hash)
             if (message & om.MNodeMessage.kConnectionMade) and (base_name in _DRIVEN_TRANSFORM_PLUGS or base_name == 'inMesh'):
                 try:
                     n_obj = plug.node()
@@ -706,6 +712,24 @@ def _attribute_changed(message, *args):
                         'displaySmoothMesh','smoothLevel','renderSmoothLevel','useSmoothPreviewForRender',
                         'smoothDrawType','useGlobalSmoothDrawType','boundaryRule','keepHardEdge',
                         'keepBorder','propagateEdgeHardness','keepMapBorders','smoothUVs') or name.startswith(('osd','uvSet')):
+                if kind == 'mesh' and (base_name == 'uvSet' or name.startswith('uvSet')):
+                    # UV edits (and Preserve-UVs vertex drags) only affect Pencil lines if this mesh
+                    # uses alpha-boundary lines or an active pass has UV-mapped brush maps.
+                    uv_needed = False
+                    if _gpu_scene is not None and not _gpu_scene.empty:
+                        m_idx = getattr(_gpu_scene, 'mesh_index_by_node', {}).get(node_hash)
+                        if m_idx is not None and m_idx < len(_gpu_scene.scene['meshes']):
+                            m_dict = _gpu_scene.scene['meshes'][m_idx]
+                            if m_dict.get('alpha_boundary') or m_dict.get('_gpu_alpha'):
+                                uv_needed = True
+                    else:
+                        uv_needed = True
+                    if not uv_needed:
+                        from . import retained_viewport as _rv
+                        if any(p.get('_maps_configured') for p in (_rv._passes or ())):
+                            uv_needed = True
+                    if not uv_needed:
+                        return
                 if kind == 'mesh' and name != 'reaPencilAlphaBoundary' and _can_incremental_mesh_update():
                     # Single-mesh uvSet/smooth/hard-edge edit (or polyCube history disconnect during Delete):
                     # handle incrementally instead of rebuilding all 1,000+ scene meshes!
@@ -1031,7 +1055,12 @@ def _watch_selection(*_):
             obj = sel.getDependNode(i)
             if obj.isNull() or not obj.hasFn(om.MFn.kDagNode):
                 continue
-            if obj.hasFn(om.MFn.kCamera) or obj.hasFn(om.MFn.kLight) or obj.hasFn(om.MFn.kMesh):
+            if obj.hasFn(om.MFn.kCamera) or obj.hasFn(om.MFn.kLight):
+                continue
+            if obj.hasFn(om.MFn.kMesh):
+                if len(_watched_node_hashes) > 1024:
+                    _selection_callbacks.append(om.MNodeMessage.addNodeDirtyPlugCallback(obj, _node_dirty_plug))
+                    watched += 1
                 continue
             fn = om.MFnDagNode(obj)
             # Skip cameras/lights parent transforms and our own reaToonViewport helper
@@ -1043,6 +1072,8 @@ def _watch_selection(*_):
                 if ch.hasFn(om.MFn.kCamera) or ch.hasFn(om.MFn.kLight):
                     skip = True
                     break
+                if ch.hasFn(om.MFn.kMesh) and len(_watched_node_hashes) > 1024:
+                    _selection_callbacks.append(om.MNodeMessage.addNodeDirtyPlugCallback(ch, _node_dirty_plug))
             if skip:
                 continue
             _selection_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(obj, _on_selected_attr_changed))

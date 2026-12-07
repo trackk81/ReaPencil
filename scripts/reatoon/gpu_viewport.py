@@ -334,6 +334,23 @@ class LiveScene:
             self.static_indices = [i for i in self.static_indices if i not in self.dynamic_set]
             self.retained_blocks = None
 
+    def mark_deformable_node(self, node_hash):
+        """Promote a static mesh to deformable in-place (preserves retained_blocks for rt_reuse!)
+        when its local vertices are edited in Component Mode."""
+        idx = self.mesh_index_by_node.get(node_hash)
+        if idx is None or idx in self.deleted_slots or idx >= len(self.deformable):
+            return
+        if not self.deformable[idx]:
+            self.deformable[idx] = True
+            m = self.scene['meshes'][idx]
+            m['_deformable'] = True
+            m['_has_rigid_edge_template'] = False
+            self._deferred_rigid_vertex_meshes.discard(idx)
+            if idx not in self.dynamic_set:
+                self.dynamic_set.add(idx)
+                self.dynamic_indices.append(idx)
+                self.static_indices = [i for i in self.static_indices if i != idx]
+
     def apply_incremental_mesh_changes(self, camera_path, settings, camera):
         """Incrementally tombstone deleted meshes and append newly duplicated/created visible meshes
         without re-exporting or subdividing unchanged scene meshes."""
@@ -437,6 +454,14 @@ class LiveScene:
             self._gpu_vertices_stale_meshes.discard(i)
             if hasattr(self, '_total_triangles'):
                 self._total_triangles = max(0, self._total_triangles - len(m.get('triangles', ())))
+            # Release heavy cached topology/evaluated arrays from tombstoned meshes during modeling
+            # (keep m['vertices'] view intact so self.gpu.offsets stays invariant).
+            m.pop('_gpu_topology', None)
+            m.pop('_native_evaluated', None)
+            if 'faces' in m:
+                m['faces'] = ()
+            if 'triangles' in m:
+                m['triangles'] = np.empty((0, 3), np.int32)
 
         # Append newly exported meshes at stable new indices
         added_indices = []
@@ -633,7 +658,8 @@ class LiveScene:
             mat_same=np.array_equal(cur_m,self.world_matrices[i])
             is_def=self.deformable[i]
             # Fast path for rigid meshes during rig/timeline scan: unchanged matrix -> 0.008ms skip!
-            if not is_def and mat_same and (indices is None or (time_only and i not in explicit_dirty)):
+            # Never skip explicitly-dirty meshes (e.g. local vertex edits when dirty_all also fired!).
+            if not is_def and mat_same and (i not in explicit_dirty) and (indices is None or time_only):
                 continue
             # Ultra-fast path for rigid-animated meshes with cached local edge templates:
             # skip reading/transforming all vertices when intersections are deferred/off!
@@ -735,6 +761,19 @@ class LiveScene:
                 raise ValueError('Smoothed GPU topology changed; rebuild required')
             if not np.array_equal(world,self.positions[start:end]):
                 self.positions[start:end]=world
+                if not is_def and mat_same:
+                    # Local vertices of a static mesh were edited (Component Move/Sculpt/etc.):
+                    # promote to deformable so retained_geometry drops its frozen rigid_template!
+                    self.deformable[i]=True
+                    mesh_dict['_deformable']=True
+                    mesh_dict['_has_rigid_edge_template']=False
+                    if i not in self.dynamic_set:
+                        self.dynamic_set.add(i)
+                        self.dynamic_indices.append(i)
+                        self.static_indices=[si for si in self.static_indices if si!=i]
+                topo = mesh_dict.get('_gpu_topology')
+                if topo is not None:
+                    topo.pop('retained_normals', None)
                 changed.append(i)
         if changed:
             if defer_gpu_sync:
