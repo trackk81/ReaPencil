@@ -3517,7 +3517,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         float2 jitter;
         if (gUseDlss != 0u && sampleNum == 0u && spp == 1u) {
             jitter = float2(0.5f, 0.5f) + gJitterOffset;
-        } else if (sampleNum == 0u && spp == 1u) {
+        } else if (sampleNum == 0u) {
             jitter = float2(0.5f, 0.5f);
         } else {
             jitter = frac(float2(0.5f, 0.5f) + float(sampleNum + 1u) * float2(0.7548776662f, 0.5698402910f) + (rand2(rng) - 0.5f) * 0.15f);
