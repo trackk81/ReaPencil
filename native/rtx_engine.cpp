@@ -2677,6 +2677,8 @@ struct RtxEngine::Impl {
     bool prevUsedOidn = false;
     bool prevUsedRr = false;
     uint32_t dlssFrameIndex = 0;
+    float compDepthJitterX = 0.0f;
+    float compDepthJitterY = 0.0f;
 
     // Accumulation state
     uint32_t sampleIdx = 0;
@@ -6448,6 +6450,10 @@ struct RtxEngine::Impl {
             jitterX = haltonSeq(hIdx, 2u) - 0.5f;
             jitterY = haltonSeq(hIdx, 3u) - 0.5f;
         }
+        if (sampleIdx == 0u) {
+            compDepthJitterX = jitterX;
+            compDepthJitterY = jitterY;
+        }
 
         FrameCBData cb = {};
         std::memcpy(cb.invViewProj, params.invViewProj, sizeof(cb.invViewProj));
@@ -7016,6 +7022,8 @@ struct RtxEngine::Impl {
                 outInterop->fenceNtHandle = interopFenceHandle;
                 outInterop->fenceGen = interopFenceGen;
                 outInterop->dx12DoneFenceVal = dxDone;
+                outInterop->depthJitterX = compDepthJitterX;
+                outInterop->depthJitterY = compDepthJitterY;
             } else {
                 queue->ExecuteCommandLists(1, lists);
                 waitGpu();
@@ -7150,6 +7158,8 @@ struct RtxEngine::Impl {
                 outInterop->fenceNtHandle = interopFenceHandle;
                 outInterop->fenceGen = interopFenceGen;
                 outInterop->dx12DoneFenceVal = dxDone;
+                outInterop->depthJitterX = compDepthJitterX;
+                outInterop->depthJitterY = compDepthJitterY;
             } else {
                 queue->ExecuteCommandLists(1, lists);
                 waitGpu();
@@ -7762,6 +7772,16 @@ void RtxEngine::markInteropGlSignaled(uint64_t val) {
 
 void RtxEngine::waitInteropDx12Done() {
     if (m_impl) m_impl->waitGpu();
+}
+
+void RtxEngine::getCompDepthJitter(float& outX, float& outY) const {
+    if (m_impl) {
+        outX = m_impl->compDepthJitterX;
+        outY = m_impl->compDepthJitterY;
+    } else {
+        outX = 0.0f;
+        outY = 0.0f;
+    }
 }
 
 bool RtxEngine::renderFrame(

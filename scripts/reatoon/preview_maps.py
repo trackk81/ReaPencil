@@ -14,6 +14,10 @@ _lib=None
 _textures={}
 _callbacks=[]
 _dirty=set()
+_refine_pending=set()
+_refine_now=set()
+_refine_timer=None
+_texture_refresh_pending=False
 _watch_key=None
 _sampling=False
 _warnings=set()
@@ -21,19 +25,29 @@ stats=dict(samples=0,uploads=0,uv_exports=0)
 
 
 def reset_scene():
-    global _watch_key
+    global _watch_key,_refine_timer,_texture_refresh_pending
     for cb in _callbacks:
         try:om.MMessage.removeCallback(cb)
         except RuntimeError:pass
-    _callbacks.clear();_watch_key=None;_dirty.update(_textures);_warnings.clear()
+    _callbacks.clear();_watch_key=None;_dirty.update(_textures);_refine_pending.clear();_refine_now.clear();_warnings.clear()
+    _texture_refresh_pending=False
+    if _refine_timer is not None:
+        try:_refine_timer.stop()
+        except RuntimeError:pass
+        _refine_timer=None
 
 
 def bind(lib):
-    global _lib,_watch_key
+    global _lib,_watch_key,_refine_timer,_texture_refresh_pending
     for cb in _callbacks:
         try:om.MMessage.removeCallback(cb)
         except RuntimeError:pass
-    _callbacks.clear();_textures.clear();_dirty.clear();_warnings.clear();_watch_key=None
+    _callbacks.clear();_textures.clear();_dirty.clear();_refine_pending.clear();_refine_now.clear();_warnings.clear();_watch_key=None
+    _texture_refresh_pending=False
+    if _refine_timer is not None:
+        try:_refine_timer.stop()
+        except RuntimeError:pass
+        _refine_timer=None
     _lib=lib if hasattr(lib,'rt_style_maps') else None
     if _lib:
         lib.rt_style_maps.argtypes=[c.c_uint,c.c_int,c.c_int,c.c_float,c.c_float,c.c_int]
@@ -61,11 +75,85 @@ def needs_routing(styles):
     return configured(styles) or has_specifics(styles)
 
 
-def _invalidate(identity):
+def _schedule_refine():
+    global _refine_timer
+    if cmds.about(batch=True) or not _refine_pending:
+        return
+    try:
+        from PySide6 import QtCore
+    except Exception:
+        return
+    if _refine_timer is None:
+        _refine_timer=QtCore.QTimer()
+        _refine_timer.setSingleShot(True)
+        def _run_refine():
+            if not _refine_pending:
+                return
+            _refine_now.update(_refine_pending)
+            _dirty.update(_refine_pending)
+            _refine_pending.clear()
+            _request_texture_redraw()
+        _refine_timer.timeout.connect(_run_refine)
+    _refine_timer.start(150)
+
+
+def _request_texture_redraw():
+    global _texture_refresh_pending
+    from . import viewport, retained_viewport
+    retained_viewport.mark_dirty()
+    if _texture_refresh_pending or viewport._exiting or cmds.about(batch=True):
+        return
+    from maya import utils
+    _texture_refresh_pending=True
+    def redraw():
+        global _texture_refresh_pending
+        _texture_refresh_pending=False
+        if viewport._exiting or not viewport._registered:
+            return
+        retained_viewport.mark_dirty()
+        nodes=viewport.helper_nodes()
+        if any(cmds.getAttr(n+'.linePreviewEnabled') for n in nodes):
+            cmds.refresh(force=True)
+    utils.executeDeferred(redraw)
+
+
+def _invalidate(identity,topology_changed=False):
+    global _watch_key
     if _sampling:return
+    if topology_changed:
+        _watch_key=None
     _dirty.add(identity)
-    from . import viewport
-    viewport.request_refresh(style_changed=True)
+    _refine_pending.discard(identity)
+    _refine_now.discard(identity)
+    from . import viewport, retained_viewport
+    if retained_viewport._mode=='retained' and retained_viewport._passes is not None and not topology_changed:
+        _request_texture_redraw()
+    else:
+        viewport.request_refresh(style_changed=True)
+
+
+def has_dirty():
+    return bool(_dirty)
+
+
+def refresh_dirty(passes):
+    if not _dirty or not _lib or not passes:
+        return False
+    if _watch_key is None:
+        watch([s for p in passes for s in p['styles']])
+    updated=False
+    for item in passes:
+        offset=item.get('retained_style_offset',-1)
+        if offset<0:
+            continue
+        for i,style in enumerate(item['styles']):
+            bmaps=style.get('brush_maps')
+            if bmaps and any(maps.active(d) for d in bmaps.values()):
+                set_style(offset+i,style,interactive=True)
+                updated=True
+    _dirty.clear()
+    _refine_now.clear()
+    return updated
 
 
 def watch(styles):
@@ -83,16 +171,17 @@ def watch(styles):
             node=maps.resolve_node(d,cmds);identity=(cmds.ls(node,uuid=True) or [node])[0]
             for dependency in set((cmds.listHistory(node,pruneDagObjects=True) or [])+[node]):
                 sel=om.MSelectionList();sel.add(dependency);obj=sel.getDependNode(0)
-                _callbacks.append(om.MNodeMessage.addNodeDirtyCallback(obj,lambda *_,ident=identity:_invalidate(ident)))
+                _callbacks.append(om.MNodeMessage.addNodeDirtyCallback(obj,lambda *_,ident=identity:_invalidate(ident,False)))
                 def changed(msg,*_,ident=identity):
-                    global _watch_key
-                    if msg & (om.MNodeMessage.kAttributeSet|om.MNodeMessage.kConnectionMade|om.MNodeMessage.kConnectionBroken):
-                        _watch_key=None;_invalidate(ident)
+                    if msg & (om.MNodeMessage.kConnectionMade|om.MNodeMessage.kConnectionBroken):
+                        _invalidate(ident,True)
+                    elif msg & om.MNodeMessage.kAttributeSet:
+                        _invalidate(ident,False)
                 _callbacks.append(om.MNodeMessage.addAttributeChangedCallback(obj,changed))
         except (ValueError,RuntimeError) as e:warn(e)
 
 
-def texture(descriptor):
+def texture(descriptor,interactive=False):
     global _sampling
     if not maps.active(descriptor):return -1,0.
     try:
@@ -104,22 +193,31 @@ def texture(descriptor):
         if not entry['revision'] or identity in _dirty:
             _sampling=True
             try:
-                rgba=np.ones((maps.RESOLUTION,maps.RESOLUTION,4),np.float32)
-                rgba[:,:,:3]=maps._sample(node,cmds)['pixels'];stats['samples']+=1
+                use_fast=bool(interactive and entry['revision']>0 and identity not in _refine_now)
+                sampled=maps._sample(node,cmds,fast_preview=use_fast)
+                pixels=sampled['pixels']
+                h,w=pixels.shape[:2]
+                rgba=np.ones((h,w,4),np.float32)
+                rgba[:,:,:3]=pixels;stats['samples']+=1
                 entry['revision']+=1
-                _lib.rt_map_texture(entry['id'],rgba.ctypes.data,rgba.shape[1],rgba.shape[0],entry['revision'])
+                _lib.rt_map_texture(entry['id'],rgba.ctypes.data,w,h,entry['revision'])
                 stats['uploads']+=1;entry.pop('error',None)
+                if sampled.get('approximate'):
+                    _refine_pending.add(identity)
+                    _schedule_refine()
+                else:
+                    _refine_pending.discard(identity)
             except (ValueError,RuntimeError) as e:
                 entry['error']=str(e);entry['revision']+=1
-            finally:_sampling=False;_dirty.discard(identity)
+            finally:_sampling=False;_dirty.discard(identity);_refine_now.discard(identity)
         if entry.get('error'):raise ValueError(entry['error'])
         return entry['id'],float(descriptor.get('amount',1.))
     except (ValueError,RuntimeError) as e:warn(e);return -1,0.
 
 
-def set_style(style_id,style):
+def set_style(style_id,style,interactive=False):
     if not _lib:return
-    values=[texture(style.get('brush_maps',{}).get(k)) for k in ('color','width')]
+    values=[texture(style.get('brush_maps',{}).get(k),interactive=interactive) for k in ('color','width')]
     # Mode 2 has no facing gate, but keeps the mapped shader layout allocated
     # while a broken texture is repaired. Stale texels are never reused.
     facing=int(style.get('_map_facing',0)) or (2 if geo.active(style) or style.get('dash_length') else 0)

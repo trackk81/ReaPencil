@@ -61,7 +61,106 @@ def binding(node, cmds, amount=1., uv_set=''):
     return dict(enabled=True, node=node, uuid=(cmds.ls(node, uuid=True) or [''])[0], amount=float(amount), uv_set=uv_set)
 
 
-def _sample(node, cmds, resolution=RESOLUTION):
+_RAMP_UV_ATTRS = {'uvCoord', 'uvFilterSize', 'uCoord', 'vCoord', 'uvCoord.uCoord', 'uvCoord.vCoord',
+                  'uvFilterSize.uvFilterSizeX', 'uvFilterSize.uvFilterSizeY'}
+
+
+def _sample_fast_ramp(node, cmds, resolution):
+    """Evaluate pure Maya 2D ramp nodes using 1D Maya colorAtPoint probes (<2 ms)."""
+    if cmds.nodeType(node) != 'ramp':
+        return None
+    rtype = int(cmds.getAttr(node + '.type'))
+    if rtype not in (0, 1, 2, 3, 4, 5):
+        return None
+    if (abs(float(cmds.getAttr(node + '.uWave'))) > 1e-7
+            or abs(float(cmds.getAttr(node + '.vWave'))) > 1e-7
+            or abs(float(cmds.getAttr(node + '.noise'))) > 1e-7):
+        return None
+    incoming = cmds.listConnections(node, source=True, destination=False, plugs=True, connections=True) or []
+    p2d_nodes = set()
+    for dst, src in zip(incoming[::2], incoming[1::2]):
+        attr = dst.split('.', 1)[1] if '.' in dst else ''
+        if attr not in _RAMP_UV_ATTRS:
+            return None
+        src_node = src.split('.', 1)[0]
+        if cmds.nodeType(src_node) != 'place2dTexture':
+            return None
+        p2d_nodes.add(src_node)
+    if len(p2d_nodes) > 1:
+        return None
+    if p2d_nodes:
+        p2d = next(iter(p2d_nodes))
+        if cmds.listConnections(p2d, source=True, destination=False):
+            return None
+        nu, nv = cmds.getAttr(p2d + '.noiseUV')[0]
+        if (abs(float(nu)) > 1e-7 or abs(float(nv)) > 1e-7
+                or abs(float(cmds.getAttr(p2d + '.rotateUV'))) > 1e-7
+                or abs(float(cmds.getAttr(p2d + '.rotateFrame'))) > 1e-7
+                or bool(cmds.getAttr(p2d + '.stagger'))):
+            return None
+        if rtype >= 2:
+            ru, rv = cmds.getAttr(p2d + '.repeatUV')[0]
+            ou, ov = cmds.getAttr(p2d + '.offset')[0]
+            cu, cv = cmds.getAttr(p2d + '.coverage')[0]
+            tu, tv = cmds.getAttr(p2d + '.translateFrame')[0]
+            if (abs(float(ru) - 1.0) > 1e-7 or abs(float(rv) - 1.0) > 1e-7
+                    or abs(float(ou)) > 1e-7 or abs(float(ov)) > 1e-7
+                    or abs(float(cu) - 1.0) > 1e-7 or abs(float(cv) - 1.0) > 1e-7
+                    or abs(float(tu)) > 1e-7 or abs(float(tv)) > 1e-7
+                    or bool(cmds.getAttr(p2d + '.mirrorU')) or bool(cmds.getAttr(p2d + '.mirrorV'))
+                    or not bool(cmds.getAttr(p2d + '.wrapU')) or not bool(cmds.getAttr(p2d + '.wrapV'))):
+                return None
+    axis = (np.arange(resolution, dtype=float) + 0.5) / resolution
+    if rtype in (0, 1):
+        al = axis.tolist()
+        mid = [0.5] * resolution
+        vals = cmds.colorAtPoint(node, output='RGB', u=mid if rtype == 0 else al, v=al if rtype == 0 else mid)
+        pixels = np.asarray(vals, dtype=np.float32)
+        if pixels.size != resolution * 3 or not np.isfinite(pixels).all():
+            return None
+        if rtype == 0:
+            return np.broadcast_to(pixels.reshape(resolution, 1, 3), (resolution, resolution, 3)).copy()
+        return np.broadcast_to(pixels.reshape(1, resolution, 3), (resolution, resolution, 3)).copy()
+    lut_n = max(512, resolution * 2)
+    s = (np.arange(lut_n, dtype=float) + 0.5) / lut_n
+    if rtype == 2:
+        u_probe, v_probe = s, s
+    elif rtype == 3:
+        ang = (0.5 - s) * (2.0 * math.pi)
+        u_probe = 0.5 + 0.25 * np.sin(ang)
+        v_probe = 0.5 + 0.25 * np.cos(ang)
+    elif rtype == 4:
+        u_probe = 0.5 + 0.5 * s
+        v_probe = 0.5 + 0.5 * s
+    else:
+        u_probe = 0.5 + 0.5 * s
+        v_probe = np.full(lut_n, 0.5, dtype=float)
+    vals = cmds.colorAtPoint(node, output='RGB', u=u_probe.tolist(), v=v_probe.tolist())
+    lut = np.asarray(vals, dtype=np.float32)
+    if lut.size != lut_n * 3 or not np.isfinite(lut).all():
+        return None
+    lut = lut.reshape(lut_n, 3)
+    ax32 = axis.astype(np.float32)
+    u, v = np.meshgrid(ax32, ax32)
+    if rtype == 2:
+        t = 0.5 * (u + v)
+    elif rtype == 3:
+        t = (0.5 - np.arctan2(u - 0.5, v - 0.5) / (2.0 * np.pi)) % 1.0
+    elif rtype == 4:
+        t = np.clip(np.hypot(u - 0.5, v - 0.5) * np.float32(math.sqrt(2.0)), 0.0, 1.0)
+    else:
+        t = np.clip(2.0 * np.maximum(np.abs(u - 0.5), np.abs(v - 0.5)), 0.0, 1.0)
+    interp = int(cmds.getAttr(node + '.interpolation'))
+    pos = np.clip(t * lut_n - 0.5, 0.0, lut_n - 1.0)
+    if interp == 0:
+        return lut[np.rint(pos).astype(np.int32)]
+    i0 = np.floor(pos).astype(np.int32)
+    i1 = np.minimum(i0 + 1, lut_n - 1)
+    frac = (pos - i0)[..., None]
+    return lut[i0] * (1.0 - frac) + lut[i1] * frac
+
+
+def _sample(node, cmds, resolution=RESOLUTION, fast_preview=False):
     history = cmds.listHistory(node, pruneDagObjects=True) or [node]
     for source in history:
         kind = cmds.nodeType(source)
@@ -76,9 +175,14 @@ def _sample(node, cmds, resolution=RESOLUTION):
             expanded=cmds.workspace(expandName=os.path.expandvars(filename))
             if not os.path.isfile(expanded):
                 raise ValueError('Brush map image was not found: '+expanded)
-    axis = (np.arange(resolution, dtype=float)+.5)/resolution
+    fast_pixels = _sample_fast_ramp(node, cmds, resolution)
+    if fast_pixels is not None:
+        return dict(pixels=np.clip(fast_pixels, 0., 1.), repeat=False, uv_domain=[0.,0.,1.,1.],
+                    source=node, resolution=resolution, sampling='maya-uv-tile', approximate=False)
+    sample_res = min(resolution, 64) if fast_preview else resolution
+    axis = (np.arange(sample_res, dtype=float)+.5)/sample_res
     u, v = np.meshgrid(axis, axis)
-    result = np.empty((resolution*resolution, 3), dtype=np.float32)
+    result = np.empty((sample_res*sample_res, 3), dtype=np.float32)
     for first in range(0, len(result), 4096):
         last = min(first+4096, len(result))
         values = cmds.colorAtPoint(node, output='RGB', u=u.ravel()[first:last].tolist(), v=v.ravel()[first:last].tolist())
@@ -86,8 +190,8 @@ def _sample(node, cmds, resolution=RESOLUTION):
         if pixels.size != (last-first)*3 or not np.isfinite(pixels).all():
             raise ValueError('Maya could not evaluate the brush texture: '+node)
         result[first:last] = pixels.reshape(-1, 3)
-    return dict(pixels=np.clip(result.reshape(resolution, resolution, 3), 0., 1.), repeat=False, uv_domain=[0.,0.,1.,1.],
-                source=node, resolution=resolution, sampling='maya-uv-tile')
+    return dict(pixels=np.clip(result.reshape(sample_res, sample_res, 3), 0., 1.), repeat=False, uv_domain=[0.,0.,1.,1.],
+                source=node, resolution=sample_res, sampling='maya-uv-tile', approximate=(sample_res < resolution))
 
 
 def freeze_settings_maps(settings, cmds, cache):

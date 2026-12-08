@@ -177,6 +177,16 @@ def map_fields(node,values,hidden,feature,channel):
     descriptor=values.get('brush_maps',{}).get(channel,{})
     label='Color map' if channel=='color' else 'Width map'
     enabled=bool(descriptor.get('enabled',False));controls={}
+    attr='reaBrushMap_'+('hidden' if hidden else 'visible')+('_'+feature if feature else '')+'_'+channel
+    plug=node+'.'+attr
+    syncing=[False]
+    def _connected_texture():
+        if not cmds.objExists(node) or not cmds.attributeQuery(attr,node=node,exists=True):
+            return None
+        sources=cmds.listConnections(plug,source=True,destination=False) or []
+        if len(sources)==1 and cmds.attributeQuery('outColor',node=sources[0],exists=True):
+            return sources[0]
+        return None
     def refresh():
         value=_maps(node,hidden,feature).get(channel,{})
         on=bool(value.get('enabled',False))
@@ -185,10 +195,15 @@ def map_fields(node,values,hidden,feature,channel):
         # keeps its text synchronized with the message connection itself.
         cmds.floatSliderGrp(controls['amount'],e=True,value=value.get('amount',1.),enable=on)
     def attach(texture):
-        brush_map_ui.validate_texture(texture)
-        old=_maps(node,hidden,feature).get(channel,{})
-        _save_map(node,hidden,feature,channel,maya_brush_maps.binding(texture,cmds,old.get('amount',1.),old.get('uv_set','')))
-        refresh()
+        if syncing[0]:return
+        syncing[0]=True
+        try:
+            brush_map_ui.validate_texture(texture)
+            old=_maps(node,hidden,feature).get(channel,{})
+            _save_map(node,hidden,feature,channel,maya_brush_maps.binding(texture,cmds,old.get('amount',1.),old.get('uv_set','')))
+            refresh()
+        finally:
+            syncing[0]=False
     def load(*_):
         paths=cmds.fileDialog2(fileMode=1,caption=tr('Load image'),fileFilter='Images (*.png *.jpg *.jpeg *.tif *.tiff *.exr *.tga *.bmp);;All files (*.*)')
         if paths:attach(maya_brush_maps.create_file_texture(paths[0],cmds))
@@ -200,12 +215,16 @@ def map_fields(node,values,hidden,feature,channel):
         return brush_map_ui.create_texture(controls['map'],attach)
     def navigate(*_):
         value=_maps(node,hidden,feature).get(channel,{})
-        if not value.get('node') and not value.get('uuid'):return create()
+        if not value.get('node') and not value.get('uuid'):
+            linked=_connected_texture()
+            if linked:return _editor()._open(linked)
+            return create()
         texture=maya_brush_maps.resolve_node(value,cmds)
         _editor()._open(texture)
     def hypershade(*_):
         return brush_map_ui.show_in_hypershade(_maps(node,hidden,feature).get(channel,{}))
     def toggle(on):
+        syncing[0]=True
         try:
             value=_maps(node,hidden,feature).get(channel,{})
             if on:
@@ -216,27 +235,59 @@ def map_fields(node,values,hidden,feature,channel):
                         cmds.warning('ReaPencil: '+str(error))
                         _save_map(node,hidden,feature,channel,dict(enabled=False,node='',uuid=''))
                 if not texture:
+                    linked=_connected_texture()
+                    if linked:
+                        syncing[0]=False
+                        attach(linked);return
                     create();return
             _save_map(node,hidden,feature,channel,{'enabled':bool(on)})
         finally:
+            syncing[0]=False
             refresh()
     def disconnect(*_):
-        _save_map(node,hidden,feature,channel,dict(enabled=False,node='',uuid=''));refresh()
+        syncing[0]=True
+        try:_save_map(node,hidden,feature,channel,dict(enabled=False,node='',uuid=''))
+        finally:
+            syncing[0]=False
+            refresh()
     controls['on']=_check('Use color map' if channel=='color' else 'Use width map',enabled,toggle,True)
     # Use Maya's native connection field (also used by Pencil+). Hypershade's
     # native node payload is handled by its connection callbacks.
-    attr='reaBrushMap_'+('hidden' if hidden else 'visible')+('_'+feature if feature else '')+'_'+channel
     if not cmds.attributeQuery(attr,node=node,exists=True):
         existing=_maps(node,hidden,feature).get(channel,{})
         cmds.addAttr(node,longName=attr,attributeType='message',hidden=True)
         if existing.get('node') or existing.get('uuid'):
             try:texture=maya_brush_maps.resolve_node(existing,cmds)
             except ValueError:texture=None
-            if texture:cmds.connectAttr(texture+'.message',node+'.'+attr,force=True)
-    controls['map']=cmds.attrNavigationControlGrp(label=tr(label),attribute=node+'.'+attr,
+            if texture:cmds.connectAttr(texture+'.message',plug,force=True)
+    controls['map']=cmds.attrNavigationControlGrp(label=tr(label),attribute=plug,
         adjustableColumn=2,columnWidth3=(LABEL_WIDTH,250,28),
         annotation=tr('Middle-drag from Hypershade. Empty button: create a Maya map. Right-click: connection options.'))
-    brush_map_ui.navigation(controls['map'],node+'.'+attr,create,connect,disconnect,attach)
+    brush_map_ui.navigation(controls['map'],plug,create,connect,disconnect,attach)
+    def on_plug_changed(*_):
+        if syncing[0] or not cmds.objExists(node) or not cmds.control(controls['map'],exists=True):
+            return
+        def sync_deferred():
+            if syncing[0] or not cmds.objExists(node) or not cmds.control(controls['map'],exists=True):
+                return
+            linked=_connected_texture()
+            current=_maps(node,hidden,feature).get(channel,{})
+            if linked:
+                src_uuid=(cmds.ls(linked,uuid=True) or [''])[0]
+                incoming=cmds.listConnections(plug,source=True,destination=False,plugs=True) or []
+                needs_norm=bool(incoming and incoming[0]!=linked+'.message')
+                if not current.get('enabled') or current.get('uuid')!=src_uuid or needs_norm:
+                    _editor()._safe(attach,linked)
+            elif current.get('node') or current.get('uuid') or current.get('enabled'):
+                syncing[0]=True
+                try:_editor()._safe(_save_map,node,hidden,feature,channel,dict(enabled=False,node='',uuid=''))
+                finally:
+                    syncing[0]=False
+                    if cmds.control(controls['on'],exists=True):refresh()
+        from maya import utils
+        utils.executeDeferred(sync_deferred)
+    if not cmds.about(batch=True):
+        cmds.scriptJob(connectionChange=[plug,on_plug_changed],parent=controls['map'])
     menu=cmds.popupMenu(parent=controls['map'],button=3)
     def uv_set(*_):
         current=_maps(node,hidden,feature).get(channel,{})

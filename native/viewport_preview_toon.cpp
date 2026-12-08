@@ -1437,6 +1437,7 @@ static VolFogResolved gVolFogResolved;
 static GLint gRtxGlLocColor = -1;
 static GLint gRtxGlLocDepth = -1;
 static GLint gRtxGlLocDepthTexel = -1;
+static GLint gRtxGlLocDepthJitter = -1;
 static GLint gRtxGlLocMixedDepth = -1;
 static GLint gRtxGlLocAlphaFromDepth = -1;
 static GLint gRtxGlLocReprojEnable = -1;
@@ -1698,6 +1699,7 @@ static uint32_t gRtxGlColorW = 0;
 static uint32_t gRtxGlColorH = 0;
 static uint32_t gRtxGlDepthW = 0;
 static uint32_t gRtxGlDepthH = 0;
+static float gRtxGlDepthJitter[2] = { 0.0f, 0.0f };
 static bool gRtxGlValid = false;
 static float gRtxGlViewProj[16] = {};
 static float gRtxGlInvViewProj[16] = {};
@@ -1727,6 +1729,7 @@ struct RtxAsyncCompleted {
     std::vector<uint16_t> volFogRgba16f;
     uint32_t colorW = 0, colorH = 0, depthW = 0, depthH = 0, volW = 0, volH = 0;
     uint32_t displayW = 0, displayH = 0;
+    float depthJitterX = 0.0f, depthJitterY = 0.0f;
     float viewProj[16] = {};
     float invViewProj[16] = {};
     bool dlssActive = false;
@@ -1846,6 +1849,7 @@ private:
                 done.colorW = outCW; done.colorH = outCH;
                 done.depthW = outDW; done.depthH = outDH;
                 done.displayW = job.vw; done.displayH = job.vh;
+                gRtxEngine.getCompDepthJitter(done.depthJitterX, done.depthJitterY);
                 std::memcpy(done.viewProj, job.fp.viewProj, sizeof(done.viewProj));
                 std::memcpy(done.invViewProj, job.fp.invViewProj, sizeof(done.invViewProj));
                 done.dlssActive = job.dlssActive;
@@ -6049,6 +6053,7 @@ static bool ensureRtxGlPipeline() {
         "uniform sampler2D uColorTex;\n"
         "uniform sampler2D uDepthTex;\n"
         "uniform vec2 uDepthTexel;\n"
+        "uniform vec2 uDepthJitter;\n"
         "uniform float uMixedDepth;\n"
         "uniform float uAlphaFromDepth;\n"
         "uniform float uReprojEnable;\n"
@@ -6061,6 +6066,42 @@ static bool ensureRtxGlPipeline() {
         "uniform float uImagerExposure;\n"
         "uniform vec4 uImagerParams;\n"
         "out vec4 outColor;\n"
+        "float fetchDepthAt(ivec2 p, ivec2 sz) {\n"
+        "    return texelFetch(uDepthTex, clamp(p, ivec2(0), sz - ivec2(1)), 0).r;\n"
+        "}\n"
+        "float interpDepth1D(float am, float a, float b, float b2, float t) {\n"
+        "    bool va = (a < 1.5);\n"
+        "    bool vb = (b < 1.5);\n"
+        "    float ga = (am < 1.5 && va) ? (a - am) : 0.0;\n"
+        "    float gb = (b2 < 1.5 && vb) ? (b2 - b) : 0.0;\n"
+        "    float maxGa = max(1.0 - a, 1e-6) * 0.08;\n"
+        "    float maxGb = max(1.0 - b, 1e-6) * 0.08;\n"
+        "    bool gaOk = (am < 1.5) && (abs(ga) <= maxGa);\n"
+        "    bool gbOk = (b2 < 1.5) && (abs(gb) <= maxGb);\n"
+        "    if (!gaOk) ga = 0.0;\n"
+        "    if (!gbOk) gb = 0.0;\n"
+        "    float za = a + ga * t;\n"
+        "    float zb = b + gb * (t - 1.0);\n"
+        "    if (va && vb) {\n"
+        "        float stepD = abs(b - a);\n"
+        "        float maxStep = max(1.0 - min(a, b), 1e-6) * 0.08;\n"
+        "        if (stepD <= maxStep) {\n"
+        "            float lin = mix(a, b, t);\n"
+        "            float conc = min(za, zb);\n"
+        "            if (gaOk && gbOk && (gb < ga - 1e-8) && (conc >= lin - 1e-7)) {\n"
+        "                return conc;\n"
+        "            }\n"
+        "            return lin;\n"
+        "        }\n"
+        "        return (t < 0.5) ? za : zb;\n"
+        "    }\n"
+        "    if (va && t < 0.5) return za;\n"
+        "    if (vb && t >= 0.5) return zb;\n"
+        "    return 3.0;\n"
+        "}\n"
+        "float interpDepthRow(int y, int ixm, int ix0, int ix1, int ix2, float fx, ivec2 sz) {\n"
+        "    return interpDepth1D(fetchDepthAt(ivec2(ixm, y), sz), fetchDepthAt(ivec2(ix0, y), sz), fetchDepthAt(ivec2(ix1, y), sz), fetchDepthAt(ivec2(ix2, y), sz), fx);\n"
+        "}\n"
         "void main() {\n"
         "    vec2 sampleUv = vUv;\n"
         "    float dC = texture(uDepthTex, vUv).r;\n"
@@ -6124,31 +6165,31 @@ static bool ensureRtxGlPipeline() {
         "        gl_FragDepth = 0.999999;\n"
         "    } else {\n"
         "        vec2 dUv = clamp(sampleUv, vec2(0.0), vec2(1.0));\n"
-        "        float dR = texture(uDepthTex, dUv + vec2(uDepthTexel.x, 0.0)).r;\n"
-        "        float dL = texture(uDepthTex, dUv - vec2(uDepthTexel.x, 0.0)).r;\n"
-        "        float dU = texture(uDepthTex, dUv + vec2(0.0, uDepthTexel.y)).r;\n"
-        "        float dD = texture(uDepthTex, dUv - vec2(0.0, uDepthTexel.y)).r;\n"
-        "        float dxR = (dR < 1.5) ? (dR - dC) : 1e9;\n"
-        "        float dxL = (dL < 1.5) ? (dC - dL) : 1e9;\n"
-        "        float dyU = (dU < 1.5) ? (dU - dC) : 1e9;\n"
-        "        float dyD = (dD < 1.5) ? (dC - dD) : 1e9;\n"
-        "        float gx = (abs(dxR) <= abs(dxL)) ? dxR : dxL;\n"
-        "        float gy = (abs(dyU) <= abs(dyD)) ? dyU : dyD;\n"
-        "        float oneMinusD = max(1.0 - dC, 1e-6);\n"
-        "        float maxContGrad = oneMinusD * 0.02;\n"
-        "        if (abs(gx) > maxContGrad) gx = 0.0;\n"
-        "        if (abs(gy) > maxContGrad) gy = 0.0;\n"
         "        float dExact = dC;\n"
-        "        if (uDepthTexel.x > 0.0 && uDepthTexel.y > 0.0) {\n"
-        "            vec2 texPos = dUv / uDepthTexel;\n"
-        "            vec2 fOff = fract(texPos) - 0.5;\n"
-        "            dExact = clamp(dC + gx * fOff.x + gy * fOff.y, 0.0, 0.999998);\n"
+        "        if (uReprojEnable < 0.5 && uDepthTexel.x > 0.0 && uDepthTexel.y > 0.0) {\n"
+        "            ivec2 dSz = textureSize(uDepthTex, 0);\n"
+        "            vec2 tCoord = dUv * vec2(dSz) - (vec2(0.5) + uDepthJitter);\n"
+        "            ivec2 i0 = ivec2(floor(tCoord));\n"
+        "            vec2 f = clamp(tCoord - vec2(i0), vec2(0.0), vec2(1.0));\n"
+        "            if (abs(f.x) > 1e-3 || abs(f.y) > 1e-3) {\n"
+        "                int ixm = i0.x - 1, ix0 = i0.x, ix1 = i0.x + 1, ix2 = i0.x + 2;\n"
+        "                float rm = interpDepthRow(i0.y - 1, ixm, ix0, ix1, ix2, f.x, dSz);\n"
+        "                float r0 = interpDepthRow(i0.y,     ixm, ix0, ix1, ix2, f.x, dSz);\n"
+        "                float r1 = interpDepthRow(i0.y + 1, ixm, ix0, ix1, ix2, f.x, dSz);\n"
+        "                float r2 = interpDepthRow(i0.y + 2, ixm, ix0, ix1, ix2, f.x, dSz);\n"
+        "                float rec = interpDepth1D(rm, r0, r1, r2, f.y);\n"
+        "                dExact = (rec < 1.5) ? clamp(rec, 0.0, 0.999998) : 3.0;\n"
+        "            }\n"
         "        }\n"
-        "        float slope = max(abs(gx), abs(gy));\n"
-        "        float bias = (uMixedDepth > 0.5)\n"
-        "            ? min(slope * 0.25 + oneMinusD * 0.0001, oneMinusD * 0.0005)\n"
-        "            : min(slope * 0.15 + max(oneMinusD * 0.00005, 2.0 / 16777215.0), oneMinusD * 0.00015);\n"
-        "        gl_FragDepth = min(dExact + bias, 0.999998);\n"
+        "        if (dExact >= 1.5) {\n"
+        "            gl_FragDepth = 0.999999;\n"
+        "        } else {\n"
+        "            float oneMinusD = max(1.0 - dExact, 1e-6);\n"
+        "            float bias = (uMixedDepth > 0.5)\n"
+        "                ? min(oneMinusD * 0.00015, oneMinusD * 0.0005)\n"
+        "                : max(oneMinusD * 0.00005, 2.0 / 16777215.0);\n"
+        "            gl_FragDepth = min(dExact + bias, 0.999998);\n"
+        "        }\n"
         "    }\n"
         "    vec3 rgb = c.rgb;\n"
         "    float softA = clamp(c.a, 0.0, 1.0);\n"
@@ -6229,6 +6270,7 @@ static bool ensureRtxGlPipeline() {
     gRtxGlLocColor = gGl.getUniformLocation(prog, "uColorTex");
     gRtxGlLocDepth = gGl.getUniformLocation(prog, "uDepthTex");
     gRtxGlLocDepthTexel = gGl.getUniformLocation(prog, "uDepthTexel");
+    gRtxGlLocDepthJitter = gGl.getUniformLocation(prog, "uDepthJitter");
     gRtxGlLocMixedDepth = gGl.getUniformLocation(prog, "uMixedDepth");
     gRtxGlLocAlphaFromDepth = gGl.getUniformLocation(prog, "uAlphaFromDepth");
     gRtxGlLocReprojEnable = gGl.getUniformLocation(prog, "uReprojEnable");
@@ -12425,6 +12467,8 @@ public:
                     depth32f = asyncDone.depth32f.data();
                     outDepthW = asyncDone.depthW;
                     outDepthH = asyncDone.depthH;
+                    gRtxGlDepthJitter[0] = asyncDone.depthJitterX;
+                    gRtxGlDepthJitter[1] = asyncDone.depthJitterY;
                     std::memcpy(gRtxGlViewProj, asyncDone.viewProj, sizeof(gRtxGlViewProj));
                     std::memcpy(gRtxGlInvViewProj, asyncDone.invViewProj, sizeof(gRtxGlInvViewProj));
                     gRtxGlDlssActive = asyncDone.dlssActive;
@@ -12529,9 +12573,11 @@ public:
                             return MS::kSuccess;
                         }
                         needUploadTex = true;
+                        gRtxEngine.getCompDepthJitter(gRtxGlDepthJitter[0], gRtxGlDepthJitter[1]);
                     }
                 } else {
                     needUploadTex = true;
+                    gRtxEngine.getCompDepthJitter(gRtxGlDepthJitter[0], gRtxGlDepthJitter[1]);
                 }
                 std::memcpy(gRtxGlViewProj, fp.viewProj, sizeof(gRtxGlViewProj));
                 std::memcpy(gRtxGlInvViewProj, fp.invViewProj, sizeof(gRtxGlInvViewProj));
@@ -12659,6 +12705,8 @@ public:
             gRtxGlColorH = interopFrame.color.height;
             gRtxGlDepthW = interopFrame.depth.width;
             gRtxGlDepthH = interopFrame.depth.height;
+            gRtxGlDepthJitter[0] = interopFrame.depthJitterX;
+            gRtxGlDepthJitter[1] = interopFrame.depthJitterY;
             if (interopFrame.hasVolFog && zcVolTex != 0u) {
                 gRtxActiveVolTex = zcVolTex;
                 gRtxActiveVolIsInterop = true;
@@ -12788,6 +12836,9 @@ public:
             (gRtxGlDepthW > 0u) ? (1.0f / static_cast<float>(gRtxGlDepthW)) : 0.0f,
             (gRtxGlDepthH > 0u) ? (1.0f / static_cast<float>(gRtxGlDepthH)) : 0.0f
         );
+        if (gRtxGlLocDepthJitter >= 0) {
+            gGl.uniform2f(gRtxGlLocDepthJitter, gRtxGlDepthJitter[0], gRtxGlDepthJitter[1]);
+        }
         gGl.uniform1f(gRtxGlLocMixedDepth, rtxOwnsAllShaded ? 0.0f : 1.0f);
         const float alphaFromDepthMode = softDofAlpha
             ? -1.0f

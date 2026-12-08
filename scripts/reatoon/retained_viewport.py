@@ -135,6 +135,12 @@ def _preview_preset_active(style):
     return active(style) and not _gpu_brush(style)
 
 
+def _preview_width(style):
+    if style.get('_png_preview_scaled'):
+        return float(style.get('line_width', 1.5))
+    return float(style.get('_profile_source_width', style.get('line_width', 1.5)))
+
+
 def _set_style(style_id,width,color):
     _library.rt_style(style_id,width,color)
     style=next((p['styles'][style_id-p['retained_style_offset']] for p in (_passes or []) if p.get('retained_style_offset',-1)<=style_id<p.get('retained_style_offset',-1)+len(p['styles'])),{})
@@ -389,6 +395,7 @@ def prepare(camera_name,aspect,draw_api=4,destination=''):
             vp._last_report['t_scope_ms']=(time.perf_counter()-t_sc0)*1000.0
             vp._last_report['draw_destination']=destination
         if hasattr(_library,'rt_set_dirty'):
+            from . import preview_maps as _pm
             clean_static = (
                 _mode == 'retained'
                 and not _deferred_entries
@@ -398,6 +405,7 @@ def prepare(camera_name,aspect,draw_api=4,destination=''):
                 and not vp._gpu_style_dirty
                 and not vp._visibility_dirty
                 and not vp._incremental_mesh_dirty
+                and not _pm.has_dirty()
                 and not (_key and _key[-1] is not None)
                 and not (vp._gpu_scene and getattr(vp._gpu_scene, '_has_surface_strokes', False))
             )
@@ -426,7 +434,7 @@ def _draw_deferred(camera, entries):
             try:_map_uv_payload=preview_maps.edge_uv(vp._gpu_scene.scene['meshes'][mesh_id],dict(edge_ids=data['edge_ids'][selected]),style)
             except (ValueError,RuntimeError) as e:
                 preview_maps.warn(e);_map_uv_payload=None;target=preview_maps.unmapped_style(item,target);style=styles[target]
-            width=float(style.get('line_width',1.5))
+            width=_preview_width(style)
             color=(c.c_float*3)(*style.get('line_color',[.04,.04,.07]))
             _set_style(offset+target,width,color)
             if style.get('width_profile') or style.get('alpha_profile'):
@@ -501,6 +509,8 @@ def _prepare(camera_name,aspect,destination=""):
     _flush_intersections=False
     key=(vp._generation,vp._gpu_rebuild,vp._gpu_graph_dirty,vp._gpu_style_dirty,surface_lines.preview_revision(),_preset_token(camera_name,aspect,destination))
     navigation.observe(key)
+    if _passes is not None and preview_maps.has_dirty():
+        preview_maps.refresh_dirty(_passes)
     if _key==key and not flushing:
         navigation.at_exact(key)
         vp._last_report['brush_detail_state']='exact'
@@ -723,7 +733,7 @@ def _prepare(camera_name,aspect,destination=""):
         item['retained_style_offset']=style_offset
         for i,style in enumerate(item['styles']):
             color=(c.c_float*3)(*style.get('line_color',[.04,.04,.07]))
-            _set_style(style_offset+i,float(style.get('line_width',1.5)),color)
+            _set_style(style_offset+i,_preview_width(style),color)
         style_offset+=len(item['styles'])
     if not flushing and not preset_motion and not drawing_dirty and not rebuilt and not changed and not graph_dirty and geometry_style_key==_geometry_style_key:
         styles_by_offset={p['retained_style_offset']:p['styles'] for p in _passes}
@@ -796,7 +806,7 @@ def _prepare(camera_name,aspect,destination=""):
                 p=np.ascontiguousarray(points[selected],np.float64)
                 q=np.ascontiguousarray(parameters[selected],np.float32)
             color=style_colors[oi] if style_colors is not None else (c.c_float*3)(*style.get('line_color',[.04,.04,.07]))
-            width=style_widths[oi] if style_widths is not None else float(style.get('line_width',1.5))
+            width=style_widths[oi] if style_widths is not None else _preview_width(style)
             _library.rt_style(item['retained_style_offset']+oi,width,color)
             active=style_prof_flags[oi] if style_prof_flags is not None else (not _gpu_brush(style) and bool(style.get('width_profile') or style.get('alpha_profile') or style.get('line_opacity',1.)!=1.))
             if active:
@@ -838,7 +848,7 @@ def _prepare(camera_name,aspect,destination=""):
             styles=item['styles']
             if not styles:continue
             item['_cached_colors']=[(c.c_float*3)(*s.get('line_color',[.04,.04,.07])) for s in styles]
-            item['_cached_widths']=[float(s.get('line_width',1.5)) for s in styles]
+            item['_cached_widths']=[_preview_width(s) for s in styles]
             item['_cached_prof_flags']=[not _gpu_brush(s) and bool(s.get('width_profile') or s.get('alpha_profile') or s.get('line_opacity',1.)!=1.) for s in styles]
             pass_first=_library.rt_group_count()
             deferred_first=len(_deferred_entries)

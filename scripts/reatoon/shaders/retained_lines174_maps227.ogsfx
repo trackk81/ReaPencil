@@ -123,6 +123,30 @@ GLSLShader RTPixel {
         float z=-(dot(plane.xy,xy)+plane.w)/plane.z*.5+.5;
         return (z>=0.0 && z<=1.0)?z:fallback;
     }
+    void valleyTap(vec2 off,float d,float lineZ,float quant,vec2 ga,vec2 gb,float rA,float rB,float uA,float uB,inout int mc,inout int ma,inout int mb) {
+        float zA=lineZ+dot(ga,off);
+        float zB=lineZ+dot(gb,off);
+        float vLo=min(zA-rA,zB-rB);
+        float vHi=min(lineZ,min(zA+uA,zB+uB));
+        if(d>=vLo-quant && d<=vHi+quant){
+            mc++;
+            if(zA-rA<=zB+uB+quant && d>=zA-rA-quant && d<=zA+uA+quant)ma++;
+            if(zB-rB<=zA+uA+quant && d>=zB-rB-quant && d<=zB+uB+quant)mb++;
+        }
+    }
+    bool concaveValleyVisible(vec2 f,float lineZ,float quant,float d00,float d10,float d01,float d11,vec2 ga,vec2 gb) {
+        float sub=sceneDepthSamples>1?0.5:0.0;
+        float sA=abs(ga.x)+abs(ga.y),sB=abs(gb.x)+abs(gb.y);
+        float rA=sub*sA,rB=sub*sB;
+        float rtxBias=6e-5*max(1.0-lineZ,0.0);
+        float uA=rA+0.2*sA+rtxBias,uB=rB+0.2*sB+rtxBias;
+        int mc=0,ma=0,mb=0;
+        valleyTap(f,d00,lineZ,quant,ga,gb,rA,rB,uA,uB,mc,ma,mb);
+        valleyTap(f+vec2(1.0,0.0),d10,lineZ,quant,ga,gb,rA,rB,uA,uB,mc,ma,mb);
+        valleyTap(f+vec2(0.0,1.0),d01,lineZ,quant,ga,gb,rA,rB,uA,uB,mc,ma,mb);
+        valleyTap(f+vec2(1.0,1.0),d11,lineZ,quant,ga,gb,rA,rB,uA,uB,mc,ma,mb);
+        return mc>=2 && ma>=1 && mb>=1;
+    }
     void main() {
         bool reduceWidth=widthDepthReduction.y>widthDepthReduction.x;
         bool reduceAlpha=alphaDepthReduction.y>alphaDepthReduction.x;
@@ -158,20 +182,28 @@ GLSLShader RTPixel {
             // Extrusion changes only x/y, so raster z is the center-line z.
             float lineZ=gl_FragCoord.z;
             // Bound depth quantization/float rounding, independent of scene scale.
-            float guard=max(2.0/16777215.0,2.0*abs(uintBitsToFloat(floatBitsToUint(lineZ)+1u)-lineZ));
-            // Resolved MSAA depth can come from an offset subsample.
-            // Bound the self-surface allowance to half a projected pixel.
-            if(sceneDepthSamples>1){
-                vec2 observed=vec2((d10+d11-d00-d01)*0.5,(d01+d11-d00-d10)*0.5);
+            float quant=max(2.0/16777215.0,2.0*abs(uintBitsToFloat(floatBitsToUint(lineZ)+1u)-lineZ));
+            if(lineZ>sceneZ+quant){
                 bool va=abs(PS_IN.planeA.z)>1e-7,vb=abs(PS_IN.planeB.z)>1e-7;
                 vec2 ga=va?-PS_IN.planeA.xy/(PS_IN.planeA.z*viewportSize):vec2(0.0);
                 vec2 gb=vb?-PS_IN.planeB.xy/(PS_IN.planeB.z*viewportSize):vec2(0.0);
-                float ea=va?dot(ga-observed,ga-observed):3.4e30;
-                float eb=vb?dot(gb-observed,gb-observed):3.4e30;
-                vec2 matched=ea<=eb?ga:gb;
-                if(va||vb)guard+=min(0.5*(abs(matched.x)+abs(matched.y)),0.5*(sceneZ-sceneNear));
+                float guard=quant;
+                // Resolved MSAA depth can come from an offset subsample.
+                // Bound the self-surface allowance to half a projected pixel.
+                if(sceneDepthSamples>1 && (va||vb)){
+                    vec2 observed=vec2((d10+d11-d00-d01)*0.5,(d01+d11-d00-d10)*0.5);
+                    float ea=va?dot(ga-observed,ga-observed):3.4e30;
+                    float eb=vb?dot(gb-observed,gb-observed):3.4e30;
+                    vec2 matched=ea<=eb?ga:gb;
+                    guard+=min(0.5*(abs(matched.x)+abs(matched.y)),0.5*(sceneZ-sceneNear));
+                }
+                if(lineZ>sceneZ+guard){
+                    // On concave creases/intersections both incident surfaces slope toward the
+                    // camera away from the line, so all 4 surrounding pixels are closer than lineZ.
+                    // Verify that the 2x2 depth buffer matches the concave plane valley min(zA, zB).
+                    if(!(va && vb && concaveValleyVisible(vec2(base)-center,lineZ,quant,d00,d10,d01,d11,ga,gb)))discard;
+                }
             }
-            if(lineZ>sceneZ+guard)discard;
         }
         vec2 xy=(gl_FragCoord.xy-viewportOrigin)/viewportSize*2.0-1.0;
         // The center test already decides visibility against the scene depth.
@@ -179,10 +211,13 @@ GLSLShader RTPixel {
         // With a sampleable target, visibility was already tested at the center line.
         // The native state skips a redundant expanded-strip hardware depth test.
         float z=gl_FragCoord.z;
-        if(!checkCenterDepth){
+        if(!checkCenterDepth || !hasSceneDepth){
             z=min(surfaceDepth(PS_IN.planeA,xy,z),surfaceDepth(PS_IN.planeB,xy,z));
+            float hwBias=max(2.0/16777215.0,2.0*abs(uintBitsToFloat(floatBitsToUint(z)+1u)-z));
+            gl_FragDepth=max(0.0,z-hwBias);
+        }else{
+            gl_FragDepth=z>0.0?uintBitsToFloat(floatBitsToUint(z)-1u):z;
         }
-        gl_FragDepth=z>0.0?uintBitsToFloat(floatBitsToUint(z)-1u):z;
         vec3 mappedColor=lineColor.rgb;
         if(mapAmounts.x>0.0)mappedColor=mix(mappedColor,texture(colorMapSampler,PS_IN.brushUV.xy).rgb,mapAmounts.x);
         outColor=vec4(mappedColor,lineColor.a*coverage*alphaFactor);

@@ -376,6 +376,8 @@ struct RtxInteropFrame {
     void* fenceNtHandle = nullptr;    // Shared ID3D12Fence Win32 HANDLE (owned by RtxEngine)
     uint64_t fenceGen = 0;
     uint64_t dx12DoneFenceVal = 0;    // OpenGL waits for interopFence >= dx12DoneFenceVal before sampling
+    float depthJitterX = 0.0f;        // Sub-texel jitter offset baked into depth buffer when sampleIdx==0
+    float depthJitterY = 0.0f;
 };
 
 class RtxEngine {
@@ -513,6 +515,7 @@ public:
         uint32_t* outVolH = nullptr,
         RtxInteropFrame* outInterop = nullptr
     );
+    void getCompDepthJitter(float& outX, float& outY) const;
 
 private:
     struct Impl;

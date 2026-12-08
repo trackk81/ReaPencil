@@ -452,9 +452,7 @@ static void preDraw(MDrawContext& context,const MRenderItemList&,MShaderInstance
             gCachedEyeVec[2]=float(ortho?-eye[2]:eye[2]);
             gCachedEyeVec[3]=ortho?0.f:1.f;
         }
-        if(!checkCenterDepth || gCachedDepthSamples>1){
-            gCachedPlaneMatrix=context.getMatrix(MFrameContext::kViewProjMtx).inverse().transpose();
-        }
+        gCachedPlaneMatrix=context.getMatrix(MFrameContext::kViewProjMtx).inverse().transpose();
     }
     auto scope=scopes.find(destChars);if(scope==scopes.end())scope=scopes.find("__all__");
     bool scoped=scope!=scopes.end() && scope->second.restrictive && scope->second.texture;
@@ -470,7 +468,7 @@ static void preDraw(MDrawContext& context,const MRenderItemList&,MShaderInstance
     shader->setParameter("sceneDepthSamples",gCachedDepthSamples);shader->setParameter("hasSceneDepth",hasDepth);shader->setParameter("checkCenterDepth",checkCenterDepth);
     shader->setParameter("viewportOrigin",gCachedViewportOrigin);
     if(gCachedHasEye)shader->setParameter("eyeVector",gCachedEyeVec);
-    if(!checkCenterDepth || gCachedDepthSamples>1)shader->setParameter("planeMatrix",gCachedPlaneMatrix);
+    shader->setParameter("planeMatrix",gCachedPlaneMatrix);
     bool alphaShader=bool(shader->setParameter("alphaDepthOnly",alphaDepthPhase==1));
     shader->updateParameters(context);
     auto manager=context.getStateManager();if(!manager)return;

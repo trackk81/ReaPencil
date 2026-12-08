@@ -48,7 +48,7 @@ def dropped_node(messages):
         if not value or not cmds.objExists(value):continue
         if '.' in value:
             name,attribute=value.split('.',1)
-            if attribute not in ('outColor','oc'):
+            if attribute not in ('outColor','oc','message','msg'):
                 raise ValueError(tr('Drop the texture node or its outColor output.'))
             value=name
         matches=cmds.ls(value,long=True) or []

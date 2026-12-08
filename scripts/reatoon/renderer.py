@@ -480,9 +480,7 @@ def line_style_passes(scene, settings=None):
                 style[key] *= scale
             if style.get('dash_gap', -1.) >= 0:
                 style['dash_gap'] *= scale
-        width_map=style.get('brush_maps',{}).get('width',{})
-        mapped_width=bool(width_map and width_map.get('enabled',True) and width_map.get('amount',1.)>0)
-        if (style.get('pencil_profile_width',False) and (style.get('width_profile') or style.get('alpha_profile'))) or style.get('width_depth_reduction') or mapped_width:
+        if (style.get('pencil_profile_width',False) and (style.get('width_profile') or style.get('alpha_profile'))) or style.get('width_depth_reduction'):
             style['_profile_source_width']=float(style['line_width'])
             style['_profile_width_scale']=brush_scale
             nominal=style['line_width']/brush_scale if brush_scale>0 else 0.
