@@ -501,7 +501,8 @@ def line_style_passes(scene, settings=None):
     if not any("line_passes" in mesh for mesh in meshes):
         styles = [resolve(table.get(mesh.get("line_set", ""), {})) for mesh in meshes]
         return [dict(line=None, priority=0, styles=styles,
-                     face_style_ids=[np.full(len(m.get("faces", m.get("triangles", []))), i, dtype=np.int32)
+                     face_style_ids=[np.empty(0, dtype=np.int32) if m.get("_tombstone") else
+                                     np.full(len(m.get("faces", m.get("triangles", []))), i, dtype=np.int32)
                                      for i, m in enumerate(meshes)])]
     lines = {}
     for mesh in meshes:
@@ -514,6 +515,10 @@ def line_style_passes(scene, settings=None):
         assignments = []
         selected_edges = []
         for mesh in meshes:
+            if mesh.get("_tombstone"):
+                assignments.append([])
+                selected_edges.append({})
+                continue
             faces = len(mesh.get("faces", mesh.get("triangles", [])))
             item = next((p for p in mesh.get("line_passes", []) if p["line"] == line), None)
             values = item["face_line_sets"] if item else [None] * faces

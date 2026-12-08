@@ -91,19 +91,39 @@ def _attributes(cls, line):
         cls.addAttribute(attr)
 
 
+def _prevent_unused_texture_deletion(node, destination, source_plug):
+    return bool(destination and cmds.objExists(destination)
+                and cmds.nodeType(destination) in (LineNode.TYPE, LineSetNode.TYPE))
+
+
 def register(plugin):
     registered = []
     try:
         for cls in (LineNode, LineSetNode, RenderSettingsNode, RenderElementNode):
             plugin.registerNode(cls.TYPE, cls.ID, cls.creator, cls.initialize)
             registered.append(cls)
+        cmds.callbacks(addCallback=_prevent_unused_texture_deletion,
+                       hook="preventMaterialDeletionFromCleanUpSceneCommand",
+                       owner="reaPencil")
     except Exception:
+        try:
+            cmds.callbacks(removeCallback=_prevent_unused_texture_deletion,
+                           hook="preventMaterialDeletionFromCleanUpSceneCommand",
+                           owner="reaPencil")
+        except Exception:
+            pass
         for cls in reversed(registered):
             plugin.deregisterNode(cls.ID)
         raise
 
 
 def unregister(plugin):
+    try:
+        cmds.callbacks(removeCallback=_prevent_unused_texture_deletion,
+                       hook="preventMaterialDeletionFromCleanUpSceneCommand",
+                       owner="reaPencil")
+    except Exception:
+        pass
     for cls in (RenderElementNode, RenderSettingsNode, LineSetNode, LineNode):
         plugin.deregisterNode(cls.ID)
 
@@ -183,8 +203,13 @@ def _bind_brush_maps(node,values):
         texture=None
         if descriptor.get('uuid') or descriptor.get('node'):
             try:texture=resolve_node(descriptor,cmds)
-            except ValueError:
-                if active(descriptor):raise
+            except ValueError as error:
+                if active(descriptor):
+                    if str(descriptor.get('uuid','')).startswith('unconnected:'):
+                        cmds.warning('ReaPencil: '+str(error))
+                        descriptor.update(enabled=False,node='',uuid='')
+                    else:
+                        raise
         elif active(descriptor):
             raise ValueError('Connect a texture before enabling the brush map')
         planned[attr]=texture

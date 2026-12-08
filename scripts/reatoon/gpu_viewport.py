@@ -462,6 +462,12 @@ class LiveScene:
                 m['faces'] = ()
             if 'triangles' in m:
                 m['triangles'] = np.empty((0, 3), np.int32)
+            if 'triangle_faces' in m:
+                m['triangle_faces'] = np.empty(0, np.int32)
+            if 'line_passes' in m:
+                m['line_passes'] = []
+            if 'selected_edges' in m:
+                m['selected_edges'] = []
 
         # Append newly exported meshes at stable new indices
         added_indices = []

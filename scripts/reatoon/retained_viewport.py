@@ -681,7 +681,7 @@ def _prepare(camera_name,aspect,destination=""):
         # Retain face target arrays on a brush-only edit.
         table={target['node']:target['settings'] for line in line_graph.snapshot() for target in line['sets']}
         live.scene['line_sets']=table
-        if preview_maps.configured(list(table.values())) or any(p.get('_map_routes') or p.get('_maps_configured') for p in (_passes or [])):_passes=None
+        if preview_maps.needs_routing(list(table.values())) or any(p.get('_map_routes') or p.get('_maps_configured') or p.get('_route_styles') for p in (_passes or [])):_passes=None
         if any(m.get('_surface_strokes') for m in live.scene['meshes']) or any(v.get('line_pattern') or v.get('brush_preset') for v in table.values()) or any(s.get('_preset_child') for p in (_passes or []) for s in p['styles']):_passes=None
         if _passes is not None:
             for item in _passes:
@@ -699,7 +699,9 @@ def _prepare(camera_name,aspect,destination=""):
             nodes=line_graph.list_sets(item['line']) if item['line'] else []
             if 'style_nodes' not in item:item['style_nodes']=[nodes[int(s['_order'])] for s in item['styles']] if nodes else []
         preview_maps.expand_passes(_passes,live.scene,settings)
-        for item in _passes:item['_maps_configured']=preview_maps.configured(item['styles'])
+        for item in _passes:
+            item['_maps_configured']=preview_maps.configured(item['styles'])
+            item['_route_styles']=bool(item['_maps_configured'] or item.get('_map_routes'))
         preview_maps.watch([s for p in _passes for s in p['styles']])
     if previous_passes is not None:
         for item,old in zip(_passes,previous_passes):
@@ -713,7 +715,7 @@ def _prepare(camera_name,aspect,destination=""):
     preview_settings.filter_passes(_passes)
     preset_camera=_preset_camera(camera,aspect,destination)
     if live.scene.get('merge_groups'):raise retained_geometry.UnsupportedRetained('Merge Groups use the legacy GPU viewport')
-    if any(s.get(k) for item in _passes for s in item['styles'] for k in ('hidden_lines','distance_reduction')) or any(s.get('dash_length') and not item.get('_maps_configured') for item in _passes for s in item['styles']):
+    if any(s.get(k) for item in _passes for s in item['styles'] for k in ('hidden_lines','distance_reduction')) or any(s.get('dash_length') and not item.get('_route_styles') for item in _passes for s in item['styles']):
         raise retained_geometry.UnsupportedRetained('Advanced brush styles use the legacy GPU viewport')
     geometry_style_key=json.dumps([[dict({k:v for k,v in style.items() if k not in ('line_color','line_width','width_depth_reduction','alpha_depth_reduction','width_profile','alpha_profile')},_preview_profile=bool(style.get('width_profile') or style.get('alpha_profile') or style.get('line_opacity',1.)!=1.)) for style in p['styles']] for p in _passes],sort_keys=True)
     style_offset=0
@@ -894,7 +896,7 @@ def _prepare(camera_name,aspect,destination=""):
                 cross,owners,report=gpu.intersections(styles,settings.get('intersection_tolerance',1e-7))
                 parameters=gpu.cross_planes.copy();parameters[:,:,3]=(parameters[:,:,3]+1)*2
                 cross_points=cross.reshape(-1,2,4)[:,:,:3]
-                if item.get('_maps_configured'):
+                if item.get('_route_styles'):
                     for ids,target,uv in preview_maps.cross_uv(item,live.scene,cross_points,parameters,owners,sources=getattr(gpu,'cross_sources',None)):
                         submit(cross_points[ids],parameters[ids],styles,np.full(len(ids),target,np.int32),map_uv=uv)
                 else:submit(cross_points,parameters,styles,owners)
@@ -1015,7 +1017,7 @@ def _prepare(camera_name,aspect,destination=""):
                     if has_profile_style:
                         from .gpu_topology import prepare as topology
                         top=topology(mesh);vertex_ids=np.concatenate((top['pairs'],top['diagonal_pairs']))[data['edge_ids']]
-                    if item.get('_maps_configured'):
+                    if item.get('_route_styles'):
                         data['parameters']=parameters
                         if vertex_ids is not None:data['vertex_ids']=vertex_ids
                         for subset,target,uv in preview_maps.route_edges(item,mesh,data):

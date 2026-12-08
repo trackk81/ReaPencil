@@ -46,15 +46,20 @@ def prepare_intersections_arrays(meshes):
     face_offset = 0
     for mi, mesh in enumerate(meshes):
         offset = offsets[mi]
-        faces = mesh['faces']
-        tris = mesh.get('triangles'); tfaces = mesh.get('triangle_faces')
-        if tris is None:
-            tris, tfaces = [], []
-            for face_id, face in enumerate(faces):
-                for corner in range(1, len(face) - 1):
-                    tris.append([face[0], face[corner], face[corner + 1]]); tfaces.append(face_id)
-        tris = np.asarray(tris, np.int32).reshape(-1, 3)
-        tfaces = np.asarray(tfaces, np.int32)
+        if mesh.get('_tombstone'):
+            faces = ()
+            tris = np.empty((0, 3), np.int32)
+            tfaces = np.empty(0, np.int32)
+        else:
+            faces = mesh['faces']
+            tris = mesh.get('triangles'); tfaces = mesh.get('triangle_faces')
+            if tris is None:
+                tris, tfaces = [], []
+                for face_id, face in enumerate(faces):
+                    for corner in range(1, len(face) - 1):
+                        tris.append([face[0], face[corner], face[corner + 1]]); tfaces.append(face_id)
+            tris = np.asarray(tris, np.int32).reshape(-1, 3)
+            tfaces = np.asarray(tfaces, np.int32) if len(tris) else np.empty(0, np.int32)
         triangles.append(tris + offset)
         owners.append(np.full(len(tris), mi, np.int32))
         triangle_faces.append(tfaces)
@@ -74,8 +79,8 @@ def prepare_intersections_arrays(meshes):
         ordered_gfaces=np.concatenate(global_faces).astype(np.int32)[order],
         ordered_local_tids=np.concatenate(local_tids).astype(np.int32)[order],
         face_offset=face_offset,
-        mesh_face_offsets=np.cumsum([0] + [len(m['faces']) for m in meshes]),
-        face_style_values=np.concatenate([np.full(len(m['faces']), i, np.int32) for i, m in enumerate(meshes)]),
+        mesh_face_offsets=np.cumsum([0] + [0 if m.get('_tombstone') else len(m['faces']) for m in meshes]),
+        face_style_values=np.concatenate([np.full(0 if m.get('_tombstone') else len(m['faces']), i, np.int32) for i, m in enumerate(meshes)]),
     )
 
 
@@ -120,15 +125,20 @@ class GPUScene:
                 polygon_edge_count = diagonal_offset = 0
                 for mi, mesh in enumerate(meshes):
                     offset = self.offsets[mi]
-                    faces = mesh['faces']
-                    tris = mesh.get('triangles'); tfaces = mesh.get('triangle_faces')
-                    if tris is None:
-                        tris, tfaces = [], []
-                        for face_id, face in enumerate(faces):
-                            for corner in range(1, len(face) - 1):
-                                tris.append([face[0], face[corner], face[corner + 1]]); tfaces.append(face_id)
-                    tris = np.asarray(tris, np.int32).reshape(-1, 3)
-                    tfaces = np.asarray(tfaces, np.int32)
+                    if mesh.get('_tombstone'):
+                        faces = ()
+                        tris = np.empty((0, 3), np.int32)
+                        tfaces = np.empty(0, np.int32)
+                    else:
+                        faces = mesh['faces']
+                        tris = mesh.get('triangles'); tfaces = mesh.get('triangle_faces')
+                        if tris is None:
+                            tris, tfaces = [], []
+                            for face_id, face in enumerate(faces):
+                                for corner in range(1, len(face) - 1):
+                                    tris.append([face[0], face[corner], face[corner + 1]]); tfaces.append(face_id)
+                        tris = np.asarray(tris, np.int32).reshape(-1, 3)
+                        tfaces = np.asarray(tfaces, np.int32) if len(tris) else np.empty(0, np.int32)
                     triangles.append(tris + offset)
                     owners.append(np.full(len(tris), mi, np.int32))
                     triangle_faces.append(tfaces)
@@ -186,8 +196,8 @@ class GPUScene:
             ordered_tfaces = np.concatenate(triangle_faces).astype(np.int32)[order]
             ordered_gfaces = np.concatenate(global_faces).astype(np.int32)[order]
             ordered_local_tids = np.concatenate(local_tids).astype(np.int32)[order]
-            self._mesh_face_offsets = np.cumsum([0]+[len(m['faces']) for m in meshes])
-            self._face_style_values = np.concatenate([np.full(len(m['faces']),i,np.int32) for i,m in enumerate(meshes)])
+            self._mesh_face_offsets = np.cumsum([0]+[0 if m.get('_tombstone') else len(m['faces']) for m in meshes])
+            self._face_style_values = np.concatenate([np.full(0 if m.get('_tombstone') else len(m['faces']),i,np.int32) for i,m in enumerate(meshes)])
         self._triangle_local_ids = ordered_local_tids
         self.base = 1 << (self.triangle_count-1).bit_length()
         if self.base > 2**24:
@@ -355,7 +365,16 @@ class GPUScene:
 
     def configure_face_styles(self, face_style_ids, style_count, selected_edges=None):
         """Keep original topology/adjacency; only change the per-face targets."""
-        values=np.concatenate(face_style_ids).astype(np.int32)
+        if len(face_style_ids)!=len(self.meshes):
+            raise ValueError('Invalid GPU face style assignment')
+        normalized=[]
+        for idx,(mesh,arr) in enumerate(zip(self.meshes,face_style_ids)):
+            expected=int(self._mesh_face_offsets[idx+1]-self._mesh_face_offsets[idx])
+            if mesh.get('_tombstone'):
+                normalized.append(np.full(expected,-1,np.int32))
+            else:
+                normalized.append(np.asarray(arr,np.int32))
+        values=np.concatenate(normalized).astype(np.int32) if normalized else np.empty(0,np.int32)
         if len(values)!=self.face_count or np.any(values>=style_count) or np.any(values < -1):
             raise ValueError('Invalid GPU face style assignment')
         if style_count>self._style_capacity:

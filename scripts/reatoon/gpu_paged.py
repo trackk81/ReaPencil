@@ -262,7 +262,7 @@ class PagedGPUScene:
         self._style_version+=1;self.cross_cache=None
         key=(id(face_style_ids),id(selected_edges),style_count)
         if key not in self._pass_caches:
-            targeted=np.asarray([np.any(v>=0) or (selected_edges is not None and any(len(p) for p in selected_edges[i].values()))
+            targeted=np.asarray([(i not in self._tombstones) and (np.any(v>=0) or (selected_edges is not None and any(len(p) for p in selected_edges[i].values())))
                                  for i,v in enumerate(face_style_ids)],bool)
             self._pass_caches[key]=dict(faces=face_style_ids,selected=selected_edges,within={},between={},dirty={},dirty_between={},key=None,
                 edge_pages=np.asarray([np.any(targeted[p.ids]) for p in self.pages]))
@@ -278,6 +278,7 @@ class PagedGPUScene:
             return False
         if removed_indices:
             self._tombstones.update(int(i) for i in removed_indices)
+            self._style_version += 1
             rem_list = [int(i) for i in removed_indices]
             for cache in self._pass_caches.values():
                 for k, prev in list(cache['within'].items()):
@@ -561,7 +562,7 @@ class PagedGPUScene:
         if any(a or b for a,b in key[0]):
             def mask(column):
                 modes=np.r_[np.asarray([m[column] for m in key[0]],bool),False]
-                targeted=np.asarray([np.any(modes[values]) for values in self._face_styles],bool)
+                targeted=np.asarray([(i not in self._tombstones) and np.any(modes[values]) for i,values in enumerate(self._face_styles)],bool)
                 return np.asarray([np.any(targeted[p.ids]) for p in self.pages])
             masks=self._pass_cache.get('mode_masks') if self._pass_cache else None
             if masks is None or masks[0]!=key[0]:
@@ -586,10 +587,12 @@ class PagedGPUScene:
                     planes.append(item[3])
                     if len(item)>=5:sources.append(item[4])
             if any(a for a,b in key[0]):
+                page_alive=np.asarray([any(mid not in self._tombstones for mid in p.ids) for p in self.pages],bool)
                 for offset,i in enumerate(self.active):
+                    if not page_alive[i]:continue
                     lo,hi=self.page_bounds[i]
                     others=self.active[offset+1:]
-                    overlap=np.all(self.page_bounds[others,0]<=hi+tolerance,axis=1)&np.all(self.page_bounds[others,1]>=lo-tolerance,axis=1)
+                    overlap=page_alive[others]&np.all(self.page_bounds[others,0]<=hi+tolerance,axis=1)&np.all(self.page_bounds[others,1]>=lo-tolerance,axis=1)
                     for j in others[overlap]:
                         if not cross_pages[i] and not cross_pages[j]:continue
                         pair=(int(i),int(j))
@@ -605,6 +608,15 @@ class PagedGPUScene:
         if self.retain_planes:
             self.cross_planes=np.concatenate(planes) if planes else np.empty((0,2,4),np.float32)
             self.cross_sources=np.concatenate(sources) if sources else np.empty((0,2,2),np.int32)
+            if self._tombstones and len(o):
+                tomb=list(self._tombstones)
+                keep=~np.isin(self.cross_planes[:,:,3],tomb).any(axis=1)
+                if not np.all(keep):
+                    p=p.reshape(-1,2,4)[keep].reshape(-1,4)
+                    o=o[keep]
+                    self.cross_planes=self.cross_planes[keep]
+                    if len(self.cross_sources)==len(keep):
+                        self.cross_sources=self.cross_sources[keep]
         self.cross_cache=(p,o,dict(backend='opencl_gpu_paged',device=self.runtime.name,segments=len(o),triangles=self.triangle_count,
             candidate_pairs=candidate_count,cross_page_segments=between_count,pages=len(self.pages),active_pages=len(self.active),
             gpu_intersection_readback_ms=(time.perf_counter()-start)*1000))

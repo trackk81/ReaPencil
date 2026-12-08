@@ -72,9 +72,18 @@ def set_specific(node,hidden,feature,enabled,values):
             attr='reaPencilSavedMap_'+slot+'_'+channel
             if cmds.attributeQuery(attr,node=node,exists=True):
                 linked=cmds.listConnections(node+'.'+attr,source=True,destination=False) or []
-                if linked:
+                if linked and cmds.attributeQuery('outColor',node=linked[0],exists=True):
                     desc.update(node=linked[0],uuid=(cmds.ls(linked[0],uuid=True) or [''])[0])
                 elif desc.get('uuid') or desc.get('node'):desc['uuid']='unconnected:'+node+'.'+attr
+            if desc.get('uuid') or desc.get('node'):
+                try:
+                    texture=maya_brush_maps.resolve_node(desc,cmds)
+                    desc.update(node=texture,uuid=(cmds.ls(texture,uuid=True) or [''])[0])
+                except ValueError as error:
+                    cmds.warning('ReaPencil: '+str(error))
+                    desc.update(enabled=False,node='',uuid='')
+            elif desc.get('enabled'):
+                desc['enabled']=False
         brushes[feature]=brush
     else:
         if feature not in brushes:return
@@ -197,10 +206,20 @@ def map_fields(node,values,hidden,feature,channel):
     def hypershade(*_):
         return brush_map_ui.show_in_hypershade(_maps(node,hidden,feature).get(channel,{}))
     def toggle(on):
-        value=_maps(node,hidden,feature).get(channel,{})
-        if on and not(value.get('node') or value.get('uuid')):
-            create();refresh();return
-        _save_map(node,hidden,feature,channel,{'enabled':bool(on)});refresh()
+        try:
+            value=_maps(node,hidden,feature).get(channel,{})
+            if on:
+                texture=None
+                if value.get('node') or value.get('uuid'):
+                    try:texture=maya_brush_maps.resolve_node(value,cmds)
+                    except ValueError as error:
+                        cmds.warning('ReaPencil: '+str(error))
+                        _save_map(node,hidden,feature,channel,dict(enabled=False,node='',uuid=''))
+                if not texture:
+                    create();return
+            _save_map(node,hidden,feature,channel,{'enabled':bool(on)})
+        finally:
+            refresh()
     def disconnect(*_):
         _save_map(node,hidden,feature,channel,dict(enabled=False,node='',uuid=''));refresh()
     controls['on']=_check('Use color map' if channel=='color' else 'Use width map',enabled,toggle,True)
@@ -208,7 +227,12 @@ def map_fields(node,values,hidden,feature,channel):
     # native node payload is handled by its connection callbacks.
     attr='reaBrushMap_'+('hidden' if hidden else 'visible')+('_'+feature if feature else '')+'_'+channel
     if not cmds.attributeQuery(attr,node=node,exists=True):
+        existing=_maps(node,hidden,feature).get(channel,{})
         cmds.addAttr(node,longName=attr,attributeType='message',hidden=True)
+        if existing.get('node') or existing.get('uuid'):
+            try:texture=maya_brush_maps.resolve_node(existing,cmds)
+            except ValueError:texture=None
+            if texture:cmds.connectAttr(texture+'.message',node+'.'+attr,force=True)
     controls['map']=cmds.attrNavigationControlGrp(label=tr(label),attribute=node+'.'+attr,
         adjustableColumn=2,columnWidth3=(LABEL_WIDTH,250,28),
         annotation=tr('Middle-drag from Hypershade. Empty button: create a Maya map. Right-click: connection options.'))

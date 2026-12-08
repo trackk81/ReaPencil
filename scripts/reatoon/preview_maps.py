@@ -53,6 +53,14 @@ def configured(styles):
     return any(s.get('brush_maps') for s in geo.iter_styles(styles))
 
 
+def has_specifics(styles):
+    return any(s.get('feature_brushes') for s in geo.iter_styles(styles))
+
+
+def needs_routing(styles):
+    return configured(styles) or has_specifics(styles)
+
+
 def _invalidate(identity):
     if _sampling:return
     _dirty.add(identity)
@@ -122,7 +130,7 @@ def set_style(style_id,style):
 
 def expand_passes(passes,scene,settings):
     """Resolve specific brushes with exactly the CPU channel defaults/scaling."""
-    if not configured([s for p in passes for s in p['styles']]):return
+    if not needs_routing([s for p in passes for s in p['styles']]):return
     from . import renderer
     resolved=renderer.line_style_passes(scene,dict(settings,_cpu_brush_channels=True))
     for item,source in zip(passes,resolved):
@@ -136,7 +144,7 @@ def expand_passes(passes,scene,settings):
                     child=dict(brush,_map_facing=facing,_map_child=True)
                     child.pop('_brush_channels',None)
                     routes[name]=len(item['styles']);item['styles'].append(child)
-                    item['style_nodes'].append(item['style_nodes'][owner])
+                    if owner<len(item['style_nodes']):item['style_nodes'].append(item['style_nodes'][owner])
             item['_map_routes'][owner]=routes
     for item in passes:
         for target,style in enumerate(list(item['styles'])):
