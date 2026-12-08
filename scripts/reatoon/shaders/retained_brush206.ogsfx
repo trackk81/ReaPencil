@@ -119,6 +119,22 @@ GLSLShader RTPixel {
     float depthAt(ivec2 pixel,ivec2 size) {
         return texelFetch(sceneDepthSampler,clamp(pixel,ivec2(0),size-1),0).r;
     }
+    float smoothSurfaceDepth(ivec2 base,vec2 f,ivec2 size,float d00,float d10,float d01,float d11,float span,float quant) {
+        float dm0=depthAt(base+ivec2(-1,0),size),dp0=depthAt(base+ivec2(2,0),size);
+        float dm1=depthAt(base+ivec2(-1,1),size),dp1=depthAt(base+ivec2(2,1),size);
+        float d0m=depthAt(base+ivec2(0,-1),size),d0p=depthAt(base+ivec2(0,2),size);
+        float d1m=depthAt(base+ivec2(1,-1),size),d1p=depthAt(base+ivec2(1,2),size);
+        float gx0=d10-d00,gx1=d11-d01,gy0=d01-d00,gy1=d11-d10;
+        float cx0=max(abs((d00-dm0)-gx0),abs((dp0-d10)-gx0));
+        float cx1=max(abs((d01-dm1)-gx1),abs((dp1-d11)-gx1));
+        float cy0=max(abs((d00-d0m)-gy0),abs((d0p-d01)-gy0));
+        float cy1=max(abs((d10-d1m)-gy1),abs((d1p-d11)-gy1));
+        float twist=abs((d00+d11)-(d10+d01));
+        float cmax=max(max(max(cx0,cx1),max(cy0,cy1)),twist);
+        if(cmax>0.45*span+4.0*quant)return 2.0;
+        float zb=mix(mix(d00,d10,f.x),mix(d01,d11,f.x),f.y);
+        return zb+0.25*cmax;
+    }
     float surfaceDepth(vec4 plane,vec2 xy,float fallback) {
         if(abs(plane.z)<1e-7)return fallback;
         float z=-(dot(plane.xy,xy)+plane.w)/plane.z*.5+.5;
@@ -282,6 +298,10 @@ GLSLShader RTPixel {
             float lineZ=gl_FragCoord.z;
             // Bound depth quantization/float rounding, independent of scene scale.
             float quant=max(2.0/16777215.0,2.0*abs(uintBitsToFloat(floatBitsToUint(lineZ)+1u)-lineZ));
+            if(lineZ>sceneNear+quant && lineZ<=sceneZ+quant && sceneZ<0.999995){
+                float smoothZ=smoothSurfaceDepth(base,clamp(center-vec2(base),vec2(0.0),vec2(1.0)),size,d00,d10,d01,d11,sceneZ-sceneNear,quant);
+                if(smoothZ<sceneZ)sceneZ=smoothZ;
+            }
             if(lineZ>sceneZ+quant){
                 bool va=abs(PS_IN.planeA.z)>1e-7,vb=abs(PS_IN.planeB.z)>1e-7;
                 vec2 ga=va?-PS_IN.planeA.xy/(PS_IN.planeA.z*viewportSize):vec2(0.0);
