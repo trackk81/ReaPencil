@@ -2714,8 +2714,8 @@ def _get_place2d_params(node):
 
 def _apply_place2d_sample(arr, params, out_w=None, out_h=None):
     """Resample an (H, W, 4) bottom-up RGBA texture through Maya place2dTexture repeat/offset/rotate."""
-    if len(params) == 8:
-        ru, rv, ou, ov, rot, rot_f, wu, wv = params
+    if len(params) >= 8:
+        ru, rv, ou, ov, rot, rot_f, wu, wv = params[:8]
     else:
         ru, rv, ou, ov, rot, wu, wv = params
         rot_f = 0.0
@@ -4728,7 +4728,7 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
             cached = _subgraph_cache.get(sig)
             if cached is not None:
                 return cached[0], cached[1], sig
-            p2d = (ss, ts, so, to, 0.0, 0.0, True, True, 1.0, 1.0, 0.0, 0.0, False, False, False)
+            p2d = (ss, ts, so, to, 0.0, 0.0, True, True)
             arr = _apply_place2d_sample(raw, p2d).copy()
             arr[..., :3] = arr[..., :3] * np.asarray(mul, dtype=np.float32) + np.asarray(off, dtype=np.float32)
             _subgraph_cache[sig] = ((1.0, 1.0, 1.0), arr)
