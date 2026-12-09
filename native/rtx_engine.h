@@ -383,17 +383,31 @@ struct RtxSharedTexExport {
     uint64_t generation = 0;          // Unique non-zero ID per allocated resource
 };
 
+static constexpr uint32_t kRtxFgMaxGenFrames = 5u; // up to 6x (5 AI frames + 1 real frame)
+
 struct RtxInteropFrame {
     bool valid = false;
     bool hasVolFog = false;
     RtxSharedTexExport color;         // DXGI_FORMAT_R16G16B16A16_FLOAT
     RtxSharedTexExport depth;         // DXGI_FORMAT_R32_FLOAT
     RtxSharedTexExport volFog;        // DXGI_FORMAT_R16G16B16A16_FLOAT (valid if hasVolFog)
+    uint32_t fgGenCount = 0;          // >0 when Direct RTX DLSS-FG generated Zero-Copy G1..GK
+    RtxSharedTexExport fgGen[kRtxFgMaxGenFrames]; // DXGI_FORMAT_R16G16B16A16_FLOAT
     void* fenceNtHandle = nullptr;    // Shared ID3D12Fence Win32 HANDLE (owned by RtxEngine)
     uint64_t fenceGen = 0;
     uint64_t dx12DoneFenceVal = 0;    // OpenGL waits for interopFence >= dx12DoneFenceVal before sampling
     float depthJitterX = 0.0f;        // Sub-texel jitter offset baked into depth buffer when sampleIdx==0
     float depthJitterY = 0.0f;
+};
+
+struct RtxFgExtInteropTargets {
+    bool valid = false;
+    RtxSharedTexExport extColor;      // DXGI_FORMAT_R16G16B16A16_FLOAT (GL writes composited viewport color)
+    RtxSharedTexExport extDepth;      // DXGI_FORMAT_R32_FLOAT (GL writes composited [0..1] depth)
+    RtxSharedTexExport genOut[kRtxFgMaxGenFrames]; // DXGI_FORMAT_R16G16B16A16_FLOAT (DX12 writes G1..GK)
+    uint32_t genOutCount = 0;
+    void* fenceNtHandle = nullptr;
+    uint64_t fenceGen = 0;
 };
 
 class RtxEngine {
@@ -502,6 +516,17 @@ public:
         uint32_t height,
         const RtxFrameParams& params,
         bool forceReset
+    );
+    // Zero-Copy GPU-only Full-Viewport DLSS-FG (zero glReadPixels, zero CPU memcpy, zero waitGpu stalls!)
+    bool prepareExternalFrameGenInterop(uint32_t width, uint32_t height, RtxFgExtInteropTargets& outTargets);
+    bool evaluateExternalFrameGenZeroCopy(
+        uint32_t width,
+        uint32_t height,
+        const RtxFrameParams& params,
+        bool forceReset,
+        uint64_t glReadyFenceVal,
+        uint64_t& outDxDoneFenceVal,
+        uint32_t& outGenCount
     );
     uint32_t sampleCount() const;
 

@@ -134,15 +134,18 @@ def select_auto_fg_multiplier(
     candidate_mult: int = 2,
     candidate_frames: int = 0,
     frame_count: int = 0,
+    real_render_ms: float = 0.0,
+    target_period_ms: float = 41.67,
 ) -> tuple[int, int, int]:
-    """Mirror of C++ Auto multiplier selector with 12-frame hysteresis.
+    """Mirror of C++ Auto multiplier selector with 12-frame hysteresis and heavy-scene budget cap.
 
     Returns (active_mult, next_candidate_mult, next_candidate_frames).
     """
     cap = int(max_mult or 1)
     if cap < 2:
         return (1, 1, 0)
-    real_fps = (1000.0 / real_interval_ms) if real_interval_ms > 1.0 else 24.0
+    eff_interval_ms = max(float(real_interval_ms), float(real_render_ms or 0.0))
+    real_fps = (1000.0 / eff_interval_ms) if eff_interval_ms > 1.0 else 24.0
     target_hz = max(60.0, min(360.0, float(display_hz or 60.0)))
 
     if real_fps >= target_hz * 0.92:
@@ -150,6 +153,14 @@ def select_auto_fg_multiplier(
     else:
         raw = int(math.floor(target_hz / max(real_fps, 1.0) + 0.25))
         desired = max(2, min(cap, raw))
+
+    if desired >= 2 and real_render_ms > 1.0:
+        tp = max(16.0, min(250.0, float(target_period_ms or 41.67)))
+        if real_render_ms > tp * 0.90:
+            sub_display_ms = max(6.0, min(12.0, 1000.0 / target_hz))
+            budget_ms = max(14.0, min(32.0, real_render_ms * 0.30))
+            heavy_cap = max(2, min(min(cap, 4), int(math.floor(budget_ms / sub_display_ms)) + 1))
+            desired = min(desired, heavy_cap)
 
     if frame_count <= 2:
         cur = desired

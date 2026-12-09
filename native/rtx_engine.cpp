@@ -1361,7 +1361,7 @@ struct DlssFgBackend {
         if (!fgDescHeap) {
             D3D12_DESCRIPTOR_HEAP_DESC hd = {};
             hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            hd.NumDescriptors = 8;
+            hd.NumDescriptors = 12;
             hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&fgDescHeap)))) return false;
             fgDescSize = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -1370,7 +1370,7 @@ struct DlssFgBackend {
         if (!convRootSig) {
             D3D12_DESCRIPTOR_RANGE1 rSrv = {};
             rSrv.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-            rSrv.NumDescriptors = 2;
+            rSrv.NumDescriptors = 3;
             rSrv.BaseShaderRegister = 0;
             rSrv.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
 
@@ -1476,7 +1476,8 @@ cbuffer FgConvCB : register(b0) {
     float4 gBgBot;
 };
 Texture2D<float4> gSrcEnc : register(t0);
-Texture2D<float>  gUnused : register(t1);
+Texture2D<float4> gSrcReal : register(t1);
+ByteAddressBuffer gDisableInterp : register(t2);
 RWTexture2D<float4> gDstLin : register(u0);
 
 float3 pqToLinear(float3 N) {
@@ -1494,7 +1495,8 @@ float3 sdrToLinear(float3 e) {
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= gDstW || tid.y >= gDstH) return;
-    float4 c = gSrcEnc.Load(int3(tid.xy, 0));
+    uint dis = gDisableInterp.Load(0);
+    float4 c = (dis != 0u) ? gSrcReal.Load(int3(tid.xy, 0)) : gSrcEnc.Load(int3(tid.xy, 0));
     float3 lin = ((gModeFlags & 1u) != 0u) ? pqToLinear(c.rgb) : sdrToLinear(c.rgb);
     gDstLin[tid.xy] = float4(lin, 1.0);
 }
@@ -1649,12 +1651,54 @@ void main(uint3 tid : SV_DispatchThreadID) {
         hasPrevExtVp = false;
     }
 
+    bool ensureExternalMvecResources(ID3D12Device* dev, uint32_t w, uint32_t h) {
+        if (extMvecTex && extMvecCb && extMvecCbPtr && extW == w && extH == h) {
+            return true;
+        }
+        releaseExternalResources();
+        auto hpDef = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        auto hpUp = makeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
+        D3D12_RESOURCE_DESC td = {};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = w;
+        td.Height = h;
+        td.DepthOrArraySize = 1;
+        td.MipLevels = 1;
+        td.Format = DXGI_FORMAT_R16G16_FLOAT;
+        td.SampleDesc.Count = 1;
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(dev->CreateCommittedResource(
+                &hpDef, D3D12_HEAP_FLAG_NONE, &td,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&extMvecTex)))) {
+            releaseExternalResources();
+            return false;
+        }
+        auto rdCb = makeBufferDesc(256u);
+        if (FAILED(dev->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &rdCb, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&extMvecCb)))) {
+            releaseExternalResources();
+            return false;
+        }
+        D3D12_RANGE z = { 0, 0 };
+        if (FAILED(extMvecCb->Map(0, &z, reinterpret_cast<void**>(&extMvecCbPtr)))) {
+            releaseExternalResources();
+            return false;
+        }
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uavMv = {};
+        uavMv.Format = DXGI_FORMAT_R16G16_FLOAT;
+        uavMv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        dev->CreateUnorderedAccessView(extMvecTex.Get(), nullptr, &uavMv, fgCpu(9));
+        extW = w;
+        extH = h;
+        hasPrevExtVp = false;
+        return true;
+    }
+
     bool ensureExternalResources(ID3D12Device* dev, uint32_t w, uint32_t h) {
         if (extColorTex && extDepthTex && extMvecTex && extColorUpload && extDepthUpload && extMvecCb &&
             extW == w && extH == h) {
             return true;
         }
-        releaseExternalResources();
+        if (!ensureExternalMvecResources(dev, w, h)) return false;
         auto hpDef = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
         auto hpUp = makeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
         auto makeTex = [&](DXGI_FORMAT fmt, ComPtr<ID3D12Resource>& out) -> bool {
@@ -1672,8 +1716,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&out)));
         };
         if (!makeTex(DXGI_FORMAT_R16G16B16A16_FLOAT, extColorTex) ||
-            !makeTex(DXGI_FORMAT_R32_FLOAT, extDepthTex) ||
-            !makeTex(DXGI_FORMAT_R16G16_FLOAT, extMvecTex)) {
+            !makeTex(DXGI_FORMAT_R32_FLOAT, extDepthTex)) {
             releaseExternalResources();
             return false;
         }
@@ -1681,17 +1724,14 @@ void main(uint3 tid : SV_DispatchThreadID) {
         extDepthRowPitch = static_cast<uint32_t>(alignUp(static_cast<uint64_t>(w) * 4u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
         auto rdColUp = makeBufferDesc(static_cast<uint64_t>(extColorRowPitch) * h);
         auto rdDepUp = makeBufferDesc(static_cast<uint64_t>(extDepthRowPitch) * h);
-        auto rdCb = makeBufferDesc(256u);
         if (FAILED(dev->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &rdColUp, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&extColorUpload))) ||
-            FAILED(dev->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &rdDepUp, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&extDepthUpload))) ||
-            FAILED(dev->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &rdCb, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&extMvecCb)))) {
+            FAILED(dev->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &rdDepUp, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&extDepthUpload)))) {
             releaseExternalResources();
             return false;
         }
         D3D12_RANGE z = { 0, 0 };
         if (FAILED(extColorUpload->Map(0, &z, reinterpret_cast<void**>(&extColorUploadPtr))) ||
-            FAILED(extDepthUpload->Map(0, &z, reinterpret_cast<void**>(&extDepthUploadPtr))) ||
-            FAILED(extMvecCb->Map(0, &z, reinterpret_cast<void**>(&extMvecCbPtr)))) {
+            FAILED(extDepthUpload->Map(0, &z, reinterpret_cast<void**>(&extDepthUploadPtr)))) {
             releaseExternalResources();
             return false;
         }
@@ -1700,16 +1740,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         srvD.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srvD.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvD.Texture2D.MipLevels = 1;
-        dev->CreateShaderResourceView(extDepthTex.Get(), &srvD, fgCpu(6));
-
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uavMv = {};
-        uavMv.Format = DXGI_FORMAT_R16G16_FLOAT;
-        uavMv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        dev->CreateUnorderedAccessView(extMvecTex.Get(), nullptr, &uavMv, fgCpu(7));
-
-        extW = w;
-        extH = h;
-        hasPrevExtVp = false;
+        dev->CreateShaderResourceView(extDepthTex.Get(), &srvD, fgCpu(8));
         return true;
     }
 
@@ -1850,35 +1881,48 @@ void main(uint3 tid : SV_DispatchThreadID) {
         disableInterpRb->Map(0, nullptr, reinterpret_cast<void**>(&disableInterpRbPtr));
 
         genRowPitch = static_cast<uint32_t>(alignUp(static_cast<uint64_t>(dw) * 8u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-        const uint32_t rbSlots = static_cast<uint32_t>(std::clamp(maxMultiplier - 1, 1, static_cast<int>(kMaxGeneratedFrames)));
-        auto rdRb = makeBufferDesc(static_cast<uint64_t>(genRowPitch) * dh);
-        for (uint32_t i = 0; i < rbSlots; ++i) {
-            if (FAILED(dev->CreateCommittedResource(
-                    &hpRb, D3D12_HEAP_FLAG_NONE, &rdRb,
-                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&genReadback[i])))) {
-                releaseFeature();
-                return false;
-            }
-            genReadback[i]->Map(0, nullptr, reinterpret_cast<void**>(&genReadbackPtr[i]));
-        }
 
-        // Write static descriptors for FG internal textures (slots 2, 4, 5)
+        // Write static descriptors for FG internal textures:
+        //   0..2 = encode SRVs (t0=colorSrc, t1=compDepth, t2=null raw buffer)
+        //   3..5 = decode SRVs (t0=outputInterpTex, t1=backbufferTex fallback, t2=disableInterpBuf)
+        //   6    = encode UAV (backbufferTex)
+        //   7    = decode UAV (decodedTex)
+        //   8..9 = extMvec SRV (depth) / UAV (extMvecTex)
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvNullBuf = {};
+        srvNullBuf.Format = DXGI_FORMAT_R32_TYPELESS;
+        srvNullBuf.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        srvNullBuf.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvNullBuf.Buffer.FirstElement = 0;
+        srvNullBuf.Buffer.NumElements = 1;
+        srvNullBuf.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        dev->CreateShaderResourceView(nullptr, &srvNullBuf, fgCpu(2));
+
         D3D12_SHADER_RESOURCE_VIEW_DESC srvInterp = {};
         srvInterp.Format = bbFormat;
         srvInterp.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srvInterp.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvInterp.Texture2D.MipLevels = 1;
-        dev->CreateShaderResourceView(outputInterpTex.Get(), &srvInterp, fgCpu(2));
+        dev->CreateShaderResourceView(outputInterpTex.Get(), &srvInterp, fgCpu(3));
+        dev->CreateShaderResourceView(backbufferTex.Get(), &srvInterp, fgCpu(4));
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvDis = {};
+        srvDis.Format = DXGI_FORMAT_R32_TYPELESS;
+        srvDis.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        srvDis.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvDis.Buffer.FirstElement = 0;
+        srvDis.Buffer.NumElements = 64;
+        srvDis.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        dev->CreateShaderResourceView(disableInterpBuf.Get(), &srvDis, fgCpu(5));
 
         D3D12_UNORDERED_ACCESS_VIEW_DESC uavBb = {};
         uavBb.Format = bbFormat;
         uavBb.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        dev->CreateUnorderedAccessView(backbufferTex.Get(), nullptr, &uavBb, fgCpu(4));
+        dev->CreateUnorderedAccessView(backbufferTex.Get(), nullptr, &uavBb, fgCpu(6));
 
         D3D12_UNORDERED_ACCESS_VIEW_DESC uavDec = {};
         uavDec.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         uavDec.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        dev->CreateUnorderedAccessView(decodedTex.Get(), nullptr, &uavDec, fgCpu(5));
+        dev->CreateUnorderedAccessView(decodedTex.Get(), nullptr, &uavDec, fgCpu(7));
 
         curDisplayW = dw;
         curDisplayH = dh;
@@ -1886,6 +1930,29 @@ void main(uint3 tid : SV_DispatchThreadID) {
         curRenderH = rh;
         curDynRes = dynRes;
         resetHistory();
+        return true;
+    }
+
+    bool ensureCpuReadbacks(ID3D12Device* dev, uint32_t dw, uint32_t dh, uint32_t numNeeded) {
+        if (!dev || numNeeded == 0u || numNeeded > kMaxGeneratedFrames) return false;
+        if (genReadback[numNeeded - 1u] && genReadbackPtr[numNeeded - 1u]) return true;
+        auto hpRb = makeHeapProps(D3D12_HEAP_TYPE_READBACK);
+        genRowPitch = static_cast<uint32_t>(alignUp(static_cast<uint64_t>(dw) * 8u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        auto rdRb = makeBufferDesc(static_cast<uint64_t>(genRowPitch) * dh);
+        for (uint32_t i = 0; i < numNeeded; ++i) {
+            if (!genReadback[i]) {
+                if (FAILED(dev->CreateCommittedResource(
+                        &hpRb, D3D12_HEAP_FLAG_NONE, &rdRb,
+                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&genReadback[i])))) {
+                    return false;
+                }
+            }
+            if (!genReadbackPtr[i]) {
+                if (FAILED(genReadback[i]->Map(0, nullptr, reinterpret_cast<void**>(&genReadbackPtr[i])))) {
+                    return false;
+                }
+            }
+        }
         return true;
     }
 
@@ -1916,9 +1983,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
         const uint32_t clampedMult = static_cast<uint32_t>(std::clamp<int>(
             static_cast<int>(requestedMult), 2, std::max(maxMultiplier, 2)));
         const uint32_t numGenWanted = std::min(clampedMult - 1u, kMaxGeneratedFrames);
-        if (!genReadback[numGenWanted - 1u]) return false;
+        if (!ensureCpuReadbacks(dev, dw, dh, numGenWanted)) return false;
 
-        // Bind per-frame dynamic SRVs into slots 0, 1, 3
+        // Bind per-frame dynamic SRVs into slots 0, 1
         D3D12_SHADER_RESOURCE_VIEW_DESC srvColor = {};
         srvColor.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         srvColor.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -1932,7 +1999,6 @@ void main(uint3 tid : SV_DispatchThreadID) {
         srvDepth.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvDepth.Texture2D.MipLevels = 1;
         dev->CreateShaderResourceView(compDepthTex, &srvDepth, fgCpu(1));
-        dev->CreateShaderResourceView(compDepthTex, &srvDepth, fgCpu(3));
 
         // Build row-major D3D12 clip-space matrices in double precision for numerical stability across large far clip planes
         float viewToClip[16] = {};
@@ -2021,7 +2087,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         cmdList->SetPipelineState(encodePso.Get());
         cmdList->SetComputeRoot32BitConstants(0, 16, &convCb, 0);
         cmdList->SetComputeRootDescriptorTable(1, fgGpu(0));
-        cmdList->SetComputeRootDescriptorTable(2, fgGpu(4));
+        cmdList->SetComputeRootDescriptorTable(2, fgGpu(6));
         const uint32_t gx = (dw + 7u) / 8u;
         const uint32_t gy = (dh + 7u) / 8u;
         cmdList->Dispatch(gx, gy, 1);
@@ -2129,8 +2195,11 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     auto bDisToSrc = makeTransition(disableInterpBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
                     cmdList->ResourceBarrier(1, &bDisToSrc);
                     cmdList->CopyBufferRegion(disableInterpRb.Get(), 0, disableInterpBuf.Get(), 0, 4);
-                    auto bDisToUav = makeTransition(disableInterpBuf.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                    cmdList->ResourceBarrier(1, &bDisToUav);
+                    auto bDisToSrv = makeTransition(disableInterpBuf.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    cmdList->ResourceBarrier(1, &bDisToSrv);
+                } else {
+                    auto bDisToSrv = makeTransition(disableInterpBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    cmdList->ResourceBarrier(1, &bDisToSrv);
                 }
                 auto bInterpToSrv = makeTransition(outputInterpTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 cmdList->ResourceBarrier(1, &bInterpToSrv);
@@ -2140,15 +2209,16 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 cmdList->SetComputeRootSignature(convRootSig.Get());
                 cmdList->SetPipelineState(decodePso.Get());
                 cmdList->SetComputeRoot32BitConstants(0, 16, &convCb, 0);
-                cmdList->SetComputeRootDescriptorTable(1, fgGpu(2));
-                cmdList->SetComputeRootDescriptorTable(2, fgGpu(5));
+                cmdList->SetComputeRootDescriptorTable(1, fgGpu(3));
+                cmdList->SetComputeRootDescriptorTable(2, fgGpu(7));
                 cmdList->Dispatch(gx, gy, 1);
 
-                D3D12_RESOURCE_BARRIER bAfterDec[2] = {
+                D3D12_RESOURCE_BARRIER bAfterDec[3] = {
                     makeTransition(decodedTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    makeTransition(outputInterpTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                    makeTransition(outputInterpTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    makeTransition(disableInterpBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                 };
-                cmdList->ResourceBarrier(2, bAfterDec);
+                cmdList->ResourceBarrier(3, bAfterDec);
 
                 D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
                 srcLoc.pResource = decodedTex.Get();
@@ -2343,8 +2413,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
         cmdList->SetComputeRootSignature(extMvecRootSig.Get());
         cmdList->SetPipelineState(extMvecPso.Get());
         cmdList->SetComputeRootConstantBufferView(0, extMvecCb->GetGPUVirtualAddress());
-        cmdList->SetComputeRootDescriptorTable(1, fgGpu(6));
-        cmdList->SetComputeRootDescriptorTable(2, fgGpu(7));
+        cmdList->SetComputeRootDescriptorTable(1, fgGpu(8));
+        cmdList->SetComputeRootDescriptorTable(2, fgGpu(9));
         cmdList->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
 
         D3D12_RESOURCE_BARRIER bAfterMv[2] = {
@@ -2373,6 +2443,402 @@ void main(uint3 tid : SV_DispatchThreadID) {
             extParams.dlssFgMultiplier,
             forceReset
         );
+    }
+
+    // Fully GPU-only Zero-Copy DLSS-G evaluation (zero glReadPixels, zero CPU memcpy, zero waitGpu stalls!):
+    // - When computeExtMvec == true: reads GL-written shared color/depth in COMMON state, computes camera mvecs,
+    //   runs 1..K NGX DLSS-G + decode + CopyResource into sharedGenOutTex[0..K-1] in ONE single command list!
+    // - When computeExtMvec == false: reads DX12 RTX textures in UNORDERED_ACCESS state and outputs directly
+    //   into sharedGenOutTex[0..K-1] in ONE single command list!
+    bool evaluateMultiFrameZeroCopy(
+        ID3D12Device* dev,
+        ID3D12CommandAllocator* alloc,
+        ID3D12GraphicsCommandList* cmdList,
+        ID3D12CommandQueue* queue,
+        ID3D12Fence* interopFence,
+        uint64_t waitInteropVal,
+        uint64_t signalInteropVal,
+        ID3D12Resource* colorSrcTex,
+        D3D12_RESOURCE_STATES colorSrcState,
+        uint32_t srcW, uint32_t srcH,
+        ID3D12Resource* compDepthTex,
+        D3D12_RESOURCE_STATES compDepthState,
+        ID3D12Resource* ndcDepthTex,
+        D3D12_RESOURCE_STATES ndcDepthState,
+        ID3D12Resource* motionVecTex,
+        D3D12_RESOURCE_STATES motionVecState,
+        ID3D12Resource* const* sharedGenOutTex,
+        uint32_t maxGenOutSlots,
+        uint32_t rw, uint32_t rh,
+        uint32_t dw, uint32_t dh,
+        const RtxFrameParams& params,
+        float jitterX, float jitterY,
+        uint32_t requestedMult,
+        bool forceReset,
+        bool computeExtMvec,
+        uint32_t& outGenCount
+    ) {
+        outGenCount = 0u;
+        lastGeneratedCount = 0u;
+        if (!available || !fgHandle || !fgParams || !colorSrcTex || !compDepthTex || !ndcDepthTex || !sharedGenOutTex) {
+            return false;
+        }
+        const uint32_t clampedMult = static_cast<uint32_t>(std::clamp<int>(
+            static_cast<int>(requestedMult), 2, std::max(maxMultiplier, 2)));
+        const uint32_t numGenWanted = std::min(clampedMult - 1u, std::min(kMaxGeneratedFrames, maxGenOutSlots));
+        if (numGenWanted == 0u) return false;
+        for (uint32_t i = 0; i < numGenWanted; ++i) {
+            if (!sharedGenOutTex[i]) return false;
+        }
+        ID3D12Resource* activeMvec = computeExtMvec ? extMvecTex.Get() : motionVecTex;
+        if (!activeMvec) return false;
+        if (computeExtMvec && !extMvecCbPtr) return false;
+
+        // Bind per-frame SRVs into slots 0, 1 (and slot 8 for external camera mvec depth)
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvColor = {};
+        srvColor.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        srvColor.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvColor.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvColor.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(colorSrcTex, &srvColor, fgCpu(0));
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvDepth = {};
+        srvDepth.Format = DXGI_FORMAT_R32_FLOAT;
+        srvDepth.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvDepth.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvDepth.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(compDepthTex, &srvDepth, fgCpu(1));
+        if (computeExtMvec) {
+            dev->CreateShaderResourceView(compDepthTex, &srvDepth, fgCpu(8));
+            struct ExtMvecCbData {
+                float invCurVP[16];
+                float prevVP[16];
+                uint32_t w, h, hasPrev, pad0;
+            };
+            ExtMvecCbData mcb = {};
+            std::memcpy(mcb.invCurVP, params.invViewProj, sizeof(mcb.invCurVP));
+            if (hasPrevExtVp && !forceReset && !resetPending) {
+                std::memcpy(mcb.prevVP, prevExtVp, sizeof(mcb.prevVP));
+                mcb.hasPrev = 1u;
+            } else {
+                std::memcpy(mcb.prevVP, params.viewProj, sizeof(mcb.prevVP));
+                mcb.hasPrev = 0u;
+            }
+            mcb.w = rw;
+            mcb.h = rh;
+            std::memcpy(extMvecCbPtr, &mcb, sizeof(mcb));
+        }
+
+        // Build row-major D3D12 clip-space matrices in double precision
+        float viewToClip[16] = {};
+        float clipToView[16] = {};
+        float clipToLens[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        };
+        double curVpD3d[16] = {};
+        double invCurVpD3d[16] = {};
+        float clipToPrevClip[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        };
+        float prevClipToClip[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        };
+
+        bool matricesOk = false;
+        if (params.hasViewProjMatrices) {
+            double viewD[16], projD[16], invProjD[16];
+            for (int i = 0; i < 16; ++i) {
+                viewD[i] = static_cast<double>(params.viewMatrix[i]);
+                projD[i] = static_cast<double>(params.projMatrix[i]);
+                viewToClip[i] = params.projMatrix[i];
+            }
+            mul4x4d(viewD, projD, curVpD3d);
+            bool invProjOk = invert4x4d(projD, invProjD);
+            bool invVpOk = invert4x4d(curVpD3d, invCurVpD3d);
+            if (invProjOk && invVpOk) {
+                for (int i = 0; i < 16; ++i) clipToView[i] = static_cast<float>(invProjD[i]);
+                matricesOk = true;
+                if (hasPrevVpD3d) {
+                    double c2pD[16], p2cD[16];
+                    mul4x4d(invCurVpD3d, prevVpD3d, c2pD);
+                    if (invert4x4d(c2pD, p2cD)) {
+                        for (int i = 0; i < 16; ++i) {
+                            clipToPrevClip[i] = static_cast<float>(c2pD[i]);
+                            prevClipToClip[i] = static_cast<float>(p2cD[i]);
+                        }
+                    } else {
+                        matricesOk = false;
+                    }
+                }
+            }
+        }
+        const bool doReset = forceReset || resetPending || !hasPrevVpD3d || !matricesOk;
+        ++backbufferFrameId;
+
+        FgConvConstants convCb = {};
+        convCb.dstW = dw;
+        convCb.dstH = dh;
+        convCb.srcW = srcW;
+        convCb.srcH = srcH;
+        convCb.depthW = rw;
+        convCb.depthH = rh;
+        convCb.modeFlags = (usePqHdr ? 1u : 0u)
+                         | ((!computeExtMvec && params.fgFillBgOnMiss) ? 2u : 0u)
+                         | (params.fgBgGradient ? 4u : 0u);
+        convCb.bgTop[0] = params.fgBgTop[0]; convCb.bgTop[1] = params.fgBgTop[1]; convCb.bgTop[2] = params.fgBgTop[2]; convCb.bgTop[3] = 1.0f;
+        convCb.bgBot[0] = params.fgBgBot[0]; convCb.bgBot[1] = params.fgBgBot[1]; convCb.bgBot[2] = params.fgBgBot[2]; convCb.bgBot[3] = 1.0f;
+
+        auto tFgStart = std::chrono::steady_clock::now();
+        alloc->Reset();
+        cmdList->Reset(alloc, nullptr);
+
+        // Transition inputs to NON_PIXEL_SHADER_RESOURCE (deduplicating compDepthTex == ndcDepthTex)
+        std::vector<D3D12_RESOURCE_BARRIER> bIn;
+        bIn.reserve(4);
+        if (colorSrcState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+            bIn.push_back(makeTransition(colorSrcTex, colorSrcState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+        }
+        if (compDepthState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+            bIn.push_back(makeTransition(compDepthTex, compDepthState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+        }
+        if (ndcDepthTex != compDepthTex && ndcDepthState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+            bIn.push_back(makeTransition(ndcDepthTex, ndcDepthState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+        }
+        if (!computeExtMvec && motionVecState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+            bIn.push_back(makeTransition(activeMvec, motionVecState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+        }
+        if (!bIn.empty()) {
+            cmdList->ResourceBarrier(static_cast<UINT>(bIn.size()), bIn.data());
+        }
+
+        ID3D12DescriptorHeap* heaps[] = { fgDescHeap.Get() };
+        cmdList->SetDescriptorHeaps(1, heaps);
+
+        // Optional external camera motion-vector pass fused into THIS single command list!
+        if (computeExtMvec) {
+            cmdList->SetComputeRootSignature(extMvecRootSig.Get());
+            cmdList->SetPipelineState(extMvecPso.Get());
+            cmdList->SetComputeRootConstantBufferView(0, extMvecCb->GetGPUVirtualAddress());
+            cmdList->SetComputeRootDescriptorTable(1, fgGpu(8));
+            cmdList->SetComputeRootDescriptorTable(2, fgGpu(9));
+            cmdList->Dispatch((rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
+            auto bMvToSrv = makeTransition(activeMvec, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            cmdList->ResourceBarrier(1, &bMvToSrv);
+        }
+
+        // 1. Encode RGBA16F linear -> R10G10B10A2 ST.2084 PQ (or RGBA8 SDR) backbuffer
+        cmdList->SetComputeRootSignature(convRootSig.Get());
+        cmdList->SetPipelineState(encodePso.Get());
+        cmdList->SetComputeRoot32BitConstants(0, 16, &convCb, 0);
+        cmdList->SetComputeRootDescriptorTable(1, fgGpu(0));
+        cmdList->SetComputeRootDescriptorTable(2, fgGpu(6));
+        const uint32_t gx = (dw + 7u) / 8u;
+        const uint32_t gy = (dh + 7u) / 8u;
+        cmdList->Dispatch(gx, gy, 1);
+
+        auto bBbToSrv = makeTransition(backbufferTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        cmdList->ResourceBarrier(1, &bBbToSrv);
+
+        // 2. Populate NGX DLSS-G parameters
+        fgParams->Set("DLSSG.Backbuffer", backbufferTex.Get());
+        fgParams->Set("DLSSG.Depth", ndcDepthTex);
+        fgParams->Set("DLSSG.MVecs", activeMvec);
+        fgParams->Set("DLSSG.HUDLess", static_cast<ID3D12Resource*>(nullptr));
+        fgParams->Set("DLSSG.UI", static_cast<ID3D12Resource*>(nullptr));
+        fgParams->Set("DLSSG.UIAlpha", static_cast<ID3D12Resource*>(nullptr));
+        fgParams->Set("DLSSG.BidirectionalDistortionField", static_cast<ID3D12Resource*>(nullptr));
+        fgParams->Set("DLSSG.OutputInterpolated", outputInterpTex.Get());
+        fgParams->Set("DLSSG.OutputReal", outputRealTex.Get());
+        fgParams->Set("DLSSG.OutputDisableInterpolation", disableInterpBuf.Get());
+        fgParams->Set("DLSSG.BackbufferFrameID", static_cast<unsigned long long>(backbufferFrameId));
+
+        fgParams->Set("DLSSG.CameraViewToClip", static_cast<void*>(viewToClip));
+        fgParams->Set("DLSSG.ClipToCameraView", static_cast<void*>(clipToView));
+        fgParams->Set("DLSSG.ClipToLensClip", static_cast<void*>(clipToLens));
+        fgParams->Set("DLSSG.ClipToPrevClip", static_cast<void*>(clipToPrevClip));
+        fgParams->Set("DLSSG.PrevClipToClip", static_cast<void*>(prevClipToClip));
+
+        fgParams->Set("DLSSG.JitterOffsetX", jitterX);
+        fgParams->Set("DLSSG.JitterOffsetY", jitterY);
+        fgParams->Set("DLSSG.MvecScaleX", 1.0f / static_cast<float>(std::max(rw, 1u)));
+        fgParams->Set("DLSSG.MvecScaleY", 1.0f / static_cast<float>(std::max(rh, 1u)));
+        fgParams->Set("DLSSG.CameraPinholeOffsetX", 0.0f);
+        fgParams->Set("DLSSG.CameraPinholeOffsetY", 0.0f);
+
+        fgParams->Set("DLSSG.CameraPosX", params.camPos[0]);
+        fgParams->Set("DLSSG.CameraPosY", params.camPos[1]);
+        fgParams->Set("DLSSG.CameraPosZ", params.camPos[2]);
+        fgParams->Set("DLSSG.CameraUpX", -params.camUp[0]);
+        fgParams->Set("DLSSG.CameraUpY", -params.camUp[1]);
+        fgParams->Set("DLSSG.CameraUpZ", -params.camUp[2]);
+        fgParams->Set("DLSSG.CameraRightX", params.camRight[0]);
+        fgParams->Set("DLSSG.CameraRightY", params.camRight[1]);
+        fgParams->Set("DLSSG.CameraRightZ", params.camRight[2]);
+        fgParams->Set("DLSSG.CameraFwdX", params.camFwd[0]);
+        fgParams->Set("DLSSG.CameraFwdY", params.camFwd[1]);
+        fgParams->Set("DLSSG.CameraFwdZ", params.camFwd[2]);
+
+        fgParams->Set("DLSSG.CameraNear", std::max(params.camNear, 1e-4f));
+        fgParams->Set("DLSSG.CameraFar", std::max(params.camFar, params.camNear + 1.0f));
+        fgParams->Set("DLSSG.CameraFOV", std::clamp(params.camFovY, 0.05f, 3.0f));
+        fgParams->Set("DLSSG.CameraAspectRatio", static_cast<float>(dw) / static_cast<float>(std::max(dh, 1u)));
+
+        fgParams->Set("DLSSG.ColorBuffersHDR", static_cast<unsigned int>(usePqHdr ? 1u : 0u));
+        fgParams->Set("DLSSG.DepthInverted", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.CameraMotionIncluded", static_cast<unsigned int>(1u));
+        fgParams->Set("DLSSG.AutomodeOverrideReset", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.NotRenderingGameFrames", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.OrthoProjection", static_cast<unsigned int>(params.camIsOrtho ? 1u : 0u));
+        fgParams->Set("DLSSG.MvecInvalidValue", 0.0f);
+        fgParams->Set("DLSSG.MvecDilated", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.MvecJittered", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.MenuDetectionEnabled", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.MinRelativeLinearDepthObjectSeparation", 40.0f);
+
+        fgParams->Set("DLSSG.BackbufferSubrectBaseX", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.BackbufferSubrectBaseY", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.BackbufferSubrectWidth", static_cast<unsigned int>(dw));
+        fgParams->Set("DLSSG.BackbufferSubrectHeight", static_cast<unsigned int>(dh));
+        fgParams->Set("DLSSG.MVecsSubrectBaseX", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.MVecsSubrectBaseY", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.MVecsSubrectWidth", static_cast<unsigned int>(rw));
+        fgParams->Set("DLSSG.MVecsSubrectHeight", static_cast<unsigned int>(rh));
+        fgParams->Set("DLSSG.DepthSubrectBaseX", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.DepthSubrectBaseY", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.DepthSubrectWidth", static_cast<unsigned int>(rw));
+        fgParams->Set("DLSSG.DepthSubrectHeight", static_cast<unsigned int>(rh));
+        fgParams->Set("DLSSG.HUDLessSubrectBaseX", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.HUDLessSubrectBaseY", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.HUDLessSubrectWidth", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.HUDLessSubrectHeight", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.UISubrectBaseX", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.UISubrectBaseY", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.UISubrectWidth", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.UISubrectHeight", static_cast<unsigned int>(0u));
+
+        // 3. Evaluate DLSS-G for each intermediate frame idx = 1 .. K directly into shared GPU textures!
+        const uint32_t evalLoops = doReset ? 1u : numGenWanted;
+        bool evalOk = true;
+        NVSDK_NGX_Result lastEr = NVSDK_NGX_Result_Success;
+        for (uint32_t idx = 1u; idx <= evalLoops; ++idx) {
+            fgParams->Set("DLSSG.MultiFrameCount", static_cast<unsigned int>(doReset ? 1u : numGenWanted));
+            fgParams->Set("DLSSG.MultiFrameIndex", static_cast<unsigned int>(idx));
+            fgParams->Set("DLSSG.Reset", static_cast<unsigned int>(doReset ? 1u : 0u));
+
+            NVSDK_NGX_Result er = NVSDK_NGX_D3D12_EvaluateFeature(cmdList, fgHandle, fgParams, nullptr);
+            lastEr = er;
+            if (NVSDK_NGX_FAILED(er)) {
+                evalOk = false;
+                break;
+            }
+
+            if (!doReset) {
+                D3D12_RESOURCE_BARRIER bToDec[2] = {
+                    makeTransition(outputInterpTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    makeTransition(disableInterpBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                };
+                cmdList->ResourceBarrier(2, bToDec);
+
+                cmdList->SetDescriptorHeaps(1, heaps);
+                cmdList->SetComputeRootSignature(convRootSig.Get());
+                cmdList->SetPipelineState(decodePso.Get());
+                cmdList->SetComputeRoot32BitConstants(0, 16, &convCb, 0);
+                cmdList->SetComputeRootDescriptorTable(1, fgGpu(3));
+                cmdList->SetComputeRootDescriptorTable(2, fgGpu(7));
+                cmdList->Dispatch(gx, gy, 1);
+
+                ID3D12Resource* dstShared = sharedGenOutTex[idx - 1u];
+                D3D12_RESOURCE_BARRIER bToCopy[4] = {
+                    makeTransition(decodedTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    makeTransition(outputInterpTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    makeTransition(disableInterpBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    makeTransition(dstShared, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)
+                };
+                cmdList->ResourceBarrier(4, bToCopy);
+
+                cmdList->CopyResource(dstShared, decodedTex.Get());
+
+                D3D12_RESOURCE_BARRIER bAfterCopy[2] = {
+                    makeTransition(decodedTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    makeTransition(dstShared, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)
+                };
+                cmdList->ResourceBarrier(2, bAfterCopy);
+            } else {
+                D3D12_RESOURCE_BARRIER bUav[3] = {
+                    makeUavBarrier(outputInterpTex.Get()),
+                    makeUavBarrier(outputRealTex.Get()),
+                    makeUavBarrier(disableInterpBuf.Get())
+                };
+                cmdList->ResourceBarrier(3, bUav);
+            }
+        }
+
+        // 4. Restore all textures back to their entry states
+        std::vector<D3D12_RESOURCE_BARRIER> bRestore;
+        bRestore.reserve(5);
+        bRestore.push_back(makeTransition(backbufferTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        if (colorSrcState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+            bRestore.push_back(makeTransition(colorSrcTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, colorSrcState));
+        }
+        if (compDepthState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+            bRestore.push_back(makeTransition(compDepthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, compDepthState));
+        }
+        if (ndcDepthTex != compDepthTex && ndcDepthState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+            bRestore.push_back(makeTransition(ndcDepthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, ndcDepthState));
+        }
+        const D3D12_RESOURCE_STATES mvRestoreState = computeExtMvec ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : motionVecState;
+        if (mvRestoreState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+            bRestore.push_back(makeTransition(activeMvec, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvRestoreState));
+        }
+        cmdList->ResourceBarrier(static_cast<UINT>(bRestore.size()), bRestore.data());
+
+        cmdList->Close();
+        ID3D12CommandList* lists[] = { cmdList };
+        if (waitInteropVal > 0 && interopFence) {
+            queue->Wait(interopFence, waitInteropVal);
+        }
+        queue->ExecuteCommandLists(1, lists);
+        if (signalInteropVal > 0 && interopFence) {
+            queue->Signal(interopFence, signalInteropVal);
+        }
+
+        if (computeExtMvec) {
+            std::memcpy(prevExtVp, params.viewProj, sizeof(prevExtVp));
+            hasPrevExtVp = true;
+        }
+        if (params.hasViewProjMatrices) {
+            std::memcpy(prevVpD3d, curVpD3d, sizeof(prevVpD3d));
+            hasPrevVpD3d = true;
+        }
+        const double fgSubMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tFgStart).count();
+        {
+            char dbuf[192] = {};
+            std::snprintf(
+                dbuf, sizeof(dbuf),
+                "zc=1 reset=%d(f=%d,p=%d,vp=%d,mat=%d) evalOk=%d er=0x%X subMs=%.1f",
+                doReset ? 1 : 0, forceReset ? 1 : 0, resetPending ? 1 : 0, hasPrevVpD3d ? 1 : 0, matricesOk ? 1 : 0,
+                evalOk ? 1 : 0, static_cast<unsigned>(lastEr), fgSubMs
+            );
+            lastDiag = dbuf;
+        }
+        resetPending = false;
+
+        if (!doReset && evalOk) {
+            outGenCount = numGenWanted;
+            lastGeneratedCount = numGenWanted;
+            lastGeneratedW = dw;
+            lastGeneratedH = dh;
+        }
+        return evalOk;
     }
 
     void shutdown() {
@@ -2426,6 +2892,12 @@ void main(uint3 tid : SV_DispatchThreadID) {
         lastGeneratedCount = 0;
         return false;
     }
+    bool ensureExternalMvecResources(ID3D12Device*, uint32_t, uint32_t) { return false; }
+    bool evaluateMultiFrameZeroCopy(ID3D12Device*, ID3D12CommandAllocator*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, ID3D12Fence*, uint64_t, uint64_t, ID3D12Resource*, D3D12_RESOURCE_STATES, uint32_t, uint32_t, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource* const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const RtxFrameParams&, float, float, uint32_t, bool, bool, uint32_t& outGenCount) {
+        outGenCount = 0u;
+        lastGeneratedCount = 0u;
+        return false;
+    }
     void releaseFeature() {}
     void shutdown() {
         available = false;
@@ -2447,9 +2919,12 @@ struct RtxEngine::Impl {
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> cmdAlloc;
     ComPtr<ID3D12GraphicsCommandList4> cmdList;
+    ComPtr<ID3D12CommandAllocator> fgCmdAlloc;
+    ComPtr<ID3D12GraphicsCommandList> fgCmdList;
     ComPtr<ID3D12Fence> fence;
     HANDLE fenceEvent = nullptr;
     uint64_t fenceVal = 0;
+    uint64_t fgInFlightFenceVal = 0;
 
     ComPtr<ID3D12DescriptorHeap> descHeap;
     uint32_t descSize = 0;
@@ -2750,6 +3225,9 @@ struct RtxEngine::Impl {
     SharedTexSlot interopColorSlots[2];
     SharedTexSlot interopDepthSlots[2];
     SharedTexSlot interopVolSlots[2];
+    SharedTexSlot interopFgExtColor;
+    SharedTexSlot interopFgExtDepth;
+    SharedTexSlot interopFgGenOut[kRtxFgMaxGenFrames];
     int interopColorNext = 0;
     int interopDepthNext = 0;
     int interopVolNext = 0;
@@ -2762,6 +3240,7 @@ struct RtxEngine::Impl {
     uint64_t interopFenceVal = 0;
     uint64_t pendingGlInteropFenceVal = 0;
     bool interopFailed = false;
+    bool fgInteropFailed = false;
     bool dx12InFlight = false;
 
     void waitGpu() {
@@ -2773,6 +3252,16 @@ struct RtxEngine::Impl {
             WaitForSingleObject(fenceEvent, INFINITE);
         }
         dx12InFlight = false;
+        fgInFlightFenceVal = 0;
+    }
+
+    void waitFgCmdDone() {
+        if (!fence || !fenceEvent || fgInFlightFenceVal == 0) return;
+        if (fence->GetCompletedValue() < fgInFlightFenceVal) {
+            fence->SetEventOnCompletion(fgInFlightFenceVal, fenceEvent);
+            WaitForSingleObject(fenceEvent, INFINITE);
+        }
+        fgInFlightFenceVal = 0;
     }
 
     void waitInteropGlDone() {
@@ -2858,6 +3347,49 @@ struct RtxEngine::Impl {
         return &dst;
     }
 
+    SharedTexSlot* ensureSharedTexSingle(SharedTexSlot& dst, uint32_t w, uint32_t h, DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS extraFlags, bool& outFailFlag) {
+        if (interopFailed || outFailFlag || !device || w == 0 || h == 0) return nullptr;
+        if (dst.tex && dst.ntHandle && dst.w == w && dst.h == h && dst.fmt == fmt) {
+            return &dst;
+        }
+        waitGpu();
+        waitInteropGlDone();
+        dst.reset();
+
+        D3D12_RESOURCE_DESC d = {};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = w;
+        d.Height = h;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.Format = fmt;
+        d.SampleDesc.Count = 1;
+        d.SampleDesc.Quality = 0;
+        d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | extraFlags;
+
+        auto hp = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        ComPtr<ID3D12Resource> res;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&res)))) {
+            outFailFlag = true;
+            return nullptr;
+        }
+        HANDLE ntH = nullptr;
+        if (FAILED(device->CreateSharedHandle(res.Get(), nullptr, GENERIC_ALL, nullptr, &ntH)) || !ntH) {
+            outFailFlag = true;
+            return nullptr;
+        }
+        D3D12_RESOURCE_ALLOCATION_INFO ai = device->GetResourceAllocationInfo(0, 1, &d);
+        dst.tex = res;
+        dst.ntHandle = ntH;
+        dst.allocBytes = ai.SizeInBytes;
+        dst.w = w;
+        dst.h = h;
+        dst.fmt = fmt;
+        dst.generation = ++interopTexGenCounter;
+        return &dst;
+    }
+
     void releaseInteropResources() {
         waitGpu();
         waitInteropGlDone();
@@ -2865,6 +3397,11 @@ struct RtxEngine::Impl {
             interopColorSlots[i].reset();
             interopDepthSlots[i].reset();
             interopVolSlots[i].reset();
+        }
+        interopFgExtColor.reset();
+        interopFgExtDepth.reset();
+        for (uint32_t i = 0; i < kRtxFgMaxGenFrames; ++i) {
+            interopFgGenOut[i].reset();
         }
         if (interopFenceHandle) { CloseHandle(interopFenceHandle); interopFenceHandle = nullptr; }
         if (interopFenceEvent) { CloseHandle(interopFenceEvent); interopFenceEvent = nullptr; }
@@ -3192,6 +3729,13 @@ struct RtxEngine::Impl {
         if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAlloc)))) { err = "CreateCommandAllocator failed"; return false; }
         if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAlloc.Get(), nullptr, IID_PPV_ARGS(&cmdList)))) { err = "CreateCommandList failed"; return false; }
         cmdList->Close();
+        if (SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&fgCmdAlloc)))) {
+            if (SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, fgCmdAlloc.Get(), nullptr, IID_PPV_ARGS(&fgCmdList)))) {
+                fgCmdList->Close();
+            } else {
+                fgCmdAlloc.Reset();
+            }
+        }
         if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) { err = "CreateFence failed"; return false; }
         fenceEvent = CreateEventA(nullptr, FALSE, FALSE, nullptr);
 
@@ -3524,6 +4068,7 @@ struct RtxEngine::Impl {
         ptPso.Reset(); ptRootSig.Reset(); denoisePso.Reset(); denoiseRootSig.Reset();
         descHeap.Reset();
         if (fenceEvent) { CloseHandle(fenceEvent); fenceEvent = nullptr; }
+        fgCmdList.Reset(); fgCmdAlloc.Reset();
         fence.Reset(); cmdList.Reset(); cmdAlloc.Reset(); queue.Reset(); device.Reset();
         if (hD3d12) { FreeLibrary(hD3d12); hD3d12 = nullptr; }
         if (hDxgi) { FreeLibrary(hDxgi); hDxgi = nullptr; }
@@ -6606,7 +7151,9 @@ struct RtxEngine::Impl {
         SharedTexSlot* zcColorSlot = nullptr;
         SharedTexSlot* zcDepthSlot = nullptr;
         SharedTexSlot* zcVolSlot = nullptr;
-        bool wantZeroCopy = (outInterop != nullptr) && !wantDlssFg && !useOidn && ensureInteropFence();
+        bool wantZeroCopy = (outInterop != nullptr) && !useOidn && ensureInteropFence();
+        bool wantZeroCopyFg = false;
+        uint32_t zcFgSlotCount = 0u;
         if (wantZeroCopy) {
             const uint32_t zcColW = useDlss ? displayWidth : width;
             const uint32_t zcColH = useDlss ? displayHeight : height;
@@ -6616,6 +7163,31 @@ struct RtxEngine::Impl {
                 zcVolSlot = ensureSharedTex(interopVolSlots, interopVolNext, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT);
             }
             if (!zcColorSlot || !zcDepthSlot || (volActive && !zcVolSlot)) {
+                wantZeroCopy = false;
+            }
+        }
+        if (wantZeroCopy && wantDlssFg) {
+            const uint32_t clampedMult = static_cast<uint32_t>(std::clamp<int>(
+                static_cast<int>(params.dlssFgMultiplier), 2, std::max(dlssFg.maxMultiplier, 2)));
+            const uint32_t neededGen = std::min(clampedMult - 1u, kRtxFgMaxGenFrames);
+            bool fgReady = fgCmdAlloc && fgCmdList && !fgInteropFailed &&
+                dlssFg.ensureFeature(
+                    device.Get(), hD3d12, cmdAlloc.Get(), cmdList.Get(), queue.Get(),
+                    [&]() { waitGpu(); },
+                    width, height, displayWidth, displayHeight);
+            if (fgReady) {
+                for (uint32_t gi = 0u; gi < neededGen; ++gi) {
+                    if (!ensureSharedTexSingle(interopFgGenOut[gi], displayWidth, displayHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, fgInteropFailed)) {
+                        fgReady = false;
+                        break;
+                    }
+                }
+            }
+            if (fgReady) {
+                wantZeroCopyFg = true;
+                zcFgSlotCount = neededGen;
+            } else {
+                // Fall back to CPU readback path for Direct RTX FG
                 wantZeroCopy = false;
             }
         }
@@ -7046,8 +7618,11 @@ struct RtxEngine::Impl {
                     queue->Wait(interopFence.Get(), pendingGlInteropFenceVal);
                 }
                 queue->ExecuteCommandLists(1, lists);
-                const uint64_t dxDone = ++interopFenceVal;
-                queue->Signal(interopFence.Get(), dxDone);
+                uint64_t dxDone = 0ull;
+                if (!wantZeroCopyFg) {
+                    dxDone = ++interopFenceVal;
+                    queue->Signal(interopFence.Get(), dxDone);
+                }
                 dx12InFlight = true;
                 dlssOutputReady = true;
                 zeroCopyDispatched = true;
@@ -7183,8 +7758,11 @@ struct RtxEngine::Impl {
                     queue->Wait(interopFence.Get(), pendingGlInteropFenceVal);
                 }
                 queue->ExecuteCommandLists(1, lists);
-                const uint64_t dxDone = ++interopFenceVal;
-                queue->Signal(interopFence.Get(), dxDone);
+                uint64_t dxDone = 0ull;
+                if (!wantZeroCopyFg) {
+                    dxDone = ++interopFenceVal;
+                    queue->Signal(interopFence.Get(), dxDone);
+                }
                 dx12InFlight = true;
                 zeroCopyDispatched = true;
                 outInterop->valid = true;
@@ -7314,11 +7892,50 @@ struct RtxEngine::Impl {
             ID3D12Resource* fgColorSrc = dlssOutputReady ? dlss.outTex.Get() : finalColorTex;
             const uint32_t fgSrcW = dlssOutputReady ? displayWidth : width;
             const uint32_t fgSrcH = dlssOutputReady ? displayHeight : height;
-            if (dlssFg.ensureFeature(
+            const bool fgReset = params.dlssFgReset || !hasPrevFrame;
+            if (zeroCopyDispatched && wantZeroCopyFg) {
+                waitFgCmdDone();
+                ID3D12Resource* genPtrs[kRtxFgMaxGenFrames] = {};
+                for (uint32_t gi = 0u; gi < zcFgSlotCount; ++gi) {
+                    genPtrs[gi] = interopFgGenOut[gi].tex.Get();
+                }
+                const uint64_t dxDone = ++interopFenceVal;
+                uint32_t zcGenCount = 0u;
+                bool zcOk = dlssFg.evaluateMultiFrameZeroCopy(
+                    device.Get(), fgCmdAlloc.Get(), fgCmdList.Get(), queue.Get(),
+                    interopFence.Get(), 0ull, dxDone,
+                    fgColorSrc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, fgSrcW, fgSrcH,
+                    rt.compDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    rt.ndcDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    rt.motionVecTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    genPtrs, zcFgSlotCount,
+                    width, height,
+                    displayWidth, displayHeight,
+                    params,
+                    -jitterX, -jitterY,
+                    params.dlssFgMultiplier,
+                    fgReset,
+                    false,
+                    zcGenCount
+                );
+                if (!zcOk) {
+                    // Always signal dxDone so GL waitSemaphoreEXT never stalls even if FG failed!
+                    queue->Signal(interopFence.Get(), dxDone);
+                    zcGenCount = 0u;
+                }
+                const uint64_t fv = ++fenceVal;
+                queue->Signal(fence.Get(), fv);
+                fgInFlightFenceVal = fv;
+                dx12InFlight = true;
+                outInterop->dx12DoneFenceVal = dxDone;
+                outInterop->fgGenCount = zcGenCount;
+                for (uint32_t gi = 0u; gi < zcGenCount; ++gi) {
+                    outInterop->fgGen[gi] = interopFgGenOut[gi].toExport();
+                }
+            } else if (dlssFg.ensureFeature(
                     device.Get(), hD3d12, cmdAlloc.Get(), cmdList.Get(), queue.Get(),
                     [&]() { waitGpu(); },
                     width, height, displayWidth, displayHeight)) {
-                const bool fgReset = params.dlssFgReset || !hasPrevFrame;
                 dlssFg.evaluateMultiFrame(
                     device.Get(), cmdAlloc.Get(), cmdList.Get(), queue.Get(),
                     [&]() { waitGpu(); },
@@ -7828,6 +8445,133 @@ bool RtxEngine::evaluateExternalFrameGen(
         params,
         forceReset
     );
+}
+
+bool RtxEngine::prepareExternalFrameGenInterop(uint32_t width, uint32_t height, RtxFgExtInteropTargets& outTargets) {
+    outTargets = RtxFgExtInteropTargets{};
+    if (!m_impl || !m_impl->available || !m_impl->dlssFg.available ||
+        m_impl->interopFailed || m_impl->fgInteropFailed ||
+        !m_impl->fgCmdAlloc || !m_impl->fgCmdList ||
+        width < 64u || height < 64u) {
+        return false;
+    }
+    if (!m_impl->ensureInteropFence()) return false;
+
+    const uint32_t genSlots = static_cast<uint32_t>(std::clamp(
+        m_impl->dlssFg.maxMultiplier - 1, 1, static_cast<int>(kRtxFgMaxGenFrames)));
+
+    // Only call ensureFeature/waitGpu when feature dimensions change (0 stalls on steady frames!)
+    const bool needFeature = (m_impl->dlssFg.curDisplayW != width || m_impl->dlssFg.curDisplayH != height ||
+                              m_impl->dlssFg.curRenderW != width || m_impl->dlssFg.curRenderH != height ||
+                              m_impl->dlssFg.curDynRes || !m_impl->dlssFg.backbufferTex);
+    if (needFeature) {
+        if (m_impl->dx12InFlight) m_impl->waitGpu();
+        if (!m_impl->dlssFg.ensureFeature(
+                m_impl->device.Get(), m_impl->hD3d12,
+                m_impl->cmdAlloc.Get(), m_impl->cmdList.Get(), m_impl->queue.Get(),
+                [&]() { m_impl->waitGpu(); },
+                width, height, width, height)) {
+            return false;
+        }
+    }
+    if (!m_impl->dlssFg.ensureExternalMvecResources(m_impl->device.Get(), width, height)) {
+        return false;
+    }
+
+    auto* extCol = m_impl->ensureSharedTexSingle(
+        m_impl->interopFgExtColor, width, height,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, m_impl->fgInteropFailed);
+    auto* extDep = m_impl->ensureSharedTexSingle(
+        m_impl->interopFgExtDepth, width, height,
+        DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, m_impl->fgInteropFailed);
+    if (!extCol || !extDep) return false;
+
+    for (uint32_t i = 0u; i < genSlots; ++i) {
+        auto* gSlot = m_impl->ensureSharedTexSingle(
+            m_impl->interopFgGenOut[i], width, height,
+            DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, m_impl->fgInteropFailed);
+        if (!gSlot) return false;
+        outTargets.genOut[i] = gSlot->toExport();
+    }
+    outTargets.extColor = extCol->toExport();
+    outTargets.extDepth = extDep->toExport();
+    outTargets.genOutCount = genSlots;
+    outTargets.fenceNtHandle = m_impl->interopFenceHandle;
+    outTargets.fenceGen = m_impl->interopFenceGen;
+    outTargets.valid = true;
+    return true;
+}
+
+bool RtxEngine::evaluateExternalFrameGenZeroCopy(
+    uint32_t width,
+    uint32_t height,
+    const RtxFrameParams& params,
+    bool forceReset,
+    uint64_t glReadyFenceVal,
+    uint64_t& outDxDoneFenceVal,
+    uint32_t& outGenCount
+) {
+    outDxDoneFenceVal = 0ull;
+    outGenCount = 0u;
+    if (!m_impl || !m_impl->available || !m_impl->dlssFg.available ||
+        m_impl->interopFailed || m_impl->fgInteropFailed ||
+        !m_impl->fgCmdAlloc || !m_impl->fgCmdList || !m_impl->interopFence) {
+        return false;
+    }
+    if (!m_impl->interopFgExtColor.tex || !m_impl->interopFgExtDepth.tex ||
+        m_impl->interopFgExtColor.w != width || m_impl->interopFgExtColor.h != height ||
+        m_impl->interopFgExtDepth.w != width || m_impl->interopFgExtDepth.h != height) {
+        return false;
+    }
+    const uint32_t genSlots = static_cast<uint32_t>(std::clamp(
+        m_impl->dlssFg.maxMultiplier - 1, 1, static_cast<int>(kRtxFgMaxGenFrames)));
+    ID3D12Resource* genPtrs[kRtxFgMaxGenFrames] = {};
+    for (uint32_t i = 0u; i < genSlots; ++i) {
+        if (!m_impl->interopFgGenOut[i].tex ||
+            m_impl->interopFgGenOut[i].w != width || m_impl->interopFgGenOut[i].h != height) {
+            return false;
+        }
+        genPtrs[i] = m_impl->interopFgGenOut[i].tex.Get();
+    }
+
+    // Wait ONLY for the PREVIOUS frame's FG command list (already finished!), NOT current frame's in-flight DXR!
+    m_impl->waitFgCmdDone();
+
+    const uint64_t waitVal = std::max(glReadyFenceVal, m_impl->pendingGlInteropFenceVal);
+    const uint64_t dxDone = ++m_impl->interopFenceVal;
+    RtxFrameParams extParams = params;
+    extParams.fgFillBgOnMiss = false;
+    bool ok = m_impl->dlssFg.evaluateMultiFrameZeroCopy(
+        m_impl->device.Get(),
+        m_impl->fgCmdAlloc.Get(),
+        m_impl->fgCmdList.Get(),
+        m_impl->queue.Get(),
+        m_impl->interopFence.Get(),
+        waitVal,
+        dxDone,
+        m_impl->interopFgExtColor.tex.Get(), D3D12_RESOURCE_STATE_COMMON, width, height,
+        m_impl->interopFgExtDepth.tex.Get(), D3D12_RESOURCE_STATE_COMMON,
+        m_impl->interopFgExtDepth.tex.Get(), D3D12_RESOURCE_STATE_COMMON,
+        nullptr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        genPtrs, genSlots,
+        width, height,
+        width, height,
+        extParams,
+        0.0f, 0.0f,
+        extParams.dlssFgMultiplier,
+        forceReset,
+        true,
+        outGenCount
+    );
+    if (!ok) {
+        return false;
+    }
+    const uint64_t fv = ++m_impl->fenceVal;
+    m_impl->queue->Signal(m_impl->fence.Get(), fv);
+    m_impl->fgInFlightFenceVal = fv;
+    m_impl->dx12InFlight = true;
+    outDxDoneFenceVal = dxDone;
+    return true;
 }
 uint32_t RtxEngine::sampleCount() const { return m_impl ? m_impl->sampleIdx : 0u; }
 

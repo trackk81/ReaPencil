@@ -126,6 +126,24 @@ class MultiplierAndAutoTests(unittest.TestCase):
         m, _, _ = dlss_fg.select_auto_fg_multiplier(33.33, 120.0, max_mult=6, frame_count=1)
         self.assertEqual(m, 4)
 
+        # Heavy 10fps scene (real_render_ms=100ms > 41.67ms Real-Time target) on 144Hz RTX 50 -> caps to 4x (not 6x!)
+        m, _, _ = dlss_fg.select_auto_fg_multiplier(
+            100.0, 144.0, max_mult=6, frame_count=1, real_render_ms=100.0, target_period_ms=41.67
+        )
+        self.assertEqual(m, 4)
+
+        # Heavy 10fps scene on 60Hz RTX 50 -> 3x (budget=30ms, step=12ms -> floor(30/12)+1=3)
+        m, _, _ = dlss_fg.select_auto_fg_multiplier(
+            100.0, 60.0, max_mult=6, frame_count=1, real_render_ms=100.0, target_period_ms=41.67
+        )
+        self.assertEqual(m, 3)
+
+        # Fast 24fps scene (real_render_ms=18ms < 41.67ms) on 144Hz RTX 50 -> still unlocks full 6x!
+        m, _, _ = dlss_fg.select_auto_fg_multiplier(
+            41.67, 144.0, max_mult=6, frame_count=1, real_render_ms=18.0, target_period_ms=41.67
+        )
+        self.assertEqual(m, 6)
+
     def test_auto_multiplier_hysteresis(self):
         cur, cand, cframes = 4, 4, 0
         # 11 frames of 60fps on 120Hz (wants 2x) should stay at 4x
