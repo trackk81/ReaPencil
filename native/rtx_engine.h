@@ -210,6 +210,22 @@ struct RtxMeshLightTri {
 };
 static_assert(sizeof(RtxMeshLightTri) == 64, "RtxMeshLightTri size mismatch");
 
+constexpr int32_t kUdimTexIdBase = 2048;
+constexpr uint32_t kMaxUdimSets = 512u;
+constexpr uint32_t kMaxUdimTileEntries = 8192u;
+
+struct RtxUdimSet {
+    int32_t minU;           // minimum UDIM tile U index (0..9)
+    int32_t minV;           // minimum UDIM tile V index (>=0)
+    int32_t cols;           // tile grid width (U extent)
+    int32_t rows;           // tile grid height (V extent)
+    uint32_t tableOffset;   // start offset in gUdimTileMap (t16)
+    int32_t fallbackTexIdx; // fallback bindless texture ID (< 2048) or -1
+    uint32_t flags;         // reserved
+    uint32_t pad;
+};
+static_assert(sizeof(RtxUdimSet) == 32, "RtxUdimSet size mismatch");
+
 struct RtxTextureUpload {
     int width = 0;
     int height = 0;
@@ -473,6 +489,7 @@ public:
     void uploadProjLayers(const RtxWorldProjLayer* layers, uint32_t count);
     void uploadToonData(const RtxToonData* data, uint32_t count);
     void uploadMeshLightTris(const RtxMeshLightTri* tris, uint32_t count);
+    void uploadUdimTables(const RtxUdimSet* sets, uint32_t setCount, const int32_t* tileMap, uint32_t tileMapCount);
     void resetAccumulation();
     void resetSamplesOnly();
     void resetFrameGen();

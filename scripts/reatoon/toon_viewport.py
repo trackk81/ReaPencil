@@ -10,6 +10,7 @@ import ctypes as c
 import hashlib
 import math
 import os
+import re
 import time
 from pathlib import Path
 
@@ -24,6 +25,8 @@ SHADOW_RES_OPTION = 'reaPencilPreviewAiToonShadowRes'
 NAME = 'reaPencilPreview'
 RAMP_WIDTH = 512
 DEFAULT_TEX_RES = 512
+UDIM_TEX_ID_BASE = 2048
+MAX_UDIM_SETS = 512
 
 _library = None
 _plugin = None
@@ -33,14 +36,17 @@ _callbacks = []
 _node_callbacks = []
 _watchers_stale = True
 _tex_cache = {}       # signature -> (tex_id, revision)
+_udim_cache = {}      # signature -> virtual_tex_id (>= 2048)
 _file_raw_cache = {}   # (path, cs, mtime, acescg) -> (H, W, 4) float32
 _subgraph_cache = {}   # signature -> (const_rgb, rgba_2d_or_None)
 _sky_ibl_cache = {}    # signature -> (sh_27_float32, env_atlas_rgba_float32)
 _sg_spec_cache = {}    # (sg, include_maya_std, uv1_key) -> spec dict or None
-_sync_eval_cache = {}  # ephemeral per-sync node -> (const_rgb, rgba_2d, sig) to avoid double traversal
+_sync_eval_cache = {}  # ephemeral per-sync (node, plug, udim_tile) -> (const_rgb, rgba_2d, sig)
 _in_sync_eval = False
 _sync_dep_cache = {}   # ephemeral per-sync node_name -> MFnDependencyNode for fast OpenMaya API 2.0 reads
 _sync_stat_cache = {}  # ephemeral per-sync path_str -> mtime or None (avoids repeat Z:\ network os.stat!)
+_sync_udim_cache = {}  # ephemeral per-sync node_name -> dict[(tu, tv), path_str]
+_active_udim_tile = None  # None or (tu, tv) while evaluating a subgraph for a specific UDIM tile
 _sync_acescg = None    # ephemeral per-sync cached result of _is_acescg_workspace()
 _active_sgs = set()    # shadingEngine names currently assigned to at least one mesh in the scene
 _geom_dirty = True     # True when mesh topology/membership/layers changed; False on pure shader-param edits
@@ -79,6 +85,7 @@ _SCALAR_PBR_ATTRS = frozenset((
 ))
 _watched_node_keys = set()  # MObjectHandle hashCodes already watched
 _next_tex_id = 0
+_next_udim_id = 0
 _tex_revision = 1
 _last_summary = {}
 
@@ -101,7 +108,7 @@ _TOON_NODE_TYPES = (
     'aiSkyDomeLight', 'aiAreaLight', 'aiMeshLight', 'aiPhotometricLight',
     'lambert', 'blinn', 'phong', 'phongE', 'standardSurface', 'surfaceShader',
     'aiStandIn', 'gpuCache', 'mayaUsdProxyShape', 'instancer', 'MASH_Waiter', 'MASH_Repro',
-    'aiColorCorrect', 'aiRange', 'aiComposite', 'aiMixRgba', 'aiAdd', 'aiSubtract', 'aiMultiply',
+    'aiColorCorrect', 'aiRange', 'aiComposite', 'aiMixRgba', 'aiAdd', 'aiSubtract', 'aiMultiply', 'aiClamp',
     'aiDivide', 'aiPow', 'aiNegate', 'aiComplement', 'aiAbs', 'aiMin', 'aiMax', 'aiShuffle',
     'aiRgbToFloat', 'aiFloatToRgba', 'aiCompare', 'aiSwitch', 'aiUserDataColor', 'aiUserDataFloat',
     'aiAmbientOcclusion', 'aiCurvature', 'aiTriplanar', 'aiNoise', 'aiCellNoise', 'aiFacingRatio',
@@ -1162,8 +1169,8 @@ _scene_extras_synced = False
 
 def release_gpu(*_, keep_cpu_cache=False):
     """Release all GPU textures, shadow map, shaders, and caches (e.g. renderer switch / scene change)."""
-    global _dirty, _watchers_stale, _next_tex_id, _tex_revision, _all_sgs_dirty, _geom_dirty, _last_include_maya_std, _sky_dirty
-    global _last_proxy_sig, _scene_extras_synced
+    global _dirty, _watchers_stale, _next_tex_id, _next_udim_id, _tex_revision, _all_sgs_dirty, _geom_dirty, _last_include_maya_std, _sky_dirty
+    global _last_proxy_sig, _scene_extras_synced, _active_udim_tile
     _stop_rtx_fg_timer()
     _pause_rtx_refine(200)
     _dirty = True
@@ -1174,7 +1181,10 @@ def release_gpu(*_, keep_cpu_cache=False):
     _last_include_maya_std = False
     _last_proxy_sig = None
     _scene_extras_synced = False
+    _active_udim_tile = None
     _tex_cache.clear()
+    _udim_cache.clear()
+    _sync_udim_cache.clear()
     if not keep_cpu_cache:
         _file_raw_cache.clear()
     _subgraph_cache.clear()
@@ -1194,6 +1204,7 @@ def release_gpu(*_, keep_cpu_cache=False):
     _watched_node_keys.clear()
     _reset_cpp_sync_sig()
     _next_tex_id = 0
+    _next_udim_id = 0
     _tex_revision += 1
     if _library is not None and hasattr(_library, 'rp_toon_release_gpu'):
         _library.rp_toon_release_gpu()
@@ -1578,7 +1589,7 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             mark_dirty()
             _schedule_sky_refresh()
             return
-        if ntype in ('file', 'aiImage') and attr_name in ('fileTextureName', 'filename', 'colorSpace'):
+        if ntype in ('file', 'aiImage') and attr_name in ('fileTextureName', 'filename', 'colorSpace', 'uvTilingMode'):
             try:
                 fut = cmds.listHistory(nname, future=True) or []
                 for fn_d in fut:
@@ -1725,6 +1736,15 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_set_texture_r8'):
         lib.rp_toon_set_texture_r8.argtypes = [c.c_uint, c.c_void_p, c.c_uint, c.c_uint, c.c_uint]
         lib.rp_toon_set_texture_r8.restype = None
+    if hasattr(lib, 'rp_toon_clear_udim_sets'):
+        lib.rp_toon_clear_udim_sets.argtypes = []
+        lib.rp_toon_clear_udim_sets.restype = None
+    if hasattr(lib, 'rp_toon_set_udim_set'):
+        lib.rp_toon_set_udim_set.argtypes = [
+            c.c_uint, c.c_int, c.c_int, c.c_int, c.c_int,
+            c.POINTER(c.c_int), c.c_int, c.c_int,
+        ]
+        lib.rp_toon_set_udim_set.restype = c.c_int
     if hasattr(lib, 'rp_toon_release_gpu'):
         lib.rp_toon_release_gpu.argtypes = []
         lib.rp_toon_release_gpu.restype = None
@@ -2116,13 +2136,18 @@ def register():
 
 
 def unregister():
-    global _library, _plugin, _dirty, _watchers_stale
+    global _library, _plugin, _dirty, _watchers_stale, _next_tex_id, _next_udim_id, _active_udim_tile
     _stop_rtx_fg_timer()
     _remove_callbacks(_callbacks)
     _remove_callbacks(_node_callbacks)
     _tex_cache.clear()
+    _udim_cache.clear()
+    _sync_udim_cache.clear()
     _file_raw_cache.clear()
     _subgraph_cache.clear()
+    _next_tex_id = 0
+    _next_udim_id = 0
+    _active_udim_tile = None
     if _plugin:
         try:
             cmds.unloadPlugin(_plugin)
@@ -2349,17 +2374,21 @@ def _is_acescg_workspace():
 
 def _upload_texture_array(rgba_f32, cache_key):
     """Upload an (H, W, 4) float32 RGBA array to C++ texture slot, deduplicated by key."""
-    global _next_tex_id, _tex_revision
+    global _next_tex_id, _next_udim_id, _tex_revision
     if _library is None:
         return -1
     existing = _tex_cache.get(cache_key)
     if existing is not None:
         return existing[0]
     tex_id = _next_tex_id
-    if tex_id >= 2048:
+    if tex_id >= UDIM_TEX_ID_BASE:
         tex_id = 0
         _tex_cache.clear()
+        _udim_cache.clear()
         _next_tex_id = 0
+        _next_udim_id = 0
+        if hasattr(_library, 'rp_toon_clear_udim_sets'):
+            _library.rp_toon_clear_udim_sets()
     _next_tex_id = tex_id + 1
     rev = _tex_revision
     _tex_revision += 1
@@ -2373,7 +2402,7 @@ def _upload_texture_array(rgba_f32, cache_key):
 
 def _upload_mask_r8_array(mask_f32_2d, cache_key):
     """Upload a 2D [0,1] opacity mask as single-channel R8_UNORM (8x less VRAM than RGBA16F)."""
-    global _next_tex_id, _tex_revision
+    global _next_tex_id, _next_udim_id, _tex_revision
     if _library is None:
         return -1
     existing = _tex_cache.get(cache_key)
@@ -2384,10 +2413,14 @@ def _upload_mask_r8_array(mask_f32_2d, cache_key):
         rgba[..., :4] = np.clip(mask_f32_2d[..., None], 0.0, 1.0)
         return _upload_texture_array(rgba, cache_key)
     tex_id = _next_tex_id
-    if tex_id >= 2048:
+    if tex_id >= UDIM_TEX_ID_BASE:
         tex_id = 0
         _tex_cache.clear()
+        _udim_cache.clear()
         _next_tex_id = 0
+        _next_udim_id = 0
+        if hasattr(_library, 'rp_toon_clear_udim_sets'):
+            _library.rp_toon_clear_udim_sets()
     _next_tex_id = tex_id + 1
     rev = _tex_revision
     _tex_revision += 1
@@ -2397,6 +2430,63 @@ def _upload_mask_r8_array(mask_f32_2d, cache_key):
     _library.rp_toon_set_texture_r8(tex_id, u8.ctypes.data, w, h, rev)
     _tex_cache[cache_key] = (tex_id, rev)
     return tex_id
+
+
+def _build_udim_grid(tile_tex_map):
+    """Pack {(tu, tv): tex_id} into (min_u, min_v, cols, rows, flat_ids, fallback_id) or None."""
+    valid = {
+        (int(k[0]), int(k[1])): int(v)
+        for k, v in (tile_tex_map or {}).items()
+        if v is not None and 0 <= int(v) < UDIM_TEX_ID_BASE
+    }
+    if not valid:
+        return None
+    min_u = min(u for u, _ in valid)
+    max_u = max(u for u, _ in valid)
+    min_v = min(v for _, v in valid)
+    max_v = max(v for _, v in valid)
+    cols = max_u - min_u + 1
+    rows = max_v - min_v + 1
+    if cols <= 0 or rows <= 0 or cols > 64 or rows > 64:
+        return None
+    flat = [-1] * (cols * rows)
+    for (tu, tv), tid in valid.items():
+        flat[(tv - min_v) * cols + (tu - min_u)] = tid
+    fallback_id = valid.get((0, 0), valid[min(valid.keys(), key=lambda kv: (kv[1], kv[0]))])
+    return min_u, min_v, cols, rows, flat, fallback_id
+
+
+def _upload_udim_set(tile_tex_map, cache_key):
+    """Register a virtual UDIM texture set (>= 2048) mapping (tu, tv) tiles to bindless texture IDs."""
+    global _next_udim_id
+    if _library is None:
+        return -1
+    grid = _build_udim_grid(tile_tex_map)
+    if grid is None:
+        return -1
+    min_u, min_v, cols, rows, flat, fallback_id = grid
+    if cols == 1 and rows == 1 and min_u == 0 and min_v == 0:
+        return flat[0]
+    if not hasattr(_library, 'rp_toon_set_udim_set'):
+        return fallback_id
+    full_key = (cache_key, min_u, min_v, cols, rows, tuple(flat), fallback_id)
+    existing = _udim_cache.get(full_key)
+    if existing is not None:
+        return existing
+    udim_idx = _next_udim_id
+    if udim_idx >= MAX_UDIM_SETS:
+        udim_idx = 0
+        _udim_cache.clear()
+        _next_udim_id = 0
+        if hasattr(_library, 'rp_toon_clear_udim_sets'):
+            _library.rp_toon_clear_udim_sets()
+    _next_udim_id = udim_idx + 1
+    arr = (c.c_int * len(flat))(*flat)
+    vid = int(_library.rp_toon_set_udim_set(udim_idx, min_u, min_v, cols, rows, arr, len(flat), fallback_id))
+    if vid < 0:
+        return fallback_id
+    _udim_cache[full_key] = vid
+    return vid
 
 
 def _eval_1d_ramp_entries(entries, n=RAMP_WIDTH):
@@ -2554,35 +2644,347 @@ def _decode_image_worker(path_str, cs, acescg):
         return None
 
 
+_UDIM_TOKEN_RE = re.compile(r'(<UDIM(?::\d+)?>|%\(UDIM\)(?:0?\d+)?d|####)', re.IGNORECASE)
+_UDIM_CONCRETE_RE = re.compile(r'(?<=[._\-/\\])(\d{4})(?=[._\-]|$)')
+
+
+def _udim_number_to_uv(udim_num):
+    """Convert Mari UDIM tile number (1001..1640+) to (tile_u, tile_v) or None if invalid."""
+    n = int(udim_num)
+    if n < 1001 or n > 9999:
+        return None
+    offset = n - 1001
+    tu = offset % 10
+    tv = offset // 10
+    if tv >= 64:
+        return None
+    return (tu, tv)
+
+
+def _resolve_existing_parent_dir(raw_path):
+    """Resolve raw texture path (absolute or Maya workspace-relative) into (parent_dir, filename)."""
+    norm = str(raw_path).replace('\\', '/')
+    p = Path(norm)
+    if p.parent.is_dir():
+        return p.parent, p.name
+    try:
+        ws_root = cmds.workspace(q=True, rd=True) or ''
+        if ws_root:
+            for sub in ('', 'sourceimages'):
+                cand = Path(ws_root) / sub / norm
+                if cand.parent.is_dir():
+                    return cand.parent, cand.name
+    except Exception:
+        pass
+    return p.parent, p.name
+
+
+def _scan_udim_tiles_for_path(raw_path, allow_concrete_tile=False):
+    """Scan disk for all UDIM tiles matching raw_path. Returns dict[(tu, tv), full_path_str]."""
+    if not raw_path:
+        return {}
+    parent_dir, fname = _resolve_existing_parent_dir(raw_path)
+    m = _UDIM_TOKEN_RE.search(fname)
+    if m is not None:
+        prefix = fname[:m.start()]
+        suffix = fname[m.end():]
+    elif allow_concrete_tile:
+        # Match last 4-digit >= 1001 token in filename (e.g. body_BaseColor.1001.exr or body_1021.png)
+        matches = [cm for cm in _UDIM_CONCRETE_RE.finditer(fname) if _udim_number_to_uv(int(cm.group(1))) is not None]
+        if not matches:
+            return {}
+        cm = matches[-1]
+        prefix = fname[:cm.start(1)]
+        suffix = fname[cm.end(1):]
+    else:
+        return {}
+    if not parent_dir.is_dir():
+        return {}
+    pat = re.compile(r'^' + re.escape(prefix) + r'(\d{4})' + re.escape(suffix) + r'$', re.IGNORECASE)
+    tiles = {}
+    try:
+        with os.scandir(str(parent_dir)) as it:
+            for entry in it:
+                if not entry.is_file():
+                    continue
+                em = pat.match(entry.name)
+                if em is None:
+                    continue
+                uv = _udim_number_to_uv(int(em.group(1)))
+                if uv is not None:
+                    tiles[uv] = str(Path(entry.path))
+    except OSError:
+        return {}
+    return dict(sorted(tiles.items(), key=lambda kv: (kv[0][1], kv[0][0])))
+
+
+def _is_udim_tile_dict_active(tiles):
+    """True when tiles represent multi-tile UDIM or an offset non-(0,0) UDIM tile."""
+    return bool(tiles) and (len(tiles) > 1 or any(tu != 0 or tv != 0 for (tu, tv) in tiles))
+
+
+def _get_node_texture_path_and_cs(node):
+    """Read (path_str, colorSpace_lower, uv_tiling_mode) from a Maya file or Arnold aiImage node."""
+    path = ''
+    cs = ''
+    tiling_mode = 0
+    try:
+        dep = _om_dep(node)
+        if dep is not None and dep.hasAttribute('fileTextureName'):
+            path = dep.findPlug('fileTextureName', False).asString() or ''
+            cs = (dep.findPlug('colorSpace', False).asString() if dep.hasAttribute('colorSpace') else '').lower()
+            if dep.hasAttribute('uvTilingMode'):
+                tiling_mode = int(dep.findPlug('uvTilingMode', False).asInt())
+        elif dep is not None and dep.hasAttribute('filename'):
+            path = dep.findPlug('filename', False).asString() or ''
+            cs = (dep.findPlug('colorSpace', False).asString() if dep.hasAttribute('colorSpace') else '').lower()
+        else:
+            has_fn = cmds.attributeQuery('filename', node=node, exists=True)
+            attr = 'filename' if has_fn else 'fileTextureName'
+            path = cmds.getAttr(f'{node}.{attr}') or ''
+            cs = (cmds.getAttr(f'{node}.colorSpace') or '').lower() if cmds.attributeQuery('colorSpace', node=node, exists=True) else ''
+            if not has_fn and cmds.attributeQuery('uvTilingMode', node=node, exists=True):
+                tiling_mode = int(cmds.getAttr(f'{node}.uvTilingMode') or 0)
+    except Exception:
+        pass
+    return path, cs, tiling_mode
+
+
+def _detect_udim_tiles(node):
+    """Return cached dict[(tu, tv), path_str] of UDIM tiles for a file or aiImage node (empty if non-UDIM)."""
+    if not node:
+        return {}
+    if _in_sync_eval and node in _sync_udim_cache:
+        return _sync_udim_cache[node]
+    path, _, tiling_mode = _get_node_texture_path_and_cs(node)
+    allow_concrete = (tiling_mode == 3)
+    tiles = _scan_udim_tiles_for_path(path, allow_concrete_tile=allow_concrete) if path else {}
+    if _in_sync_eval:
+        _sync_udim_cache[node] = tiles
+    return tiles
+
+
+def _resolve_node_tile_path(node, raw_path):
+    """Resolve effective file path for node under the current _active_udim_tile context."""
+    tiles = _detect_udim_tiles(node)
+    if tiles:
+        if _active_udim_tile is not None:
+            return tiles.get(_active_udim_tile, '')
+        return tiles.get((0, 0)) or tiles[min(tiles.keys(), key=lambda kv: (kv[1], kv[0]))]
+    if not raw_path:
+        return ''
+    if _UDIM_TOKEN_RE.search(str(raw_path)):
+        return ''
+    return str(Path(raw_path))
+
+
+def _collect_udim_tiles_in_subgraph(node, depth=0, visited=None):
+    """Return sorted list of unique (tu, tv) UDIM tile coordinates used anywhere upstream of node."""
+    if not node or depth > 10:
+        return []
+    if visited is None:
+        visited = set()
+    if node in visited:
+        return []
+    visited.add(node)
+    dep = _om_dep(node)
+    if dep is None:
+        return []
+    nt = dep.typeName
+    if nt in ('file', 'aiImage'):
+        tiles = _detect_udim_tiles(node)
+        if _is_udim_tile_dict_active(tiles):
+            return sorted(tiles.keys(), key=lambda kv: (kv[1], kv[0]))
+        return []
+    if nt in ('place2dTexture', 'place3dTexture', 'colorManagementGlobals', 'defaultColorMgtGlobals', 'samplerInfo', 'aiCurvature'):
+        return []
+    found = set()
+    try:
+        conns = cmds.listConnections(node, s=True, d=False) or []
+    except Exception:
+        conns = []
+    for src in dict.fromkeys(conns):
+        for t in _collect_udim_tiles_in_subgraph(src, depth + 1, visited):
+            found.add(t)
+    return sorted(found, key=lambda kv: (kv[1], kv[0]))
+
+
+def _decode_float_rgba_to_linear(arr, cs, acescg):
+    """Apply color space conversion to a float32 (H, W, 4) linear image read from EXR/HDR."""
+    np.nan_to_num(arr, copy=False, nan=0.0, posinf=65504.0, neginf=0.0)
+    if not cs or 'raw' in cs or 'data' in cs or 'acescg' in cs or 'aces2065' in cs:
+        return arr
+    if 'srgb' in cs or 'rec709' in cs or 'rec.709' in cs or 'rec_709' in cs:
+        is_linear_cs = ('linear' in cs) or ('lin_' in cs) or ('scene-linear' in cs)
+        if not is_linear_cs:
+            rgb = np.maximum(arr[..., :3], np.float32(0.0))
+            arr[..., :3] = np.where(
+                rgb <= np.float32(0.04045),
+                rgb / np.float32(12.92),
+                np.power((rgb + np.float32(0.055)) / np.float32(1.055), np.float32(2.4)),
+            )
+        if acescg:
+            m = _REC709_TO_ACESCG
+            r = arr[..., 0].copy()
+            g = arr[..., 1].copy()
+            b = arr[..., 2].copy()
+            arr[..., 0] = m[0, 0] * r + m[0, 1] * g + m[0, 2] * b
+            arr[..., 1] = m[1, 0] * r + m[1, 1] * g + m[1, 2] * b
+            arr[..., 2] = m[2, 0] * r + m[2, 1] * g + m[2, 2] * b
+    return arr
+
+
+def _downsample_float_hwc(raw, max_dim=1024):
+    """Downsample an (H, W, C) float32 image cleanly in NumPy (box-filter when integer-divisible)."""
+    h, w, ch = raw.shape
+    max_pixels = max_dim * max_dim
+    scale = 1.0
+    if w > max_dim or h > max_dim:
+        scale = min(scale, max_dim / float(max(w, h)))
+    if (w * scale) * (h * scale) > max_pixels:
+        scale = min(scale, math.sqrt(max_pixels / float(w * h)))
+    if scale >= 0.999:
+        return raw
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    if h % nh == 0 and w % nw == 0:
+        fh = h // nh
+        fw = w // nw
+        return raw.reshape((nh, fh, nw, fw, ch)).mean(axis=(1, 3), dtype=np.float32)
+    yi = np.linspace(0, h - 1, nh).astype(np.int32)
+    xi = np.linspace(0, w - 1, nw).astype(np.int32)
+    return raw[np.ix_(yi, xi)]
+
+
+def _read_image_path_rgba(p_str, cs, acescg):
+    """Read a concrete image file path into a cached (H, W, 4) float32 linear RGBA array (bottom-up for GL/DXR)."""
+    import stat as _stat
+    if not p_str:
+        return None
+    if _in_sync_eval and p_str in _sync_stat_cache:
+        mtime = _sync_stat_cache[p_str]
+        if mtime is None:
+            return None
+    else:
+        try:
+            st = os.stat(p_str)
+            if not _stat.S_ISREG(st.st_mode):
+                if _in_sync_eval:
+                    _sync_stat_cache[p_str] = None
+                return None
+            mtime = st.st_mtime
+            if _in_sync_eval:
+                _sync_stat_cache[p_str] = mtime
+        except OSError:
+            if _in_sync_eval:
+                _sync_stat_cache[p_str] = None
+            return None
+
+    cache_key = (p_str, cs, mtime, acescg)
+    cached = _file_raw_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    arr = _decode_image_worker(p_str, cs, acescg)
+    if arr is not None:
+        _file_raw_cache[cache_key] = arr
+        return arr
+
+    ext = os.path.splitext(p_str)[1].lower()
+    if ext in ('.exr', '.hdr', '.tx', '.tif', '.tiff'):
+        try:
+            img_f = om.MImage()
+            img_f.readFromFile(p_str, om.MImage.kFloat)
+            w, h = img_f.getSize()
+            depth_bytes = int(img_f.depth())
+            ptr_f = img_f.floatPixels()
+            if w > 0 and h > 0 and ptr_f and depth_bytes in (4, 8, 12, 16):
+                n_ch = depth_bytes // 4
+                buf_f = (c.c_float * (w * h * n_ch)).from_address(int(ptr_f))
+                raw_f = np.frombuffer(buf_f, dtype=np.float32).reshape((h, w, n_ch))
+                ds = _downsample_float_hwc(raw_f, max_dim=1024)
+                nh, nw, _ = ds.shape
+                arr = np.empty((nh, nw, 4), dtype=np.float32)
+                if n_ch == 4:
+                    arr[...] = ds
+                elif n_ch == 3:
+                    arr[..., :3] = ds
+                    arr[..., 3] = 1.0
+                elif n_ch == 2:
+                    arr[..., :2] = ds
+                    arr[..., 2] = 0.0
+                    arr[..., 3] = 1.0
+                else:
+                    arr[..., 0] = ds[..., 0]
+                    arr[..., 1] = ds[..., 0]
+                    arr[..., 2] = ds[..., 0]
+                    arr[..., 3] = 1.0
+                arr = _decode_float_rgba_to_linear(arr, cs, acescg)
+                _file_raw_cache[cache_key] = arr
+                return arr
+        except Exception:
+            pass
+
+    p = Path(p_str)
+    try:
+        img = om.MImage()
+        img.readFromFile(str(p))
+        w, h = img.getSize()
+        if w <= 0 or h <= 0:
+            return None
+        max_dim = 1024
+        max_pixels = 1024 * 1024
+        scale = 1.0
+        if w > max_dim or h > max_dim:
+            scale = min(scale, max_dim / float(max(w, h)))
+        if (w * scale) * (h * scale) > max_pixels:
+            scale = min(scale, math.sqrt(max_pixels / float(w * h)))
+        if scale < 0.999:
+            nw = max(1, int(round(w * scale)))
+            nh = max(1, int(round(h * scale)))
+            img.resize(nw, nh, False)
+            w, h = nw, nh
+
+        if img.isRGBA():
+            ptr = img.pixels()
+            buf = (c.c_ubyte * (w * h * 4)).from_address(int(ptr))
+            u8 = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 4))
+            arr = _decode_u8_rgba_to_linear(u8, cs, acescg)
+        else:
+            return None
+        _file_raw_cache[cache_key] = arr
+        return arr
+    except Exception:
+        return None
+
+
 def _predecode_scene_textures(used_sgs=None):
-    """Decode uncached file textures referenced by active shadingEngines in parallel (including network os.stat!)."""
+    """Decode uncached file & aiImage textures (including all UDIM tiles) referenced by active shadingEngines in parallel."""
     import stat as _stat
     from concurrent.futures import ThreadPoolExecutor
     acescg = _is_acescg_workspace()
     if used_sgs:
         try:
             hist = cmds.listHistory(list(used_sgs), pruneDagObjects=True) or []
-            file_nodes = [n for n in dict.fromkeys(hist) if cmds.nodeType(n) == 'file']
+            file_nodes = [n for n in dict.fromkeys(hist) if cmds.nodeType(n) in ('file', 'aiImage')]
         except Exception:
-            file_nodes = cmds.ls(type='file') or []
+            file_nodes = (cmds.ls(type='file') or []) + (cmds.ls(type='aiImage') or [])
     else:
-        file_nodes = cmds.ls(type='file') or []
+        file_nodes = (cmds.ls(type='file') or []) + (cmds.ls(type='aiImage') or [])
     candidates = {}
     for fnode in file_nodes:
         try:
-            dep = _om_dep(fnode)
-            if dep is not None and dep.hasAttribute('fileTextureName'):
-                path = dep.findPlug('fileTextureName', False).asString() or ''
-                cs = (dep.findPlug('colorSpace', False).asString() if dep.hasAttribute('colorSpace') else '').lower()
-            else:
-                path = cmds.getAttr(f'{fnode}.fileTextureName') or ''
-                cs = (cmds.getAttr(f'{fnode}.colorSpace') or '').lower()
+            path, cs, _ = _get_node_texture_path_and_cs(fnode)
             if not path:
                 continue
-            p_str = str(Path(path))
-            ck = (p_str, cs)
-            if ck not in candidates:
-                candidates[ck] = (p_str, cs, acescg)
+            udim_tiles = _detect_udim_tiles(fnode)
+            paths_to_load = list(udim_tiles.values()) if udim_tiles else [str(Path(path))]
+            for p_str in paths_to_load:
+                if not p_str or _UDIM_TOKEN_RE.search(p_str):
+                    continue
+                ck = (p_str, cs)
+                if ck not in candidates:
+                    candidates[ck] = (p_str, cs, acescg)
         except Exception:
             continue
     if not candidates:
@@ -2615,85 +3017,14 @@ def _predecode_scene_textures(used_sgs=None):
 
 
 def _read_file_texture_rgba(file_node):
-    """Read a Maya file node into a cached (H, W, 4) float32 linear RGBA array (bottom-up for GL)."""
-    import stat as _stat
-    path = ''
-    cs = ''
-    try:
-        dep = _om_dep(file_node)
-        if dep is not None and dep.hasAttribute('fileTextureName'):
-            path = dep.findPlug('fileTextureName', False).asString() or ''
-            cs = (dep.findPlug('colorSpace', False).asString() if dep.hasAttribute('colorSpace') else '').lower()
-        elif dep is not None and dep.hasAttribute('filename'):
-            path = dep.findPlug('filename', False).asString() or ''
-            cs = (dep.findPlug('colorSpace', False).asString() if dep.hasAttribute('colorSpace') else '').lower()
-        else:
-            attr = 'filename' if cmds.attributeQuery('filename', node=file_node, exists=True) else 'fileTextureName'
-            path = cmds.getAttr(f'{file_node}.{attr}') or ''
-            cs = (cmds.getAttr(f'{file_node}.colorSpace') or '').lower() if cmds.attributeQuery('colorSpace', node=file_node, exists=True) else ''
-    except Exception:
-        return None
+    """Read a Maya file or Arnold aiImage node into a cached (H, W, 4) float32 linear RGBA array (UDIM-aware)."""
+    path, cs, _ = _get_node_texture_path_and_cs(file_node)
     if not path:
         return None
-    p_str = str(Path(path))
-    if _in_sync_eval and p_str in _sync_stat_cache:
-        mtime = _sync_stat_cache[p_str]
-        if mtime is None:
-            return None
-    else:
-        try:
-            st = os.stat(p_str)
-            if not _stat.S_ISREG(st.st_mode):
-                if _in_sync_eval:
-                    _sync_stat_cache[p_str] = None
-                return None
-            mtime = st.st_mtime
-            if _in_sync_eval:
-                _sync_stat_cache[p_str] = mtime
-        except OSError:
-            if _in_sync_eval:
-                _sync_stat_cache[p_str] = None
-            return None
-    acescg = _is_acescg_workspace()
-    cache_key = (p_str, cs, mtime, acescg)
-    cached = _file_raw_cache.get(cache_key)
-    if cached is not None:
-        return cached
-    arr = _decode_image_worker(p_str, cs, acescg)
-    if arr is not None:
-        _file_raw_cache[cache_key] = arr
-        return arr
-    p = Path(p_str)
-    try:
-        img = om.MImage()
-        img.readFromFile(str(p))
-        w, h = img.getSize()
-        if w <= 0 or h <= 0:
-            return None
-        max_dim = 1024
-        max_pixels = 1024 * 1024
-        scale = 1.0
-        if w > max_dim or h > max_dim:
-            scale = min(scale, max_dim / float(max(w, h)))
-        if (w * scale) * (h * scale) > max_pixels:
-            scale = min(scale, math.sqrt(max_pixels / float(w * h)))
-        if scale < 0.999:
-            nw = max(1, int(round(w * scale)))
-            nh = max(1, int(round(h * scale)))
-            img.resize(nw, nh, False)
-            w, h = nw, nh
-
-        if img.isRGBA():
-            ptr = img.pixels()
-            buf = (c.c_ubyte * (w * h * 4)).from_address(int(ptr))
-            u8 = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 4))
-            arr = _decode_u8_rgba_to_linear(u8, cs, acescg)
-        else:
-            return None
-        _file_raw_cache[cache_key] = arr
-        return arr
-    except Exception:
+    eff_path = _resolve_node_tile_path(file_node, path)
+    if not eff_path:
         return None
+    return _read_image_path_rgba(eff_path, cs, _is_acescg_workspace())
 
 
 def _get_place2d_params(node):
@@ -3541,10 +3872,12 @@ def _preblend_layered_textures(used_sgs):
             continue
         if nt == 'file':
             try:
+                if _detect_udim_tiles(node):
+                    continue
                 path = cmds.getAttr(f'{node}.fileTextureName') or ''
                 cs = cmds.getAttr(f'{node}.colorSpace') or ''
                 p2d = _get_place2d_params(node)
-                sig = ('file', path, cs, p2d)
+                sig = ('file', str(Path(path)) if path else '', cs.lower(), p2d)
                 file_sig_map[node] = sig
                 if sig in _subgraph_cache or sig in file_jobs:
                     continue
@@ -3867,29 +4200,37 @@ def _evaluate_color_source(node, depth=0, out_plug=None):
 
     if _in_sync_eval:
         ep_key = _eval_cache_plug_key(ntype, out_plug)
-        ep = _sync_eval_cache.get((node, ep_key))
+        ck = (node, ep_key) if _active_udim_tile is None else (node, ep_key, _active_udim_tile)
+        ep = _sync_eval_cache.get(ck)
         if ep is not None:
             return ep
 
     res = _evaluate_color_source_impl(node, ntype, depth, out_plug)
     if _in_sync_eval and res is not None:
-        _sync_eval_cache[(node, _eval_cache_plug_key(ntype, out_plug))] = res
+        ep_key = _eval_cache_plug_key(ntype, out_plug)
+        ck = (node, ep_key) if _active_udim_tile is None else (node, ep_key, _active_udim_tile)
+        _sync_eval_cache[ck] = res
     return res
 
 
 def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
 
     if ntype == 'file':
-        path = cmds.getAttr(f'{node}.fileTextureName') or ''
-        cs = cmds.getAttr(f'{node}.colorSpace') or ''
+        raw_path, cs, _ = _get_node_texture_path_and_cs(node)
+        eff_path = _resolve_node_tile_path(node, raw_path)
         p2d = _get_place2d_params(node)
         want_transp = bool(out_plug and 'Transparency' in out_plug)
-        base_sig = ('file', path, cs, p2d)
+        if not eff_path:
+            if want_transp:
+                return (0.0, 0.0, 0.0), None, ('file_missing_transp', raw_path, _active_udim_tile)
+            c_def = _get_rgb(node, 'defaultColor', (0.5, 0.5, 0.5))
+            return c_def, None, ('file_missing', raw_path, _active_udim_tile, c_def)
+        base_sig = ('file', eff_path, cs, p2d)
         cached_base = _subgraph_cache.get(base_sig)
         if cached_base is not None:
             arr = cached_base[1]
         else:
-            arr = _read_file_texture_rgba(node)
+            arr = _read_image_path_rgba(eff_path, cs, _is_acescg_workspace())
             if arr is not None:
                 arr = _apply_place2d_sample(arr, p2d)
                 _subgraph_cache[base_sig] = ((1.0, 1.0, 1.0), arr)
@@ -4579,6 +4920,31 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
         _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
         return (1.0, 1.0, 1.0), out_arr, sig
 
+    if ntype == 'aiClamp':
+        c_in, arr_in, sig_in = _eval_color_input(node, 'input', (0.0, 0.0, 0.0), depth + 1)
+        mode = int(_get_float(node, 'mode', 0.0))
+        if mode == 1:
+            cmin = np.array(_get_rgb(node, 'minColor', (0.0, 0.0, 0.0)), dtype=np.float32)
+            cmax = np.array(_get_rgb(node, 'maxColor', (1.0, 1.0, 1.0)), dtype=np.float32)
+        else:
+            mn = _get_float(node, 'min', 0.0)
+            mx = _get_float(node, 'max', 1.0)
+            cmin = np.array((mn, mn, mn), dtype=np.float32)
+            cmax = np.array((mx, mx, mx), dtype=np.float32)
+        sig = ('aiClamp', mode, sig_in, tuple(round(float(x), 4) for x in cmin), tuple(round(float(x), 4) for x in cmax))
+        cached = _subgraph_cache.get(sig)
+        if cached is not None:
+            return cached[0], cached[1], sig
+        if arr_in is None:
+            oc = np.clip(np.asarray(c_in, dtype=np.float32), cmin, cmax)
+            res = (float(oc[0]), float(oc[1]), float(oc[2]))
+            _subgraph_cache[sig] = (res, None)
+            return res, None, sig
+        out_arr = arr_in.copy()
+        out_arr[..., :3] = np.clip(arr_in[..., :3], cmin, cmax).astype(np.float32)
+        _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
+        return (1.0, 1.0, 1.0), out_arr, sig
+
     if ntype == 'aiRampFloat':
         in_src, in_plug = _source_node(node, 'input')
         if in_src:
@@ -4715,26 +5081,28 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
 
     # --- Tier 1: Extended Maya & Arnold 2D / Math / Color / Layer Nodes ---
     if ntype == 'aiImage':
-        raw = _read_file_texture_rgba(node)
-        if raw is not None:
-            fn = cmds.getAttr(f'{node}.filename') or ''
+        fn, cs, _ = _get_node_texture_path_and_cs(node)
+        eff_path = _resolve_node_tile_path(node, fn)
+        if eff_path:
             ss = _get_float(node, 'sscale', 1.0)
             ts = _get_float(node, 'tscale', 1.0)
             so = _get_float(node, 'soffset', 0.0)
             to = _get_float(node, 'toffset', 0.0)
             mul = _get_rgb(node, 'multiply', (1.0, 1.0, 1.0))
             off = _get_rgb(node, 'offset', (0.0, 0.0, 0.0))
-            sig = ('aiImage', fn, round(ss, 4), round(ts, 4), round(so, 4), round(to, 4), mul, off)
+            sig = ('aiImage', eff_path, cs, round(ss, 4), round(ts, 4), round(so, 4), round(to, 4), mul, off)
             cached = _subgraph_cache.get(sig)
             if cached is not None:
                 return cached[0], cached[1], sig
-            p2d = (ss, ts, so, to, 0.0, 0.0, True, True)
-            arr = _apply_place2d_sample(raw, p2d).copy()
-            arr[..., :3] = arr[..., :3] * np.asarray(mul, dtype=np.float32) + np.asarray(off, dtype=np.float32)
-            _subgraph_cache[sig] = ((1.0, 1.0, 1.0), arr)
-            return (1.0, 1.0, 1.0), arr, sig
+            raw = _read_image_path_rgba(eff_path, cs, _is_acescg_workspace())
+            if raw is not None:
+                p2d = (ss, ts, so, to, 0.0, 0.0, True, True)
+                arr = _apply_place2d_sample(raw, p2d).copy()
+                arr[..., :3] = arr[..., :3] * np.asarray(mul, dtype=np.float32) + np.asarray(off, dtype=np.float32)
+                _subgraph_cache[sig] = ((1.0, 1.0, 1.0), arr)
+                return (1.0, 1.0, 1.0), arr, sig
         mc = _get_rgb(node, 'missingTextureColor', (0.5, 0.5, 0.5))
-        return mc, None, ('aiImage_missing', mc)
+        return mc, None, ('aiImage_missing', fn, _active_udim_tile, mc)
 
     if ntype == 'blendColors':
         c1_c, c1_a, c1_s = _eval_color_input(node, 'color1', (1.0, 0.0, 0.0), depth + 1)
@@ -5601,15 +5969,63 @@ def _universal_sample_shading_node(node, out_plug=None, depth=0, res=128):
         return (1.0, 1.0, 1.0), None, None
 
 
-def _resolve_color_and_tex(node, attr, default=(0.8, 0.8, 0.8)):
-    src, src_plug = _source_node(node, attr)
+def _resolve_source_color_and_tex(src, src_plug=None, default=(0.8, 0.8, 0.8)):
+    """Resolve an upstream color subgraph into (const_rgb, tex_id), supporting multi-tile UDIM sets."""
+    global _active_udim_tile
     if not src:
-        return _get_rgb(node, attr, default), -1
+        return default, -1
+    udim_tiles = _collect_udim_tiles_in_subgraph(src)
+    if udim_tiles:
+        tile_ids = {}
+        tile_sigs = []
+        any_2d = False
+        prev_tile = _active_udim_tile
+        try:
+            for tile in udim_tiles:
+                _active_udim_tile = tile
+                c_rgb, arr_2d, sig = _evaluate_color_source(src, out_plug=src_plug)
+                if arr_2d is not None:
+                    any_2d = True
+                    tid = _upload_texture_array(arr_2d, ('tex2d', sig))
+                else:
+                    const_px = np.array([[[c_rgb[0], c_rgb[1], c_rgb[2], 1.0]]], dtype=np.float32)
+                    tid = _upload_texture_array(const_px, ('tex2d_const', sig, tuple(round(x, 5) for x in c_rgb)))
+                if tid >= 0:
+                    tile_ids[tile] = tid
+                    tile_sigs.append((tile, sig))
+        finally:
+            _active_udim_tile = prev_tile
+        if any_2d and tile_ids:
+            vid = _upload_udim_set(tile_ids, ('udim_color', tuple(tile_sigs)))
+            if vid >= 0:
+                return (1.0, 1.0, 1.0), vid
     const_rgb, arr_2d, sig = _evaluate_color_source(src, out_plug=src_plug)
     if arr_2d is not None:
         tex_id = _upload_texture_array(arr_2d, ('tex2d', sig))
         return (1.0, 1.0, 1.0), tex_id
     return const_rgb, -1
+
+
+def _resolve_rgb_mean(node, attr, default=(1.0, 1.0, 1.0)):
+    """Read an RGB attribute, evaluating any connected shader/UDIM graph into its representative RGB tuple."""
+    src, src_plug = _source_node(node, attr)
+    if not src:
+        return _get_rgb(node, attr, default)
+    const_rgb, arr_2d, _ = _evaluate_color_source(src, out_plug=src_plug)
+    if arr_2d is not None:
+        return (
+            float(arr_2d[..., 0].mean()),
+            float(arr_2d[..., 1].mean()),
+            float(arr_2d[..., 2].mean()),
+        )
+    return const_rgb
+
+
+def _resolve_color_and_tex(node, attr, default=(0.8, 0.8, 0.8)):
+    src, src_plug = _source_node(node, attr)
+    if not src:
+        return _get_rgb(node, attr, default), -1
+    return _resolve_source_color_and_tex(src, src_plug=src_plug, default=default)
 
 
 # --- Material Spec Extraction ---
@@ -6789,17 +7205,55 @@ def _sync_sky_dome_ibl():
     return True
 
 
+def _height_to_normal_rgba(hmap, depth):
+    """Convert a 2D height map to a tangent-space normal RGBA texture (edge-clamped, seam-free for UDIMs)."""
+    padded = np.pad(hmap.astype(np.float32, copy=False), 1, mode='edge')
+    gx = padded[1:-1, 2:] - padded[1:-1, :-2]
+    gy = padded[2:, 1:-1] - padded[:-2, 1:-1]
+    scale = float(depth) * 2.5
+    nx = -gx * scale
+    ny = -gy * scale
+    nz = np.ones_like(hmap, dtype=np.float32)
+    inv_len = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-8)
+    nmap = np.ones((hmap.shape[0], hmap.shape[1], 4), dtype=np.float32)
+    nmap[..., 0] = (nx * inv_len) * 0.5 + 0.5
+    nmap[..., 1] = (ny * inv_len) * 0.5 + 0.5
+    nmap[..., 2] = (nz * inv_len) * 0.5 + 0.5
+    return nmap
+
+
 def _extract_normal_map(shader):
-    """Extract normalCamera (aiNormalMap or bump2d) into a tangent-space normal RGBA texture."""
+    """Extract normalCamera (aiNormalMap or bump2d/aiBump2d) into a tangent-space normal RGBA texture (UDIM-aware)."""
+    global _active_udim_tile
     nc_src, _ = _source_node(shader, 'normalCamera')
     if not nc_src or not cmds.objExists(nc_src):
         return -1, 1.0
     nt = cmds.nodeType(nc_src)
     if nt == 'aiNormalMap':
         strength = _get_float(nc_src, 'strength', 1.0)
-        in_src, _ = _source_node(nc_src, 'input')
+        in_src, in_plug = _source_node(nc_src, 'input')
         if in_src:
-            _, arr, sig = _evaluate_color_source(in_src)
+            udim_tiles = _collect_udim_tiles_in_subgraph(in_src)
+            if udim_tiles:
+                tile_ids = {}
+                tile_sigs = []
+                prev_tile = _active_udim_tile
+                try:
+                    for tile in udim_tiles:
+                        _active_udim_tile = tile
+                        _, arr, sig = _evaluate_color_source(in_src, out_plug=in_plug)
+                        if arr is not None:
+                            tid = _upload_texture_array(arr, ('normal_map', sig))
+                            if tid >= 0:
+                                tile_ids[tile] = tid
+                                tile_sigs.append((tile, sig))
+                finally:
+                    _active_udim_tile = prev_tile
+                if tile_ids:
+                    vid = _upload_udim_set(tile_ids, ('udim_normal_map', tuple(tile_sigs)))
+                    if vid >= 0:
+                        return vid, strength
+            _, arr, sig = _evaluate_color_source(in_src, out_plug=in_plug)
             if arr is not None:
                 tid = _upload_texture_array(arr, ('normal_map', sig))
                 return tid, strength
@@ -6808,26 +7262,43 @@ def _extract_normal_map(shader):
         interp = 0 if nt == 'aiBump2d' else int(_get_float(nc_src, 'bumpInterp', 0.0))
         bv_src, bv_plug = _source_node(nc_src, 'bumpMap' if nt == 'aiBump2d' else 'bumpValue')
         if bv_src:
+            udim_tiles = _collect_udim_tiles_in_subgraph(bv_src)
+            if udim_tiles:
+                tile_ids = {}
+                tile_sigs = []
+                prev_tile = _active_udim_tile
+                try:
+                    for tile in udim_tiles:
+                        _active_udim_tile = tile
+                        b_c, arr, sig = _evaluate_color_source(bv_src, out_plug=bv_plug)
+                        if arr is None:
+                            continue
+                        if interp == 1:
+                            tid = _upload_texture_array(arr, ('normal_bump_ts', sig))
+                        else:
+                            _, hmap = _extract_plug_scalar(arr, b_c, bv_src, bv_plug)
+                            if hmap is None:
+                                hmap = arr[..., 0].astype(np.float32)
+                            nmap = _height_to_normal_rgba(hmap, depth)
+                            tid = _upload_texture_array(nmap, ('bump2normal', sig, bv_plug, round(depth, 4)))
+                        if tid >= 0:
+                            tile_ids[tile] = tid
+                            tile_sigs.append((tile, sig))
+                finally:
+                    _active_udim_tile = prev_tile
+                if tile_ids:
+                    vid = _upload_udim_set(tile_ids, ('udim_bump2normal', interp, bv_plug, round(depth, 4), tuple(tile_sigs)))
+                    if vid >= 0:
+                        return vid, (depth if interp == 1 else 1.0)
             b_c, arr, sig = _evaluate_color_source(bv_src, out_plug=bv_plug)
             if arr is not None:
                 if interp == 1:  # Tangent Space Normals
                     tid = _upload_texture_array(arr, ('normal_bump_ts', sig))
                     return tid, depth
-                # Height map -> Sobel tangent-space normal map
                 _, hmap = _extract_plug_scalar(arr, b_c, bv_src, bv_plug)
                 if hmap is None:
                     hmap = arr[..., 0].astype(np.float32)
-                gx = np.roll(hmap, -1, axis=1) - np.roll(hmap, 1, axis=1)
-                gy = np.roll(hmap, -1, axis=0) - np.roll(hmap, 1, axis=0)
-                scale = float(depth) * 2.5
-                nx = -gx * scale
-                ny = -gy * scale
-                nz = np.ones_like(hmap)
-                inv_len = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-8)
-                nmap = np.ones((hmap.shape[0], hmap.shape[1], 4), dtype=np.float32)
-                nmap[..., 0] = (nx * inv_len) * 0.5 + 0.5
-                nmap[..., 1] = (ny * inv_len) * 0.5 + 0.5
-                nmap[..., 2] = (nz * inv_len) * 0.5 + 0.5
+                nmap = _height_to_normal_rgba(hmap, depth)
                 tid = _upload_texture_array(nmap, ('bump2normal', sig, bv_plug, round(depth, 4)))
                 return tid, 1.0
     return -1, 1.0
@@ -6893,9 +7364,9 @@ def _resolve_base_color_dual_uv(shader, uv1_nodes=None, attr='baseColor'):
             uv_set_vals = {uv for _, uv in active_uvs if uv >= 0}
             if uv_set_vals == {1}:
                 # All active layers use uv1 (e.g. tree_leaf_shd3/4/5/9 canopy ramp on uv1 while opacity is on uv0!)
-                c_rgb, arr_2d, sig = _evaluate_color_source(src)
-                if arr_2d is not None:
-                    return (1.0, 1.0, 1.0), _upload_texture_array(arr_2d, ('tex2d', sig)), 1, -1, 0, 1, 1.0
+                c_rgb, tex_id = _resolve_source_color_and_tex(src, src_plug=src_plug)
+                if tex_id >= 0:
+                    return (1.0, 1.0, 1.0), tex_id, 1, -1, 0, 1, 1.0
                 return c_rgb, -1, 0, -1, 0, 1, 1.0
             if uv_set_vals == {0, 1} and len(active_uvs) >= 2:
                 # Split into bottom UV group -> baseTex, and top opposite-UV layer -> detailTex!
@@ -6938,9 +7409,9 @@ def _resolve_base_color_dual_uv(shader, uv1_nodes=None, attr='baseColor'):
                             detail_tex = _upload_texture_array(d_arr, d_sig)
                             return base_col, base_tex, int(base_uv), detail_tex, int(top_uv), int(t_bm), float(t_a_const)
         elif _subgraph_uses_uv1(src, uv1_nodes):
-            c_rgb, arr_2d, sig = _evaluate_color_source(src)
-            if arr_2d is not None:
-                return (1.0, 1.0, 1.0), _upload_texture_array(arr_2d, ('tex2d', sig)), 1, -1, 0, 1, 1.0
+            c_rgb, tex_id = _resolve_source_color_and_tex(src, src_plug=src_plug)
+            if tex_id >= 0:
+                return (1.0, 1.0, 1.0), tex_id, 1, -1, 0, 1, 1.0
             return c_rgb, -1, 0, -1, 0, 1, 1.0
 
     base_col, base_tex = _resolve_color_and_tex(shader, attr, (0.8, 0.8, 0.8))
@@ -7985,6 +8456,7 @@ def _resolve_base_color_with_world_proj(shader, uv1_nodes, attr='baseColor'):
 
 def _extract_standard_surface(shader, uv1_nodes=None):
     """Extract Arnold aiStandardSurface into a real-time PBR bucket (toon_mode=2)."""
+    global _active_udim_tile
     base_weight = _get_float(shader, 'base', 1.0)
     base_col, base_tex, base_uv_set, detail_tex, detail_uv_set, detail_bm, detail_alpha, rtx_proj_layers = (
         _resolve_base_color_with_world_proj(shader, uv1_nodes, attr='baseColor')
@@ -8025,26 +8497,16 @@ def _extract_standard_surface(shader, uv1_nodes=None):
             trans_w_src = None
     pbr_maps_tex = -1
     if met_src or rough_src or spec_src or trans_w_src:
-        m_c, m_a, m_s = _evaluate_color_source(met_src, out_plug=met_plug) if met_src else ((1.0, 1.0, 1.0), None, ('c',))
-        r_c, r_a, r_s = _evaluate_color_source(rough_src, out_plug=rough_plug) if rough_src else ((1.0, 1.0, 1.0), None, ('c',))
-        s_c, s_a, s_s = _evaluate_color_source(spec_src, out_plug=spec_plug) if spec_src else ((1.0, 1.0, 1.0), None, ('c',))
-        t_c, t_a, t_s = _evaluate_color_source(trans_w_src, out_plug=trans_w_plug) if trans_w_src else ((1.0, 1.0, 1.0), None, ('c',))
-        m_s_val, m_2d = _extract_plug_scalar(m_a, m_c, met_src, met_plug) if met_src else (1.0, None)
-        r_s_val, r_2d = _extract_plug_scalar(r_a, r_c, rough_src, rough_plug) if rough_src else (1.0, None)
-        s_s_val, s_2d = _extract_plug_scalar(s_a, s_c, spec_src, spec_plug) if spec_src else (1.0, None)
-        t_s_val, t_2d = _extract_plug_scalar(t_a, t_c, trans_w_src, trans_w_plug) if trans_w_src else (1.0, None)
-        if met_src:
-            met_val = 1.0 if m_2d is not None else float(m_s_val)
-        if rough_src:
-            spec_rough = 1.0 if r_2d is not None else float(r_s_val)
-        if spec_src:
-            spec_weight = 1.0 if s_2d is not None else float(s_s_val)
-        if trans_w_src:
-            trans_weight = 1.0 if t_2d is not None else max(0.0, min(1.0, float(t_s_val)))
-        arrays = [a for a in (m_2d, r_2d, s_2d, t_2d) if a is not None]
-        if arrays:
-            th = max(a.shape[0] for a in arrays)
-            tw = max(a.shape[1] for a in arrays)
+        def _pack_pbr_channels(m_s_val, m_2d, r_s_val, r_2d, s_s_val, s_2d, t_s_val, t_2d,
+                               fill_scalar_m=False, fill_scalar_r=False, fill_scalar_s=False, fill_scalar_t=False):
+            arrays = [a for a in (m_2d, r_2d, s_2d, t_2d) if a is not None]
+            if arrays:
+                th = max(a.shape[0] for a in arrays)
+                tw = max(a.shape[1] for a in arrays)
+            elif fill_scalar_m or fill_scalar_r or fill_scalar_s or fill_scalar_t:
+                th = tw = 1
+            else:
+                return None
             packed = np.ones((th, tw, 4), dtype=np.float32)
             def _fit_ch(ch):
                 if ch.shape[0] != th or ch.shape[1] != tw:
@@ -8054,13 +8516,95 @@ def _extract_standard_surface(shader, uv1_nodes=None):
                 return ch
             if m_2d is not None:
                 packed[..., 0] = _fit_ch(m_2d)
+            elif fill_scalar_m:
+                packed[..., 0] = float(m_s_val)
             if r_2d is not None:
                 packed[..., 1] = _fit_ch(r_2d)
+            elif fill_scalar_r:
+                packed[..., 1] = float(r_s_val)
             if s_2d is not None:
                 packed[..., 2] = _fit_ch(s_2d)
+            elif fill_scalar_s:
+                packed[..., 2] = float(s_s_val)
             if t_2d is not None:
                 packed[..., 3] = np.clip(_fit_ch(t_2d), 0.0, 1.0)
-            pbr_maps_tex = _upload_texture_array(packed, ('pbr_maps', m_s, met_plug, r_s, rough_plug, s_s, spec_plug, t_s, trans_w_plug))
+            elif fill_scalar_t:
+                packed[..., 3] = max(0.0, min(1.0, float(t_s_val)))
+            return packed
+
+        pbr_udim_set = set()
+        for src_p in (met_src, rough_src, spec_src, trans_w_src):
+            if src_p:
+                pbr_udim_set.update(_collect_udim_tiles_in_subgraph(src_p))
+        pbr_udim_tiles = sorted(pbr_udim_set, key=lambda kv: (kv[1], kv[0]))
+        if pbr_udim_tiles:
+            tile_evals = {}
+            any_m = any_r = any_s = any_t = False
+            prev_tile = _active_udim_tile
+            try:
+                for tile in pbr_udim_tiles:
+                    _active_udim_tile = tile
+                    m_c, m_a, m_s = _evaluate_color_source(met_src, out_plug=met_plug) if met_src else ((1.0, 1.0, 1.0), None, ('c',))
+                    r_c, r_a, r_s = _evaluate_color_source(rough_src, out_plug=rough_plug) if rough_src else ((1.0, 1.0, 1.0), None, ('c',))
+                    s_c, s_a, s_s = _evaluate_color_source(spec_src, out_plug=spec_plug) if spec_src else ((1.0, 1.0, 1.0), None, ('c',))
+                    t_c, t_a, t_s = _evaluate_color_source(trans_w_src, out_plug=trans_w_plug) if trans_w_src else ((1.0, 1.0, 1.0), None, ('c',))
+                    m_sv, m_2d = _extract_plug_scalar(m_a, m_c, met_src, met_plug) if met_src else (1.0, None)
+                    r_sv, r_2d = _extract_plug_scalar(r_a, r_c, rough_src, rough_plug) if rough_src else (1.0, None)
+                    s_sv, s_2d = _extract_plug_scalar(s_a, s_c, spec_src, spec_plug) if spec_src else (1.0, None)
+                    t_sv, t_2d = _extract_plug_scalar(t_a, t_c, trans_w_src, trans_w_plug) if trans_w_src else (1.0, None)
+                    any_m = any_m or (m_2d is not None)
+                    any_r = any_r or (r_2d is not None)
+                    any_s = any_s or (s_2d is not None)
+                    any_t = any_t or (t_2d is not None)
+                    tile_evals[tile] = (m_sv, m_2d, m_s, r_sv, r_2d, r_s, s_sv, s_2d, s_s, t_sv, t_2d, t_s)
+            finally:
+                _active_udim_tile = prev_tile
+            first_ev = tile_evals[pbr_udim_tiles[0]]
+            if met_src:
+                met_val = 1.0 if any_m else float(first_ev[0])
+            if rough_src:
+                spec_rough = 1.0 if any_r else float(first_ev[3])
+            if spec_src:
+                spec_weight = 1.0 if any_s else float(first_ev[6])
+            if trans_w_src:
+                trans_weight = 1.0 if any_t else max(0.0, min(1.0, float(first_ev[9])))
+            if any_m or any_r or any_s or any_t:
+                tile_ids = {}
+                tile_sigs = []
+                for tile in pbr_udim_tiles:
+                    m_sv, m_2d, m_s, r_sv, r_2d, r_s, s_sv, s_2d, s_s, t_sv, t_2d, t_s = tile_evals[tile]
+                    packed = _pack_pbr_channels(
+                        m_sv, m_2d, r_sv, r_2d, s_sv, s_2d, t_sv, t_2d,
+                        fill_scalar_m=any_m, fill_scalar_r=any_r, fill_scalar_s=any_s, fill_scalar_t=any_t,
+                    )
+                    if packed is not None:
+                        tsig = ('pbr_maps', m_s, met_plug, r_s, rough_plug, s_s, spec_plug, t_s, trans_w_plug)
+                        tid = _upload_texture_array(packed, tsig)
+                        if tid >= 0:
+                            tile_ids[tile] = tid
+                            tile_sigs.append((tile, tsig))
+                if tile_ids:
+                    pbr_maps_tex = _upload_udim_set(tile_ids, ('udim_pbr_maps', tuple(tile_sigs)))
+        else:
+            m_c, m_a, m_s = _evaluate_color_source(met_src, out_plug=met_plug) if met_src else ((1.0, 1.0, 1.0), None, ('c',))
+            r_c, r_a, r_s = _evaluate_color_source(rough_src, out_plug=rough_plug) if rough_src else ((1.0, 1.0, 1.0), None, ('c',))
+            s_c, s_a, s_s = _evaluate_color_source(spec_src, out_plug=spec_plug) if spec_src else ((1.0, 1.0, 1.0), None, ('c',))
+            t_c, t_a, t_s = _evaluate_color_source(trans_w_src, out_plug=trans_w_plug) if trans_w_src else ((1.0, 1.0, 1.0), None, ('c',))
+            m_s_val, m_2d = _extract_plug_scalar(m_a, m_c, met_src, met_plug) if met_src else (1.0, None)
+            r_s_val, r_2d = _extract_plug_scalar(r_a, r_c, rough_src, rough_plug) if rough_src else (1.0, None)
+            s_s_val, s_2d = _extract_plug_scalar(s_a, s_c, spec_src, spec_plug) if spec_src else (1.0, None)
+            t_s_val, t_2d = _extract_plug_scalar(t_a, t_c, trans_w_src, trans_w_plug) if trans_w_src else (1.0, None)
+            if met_src:
+                met_val = 1.0 if m_2d is not None else float(m_s_val)
+            if rough_src:
+                spec_rough = 1.0 if r_2d is not None else float(r_s_val)
+            if spec_src:
+                spec_weight = 1.0 if s_2d is not None else float(s_s_val)
+            if trans_w_src:
+                trans_weight = 1.0 if t_2d is not None else max(0.0, min(1.0, float(t_s_val)))
+            packed = _pack_pbr_channels(m_s_val, m_2d, r_s_val, r_2d, s_s_val, s_2d, t_s_val, t_2d)
+            if packed is not None:
+                pbr_maps_tex = _upload_texture_array(packed, ('pbr_maps', m_s, met_plug, r_s, rough_plug, s_s, spec_plug, t_s, trans_w_plug))
 
     # Transmission & Subsurface Scattering (exact Arnold aiStandardSurface parameters)
     trans_col, trans_tex = _resolve_color_and_tex(shader, 'transmissionColor', (1.0, 1.0, 1.0)) if trans_weight > 0.0 else ((1.0, 1.0, 1.0), -1)
@@ -8075,7 +8619,7 @@ def _extract_standard_surface(shader, uv1_nodes=None):
 
     sss_weight = max(0.0, min(1.0, _get_float(shader, 'subsurface', 0.0)))
     sss_col, sss_tex = _resolve_color_and_tex(shader, 'subsurfaceColor', (1.0, 1.0, 1.0)) if sss_weight > 0.0 else ((1.0, 1.0, 1.0), -1)
-    sss_radius = _get_rgb(shader, 'subsurfaceRadius', (1.0, 1.0, 1.0))
+    sss_radius = _resolve_rgb_mean(shader, 'subsurfaceRadius', (1.0, 1.0, 1.0)) if sss_weight > 0.0 else _get_rgb(shader, 'subsurfaceRadius', (1.0, 1.0, 1.0))
     sss_scale = max(0.0, _get_float(shader, 'subsurfaceScale', 1.0))
     sss_aniso = max(-0.95, min(0.95, _get_float(shader, 'subsurfaceAnisotropy', 0.0)))
     sss_type = int(_get_float(shader, 'subsurfaceType', 1.0))
@@ -8100,14 +8644,47 @@ def _extract_standard_surface(shader, uv1_nodes=None):
             ))
             coat_weight = 1.0
         else:
-            cc, ca, cs = _evaluate_color_source(coat_src, out_plug=coat_plug)
-            c_s_val, c_2d = _extract_plug_scalar(ca, cc, coat_src, coat_plug)
-            if c_2d is not None:
-                c_rgba = np.repeat(np.clip(c_2d, 0.0, 1.0)[..., None], 4, axis=-1).astype(np.float32)
-                coat_tex_id = _upload_texture_array(c_rgba, ('pbr_coat_tex', cs, coat_plug))
-                coat_weight = 1.0
+            coat_udim_tiles = _collect_udim_tiles_in_subgraph(coat_src)
+            if coat_udim_tiles:
+                tile_ids = {}
+                tile_sigs = []
+                any_c2d = False
+                first_c_sv = 0.0
+                prev_tile = _active_udim_tile
+                try:
+                    for idx_t, tile in enumerate(coat_udim_tiles):
+                        _active_udim_tile = tile
+                        cc, ca, cs = _evaluate_color_source(coat_src, out_plug=coat_plug)
+                        c_sv, c_2d = _extract_plug_scalar(ca, cc, coat_src, coat_plug)
+                        if idx_t == 0:
+                            first_c_sv = float(c_sv)
+                        if c_2d is not None:
+                            any_c2d = True
+                            c_rgba = np.repeat(np.clip(c_2d, 0.0, 1.0)[..., None], 4, axis=-1).astype(np.float32)
+                            tid = _upload_texture_array(c_rgba, ('pbr_coat_tex', cs, coat_plug))
+                        else:
+                            v = max(0.0, min(1.0, float(c_sv)))
+                            c_rgba = np.full((1, 1, 4), v, dtype=np.float32)
+                            tid = _upload_texture_array(c_rgba, ('pbr_coat_tex_c', cs, coat_plug, round(v, 5)))
+                        if tid >= 0:
+                            tile_ids[tile] = tid
+                            tile_sigs.append((tile, cs))
+                finally:
+                    _active_udim_tile = prev_tile
+                if any_c2d and tile_ids:
+                    coat_tex_id = _upload_udim_set(tile_ids, ('udim_coat_tex', coat_plug, tuple(tile_sigs)))
+                    coat_weight = 1.0
+                else:
+                    coat_weight = max(0.0, min(1.0, first_c_sv))
             else:
-                coat_weight = max(0.0, min(1.0, float(c_s_val)))
+                cc, ca, cs = _evaluate_color_source(coat_src, out_plug=coat_plug)
+                c_s_val, c_2d = _extract_plug_scalar(ca, cc, coat_src, coat_plug)
+                if c_2d is not None:
+                    c_rgba = np.repeat(np.clip(c_2d, 0.0, 1.0)[..., None], 4, axis=-1).astype(np.float32)
+                    coat_tex_id = _upload_texture_array(c_rgba, ('pbr_coat_tex', cs, coat_plug))
+                    coat_weight = 1.0
+                else:
+                    coat_weight = max(0.0, min(1.0, float(c_s_val)))
     coat_col = _get_rgb(shader, 'coatColor', (1.0, 1.0, 1.0))
     coat_rough = _get_float(shader, 'coatRoughness', 0.1)
     coat_ior = _get_float(shader, 'coatIOR', 1.5)
@@ -8126,25 +8703,69 @@ def _extract_standard_surface(shader, uv1_nodes=None):
     scalar_opacity = 1.0
     op_src, op_plug = _source_node(shader, 'opacity', 'opacityR', 'opacityG', 'opacityB')
     if op_src and cmds.objExists(op_src):
-        op_const, op_arr, op_sig = _evaluate_color_source(op_src, out_plug=op_plug)
-        if op_arr is not None:
+        op_udim_tiles = _collect_udim_tiles_in_subgraph(op_src)
+        if op_udim_tiles:
+            tile_ids = {}
+            tile_sigs = []
+            mid_fracs = []
+            any_op2d = False
+            first_op_sv = 1.0
             use_scalar = bool(op_plug and ('Alpha' in op_plug or 'outValue' in op_plug or op_plug.endswith(('R', 'G', 'B', 'X', 'Y', 'Z'))))
-            if use_scalar:
-                _, mask = _extract_plug_scalar(op_arr, op_const, op_src, op_plug)
-                mask = np.clip(mask, 0.0, 1.0).astype(np.float32)
+            prev_tile = _active_udim_tile
+            try:
+                for idx_t, tile in enumerate(op_udim_tiles):
+                    _active_udim_tile = tile
+                    op_const, op_arr, op_sig = _evaluate_color_source(op_src, out_plug=op_plug)
+                    if op_arr is not None:
+                        any_op2d = True
+                        if use_scalar:
+                            _, mask = _extract_plug_scalar(op_arr, op_const, op_src, op_plug)
+                            mask = np.clip(mask, 0.0, 1.0).astype(np.float32)
+                        else:
+                            mask = np.clip(op_arr[..., 0], 0.0, 1.0).astype(np.float32)
+                        mid_fracs.append(float(np.mean((mask > 0.12) & (mask < 0.88))))
+                        tid = _upload_mask_r8_array(mask, ('pbr_opacity_r8', op_sig, op_plug))
+                    else:
+                        if op_plug and ('Alpha' in op_plug or 'outValue' in op_plug):
+                            sv, _ = _extract_plug_scalar(None, op_const, op_src, op_plug)
+                            sv = float(max(0.0, min(1.0, sv)))
+                        else:
+                            sv = float(max(0.0, min(1.0, sum(op_const) / 3.0)))
+                        if idx_t == 0:
+                            first_op_sv = sv
+                        tid = _upload_mask_r8_array(np.full((1, 1), sv, dtype=np.float32), ('pbr_opacity_r8_c', op_sig, op_plug, round(sv, 5)))
+                    if tid >= 0:
+                        tile_ids[tile] = tid
+                        tile_sigs.append((tile, op_sig))
+            finally:
+                _active_udim_tile = prev_tile
+            if any_op2d and tile_ids:
+                op_tex_id = _upload_udim_set(tile_ids, ('udim_pbr_opacity_r8', op_plug, tuple(tile_sigs)))
+                avg_mid = (sum(mid_fracs) / len(mid_fracs)) if mid_fracs else 0.0
+                alpha_cutout = 1 if avg_mid < 0.25 else 0
+                op_source = 1
             else:
-                mask = np.clip(op_arr[..., 0], 0.0, 1.0).astype(np.float32)
-            # Check if mask is mostly binary cutout (foliage/decals) vs smooth semi-transparent
-            mid_frac = float(np.mean((mask > 0.12) & (mask < 0.88)))
-            alpha_cutout = 1 if mid_frac < 0.25 else 0
-            op_tex_id = _upload_mask_r8_array(mask, ('pbr_opacity_r8', op_sig, op_plug))
-            op_source = 1
+                scalar_opacity = first_op_sv
         else:
-            if op_plug and ('Alpha' in op_plug or 'outValue' in op_plug):
-                sv, _ = _extract_plug_scalar(None, op_const, op_src, op_plug)
-                scalar_opacity = float(max(0.0, min(1.0, sv)))
+            op_const, op_arr, op_sig = _evaluate_color_source(op_src, out_plug=op_plug)
+            if op_arr is not None:
+                use_scalar = bool(op_plug and ('Alpha' in op_plug or 'outValue' in op_plug or op_plug.endswith(('R', 'G', 'B', 'X', 'Y', 'Z'))))
+                if use_scalar:
+                    _, mask = _extract_plug_scalar(op_arr, op_const, op_src, op_plug)
+                    mask = np.clip(mask, 0.0, 1.0).astype(np.float32)
+                else:
+                    mask = np.clip(op_arr[..., 0], 0.0, 1.0).astype(np.float32)
+                # Check if mask is mostly binary cutout (foliage/decals) vs smooth semi-transparent
+                mid_frac = float(np.mean((mask > 0.12) & (mask < 0.88)))
+                alpha_cutout = 1 if mid_frac < 0.25 else 0
+                op_tex_id = _upload_mask_r8_array(mask, ('pbr_opacity_r8', op_sig, op_plug))
+                op_source = 1
             else:
-                scalar_opacity = float(max(0.0, min(1.0, sum(op_const) / 3.0)))
+                if op_plug and ('Alpha' in op_plug or 'outValue' in op_plug):
+                    sv, _ = _extract_plug_scalar(None, op_const, op_src, op_plug)
+                    scalar_opacity = float(max(0.0, min(1.0, sv)))
+                else:
+                    scalar_opacity = float(max(0.0, min(1.0, sum(op_const) / 3.0)))
     else:
         op_rgb = _get_rgb(shader, 'opacity', (1.0, 1.0, 1.0))
         scalar_opacity = float(max(0.0, min(1.0, (op_rgb[0] + op_rgb[1] + op_rgb[2]) / 3.0)))
@@ -8341,6 +8962,49 @@ def _extract_standard_volume(shader):
     )
 
 
+def _extract_maya_transparency_opacity(t_src, t_plug, cache_prefix):
+    """Extract Maya transparency/outTransparency source into (op_tex_id, op_source, alpha_cutout, scalar_opacity)."""
+    global _active_udim_tile
+    udim_tiles = _collect_udim_tiles_in_subgraph(t_src)
+    if udim_tiles:
+        tile_ids = {}
+        tile_sigs = []
+        mid_fracs = []
+        any_2d = False
+        first_sv = 1.0
+        prev_tile = _active_udim_tile
+        try:
+            for idx_t, tile in enumerate(udim_tiles):
+                _active_udim_tile = tile
+                t_const, t_arr, t_sig = _evaluate_color_source(t_src, out_plug=t_plug)
+                if t_arr is not None:
+                    any_2d = True
+                    mask = np.clip(1.0 - (t_arr[..., 0] + t_arr[..., 1] + t_arr[..., 2]) / 3.0, 0.0, 1.0).astype(np.float32)
+                    mid_fracs.append(float(np.mean((mask > 0.12) & (mask < 0.88))))
+                    tid = _upload_mask_r8_array(mask, (cache_prefix, t_sig, t_plug))
+                else:
+                    sv = float(max(0.0, min(1.0, 1.0 - sum(t_const) / 3.0)))
+                    if idx_t == 0:
+                        first_sv = sv
+                    tid = _upload_mask_r8_array(np.full((1, 1), sv, dtype=np.float32), (cache_prefix + '_c', t_sig, t_plug, round(sv, 5)))
+                if tid >= 0:
+                    tile_ids[tile] = tid
+                    tile_sigs.append((tile, t_sig))
+        finally:
+            _active_udim_tile = prev_tile
+        if any_2d and tile_ids:
+            vid = _upload_udim_set(tile_ids, ('udim_' + cache_prefix, t_plug, tuple(tile_sigs)))
+            avg_mid = (sum(mid_fracs) / len(mid_fracs)) if mid_fracs else 0.0
+            return vid, 1, (1 if avg_mid < 0.25 else 0), 1.0
+        return -1, 0, 0, first_sv
+    t_const, t_arr, t_sig = _evaluate_color_source(t_src, out_plug=t_plug)
+    if t_arr is not None:
+        mask = np.clip(1.0 - (t_arr[..., 0] + t_arr[..., 1] + t_arr[..., 2]) / 3.0, 0.0, 1.0).astype(np.float32)
+        mid_frac = float(np.mean((mask > 0.12) & (mask < 0.88)))
+        return _upload_mask_r8_array(mask, (cache_prefix, t_sig, t_plug)), 1, (1 if mid_frac < 0.25 else 0), 1.0
+    return -1, 0, 0, float(max(0.0, min(1.0, 1.0 - sum(t_const) / 3.0)))
+
+
 def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
     """Extract Maya lambert/blinn/phong/phongE/surfaceShader into a real-time PBR/RTX bucket (toon_mode=2)."""
     if ntype == 'standardSurface':
@@ -8354,15 +9018,7 @@ def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
         scalar_opacity = 1.0
         t_src, t_plug = _source_node(shader, 'outTransparency')
         if t_src and cmds.objExists(t_src):
-            t_const, t_arr, t_sig = _evaluate_color_source(t_src, out_plug=t_plug)
-            if t_arr is not None:
-                mask = np.clip(1.0 - (t_arr[..., 0] + t_arr[..., 1] + t_arr[..., 2]) / 3.0, 0.0, 1.0).astype(np.float32)
-                mid_frac = float(np.mean((mask > 0.12) & (mask < 0.88)))
-                alpha_cutout = 1 if mid_frac < 0.25 else 0
-                op_tex_id = _upload_mask_r8_array(mask, ('maya_ss_op_r8', t_sig, t_plug))
-                op_source = 1
-            else:
-                scalar_opacity = float(max(0.0, min(1.0, 1.0 - sum(t_const) / 3.0)))
+            op_tex_id, op_source, alpha_cutout, scalar_opacity = _extract_maya_transparency_opacity(t_src, t_plug, 'maya_ss_op_r8')
         else:
             t_rgb = _get_rgb(shader, 'outTransparency', (0.0, 0.0, 0.0))
             scalar_opacity = float(max(0.0, min(1.0, 1.0 - sum(t_rgb) / 3.0)))
@@ -8471,15 +9127,7 @@ def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
     scalar_opacity = 1.0
     t_src, t_plug = _source_node(shader, 'transparency')
     if t_src and cmds.objExists(t_src):
-        t_const, t_arr, t_sig = _evaluate_color_source(t_src, out_plug=t_plug)
-        if t_arr is not None:
-            mask = np.clip(1.0 - (t_arr[..., 0] + t_arr[..., 1] + t_arr[..., 2]) / 3.0, 0.0, 1.0).astype(np.float32)
-            mid_frac = float(np.mean((mask > 0.12) & (mask < 0.88)))
-            alpha_cutout = 1 if mid_frac < 0.25 else 0
-            op_tex_id = _upload_mask_r8_array(mask, ('maya_transp_op_r8', t_sig, t_plug))
-            op_source = 1
-        else:
-            scalar_opacity = float(max(0.0, min(1.0, 1.0 - sum(t_const) / 3.0)))
+        op_tex_id, op_source, alpha_cutout, scalar_opacity = _extract_maya_transparency_opacity(t_src, t_plug, 'maya_transp_op_r8')
     else:
         t_rgb = _get_rgb(shader, 'transparency', (0.0, 0.0, 0.0))
         scalar_opacity = float(max(0.0, min(1.0, 1.0 - sum(t_rgb) / 3.0)))
@@ -9072,7 +9720,8 @@ def _patch_pbr_scalar_spec(spec):
     spec['pbr_subsurface'] = sw
     if sw > 0.0 and spec.get('shadow_tex_id', -1) < 0 and not _source_node(shader, 'subsurfaceColor')[0]:
         spec['shadow_color'] = _get_rgb(shader, 'subsurfaceColor', (1.0, 1.0, 1.0))
-    spec['pbr_sss_radius'] = _get_rgb(shader, 'subsurfaceRadius', (1.0, 1.0, 1.0))
+    if not _source_node(shader, 'subsurfaceRadius')[0]:
+        spec['pbr_sss_radius'] = _get_rgb(shader, 'subsurfaceRadius', (1.0, 1.0, 1.0))
     spec['pbr_sss_scale'] = max(0.0, _get_float(shader, 'subsurfaceScale', 1.0))
     spec['pbr_sss_aniso'] = max(-0.95, min(0.95, _get_float(shader, 'subsurfaceAnisotropy', 0.0)))
     spec['pbr_sss_type'] = int(_get_float(shader, 'subsurfaceType', 1.0))
@@ -9137,6 +9786,7 @@ def sync(force=False):
         if dirty_active and dirty_active.issubset(_sg_to_bucket_idx.keys()):
             _sync_eval_cache.clear()
             _sync_dep_cache.clear()
+            _sync_udim_cache.clear()
             _in_sync_eval = True
             mat_ok = True
             updated_specs = []
@@ -9171,6 +9821,7 @@ def sync(force=False):
                 _in_sync_eval = False
                 _sync_eval_cache.clear()
                 _sync_dep_cache.clear()
+                _sync_udim_cache.clear()
             if mat_ok and updated_specs:
                 all_pushed = True
                 for sg, b_idx, spec in updated_specs:
@@ -9323,6 +9974,7 @@ def sync(force=False):
     _sync_eval_cache.clear()
     _sync_dep_cache.clear()
     _sync_stat_cache.clear()
+    _sync_udim_cache.clear()
     _sync_acescg = None
     _sync_acescg = _is_acescg_workspace()
     _in_sync_eval = True
@@ -9349,6 +10001,7 @@ def sync(force=False):
         _sync_eval_cache.clear()
         _sync_dep_cache.clear()
         _sync_stat_cache.clear()
+        _sync_udim_cache.clear()
         _sync_acescg = None
     _active_sgs.clear()
     _active_sgs.update(used_sgs)

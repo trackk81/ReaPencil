@@ -173,6 +173,21 @@ struct RtxToonData {
     float4x4 projMatrix;
 };
 
+static const int kUdimTexIdBase = 2048;
+static const uint kMaxUdimSets = 512u;
+static const uint kMaxUdimTileEntries = 8192u;
+
+struct RtxUdimSet {
+    int minU;
+    int minV;
+    int cols;
+    int rows;
+    uint tableOffset;
+    int fallbackTexIdx;
+    uint flags;
+    uint pad;
+};
+
 cbuffer FrameCB : register(b0) {
     float4x4 gInvViewProj;
     float4x4 gViewProj;
@@ -253,6 +268,8 @@ StructuredBuffer<RtxWorldProjLayer> gProjLayers : register(t11);
 StructuredBuffer<uint> gInstanceFirstTri : register(t12);
 StructuredBuffer<RtxToonData> gToonData : register(t13);
 StructuredBuffer<RtxMeshLightTri> gMeshLightTris : register(t14);
+StructuredBuffer<RtxUdimSet> gUdimSets : register(t15);
+StructuredBuffer<int> gUdimTileMap : register(t16);
 
 bool isLightLinked(uint objId, uint lightIdx) {
     if (gLightLinkObjCount == 0u || objId >= gLightLinkObjCount) return true;
@@ -367,6 +384,7 @@ float evalLightBlockers(RtxLight lt, float3 pos, float3 lightPos) {
 // Bindless material textures (unbounded descriptor table in space1)
 Texture2D<float4> gTextures[] : register(t0, space1);
 SamplerState gLinearWrap : register(s0);
+SamplerState gLinearClamp : register(s1);
 
 RWTexture2D<float4> gAccumColor : register(u0);
 RWTexture2D<float4> gAlbedoOut : register(u1);
@@ -480,9 +498,67 @@ float3 sampleSkyDirection(float2 xi, out float3 skyRad, out float skyPdf) {
     return dWorld;
 }
 
-// --- Material Texture Sampling ---
+// --- Material Texture Sampling (supports both standard bindless IDs < 2048 and virtual UDIM sets >= 2048) ---
+int lookupUdimTile(RtxUdimSet u, int du, int dv) {
+    if (du < 0 || du >= u.cols || dv < 0 || dv >= u.rows) return -1;
+    uint mapIdx = u.tableOffset + (uint)(dv * u.cols + du);
+    if (mapIdx >= kMaxUdimTileEntries) return -1;
+    return gUdimTileMap[mapIdx];
+}
+
 float4 sampleMatTex(int texIdx, float2 uv) {
     if (texIdx < 0) return float4(1.0f, 1.0f, 1.0f, 1.0f);
+    if (texIdx >= kUdimTexIdBase) {
+        uint udimIdx = (uint)(texIdx - kUdimTexIdBase);
+        if (udimIdx >= kMaxUdimSets) return float4(1.0f, 1.0f, 1.0f, 1.0f);
+        RtxUdimSet u = gUdimSets[udimIdx];
+        if (u.cols <= 0 || u.rows <= 0) {
+            int fb = u.fallbackTexIdx;
+            if (fb >= 0 && fb < kUdimTexIdBase) {
+                return gTextures[NonUniformResourceIndex(fb)].SampleLevel(gLinearClamp, saturate(uv), 0);
+            }
+            return float4(1.0f, 1.0f, 1.0f, 1.0f);
+        }
+        int tileU = (int)floor(uv.x);
+        int tileV = (int)floor(uv.y);
+        float2 localUv = uv - float2((float)tileU, (float)tileV);
+        int du = tileU - u.minU;
+        int dv = tileV - u.minV;
+        int resolvedTex = lookupUdimTile(u, du, dv);
+        // Handle barycentric precision jitter across integer tile boundaries (both upper and lower edges)
+        if (resolvedTex < 0) {
+            int stepU = (localUv.x < 1e-4f) ? -1 : ((localUv.x > 1.0f - 1e-4f) ? 1 : 0);
+            int stepV = (localUv.y < 1e-4f) ? -1 : ((localUv.y > 1.0f - 1e-4f) ? 1 : 0);
+            if (stepU != 0) {
+                int cand = lookupUdimTile(u, du + stepU, dv);
+                if (cand >= 0) {
+                    resolvedTex = cand;
+                    localUv.x = (stepU < 0) ? 1.0f : 0.0f;
+                }
+            }
+            if (resolvedTex < 0 && stepV != 0) {
+                int cand = lookupUdimTile(u, du, dv + stepV);
+                if (cand >= 0) {
+                    resolvedTex = cand;
+                    localUv.y = (stepV < 0) ? 1.0f : 0.0f;
+                }
+            }
+            if (resolvedTex < 0 && stepU != 0 && stepV != 0) {
+                int cand = lookupUdimTile(u, du + stepU, dv + stepV);
+                if (cand >= 0) {
+                    resolvedTex = cand;
+                    localUv = float2((stepU < 0) ? 1.0f : 0.0f, (stepV < 0) ? 1.0f : 0.0f);
+                }
+            }
+        }
+        if (resolvedTex >= 0 && resolvedTex < kUdimTexIdBase) {
+            return gTextures[NonUniformResourceIndex(resolvedTex)].SampleLevel(gLinearClamp, localUv, 0);
+        }
+        if (u.fallbackTexIdx >= 0 && u.fallbackTexIdx < kUdimTexIdBase) {
+            return gTextures[NonUniformResourceIndex(u.fallbackTexIdx)].SampleLevel(gLinearClamp, saturate(localUv), 0);
+        }
+        return float4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
     return gTextures[NonUniformResourceIndex(texIdx)].SampleLevel(gLinearWrap, uv, 0);
 }
 
@@ -2723,10 +2799,10 @@ void integrateMeshVolumeSegment(
 ) {
     float baseD = max(vm.baseWeight, 0.0f);
     if (baseD <= 1e-7f || segLen <= 1e-4f) return;
-    float clampedLen = min(segLen, 1000.0f);
+    float clampedLen = min(segLen, 50000.0f);
     bool hasNoise = (vm.transProjLayer >= 0);
     bool fastMode = ((gSceneFlags & 2u) != 0u);
-    uint steps = hasNoise ? (fastMode ? 6u : 12u) : (fastMode ? 2u : 4u);
+    uint steps = hasNoise ? (fastMode ? 6u : 12u) : (fastMode ? 4u : 8u);
     if (bounce > 0u) steps = min(steps, 2u);
     float stepLen = clampedLen / float(steps);
     float3 transCol = clamp(vm.transColor, float3(1e-4f, 1e-4f, 1e-4f), float3(1.0f, 1.0f, 1.0f));
@@ -3613,7 +3689,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             // Real-time Arnold aiStandardVolume mesh volume integration along [rayOrig, hit]
             if (inVolMesh) {
                 if (bounce == 0u) crossedPrimaryVolMesh = true;
-                float volSegLen = hit.valid ? hit.t : 250.0f;
+                float volSegLen = hit.valid ? hit.t : 50000.0f;
                 if (pathIsPrimarySpec) {
                     integrateMeshVolumeSegment(rayOrig, rayDir, volSegLen, gMaterials[volMeshMatId], bounce, rng, throughput, radSpec, hitAlpha, sampleAlpha);
                 } else {

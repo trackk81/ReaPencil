@@ -111,6 +111,8 @@ constexpr uint32_t kDescProjLayers = 40;
 constexpr uint32_t kDescInstanceFirstTri = 41;
 constexpr uint32_t kDescToonData = 42;
 constexpr uint32_t kDescMeshLightTris = 43;
+constexpr uint32_t kDescUdimSets = 44;
+constexpr uint32_t kDescUdimTileMap = 45;
 constexpr uint32_t kDescBindlessBase = 48;
 constexpr uint32_t kDescHeapSize = kDescBindlessBase + kMaxBindlessTextures;
 
@@ -2476,6 +2478,11 @@ struct RtxEngine::Impl {
     uint8_t* meshLightTriBufPtr = nullptr;
     uint32_t meshLightTriCap = 0;
     uint64_t lastMeshLightTriHash = 0;
+    ComPtr<ID3D12Resource> udimSetBuf;
+    uint8_t* udimSetBufPtr = nullptr;
+    ComPtr<ID3D12Resource> udimTileMapBuf;
+    uint8_t* udimTileMapBufPtr = nullptr;
+    uint64_t lastUdimTableHash = 0;
 
     // Scene geometry & BVH (Static + Dynamic ALLOW_UPDATE BLASes)
     struct DynBlasRecord {
@@ -3234,7 +3241,7 @@ struct RtxEngine::Impl {
 
         D3D12_DESCRIPTOR_RANGE1 rLightLink = {};
         rLightLink.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        rLightLink.NumDescriptors = 6; // t9=gLightLinkMasks, t10=gLightBlockers, t11=gProjLayers, t12=gInstanceFirstTri, t13=gToonData, t14=gMeshLightTris
+        rLightLink.NumDescriptors = 8; // t9=gLightLinkMasks, t10=gLightBlockers, t11=gProjLayers, t12=gInstanceFirstTri, t13=gToonData, t14=gMeshLightTris, t15=gUdimSets, t16=gUdimTileMap
         rLightLink.BaseShaderRegister = 9;
         rLightLink.RegisterSpace = 0;
         rLightLink.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
@@ -3266,22 +3273,31 @@ struct RtxEngine::Impl {
         ptParams[4].DescriptorTable.pDescriptorRanges = &rLightLink;
         ptParams[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-        D3D12_STATIC_SAMPLER_DESC samp = {};
-        samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-        samp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-        samp.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-        samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-        samp.MaxLOD = D3D12_FLOAT32_MAX;
-        samp.ShaderRegister = 0;
-        samp.RegisterSpace = 0;
-        samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_STATIC_SAMPLER_DESC samps[2] = {};
+        samps[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        samps[0].AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        samps[0].AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        samps[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        samps[0].MaxLOD = D3D12_FLOAT32_MAX;
+        samps[0].ShaderRegister = 0;
+        samps[0].RegisterSpace = 0;
+        samps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        samps[1].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        samps[1].AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samps[1].AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samps[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samps[1].MaxLOD = D3D12_FLOAT32_MAX;
+        samps[1].ShaderRegister = 1;
+        samps[1].RegisterSpace = 0;
+        samps[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC ptRsDesc = {};
         ptRsDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
         ptRsDesc.Desc_1_1.NumParameters = 5;
         ptRsDesc.Desc_1_1.pParameters = ptParams;
-        ptRsDesc.Desc_1_1.NumStaticSamplers = 1;
-        ptRsDesc.Desc_1_1.pStaticSamplers = &samp;
+        ptRsDesc.Desc_1_1.NumStaticSamplers = 2;
+        ptRsDesc.Desc_1_1.pStaticSamplers = samps;
 
         ComPtr<ID3DBlob> rsBlob, errBlob;
         if (FAILED(fnSerializeRS(&ptRsDesc, &rsBlob, &errBlob))) {
@@ -3391,6 +3407,24 @@ struct RtxEngine::Impl {
             }
             writeBufferSrv(kDescInstanceFirstTri, instanceFirstTriBuf.Get(), 64u, sizeof(uint32_t));
         }
+        // Persistent upload buffers for real-time UDIM lookup tables (t15=gUdimSets, t16=gUdimTileMap)
+        const size_t udimSetBytes = static_cast<size_t>(kMaxUdimSets) * sizeof(RtxUdimSet);
+        const size_t udimMapBytes = static_cast<size_t>(kMaxUdimTileEntries) * sizeof(int32_t);
+        if (!createUploadBuffer(nullptr, udimSetBytes, udimSetBuf)) return false;
+        if (!createUploadBuffer(nullptr, udimMapBytes, udimTileMapBuf)) return false;
+        udimSetBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&udimSetBufPtr));
+        udimTileMapBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&udimTileMapBufPtr));
+        if (udimSetBufPtr) {
+            RtxUdimSet* sets = reinterpret_cast<RtxUdimSet*>(udimSetBufPtr);
+            for (uint32_t i = 0; i < kMaxUdimSets; ++i) {
+                sets[i] = { 0, 0, 0, 0, 0u, -1, 0u, 0u };
+            }
+        }
+        if (udimTileMapBufPtr) {
+            std::memset(udimTileMapBufPtr, 0xFF, udimMapBytes); // int32(-1)
+        }
+        writeBufferSrv(kDescUdimSets, udimSetBuf.Get(), kMaxUdimSets, sizeof(RtxUdimSet));
+        writeBufferSrv(kDescUdimTileMap, udimTileMapBuf.Get(), kMaxUdimTileEntries, sizeof(int32_t));
 
         // Create 1x1 white dummy texture & dummy sky buffers so all descriptors are valid immediately
         cmdAlloc->Reset();
@@ -3450,6 +3484,8 @@ struct RtxEngine::Impl {
         if (projLayerBuf && projLayerBufPtr) { projLayerBuf->Unmap(0, nullptr); projLayerBufPtr = nullptr; }
         if (toonDataBuf && toonDataBufPtr) { toonDataBuf->Unmap(0, nullptr); toonDataBufPtr = nullptr; }
         if (meshLightTriBuf && meshLightTriBufPtr) { meshLightTriBuf->Unmap(0, nullptr); meshLightTriBufPtr = nullptr; }
+        if (udimSetBuf && udimSetBufPtr) { udimSetBuf->Unmap(0, nullptr); udimSetBufPtr = nullptr; }
+        if (udimTileMapBuf && udimTileMapBufPtr) { udimTileMapBuf->Unmap(0, nullptr); udimTileMapBufPtr = nullptr; }
         if (dynVbStaging && dynVbStagingPtr) { dynVbStaging->Unmap(0, nullptr); dynVbStagingPtr = nullptr; }
         if (ovVbStaging && ovVbStagingPtr) { ovVbStaging->Unmap(0, nullptr); ovVbStagingPtr = nullptr; }
         if (ovIbStaging && ovIbStagingPtr) { ovIbStaging->Unmap(0, nullptr); ovIbStagingPtr = nullptr; }
@@ -3484,6 +3520,7 @@ struct RtxEngine::Impl {
         totalVertCount = staticVertCount = dynVertCount = 0;
         frameCbBuf.Reset(); denoiseCbBuf.Reset(); lightBuf.Reset(); lightLinkBuf.Reset(); lightBlockerBuf.Reset(); projLayerBuf.Reset(); toonDataBuf.Reset();
         meshLightTriBuf.Reset(); meshLightTriCap = 0; lastMeshLightTriHash = 0;
+        udimSetBuf.Reset(); udimTileMapBuf.Reset(); lastUdimTableHash = 0;
         ptPso.Reset(); ptRootSig.Reset(); denoisePso.Reset(); denoiseRootSig.Reset();
         descHeap.Reset();
         if (fenceEvent) { CloseHandle(fenceEvent); fenceEvent = nullptr; }
@@ -7697,6 +7734,46 @@ void RtxEngine::uploadMeshLightTris(const RtxMeshLightTri* tris, uint32_t count)
         std::memcpy(m_impl->meshLightTriBufPtr, tris, static_cast<size_t>(clamped) * sizeof(RtxMeshLightTri));
     }
     m_impl->lastMeshLightTriHash = h;
+    m_impl->sampleIdx = 0;
+    m_impl->oidnAuxDirty = true;
+}
+
+void RtxEngine::uploadUdimTables(const RtxUdimSet* sets, uint32_t setCount, const int32_t* tileMap, uint32_t tileMapCount) {
+    if (!m_impl || !m_impl->available || !m_impl->udimSetBufPtr || !m_impl->udimTileMapBufPtr) return;
+    uint32_t clampedSets = (sets && setCount > 0u) ? std::min(setCount, kMaxUdimSets) : 0u;
+    uint32_t clampedMap = (tileMap && tileMapCount > 0u) ? std::min(tileMapCount, kMaxUdimTileEntries) : 0u;
+    uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(clampedSets) << 32u) ^ static_cast<uint64_t>(clampedMap);
+    if (clampedSets > 0u) {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(sets);
+        const size_t nWords = (static_cast<size_t>(clampedSets) * sizeof(RtxUdimSet)) / sizeof(uint32_t);
+        for (size_t i = 0; i < nWords; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+    }
+    if (clampedMap > 0u) {
+        for (uint32_t i = 0; i < clampedMap; ++i) {
+            h ^= static_cast<uint64_t>(static_cast<uint32_t>(tileMap[i]));
+            h *= 1099511628211ULL;
+        }
+    }
+    if (h == m_impl->lastUdimTableHash) return;
+    if (m_impl->dx12InFlight) m_impl->waitGpu();
+    RtxUdimSet* dstSets = reinterpret_cast<RtxUdimSet*>(m_impl->udimSetBufPtr);
+    if (clampedSets > 0u) {
+        std::memcpy(dstSets, sets, static_cast<size_t>(clampedSets) * sizeof(RtxUdimSet));
+    }
+    for (uint32_t i = clampedSets; i < kMaxUdimSets; ++i) {
+        dstSets[i] = { 0, 0, 0, 0, 0u, -1, 0u, 0u };
+    }
+    int32_t* dstMap = reinterpret_cast<int32_t*>(m_impl->udimTileMapBufPtr);
+    if (clampedMap > 0u) {
+        std::memcpy(dstMap, tileMap, static_cast<size_t>(clampedMap) * sizeof(int32_t));
+    }
+    if (clampedMap < kMaxUdimTileEntries) {
+        std::memset(dstMap + clampedMap, 0xFF, static_cast<size_t>(kMaxUdimTileEntries - clampedMap) * sizeof(int32_t));
+    }
+    m_impl->lastUdimTableHash = h;
     m_impl->sampleIdx = 0;
     m_impl->oidnAuxDirty = true;
 }

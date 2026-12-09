@@ -679,7 +679,26 @@ static unsigned gUploadedMatRev = ~0u;
 static unsigned gSceneGeomGeneration = 0;
 static std::string gLastError;
 
+struct UdimSetSlot {
+    int32_t minU = 0;
+    int32_t minV = 0;
+    int32_t cols = 0;
+    int32_t rows = 0;
+    int32_t fallbackTexId = -1;
+    std::vector<int32_t> tiles;
+};
+
 static std::vector<TextureSlot> gTextures;
+static std::vector<UdimSetSlot> gUdimSlots;
+
+static int resolveVp2TexId(int texId) {
+    if (texId >= reatoon_rtx::kUdimTexIdBase) {
+        size_t idx = static_cast<size_t>(texId - reatoon_rtx::kUdimTexIdBase);
+        if (idx < gUdimSlots.size()) return gUdimSlots[idx].fallbackTexId;
+        return -1;
+    }
+    return texId;
+}
 static std::vector<std::unique_ptr<ToonBucket>> gPendingBuckets;
 static std::vector<std::unique_ptr<ToonBucket>> gActiveBuckets;
 static std::unordered_map<unsigned long long, MeshMaterialLookup> gPendingMeshMap;
@@ -2424,6 +2443,7 @@ static void releaseTextures() {
         slot.uploaded = ~0u;
     }
     gTextures.clear();
+    gUdimSlots.clear();
 }
 
 static void releaseMultiShaderMeshes() {
@@ -3733,9 +3753,10 @@ static void bindMaterialUniforms(MShaderInstance* shader, const MaterialParams& 
 
     auto bindTex = [&](int texId, const char* texParam, const char* flagParam) {
         bool bound = false;
-        if (texId >= 0 && static_cast<size_t>(texId) < gTextures.size() && gTextures[texId].texture) {
+        int resolvedId = resolveVp2TexId(texId);
+        if (resolvedId >= 0 && static_cast<size_t>(resolvedId) < gTextures.size() && gTextures[resolvedId].texture) {
             MTextureAssignment assign;
-            assign.texture = gTextures[texId].texture;
+            assign.texture = gTextures[resolvedId].texture;
             bound = static_cast<bool>(shader->setParameter(texParam, assign));
         }
         shader->setParameter(flagParam, bound);
@@ -4758,10 +4779,30 @@ static bool isPathInIsolateList(const MDagPath& path, const MSelectionList& isoL
     return isPathInIsoKeys(path, tmpKeys);
 }
 
+static bool isEntryVolumeMesh(const MeshMaterialLookup& entry) {
+    auto isVolBucket = [](int bi) -> bool {
+        return bi >= 0 && static_cast<size_t>(bi) < gActiveBuckets.size() &&
+               gActiveBuckets[static_cast<size_t>(bi)] &&
+               gActiveBuckets[static_cast<size_t>(bi)]->params.pbrIsVolume;
+    };
+    if (isVolBucket(entry.fullBucket)) return true;
+    for (const auto& pb : entry.partialBuckets) {
+        if (isVolBucket(pb.bucketIdx)) return true;
+    }
+    return false;
+}
+
+static bool isDagPathVolumeMesh(const MDagPath& path) {
+    auto it = gActiveMeshMap.find(dagPathKey(path));
+    return (it != gActiveMeshMap.end()) && isEntryVolumeMesh(it->second);
+}
+
 // Full Maya viewport shaded visibility check:
 // honors Ctrl+H (visibility), lodVisibility, Display Layer V=off (drawOverride),
 // direct Drawing Overrides, Display Layer Template (T), and Shading-off wireframe layers!
-static bool isDagPathShadedVisible(const MDagPath& path) {
+// For aiStandardVolume meshes, allowWireframe=true honors Arnold behavior where artists set
+// overrideShading=False / Template so fog cubes stay wireframe in VP2 while still rendering!
+static bool isDagPathShadedVisible(const MDagPath& path, bool allowWireframe = false) {
     if (!path.isValid() || !path.isVisible()) return false;
     MDagPath cur = path;
     MStatus st;
@@ -4769,9 +4810,11 @@ static bool isDagPathShadedVisible(const MDagPath& path) {
         MFnDependencyNode fn(cur.node(), &st);
         if (st && readBoolPlug(fn, "overrideEnabled", false)) {
             if (!readBoolPlug(fn, "overrideVisibility", true)) return false;
-            if (!readBoolPlug(fn, "overrideShading", true)) return false;
-            MPlug dtPlug = fn.findPlug("overrideDisplayType", true, &st);
-            if (st && dtPlug.asInt() == 1) return false; // 1 = Template (wireframe only)
+            if (!allowWireframe) {
+                if (!readBoolPlug(fn, "overrideShading", true)) return false;
+                MPlug dtPlug = fn.findPlug("overrideDisplayType", true, &st);
+                if (st && dtPlug.asInt() == 1) return false; // 1 = Template (wireframe only)
+            }
         }
         if (!cur.pop()) break;
     }
@@ -9519,7 +9562,7 @@ static void collectLiveInstances(
                     cs = rm.csAnim ? ent->plugCs.asBool() : rm.cachedCs;
                 }
             } else {
-                v = isDagPathShadedVisible(rm.dagPath);
+                v = isDagPathShadedVisible(rm.dagPath, isDagPathVolumeMesh(rm.dagPath));
                 if (v) {
                     if (!rm.pvCsResolved) {
                         MStatus pSt;
@@ -9800,6 +9843,44 @@ static void buildRtxMaterialsAndTextures(
         gRtxAsync.waitIdle();
         gRtxEngine.uploadToonData(gRtxActiveToonData.data(), static_cast<uint32_t>(gRtxActiveToonData.size()));
     }
+    {
+        std::vector<reatoon_rtx::RtxUdimSet> udimSets;
+        std::vector<int32_t> udimTileMap;
+        udimSets.reserve(gUdimSlots.size());
+        for (size_t ui = 0; ui < gUdimSlots.size() && ui < reatoon_rtx::kMaxUdimSets; ++ui) {
+            const auto& slot = gUdimSlots[ui];
+            reatoon_rtx::RtxUdimSet s = {};
+            s.minU = slot.minU;
+            s.minV = slot.minV;
+            s.cols = slot.cols;
+            s.rows = slot.rows;
+            s.fallbackTexIdx = slot.fallbackTexId;
+            s.flags = 0u;
+            s.pad = 0u;
+            const size_t need = (slot.cols > 0 && slot.rows > 0)
+                ? static_cast<size_t>(slot.cols) * static_cast<size_t>(slot.rows)
+                : 0u;
+            if (need > 0u && udimTileMap.size() + need <= reatoon_rtx::kMaxUdimTileEntries) {
+                s.tableOffset = static_cast<uint32_t>(udimTileMap.size());
+                for (size_t k = 0; k < need; ++k) {
+                    int32_t tid = (k < slot.tiles.size()) ? slot.tiles[k] : -1;
+                    udimTileMap.push_back(tid);
+                }
+            } else {
+                s.cols = 0;
+                s.rows = 0;
+                s.tableOffset = 0u;
+            }
+            udimSets.push_back(s);
+        }
+        gRtxAsync.waitIdle();
+        gRtxEngine.uploadUdimTables(
+            udimSets.empty() ? nullptr : udimSets.data(),
+            static_cast<uint32_t>(udimSets.size()),
+            udimTileMap.empty() ? nullptr : udimTileMap.data(),
+            static_cast<uint32_t>(udimTileMap.size())
+        );
+    }
 
     outTextures.assign(gTextures.size(), reatoon_rtx::RtxTextureUpload{});
     for (size_t i = 0; i < gTextures.size(); ++i) {
@@ -9883,7 +9964,7 @@ static bool syncRtxSceneFromMaya(
         return h ^ v;
     };
     auto readVisFlags = [&](const MDagPath& path, bool& outVis, bool& outPv, bool& outCs) {
-        outVis = isDagPathShadedVisible(path) && (!hasIsoFilter || isPathInIsoKeys(path, isoKeys));
+        outVis = isDagPathShadedVisible(path, isDagPathVolumeMesh(path)) && (!hasIsoFilter || isPathInIsoKeys(path, isoKeys));
         if (!outVis) { outPv = false; outCs = false; return; }
         MStatus st;
         MFnDependencyNode fn(path.node(), &st);
@@ -9952,6 +10033,7 @@ static bool syncRtxSceneFromMaya(
             }
             entry.visPlugsCached = true;
         }
+        const bool entryIsVol = isEntryVolumeMesh(entry);
         for (const auto& ov : entry.ancestorOvrPlugs) {
             if (!ov.en.isNull() && ov.en.asBool()) {
                 if (!ov.vis.isNull() && !ov.vis.asBool()) {
@@ -9959,12 +10041,12 @@ static bool syncRtxSceneFromMaya(
                     entry.cachedVis = entry.cachedPv = entry.cachedCs = false;
                     return;
                 }
-                if (!ov.shading.isNull() && !ov.shading.asBool()) {
+                if (!entryIsVol && !ov.shading.isNull() && !ov.shading.asBool()) {
                     outVis = outPv = outCs = false;
                     entry.cachedVis = entry.cachedPv = entry.cachedCs = false;
                     return;
                 }
-                if (!ov.dispType.isNull() && ov.dispType.asInt() == 1) {
+                if (!entryIsVol && !ov.dispType.isNull() && ov.dispType.asInt() == 1) {
                     outVis = outPv = outCs = false;
                     entry.cachedVis = entry.cachedPv = entry.cachedCs = false;
                     return;
@@ -11205,7 +11287,7 @@ static bool syncRtxSceneFromMaya(
             continue;
         }
 
-        if (!isDagPathShadedVisible(entry.dagPath)) continue;
+        if (!isDagPathShadedVisible(entry.dagPath, isEntryVolumeMesh(entry))) continue;
         visited.insert(kv.first);
 
         bool isDyn = (motionClass == 2);
@@ -16018,6 +16100,33 @@ extern "C" __declspec(dllexport) void rp_toon_set_texture_r8(unsigned id, const 
         slot.rtxRgba8[i * 4 + 2] = v;
         slot.rtxRgba8[i * 4 + 3] = 255;
     }
+}
+
+extern "C" __declspec(dllexport) void rp_toon_clear_udim_sets() {
+    gUdimSlots.clear();
+}
+
+extern "C" __declspec(dllexport) int rp_toon_set_udim_set(
+    unsigned udimIdx, int minU, int minV, int cols, int rows,
+    const int* tileTexIds, int count, int fallbackTexId
+) {
+    if (udimIdx >= reatoon_rtx::kMaxUdimSets) return -1;
+    if (cols <= 0 || rows <= 0 || cols > 64 || rows > 64) return -1;
+    const size_t need = static_cast<size_t>(cols) * static_cast<size_t>(rows);
+    if (!tileTexIds || count < static_cast<int>(need)) return -1;
+    if (gUdimSlots.size() <= udimIdx) gUdimSlots.resize(static_cast<size_t>(udimIdx) + 1u);
+    auto& slot = gUdimSlots[udimIdx];
+    slot.minU = minU;
+    slot.minV = minV;
+    slot.cols = cols;
+    slot.rows = rows;
+    slot.fallbackTexId = (fallbackTexId >= 0 && fallbackTexId < reatoon_rtx::kUdimTexIdBase) ? fallbackTexId : -1;
+    slot.tiles.resize(need);
+    for (size_t i = 0; i < need; ++i) {
+        int tid = tileTexIds[i];
+        slot.tiles[i] = (tid >= 0 && tid < reatoon_rtx::kUdimTexIdBase) ? tid : -1;
+    }
+    return reatoon_rtx::kUdimTexIdBase + static_cast<int>(udimIdx);
 }
 
 extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
