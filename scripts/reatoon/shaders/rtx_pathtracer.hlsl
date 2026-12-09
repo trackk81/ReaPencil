@@ -664,6 +664,105 @@ float evalCellNoise3D(float3 p, float randomness, float amplitude, int mode) {
     return saturate(v * max(amplitude, 0.0f));
 }
 
+// --- Real-Time Per-Pixel 2D Maya/Arnold MayaFractal (infinite resolution, Arnold-compatible fBM) ---
+float gradNoise2D(float2 p) {
+    int2 i = (int2)floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    float n00, n10, n01, n11;
+    {
+        uint h = (uint)i.x * 374761393u + (uint)i.y * 668265263u;
+        h = (h ^ (h >> 13u)) * 1274126177u; h ^= (h >> 16u);
+        float a = float(h & 0xFFFFu) * (6.2831853f / 65536.0f);
+        n00 = cos(a) * f.x + sin(a) * f.y;
+    }
+    {
+        uint h = (uint)(i.x + 1) * 374761393u + (uint)i.y * 668265263u;
+        h = (h ^ (h >> 13u)) * 1274126177u; h ^= (h >> 16u);
+        float a = float(h & 0xFFFFu) * (6.2831853f / 65536.0f);
+        n10 = cos(a) * (f.x - 1.0f) + sin(a) * f.y;
+    }
+    {
+        uint h = (uint)i.x * 374761393u + (uint)(i.y + 1) * 668265263u;
+        h = (h ^ (h >> 13u)) * 1274126177u; h ^= (h >> 16u);
+        float a = float(h & 0xFFFFu) * (6.2831853f / 65536.0f);
+        n01 = cos(a) * f.x + sin(a) * (f.y - 1.0f);
+    }
+    {
+        uint h = (uint)(i.x + 1) * 374761393u + (uint)(i.y + 1) * 668265263u;
+        h = (h ^ (h >> 13u)) * 1274126177u; h ^= (h >> 16u);
+        float a = float(h & 0xFFFFu) * (6.2831853f / 65536.0f);
+        n11 = cos(a) * (f.x - 1.0f) + sin(a) * (f.y - 1.0f);
+    }
+    return lerp(lerp(n00, n10, u.x), lerp(n01, n11, u.x), u.y) * 1.41421356f;
+}
+
+float evalMayaFractal2D(float2 uv, float4 v0, float4 v1, float4 v2, float4 v3, out bool outOutside) {
+    // v0: (repeatU, repeatV, offsetU, offsetV)
+    // v1: (cosRot, sinRot, amplitude, ratio)
+    // v2: (threshold, freqRatio, levelMin, levelMax)
+    // v3: (timeVal, flagsBitmask, seedOffset, pad)
+    // flagsBitmask: bit0=inflection, bit1=animated, bit2=wrapU, bit3=wrapV, bit4=mirrorU, bit5=mirrorV, bit6=stagger
+    uint fbits = (uint)round(v3.y);
+    bool inflection = ((fbits & 1u) != 0u);
+    bool wrapU = ((fbits & 4u) != 0u);
+    bool wrapV = ((fbits & 8u) != 0u);
+    bool mirrorU = ((fbits & 16u) != 0u);
+    bool mirrorV = ((fbits & 32u) != 0u);
+    bool stagger = ((fbits & 64u) != 0u);
+
+    float2 p = uv * v0.xy + v0.zw;
+    float2 c = p - float2(0.5f, 0.5f);
+    p = float2(c.x * v1.x - c.y * v1.y, c.x * v1.y + c.y * v1.x) + float2(0.5f, 0.5f);
+    outOutside = ((!wrapU && (p.x < 0.0f || p.x > 1.0f)) || (!wrapV && (p.y < 0.0f || p.y > 1.0f)));
+    if (outOutside) return 0.0f;
+
+    if (stagger) {
+        int row = (int)floor(p.y);
+        if ((abs(row) & 1) != 0) p.x += 0.5f;
+    }
+    if (mirrorU) {
+        int tx = (int)floor(p.x);
+        float fx = frac(p.x);
+        p.x = ((abs(tx) & 1) != 0) ? (1.0f - fx) : fx;
+    }
+    if (mirrorV) {
+        int ty = (int)floor(p.y);
+        float fy = frac(p.y);
+        p.y = ((abs(ty) & 1) != 0) ? (1.0f - fy) : fy;
+    }
+
+    float amplitude = max(v1.z, 0.0f);
+    float ratio = clamp(v1.w, 0.0f, 1.0f);
+    float threshold = v2.x;
+    float freqRatio = max(v2.y, 1.01f);
+    float hi = max(v2.z, v2.w);
+    int nOct = clamp((int)ceil(hi), 1, 14);
+
+    float acc = 0.0f;
+    float amp = 0.5f * amplitude;
+    float freq = 13.5f;
+    float maxFreq = 2048.0f / max(max(abs(v0.x), abs(v0.y)), 0.05f);
+    float seed = v3.z;
+    float tOff = v3.x;
+
+    [loop]
+    for (int i = 0; i < nOct; ++i) {
+        if (freq > maxFreq) break;
+        float aa = (freq <= 0.5f * maxFreq) ? 1.0f : saturate(2.0f - freq / (0.5f * maxFreq));
+        float fracW = saturate(hi - (float)i);
+        float w = amp * aa * fracW;
+        if (w > 1e-5f) {
+            float2 octOff = float2((float)i * 17.31f + seed + tOff * 0.73f, (float)i * 31.17f - seed * 0.61f + tOff * 1.13f);
+            float n = gradNoise2D(p * freq + octOff);
+            acc += inflection ? (abs(n) * w * 1.85f) : (n * w);
+        }
+        amp *= ratio;
+        freq *= freqRatio;
+    }
+    return inflection ? saturate(threshold + acc) : saturate(0.5f + threshold + acc);
+}
+
 // --- Hardware RT RayQuery Ambient Occlusion (aiAmbientOcclusion) ---
 float evalAmbientOcclusionDXR(float3 worldPos, float3 N, float farClip, float spread, float falloff, bool invertN, inout uint rng) {
     float3 aoN = normalize(invertN ? -N : N);
@@ -858,6 +957,21 @@ float4 evalWorldProjLayer(
         float4 v2 = projParamVec(pl.worldToProjUv, 2u);
         pCol = evalTriplanarDXR(pl.projTexIdx, worldPos, N, v0.xyz, v1.xyz, v2.xyz, v0.w);
         pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    } else if ((pl.flags & 524288u) != 0u) {
+        // Real-time per-pixel infinite-resolution 2D Maya/Arnold MayaFractal
+        float4 v0 = projParamVec(pl.worldToProjUv, 0u);
+        float4 v1 = projParamVec(pl.worldToProjUv, 1u);
+        float4 v2 = projParamVec(pl.worldToProjUv, 2u);
+        float4 v3 = projParamVec(pl.worldToProjUv, 3u);
+        bool isOutside = false;
+        float nv = evalMayaFractal2D(baseUv, v0, v1, v2, v3, isOutside);
+        if (isOutside) {
+            pVal = pl.outsideVal;
+            pCol = float4(pVal, pVal, pVal, pVal);
+        } else {
+            pCol = sampleLut1D(pl.projTexIdx, nv);
+            pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        }
     } else if ((pl.flags & 32768u) != 0u) {
         // Seamless 3D aiNoise / aiCellNoise
         float4 v0 = projParamVec(pl.worldToProjUv, 0u);
@@ -1422,7 +1536,7 @@ EvalMat evaluateMaterial(
         coatW = saturate(coatW * sampleMatTex(m.coatTexIdx, baseUv).r);
     }
     if (m.projLayerCount > 0u) {
-        const uint kDynMask = (2048u | 4096u | 8192u | 16384u | 32768u | 65536u | 131072u | 262144u);
+        const uint kDynMask = (2048u | 4096u | 8192u | 16384u | 32768u | 65536u | 131072u | 262144u | 524288u);
         [loop]
         for (uint pi = 0u; pi < m.projLayerCount; ++pi) {
             RtxWorldProjLayer pl = gProjLayers[m.projLayerStart + pi];

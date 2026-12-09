@@ -4149,6 +4149,8 @@ def _preblend_layered_textures(used_sgs):
             _sync_eval_cache[(node, 'outValue')] = (cached[0], cached[1], sig)
 
     # Wave 3: layeredTexture nodes in parallel (all child file/ramp/remapHsv/remapValue already warm in _subgraph_cache!)
+    # Skip layeredTexture nodes driven by GPU-evaluated projLayers (e.g. fractal/aiNoise/projection) so slider drags
+    # never waste CPU time running cmds.colorAtPoint or compositing 1024x1024 CPU textures!
     lt_nodes = [n for n in uniq_hist if cmds.objExists(n) and cmds.nodeType(n) == 'layeredTexture']
     if not lt_nodes:
         return
@@ -4156,6 +4158,22 @@ def _preblend_layered_textures(used_sgs):
     node_to_sig = {}
     for node in lt_nodes:
         try:
+            # Skip CPU pre-bake when RTX is active and this layeredTexture uses GPU projLayers (fractal/projection/aiNoise/etc.)
+            if rtx_enabled():
+                lt_idxs = cmds.getAttr(f'{node}.inputs', multiIndices=True) or []
+                has_gpu_layer = False
+                for lidx in lt_idxs:
+                    if not _get_bool(node, f'inputs[{lidx}].isVisible', True):
+                        continue
+                    for ch_attr in (f'inputs[{lidx}].color', f'inputs[{lidx}].alpha'):
+                        ch_src, ch_plug = _source_node(node, ch_attr)
+                        if ch_src and _extract_world_proj_chain(ch_src, out_plug=ch_plug) is not None:
+                            has_gpu_layer = True
+                            break
+                    if has_gpu_layer:
+                        break
+                if has_gpu_layer:
+                    continue
             active_layers, any_2d, th, tw = _collect_layered_texture(node, depth=0)
             if not active_layers or not any_2d:
                 continue
@@ -4365,7 +4383,8 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
         try:
             vals = cmds.colorAtPoint(node, o='RGB', su=res, sv=res, minU=0.0, maxU=1.0, minV=0.0, maxV=1.0)
             if vals and len(vals) == res * res * 3:
-                rgb = np.asarray(vals, dtype=np.float32).reshape(res, res, 3)
+                # Maya cmds.colorAtPoint(su, sv) iterates U outer, V inner -> transpose(1, 0, 2) to (V, U, 3)
+                rgb = np.asarray(vals, dtype=np.float32).reshape(res, res, 3).transpose(1, 0, 2)
                 out_arr = np.empty((res, res, 4), dtype=np.float32)
                 out_arr[..., :3] = np.clip(rgb, 0.0, 1.0)
                 out_arr[..., 3] = np.clip(0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2], 0.0, 1.0)
@@ -4435,7 +4454,8 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
         try:
             vals = cmds.colorAtPoint(node, o='RGB', su=res, sv=res, minU=0.0, maxU=1.0, minV=0.0, maxV=1.0)
             if vals and len(vals) == res * res * 3:
-                rgb = np.asarray(vals, dtype=np.float32).reshape(res, res, 3)
+                # Maya cmds.colorAtPoint(su, sv) iterates U outer, V inner -> transpose(1, 0, 2) to (V, U, 3)
+                rgb = np.asarray(vals, dtype=np.float32).reshape(res, res, 3).transpose(1, 0, 2)
                 out_arr = np.empty((res, res, 4), dtype=np.float32)
                 out_arr[..., :3] = np.clip(rgb, 0.0, 1.0)
                 out_arr[..., 3] = np.clip(0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2], 0.0, 1.0)
@@ -4682,18 +4702,14 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
     if ntype == 'remapHsv':
         # Supports whole .color connection OR per-channel .colorR/.colorG/.colorB connections (e.g. file.outAlpha -> colorR/G/B)
         src_n, src_plug = _source_node(node, 'color')
+        deferred_scalar_2d = None
         if src_n:
             c_in, arr_in, sig_in = _evaluate_color_source(src_n, depth + 1, out_plug=src_plug)
             if src_plug and ('Alpha' in src_plug or 'outValue' in src_plug):
                 sv, c2 = _extract_plug_scalar(arr_in, c_in, src_n, src_plug, depth + 1)
                 c_in = (float(sv), float(sv), float(sv))
-                if c2 is not None:
-                    arr_in = np.ones((c2.shape[0], c2.shape[1], 4), dtype=np.float32)
-                    arr_in[..., 0] = c2
-                    arr_in[..., 1] = c2
-                    arr_in[..., 2] = c2
-                else:
-                    arr_in = None
+                deferred_scalar_2d = c2
+                arr_in = None
                 sig_in = ('remapHsv_scalar', sig_in, src_plug)
         else:
             ch_srcs = [_source_node(node, f'color{ch}') for ch in ('R', 'G', 'B')]
@@ -4704,13 +4720,8 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
                     sv, c2 = _extract_plug_scalar(ca, cc, cs_n, cs_p, depth + 1)
                     c_in = (float(sv), float(sv), float(sv))
                     sig_in = ('remapHsv_ch_same', csig, cs_p)
-                    if c2 is not None:
-                        arr_in = np.ones((c2.shape[0], c2.shape[1], 4), dtype=np.float32)
-                        arr_in[..., 0] = c2
-                        arr_in[..., 1] = c2
-                        arr_in[..., 2] = c2
-                    else:
-                        arr_in = None
+                    deferred_scalar_2d = c2
+                    arr_in = None
                 else:
                     base_c = list(_get_rgb(node, 'color', (0.5, 0.5, 0.5)))
                     ch_2ds = [None, None, None]
@@ -4745,6 +4756,12 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
         cached = _subgraph_cache.get(sig)
         if cached is not None:
             return cached[0], cached[1], sig
+
+        if deferred_scalar_2d is not None:
+            arr_in = np.ones((deferred_scalar_2d.shape[0], deferred_scalar_2d.shape[1], 4), dtype=np.float32)
+            arr_in[..., 0] = deferred_scalar_2d
+            arr_in[..., 1] = deferred_scalar_2d
+            arr_in[..., 2] = deferred_scalar_2d
 
         if arr_in is None:
             rgb = np.array([[list(c_in)]], dtype=np.float32)
@@ -7772,6 +7789,81 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
             dyn_flags=32768,
         )
 
+    if nt == 'fractal':
+        # Real-time per-pixel infinite-resolution GPU MayaFractal (dyn_flags = 524288)
+        amp = max(0.0, _get_float(node, 'amplitude', 1.0))
+        ratio = max(0.0, min(1.0, _get_float(node, 'ratio', 0.707)))
+        threshold = _get_float(node, 'threshold', 0.0)
+        freq_ratio = max(1.01, _get_float(node, 'frequencyRatio', 2.0))
+        lmin = _get_float(node, 'levelMin', 2.0)
+        lmax = _get_float(node, 'levelMax', 9.0)
+        inflection = _get_bool(node, 'inflection', False)
+        invert = _get_bool(node, 'invert', False)
+        animated = _get_bool(node, 'animated', False)
+        time_val = _get_float(node, 'time', 0.0) if animated else 0.0
+        cgain = _get_rgb(node, 'colorGain', (1.0, 1.0, 1.0))
+        coff = _get_rgb(node, 'colorOffset', (0.0, 0.0, 0.0))
+        dcol = _get_rgb(node, 'defaultColor', (0.5, 0.5, 0.5))
+        p2d_node, _ = _source_node(node, 'uvCoord')
+        ru, rv, ou, ov, rot, rot_f, wu, wv = _get_place2d_params(node)
+        mirror_u = _get_bool(p2d_node, 'mirrorU', False) if (p2d_node and cmds.objExists(p2d_node)) else False
+        mirror_v = _get_bool(p2d_node, 'mirrorV', False) if (p2d_node and cmds.objExists(p2d_node)) else False
+        stagger = _get_bool(p2d_node, 'stagger', False) if (p2d_node and cmds.objExists(p2d_node)) else False
+        rot_rad = float(rot) + float(rot_f)
+        cos_r = math.cos(rot_rad)
+        sin_r = math.sin(rot_rad)
+        fbits = (
+            (1 if inflection else 0)
+            | (2 if animated else 0)
+            | (4 if wu else 0)
+            | (8 if wv else 0)
+            | (16 if mirror_u else 0)
+            | (32 if mirror_v else 0)
+            | (64 if stagger else 0)
+        )
+        # Deterministic per-node seed offset so distinct fractal nodes don't correlate
+        seed_h = 2166136261
+        for ch in node:
+            seed_h = ((seed_h ^ ord(ch)) * 16777619) & 0xFFFFFFFF
+        seed_off = float((seed_h % 10000) * 0.037)
+        t = np.linspace(0.0, 1.0, RAMP_WIDTH, dtype=np.float32)
+        if invert:
+            t = 1.0 - t
+        rgba = np.ones((1, RAMP_WIDTH, 4), dtype=np.float32)
+        if out_plug and 'Alpha' in out_plug:
+            again = _get_float(node, 'alphaGain', 1.0)
+            aoff = _get_float(node, 'alphaOffset', 0.0)
+            av = np.clip(t * again + aoff, 0.0, 1.0).astype(np.float32)
+            rgba[0, :, 0] = av
+            rgba[0, :, 1] = av
+            rgba[0, :, 2] = av
+            rgba[0, :, 3] = av
+        else:
+            rgba[0, :, 0] = np.clip(t * cgain[0] + coff[0], 0.0, 1.0)
+            rgba[0, :, 1] = np.clip(t * cgain[1] + coff[1], 0.0, 1.0)
+            rgba[0, :, 2] = np.clip(t * cgain[2] + coff[2], 0.0, 1.0)
+        mat16 = (
+            float(ru), float(rv), float(ou), float(ov),
+            float(cos_r), float(sin_r), float(amp), float(ratio),
+            float(threshold), float(freq_ratio), float(lmin), float(lmax),
+            float(time_val), float(fbits), float(seed_off), 1.0,
+        )
+        return dict(
+            mat16=mat16,
+            arr=rgba,
+            sig=('dxr_fractal2d', node, round(ru, 4), round(rv, 4), round(ou, 4), round(ov, 4),
+                 round(rot_rad, 4), round(amp, 4), round(ratio, 4), round(threshold, 4),
+                 round(freq_ratio, 4), round(lmin, 3), round(lmax, 3), round(time_val, 4),
+                 fbits, invert, tuple(round(x, 4) for x in cgain), tuple(round(x, 4) for x in coff),
+                 out_plug or ''),
+            clamp_outside=(not wu) or (not wv),
+            outside_rgb=dcol,
+            uv_mask_tex=-1,
+            uv_mask_is_alpha=False,
+            is_facing_ratio=False,
+            dyn_flags=524288,
+        )
+
     if nt == 'aiFacingRatio':
         bias = max(0.001, min(0.999, _get_float(node, 'bias', 0.5)))
         gain = max(0.001, min(0.999, _get_float(node, 'gain', 0.5)))
@@ -8384,8 +8476,13 @@ def _resolve_base_color_with_world_proj(shader, uv1_nodes, attr='baseColor'):
                         ac, aa, asig = _evaluate_color_source(a_src, out_plug=a_plug)
                         a_s, a_2d = _extract_plug_scalar(aa, ac, a_src, a_plug)
                         if a_2d is not None:
-                            a_rgba = np.repeat(np.clip(a_2d, 0.0, 1.0)[..., None], 4, axis=-1).astype(np.float32)
-                            uvm = _upload_texture_array(a_rgba, ('tex2d_a', asig, a_plug))
+                            uvm_key = ('tex2d_a', asig, a_plug)
+                            existing_uvm = _tex_cache.get(uvm_key)
+                            if existing_uvm is not None:
+                                uvm = existing_uvm[0]
+                            else:
+                                a_rgba = np.repeat(np.clip(a_2d, 0.0, 1.0)[..., None], 4, axis=-1).astype(np.float32)
+                                uvm = _upload_texture_array(a_rgba, uvm_key)
                             a_val = 1.0
                         else:
                             uvm = c_proj['uv_mask_tex']
@@ -8417,8 +8514,13 @@ def _resolve_base_color_with_world_proj(shader, uv1_nodes, attr='baseColor'):
                         ac, aa, asig = _evaluate_color_source(a_src, out_plug=a_plug)
                         a_s, a_2d = _extract_plug_scalar(aa, ac, a_src, a_plug)
                         if a_2d is not None:
-                            a_rgba = np.repeat(np.clip(a_2d, 0.0, 1.0)[..., None], 4, axis=-1).astype(np.float32)
-                            uvm = _upload_texture_array(a_rgba, ('tex2d_a', asig, a_plug))
+                            uvm_key = ('tex2d_a', asig, a_plug)
+                            existing_uvm = _tex_cache.get(uvm_key)
+                            if existing_uvm is not None:
+                                uvm = existing_uvm[0]
+                            else:
+                                a_rgba = np.repeat(np.clip(a_2d, 0.0, 1.0)[..., None], 4, axis=-1).astype(np.float32)
+                                uvm = _upload_texture_array(a_rgba, uvm_key)
                             a_val = 1.0
                             proj_is_a = True
                         else:

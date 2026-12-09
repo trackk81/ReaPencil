@@ -17664,7 +17664,6 @@ extern "C" __declspec(dllexport) void rp_toon_blend_layer(
     const float* alphaArr, int alphaW, int alphaH, int alphaStride,
     float alphaScalar, int mode, int firstLayer) {
     if (!outRgba || w <= 0 || h <= 0) return;
-    std::vector<int> txMap, tyMap, axMap, ayMap;
     const bool resizeTop = (topRgba != nullptr && (topW != w || topH != h));
     const bool resizeAlpha = (alphaArr != nullptr && (alphaW != w || alphaH != h));
     const int aOff = (alphaStride == 4) ? 3 : 0;
@@ -17797,29 +17796,84 @@ extern "C" __declspec(dllexport) void rp_toon_blend_layer(
         }
     }
 
+    // Bilinear resampling tables for mismatched layer resolutions (eliminates blocky nearest-neighbor artifacts!)
+    std::vector<int> tx0, tx1, ty0, ty1, ax0, ax1, ay0, ay1;
+    std::vector<float> tfx, tfy, afx, afy;
     if (resizeTop) {
-        txMap.resize(static_cast<size_t>(w));
-        tyMap.resize(static_cast<size_t>(h));
-        for (int x = 0; x < w; ++x) txMap[x] = (w > 1) ? static_cast<int>(static_cast<double>(x) * (topW - 1) / (w - 1)) : 0;
-        for (int y = 0; y < h; ++y) tyMap[y] = (h > 1) ? static_cast<int>(static_cast<double>(y) * (topH - 1) / (h - 1)) : 0;
+        tx0.resize(static_cast<size_t>(w)); tx1.resize(static_cast<size_t>(w)); tfx.resize(static_cast<size_t>(w));
+        ty0.resize(static_cast<size_t>(h)); ty1.resize(static_cast<size_t>(h)); tfy.resize(static_cast<size_t>(h));
+        for (int x = 0; x < w; ++x) {
+            double u = (w > 1) ? ((static_cast<double>(x) + 0.5) * topW / w - 0.5) : 0.0;
+            u = std::clamp(u, 0.0, static_cast<double>(std::max(topW - 1, 0)));
+            int i0 = static_cast<int>(std::floor(u));
+            tx0[x] = i0; tx1[x] = std::min(i0 + 1, std::max(topW - 1, 0)); tfx[x] = static_cast<float>(u - i0);
+        }
+        for (int y = 0; y < h; ++y) {
+            double v = (h > 1) ? ((static_cast<double>(y) + 0.5) * topH / h - 0.5) : 0.0;
+            v = std::clamp(v, 0.0, static_cast<double>(std::max(topH - 1, 0)));
+            int j0 = static_cast<int>(std::floor(v));
+            ty0[y] = j0; ty1[y] = std::min(j0 + 1, std::max(topH - 1, 0)); tfy[y] = static_cast<float>(v - j0);
+        }
     }
     if (resizeAlpha) {
-        axMap.resize(static_cast<size_t>(w));
-        ayMap.resize(static_cast<size_t>(h));
-        for (int x = 0; x < w; ++x) axMap[x] = (w > 1) ? static_cast<int>(static_cast<double>(x) * (alphaW - 1) / (w - 1)) : 0;
-        for (int y = 0; y < h; ++y) ayMap[y] = (h > 1) ? static_cast<int>(static_cast<double>(y) * (alphaH - 1) / (h - 1)) : 0;
+        ax0.resize(static_cast<size_t>(w)); ax1.resize(static_cast<size_t>(w)); afx.resize(static_cast<size_t>(w));
+        ay0.resize(static_cast<size_t>(h)); ay1.resize(static_cast<size_t>(h)); afy.resize(static_cast<size_t>(h));
+        for (int x = 0; x < w; ++x) {
+            double u = (w > 1) ? ((static_cast<double>(x) + 0.5) * alphaW / w - 0.5) : 0.0;
+            u = std::clamp(u, 0.0, static_cast<double>(std::max(alphaW - 1, 0)));
+            int i0 = static_cast<int>(std::floor(u));
+            ax0[x] = i0; ax1[x] = std::min(i0 + 1, std::max(alphaW - 1, 0)); afx[x] = static_cast<float>(u - i0);
+        }
+        for (int y = 0; y < h; ++y) {
+            double v = (h > 1) ? ((static_cast<double>(y) + 0.5) * alphaH / h - 0.5) : 0.0;
+            v = std::clamp(v, 0.0, static_cast<double>(std::max(alphaH - 1, 0)));
+            int j0 = static_cast<int>(std::floor(v));
+            ay0[y] = j0; ay1[y] = std::min(j0 + 1, std::max(alphaH - 1, 0)); afy[y] = static_cast<float>(v - j0);
+        }
     }
     for (int y = 0; y < h; ++y) {
         float* oRow = outRgba + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
-        const float* tRow = topRgba ? (topRgba + static_cast<size_t>(resizeTop ? tyMap[y] : y) * static_cast<size_t>(topW) * 4u) : nullptr;
-        const float* aRow = alphaArr ? (alphaArr + static_cast<size_t>(resizeAlpha ? ayMap[y] : y) * static_cast<size_t>(alphaW) * static_cast<size_t>(alphaStride)) : nullptr;
+        const float* tRow0 = topRgba ? (topRgba + static_cast<size_t>(resizeTop ? ty0[y] : y) * static_cast<size_t>(topW) * 4u) : nullptr;
+        const float* tRow1 = topRgba ? (topRgba + static_cast<size_t>(resizeTop ? ty1[y] : y) * static_cast<size_t>(topW) * 4u) : nullptr;
+        const float wtY = resizeTop ? tfy[y] : 0.0f;
+        const float* aRow0 = alphaArr ? (alphaArr + static_cast<size_t>(resizeAlpha ? ay0[y] : y) * static_cast<size_t>(alphaW) * static_cast<size_t>(alphaStride)) : nullptr;
+        const float* aRow1 = alphaArr ? (alphaArr + static_cast<size_t>(resizeAlpha ? ay1[y] : y) * static_cast<size_t>(alphaW) * static_cast<size_t>(alphaStride)) : nullptr;
+        const float waY = resizeAlpha ? afy[y] : 0.0f;
         for (int x = 0; x < w; ++x) {
             float tr = topR, tg = topG, tb = topB;
-            if (tRow) {
-                const float* tp = tRow + static_cast<size_t>(resizeTop ? txMap[x] : x) * 4u;
-                tr = tp[0]; tg = tp[1]; tb = tp[2];
+            if (tRow0) {
+                if (resizeTop) {
+                    const float* p00 = tRow0 + static_cast<size_t>(tx0[x]) * 4u;
+                    const float* p10 = tRow0 + static_cast<size_t>(tx1[x]) * 4u;
+                    const float* p01 = tRow1 + static_cast<size_t>(tx0[x]) * 4u;
+                    const float* p11 = tRow1 + static_cast<size_t>(tx1[x]) * 4u;
+                    float wx = tfx[x];
+                    float r0 = p00[0] + (p10[0] - p00[0]) * wx, r1 = p01[0] + (p11[0] - p01[0]) * wx;
+                    float g0 = p00[1] + (p10[1] - p00[1]) * wx, g1 = p01[1] + (p11[1] - p01[1]) * wx;
+                    float b0 = p00[2] + (p10[2] - p00[2]) * wx, b1 = p01[2] + (p11[2] - p01[2]) * wx;
+                    tr = r0 + (r1 - r0) * wtY;
+                    tg = g0 + (g1 - g0) * wtY;
+                    tb = b0 + (b1 - b0) * wtY;
+                } else {
+                    const float* tp = tRow0 + static_cast<size_t>(x) * 4u;
+                    tr = tp[0]; tg = tp[1]; tb = tp[2];
+                }
             }
-            float a = aRow ? aRow[static_cast<size_t>(resizeAlpha ? axMap[x] : x) * static_cast<size_t>(alphaStride) + aOff] : alphaScalar;
+            float a = alphaScalar;
+            if (aRow0) {
+                if (resizeAlpha) {
+                    float a00 = aRow0[static_cast<size_t>(ax0[x]) * static_cast<size_t>(alphaStride) + aOff];
+                    float a10 = aRow0[static_cast<size_t>(ax1[x]) * static_cast<size_t>(alphaStride) + aOff];
+                    float a01 = aRow1[static_cast<size_t>(ax0[x]) * static_cast<size_t>(alphaStride) + aOff];
+                    float a11 = aRow1[static_cast<size_t>(ax1[x]) * static_cast<size_t>(alphaStride) + aOff];
+                    float wx = afx[x];
+                    float ar0 = a00 + (a10 - a00) * wx;
+                    float ar1 = a01 + (a11 - a01) * wx;
+                    a = ar0 + (ar1 - ar0) * waY;
+                } else {
+                    a = aRow0[static_cast<size_t>(x) * static_cast<size_t>(alphaStride) + aOff];
+                }
+            }
             float* d = oRow + static_cast<size_t>(x) * 4u;
             if (mode == 0) {
                 d[0] = tr; d[1] = tg; d[2] = tb;
