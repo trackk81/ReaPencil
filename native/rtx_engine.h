@@ -294,11 +294,14 @@ struct RtxSceneUpload {
 
 struct RtxFrameParams {
     float invViewProj[16];
+    float invViewProjRel[16];      // Camera-relative inv(proj) * camRotScale (FP64-derived, zero camPos cancellation!)
     float viewProj[16];
     float viewMatrix[16];          // Row-major world-to-view (Maya MMatrix) for DLSS-RR
     float projMatrix[16];          // Row-major D3D12-NDC view-to-clip for DLSS-RR
     float skyInvRot[16];
     float camPos[3];
+    float camWorldOrigin[3] = {};  // Exact FP64 viewMtx.inverse() translation for camera-relative unprojection
+    bool hasInvViewProjRel = false;
     float skyColorTint[3];
     float skyIntensity = 0.0f;
     float skyDiffScale = 1.0f;

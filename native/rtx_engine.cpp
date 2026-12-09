@@ -17,8 +17,10 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -113,7 +115,12 @@ constexpr uint32_t kDescToonData = 42;
 constexpr uint32_t kDescMeshLightTris = 43;
 constexpr uint32_t kDescUdimSets = 44;
 constexpr uint32_t kDescUdimTileMap = 45;
-constexpr uint32_t kDescBindlessBase = 48;
+constexpr uint32_t kDescPrevDynVertices = 46;
+constexpr uint32_t kDescPrevInstanceWorld = 47;
+constexpr uint32_t kDescSrvMotionVec = 48;
+constexpr uint32_t kDescSrvVolHistory = 49;
+constexpr uint32_t kDescSrvPrevNormDepth = 50;
+constexpr uint32_t kDescBindlessBase = 56;
 constexpr uint32_t kDescHeapSize = kDescBindlessBase + kMaxBindlessTextures;
 
 struct alignas(256) FrameCBData {
@@ -179,6 +186,16 @@ struct alignas(256) FrameCBData {
     uint32_t toonCastShadows;
     float toonLightDirFlags[4][4];
     float toonLightColorLum[4][4];
+    // Spatiotemporal seed + exact per-vertex & per-instance motion-vector layout
+    uint32_t temporalSeed;
+    uint32_t dynVertStart;
+    uint32_t overlayVertStart;
+    uint32_t prevInstCount;
+    // Exact FP64-derived Reversed-Z (1=near, 0=far) projection coefficients + camera-relative ray origin
+    float revDepthViewCol2[4];
+    float revDepthProjCoeffs[4];
+    uint32_t hasRevDepthCoeffs;
+    float camRayOrigin[3];
 };
 
 inline float haltonSeq(uint32_t index, uint32_t base) {
@@ -201,6 +218,10 @@ struct alignas(256) DenoiseCBData {
     uint32_t totalPasses;
     float phiColor;
     float phiNormal;
+    float temporalAlpha;
+    uint32_t temporalFlags; // bit0=hasPrevHistory
+    uint32_t pad0;
+    uint32_t pad1;
 };
 
 inline uint64_t alignUp(uint64_t val, uint64_t alignment) {
@@ -770,6 +791,8 @@ struct DlssBackend {
     uint8_t* inUploadPtr = nullptr;
     uint32_t outRowPitch = 0;
     uint32_t inUploadPitch = 0;
+    float lastViewMtx[16] = {};
+    float lastProjMtx[16] = {};
 
 #ifdef REATOON_HAS_DLSS
     ID3D12Device* devRef = nullptr;
@@ -965,6 +988,7 @@ struct DlssBackend {
                 cp.InPerfQualityValue = modeToPerfQuality(mode);
                 cp.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR
                                         | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
+                                        | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted
                                         | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure
                                         | (withAlpha ? NVSDK_NGX_DLSS_Feature_Flags_AlphaUpscaling : 0);
                 r = NGX_D3D12_CREATE_DLSSD_EXT(cmdList, 1, 1, &handle, params, &cp);
@@ -983,6 +1007,7 @@ struct DlssBackend {
                 cp.Feature.InPerfQualityValue = modeToPerfQuality(mode);
                 cp.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR
                                         | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
+                                        | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted
                                         | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure
                                         | (withAlpha ? NVSDK_NGX_DLSS_Feature_Flags_AlphaUpscaling : 0);
                 r = NGX_D3D12_CREATE_DLSS_EXT(cmdList, 1, 1, &handle, params, &cp);
@@ -1091,13 +1116,22 @@ struct DlssBackend {
         ID3D12Resource* specHitDistTex,
         ID3D12Resource* depthTex,
         ID3D12Resource* mvTex,
-        float* worldToView16,
-        float* viewToClip16,
+        const float* worldToView16,
+        const float* viewToClip16,
         uint32_t rw, uint32_t rh,
         float jitterX, float jitterY,
+        float frameTimeDeltaMs,
         bool resetHistory
     ) {
         if (!rrAvailable || !handle || !curIsRr || !params || !outTex) return false;
+        float* pViewPersist = nullptr;
+        float* pProjPersist = nullptr;
+        if (worldToView16 && viewToClip16) {
+            std::memcpy(lastViewMtx, worldToView16, sizeof(lastViewMtx));
+            std::memcpy(lastProjMtx, viewToClip16, sizeof(lastProjMtx));
+            pViewPersist = lastViewMtx;
+            pProjPersist = lastProjMtx;
+        }
         NVSDK_NGX_D3D12_DLSSD_Eval_Params ep = {};
         ep.pInDiffuseAlbedo = diffAlbedoTex;
         ep.pInSpecularAlbedo = specAlbedoTex;
@@ -1117,8 +1151,9 @@ struct DlssBackend {
         ep.InMVScaleY = 1.0f;
         ep.InPreExposure = 1.0f;
         ep.InExposureScale = 1.0f;
-        ep.pInWorldToViewMatrix = worldToView16;
-        ep.pInViewToClipMatrix = viewToClip16;
+        ep.pInWorldToViewMatrix = pViewPersist;
+        ep.pInViewToClipMatrix = pProjPersist;
+        ep.InFrameTimeDeltaInMsec = std::clamp(frameTimeDeltaMs, 4.0f, 100.0f);
         NVSDK_NGX_Result r = NGX_D3D12_EVALUATE_DLSSD_EXT(cmdList, handle, params, &ep);
         return NVSDK_NGX_SUCCEED(r);
     }
@@ -1147,7 +1182,7 @@ struct DlssBackend {
     bool getOptimalRenderSize(uint32_t, uint32_t, uint32_t, bool, uint32_t&, uint32_t&) { return false; }
     bool ensureFeature(ID3D12Device*, ID3D12CommandAllocator*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, const std::function<void()>&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool) { return false; }
     bool evaluate(ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, uint32_t, uint32_t, float, float, bool) { return false; }
-    bool evaluateRr(ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, float*, float*, uint32_t, uint32_t, float, float, bool) { return false; }
+    bool evaluateRr(ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, const float*, const float*, uint32_t, uint32_t, float, float, float, bool) { return false; }
     void shutdown() { available = false; rrAvailable = false; ngxInited = false; }
 #endif
 };
@@ -1217,12 +1252,14 @@ struct DlssFgBackend {
     uint32_t extW = 0;
     uint32_t extH = 0;
     bool hasPrevExtVp = false;
+    bool prevDepthInverted = false;
     float prevExtVp[16] = {};
 
     void resetHistory() {
         resetPending = true;
         hasPrevVpD3d = false;
         hasPrevExtVp = false;
+        prevDepthInverted = false;
         lastGeneratedCount = 0;
     }
 
@@ -1361,7 +1398,7 @@ struct DlssFgBackend {
         if (!fgDescHeap) {
             D3D12_DESCRIPTOR_HEAP_DESC hd = {};
             hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            hd.NumDescriptors = 12;
+            hd.NumDescriptors = 16;
             hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&fgDescHeap)))) return false;
             fgDescSize = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -1524,7 +1561,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         if (!extMvecRootSig) {
             D3D12_DESCRIPTOR_RANGE1 rDepthSrv = {};
             rDepthSrv.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-            rDepthSrv.NumDescriptors = 1;
+            rDepthSrv.NumDescriptors = 3; // t0=gDepth, t1=gRtxMvec, t2=gRtxCompDepth
             rDepthSrv.BaseShaderRegister = 0;
             rDepthSrv.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
 
@@ -1567,9 +1604,15 @@ cbuffer ExtMvecCB : register(b0) {
     uint gW;
     uint gH;
     uint gHasPrev;
+    uint gHasRtxMvec;
+    uint gRtxW;
+    uint gRtxH;
     uint gPad0;
+    uint gPad1;
 };
 Texture2D<float> gDepth : register(t0);
+Texture2D<float2> gRtxMvec : register(t1);
+Texture2D<float> gRtxCompDepth : register(t2);
 RWTexture2D<float2> gMvec : register(u0);
 
 [numthreads(8, 8, 1)]
@@ -1578,6 +1621,19 @@ void main(uint3 tid : SV_DispatchThreadID) {
     if (gHasPrev == 0u) {
         gMvec[tid.xy] = float2(0.0, 0.0);
         return;
+    }
+    // Reuse exact RTX per-vertex / per-instance object motion vectors wherever RTX owns the pixel!
+    if (gHasRtxMvec != 0u && gRtxW > 0u && gRtxH > 0u) {
+        uint rx = (gRtxW == gW) ? tid.x : min((tid.x * gRtxW) / max(gW, 1u), gRtxW - 1u);
+        uint ry = (gRtxH == gH) ? tid.y : min((tid.y * gRtxH) / max(gH, 1u), gRtxH - 1u);
+        float cd = gRtxCompDepth.Load(int3(rx, ry, 0));
+        if (cd < 2.5) {
+            float2 rtxMv = gRtxMvec.Load(int3(rx, ry, 0));
+            float2 mv = rtxMv * float2(float(gW) / float(gRtxW), float(gH) / float(gRtxH));
+            if (any(isnan(mv)) || any(isinf(mv))) mv = float2(0.0, 0.0);
+            gMvec[tid.xy] = mv;
+            return;
+        }
     }
     float2 uv = (float2(tid.xy) + 0.5) / float2(max(gW, 1u), max(gH, 1u));
     float2 curNdc = uv * 2.0 - 1.0;
@@ -1686,7 +1742,20 @@ void main(uint3 tid : SV_DispatchThreadID) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC uavMv = {};
         uavMv.Format = DXGI_FORMAT_R16G16_FLOAT;
         uavMv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        dev->CreateUnorderedAccessView(extMvecTex.Get(), nullptr, &uavMv, fgCpu(9));
+        dev->CreateUnorderedAccessView(extMvecTex.Get(), nullptr, &uavMv, fgCpu(11));
+        // Write valid null SRVs for optional RTX mvec/compDepth slots 9, 10
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvNullMv = {};
+        srvNullMv.Format = DXGI_FORMAT_R16G16_FLOAT;
+        srvNullMv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvNullMv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvNullMv.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(nullptr, &srvNullMv, fgCpu(9));
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvNullCd = {};
+        srvNullCd.Format = DXGI_FORMAT_R32_FLOAT;
+        srvNullCd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvNullCd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvNullCd.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(nullptr, &srvNullCd, fgCpu(10));
         extW = w;
         extH = h;
         hasPrevExtVp = false;
@@ -1974,7 +2043,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
         const RtxFrameParams& params,
         float jitterX, float jitterY,
         uint32_t requestedMult,
-        bool forceReset
+        bool forceReset,
+        bool depthInverted = true
     ) {
         lastGeneratedCount = 0;
         if (!available || !fgHandle || !fgParams || !colorSrcTex || !ndcDepthTex || !motionVecTex || !compDepthTex) {
@@ -2038,7 +2108,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             if (invProjOk && invVpOk) {
                 for (int i = 0; i < 16; ++i) clipToView[i] = static_cast<float>(invProjD[i]);
                 matricesOk = true;
-                if (hasPrevVpD3d) {
+                if (hasPrevVpD3d && prevDepthInverted == depthInverted) {
                     double c2pD[16], p2cD[16];
                     mul4x4d(invCurVpD3d, prevVpD3d, c2pD);
                     if (invert4x4d(c2pD, p2cD)) {
@@ -2052,7 +2122,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 }
             }
         }
-        const bool doReset = forceReset || resetPending || !hasPrevVpD3d || !matricesOk;
+        const bool doReset = forceReset || resetPending || !hasPrevVpD3d || (prevDepthInverted != depthInverted) || !matricesOk;
 
         ++backbufferFrameId;
 
@@ -2141,7 +2211,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         fgParams->Set("DLSSG.CameraAspectRatio", static_cast<float>(dw) / static_cast<float>(std::max(dh, 1u)));
 
         fgParams->Set("DLSSG.ColorBuffersHDR", static_cast<unsigned int>(usePqHdr ? 1u : 0u));
-        fgParams->Set("DLSSG.DepthInverted", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.DepthInverted", static_cast<unsigned int>(depthInverted ? 1u : 0u));
         fgParams->Set("DLSSG.CameraMotionIncluded", static_cast<unsigned int>(1u));
         fgParams->Set("DLSSG.AutomodeOverrideReset", static_cast<unsigned int>(0u));
         fgParams->Set("DLSSG.NotRenderingGameFrames", static_cast<unsigned int>(0u));
@@ -2263,6 +2333,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         if (params.hasViewProjMatrices) {
             std::memcpy(prevVpD3d, curVpD3d, sizeof(prevVpD3d));
             hasPrevVpD3d = true;
+            prevDepthInverted = depthInverted;
         }
         const double fgEvalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tFgStart).count();
         const uint32_t disFlag = disableInterpRbPtr ? static_cast<uint32_t>(disableInterpRbPtr[0]) : 0u;
@@ -2354,7 +2425,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
         struct ExtMvecCbData {
             float invCurVP[16];
             float prevVP[16];
-            uint32_t w, h, hasPrev, pad0;
+            uint32_t w, h, hasPrev, hasRtxMvec;
+            uint32_t rtxW, rtxH, pad0, pad1;
         };
         ExtMvecCbData mcb = {};
         std::memcpy(mcb.invCurVP, params.invViewProj, sizeof(mcb.invCurVP));
@@ -2367,6 +2439,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         }
         mcb.w = w;
         mcb.h = h;
+        mcb.hasRtxMvec = 0u;
         std::memcpy(extMvecCbPtr, &mcb, sizeof(mcb));
 
         // 3. Upload color/depth to GPU textures and compute exact camera motion vectors in one compute dispatch
@@ -2414,7 +2487,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         cmdList->SetPipelineState(extMvecPso.Get());
         cmdList->SetComputeRootConstantBufferView(0, extMvecCb->GetGPUVirtualAddress());
         cmdList->SetComputeRootDescriptorTable(1, fgGpu(8));
-        cmdList->SetComputeRootDescriptorTable(2, fgGpu(9));
+        cmdList->SetComputeRootDescriptorTable(2, fgGpu(11));
         cmdList->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
 
         D3D12_RESOURCE_BARRIER bAfterMv[2] = {
@@ -2441,7 +2514,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
             extParams,
             0.0f, 0.0f,
             extParams.dlssFgMultiplier,
-            forceReset
+            forceReset,
+            false
         );
     }
 
@@ -2476,7 +2550,11 @@ void main(uint3 tid : SV_DispatchThreadID) {
         uint32_t requestedMult,
         bool forceReset,
         bool computeExtMvec,
-        uint32_t& outGenCount
+        uint32_t& outGenCount,
+        ID3D12Resource* extRtxMvecTex = nullptr,
+        ID3D12Resource* extRtxCompDepthTex = nullptr,
+        uint32_t extRtxW = 0u,
+        uint32_t extRtxH = 0u
     ) {
         outGenCount = 0u;
         lastGeneratedCount = 0u;
@@ -2508,12 +2586,22 @@ void main(uint3 tid : SV_DispatchThreadID) {
         srvDepth.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvDepth.Texture2D.MipLevels = 1;
         dev->CreateShaderResourceView(compDepthTex, &srvDepth, fgCpu(1));
+        const bool useRtxMvecOverlay = computeExtMvec && extRtxMvecTex && extRtxCompDepthTex && extRtxW > 0u && extRtxH > 0u &&
+                                       hasPrevExtVp && !forceReset && !resetPending;
         if (computeExtMvec) {
             dev->CreateShaderResourceView(compDepthTex, &srvDepth, fgCpu(8));
+            D3D12_SHADER_RESOURCE_VIEW_DESC srvRtxMv = {};
+            srvRtxMv.Format = DXGI_FORMAT_R16G16_FLOAT;
+            srvRtxMv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srvRtxMv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srvRtxMv.Texture2D.MipLevels = 1;
+            dev->CreateShaderResourceView(useRtxMvecOverlay ? extRtxMvecTex : nullptr, &srvRtxMv, fgCpu(9));
+            dev->CreateShaderResourceView(useRtxMvecOverlay ? extRtxCompDepthTex : nullptr, &srvDepth, fgCpu(10));
             struct ExtMvecCbData {
                 float invCurVP[16];
                 float prevVP[16];
-                uint32_t w, h, hasPrev, pad0;
+                uint32_t w, h, hasPrev, hasRtxMvec;
+                uint32_t rtxW, rtxH, pad0, pad1;
             };
             ExtMvecCbData mcb = {};
             std::memcpy(mcb.invCurVP, params.invViewProj, sizeof(mcb.invCurVP));
@@ -2526,9 +2614,13 @@ void main(uint3 tid : SV_DispatchThreadID) {
             }
             mcb.w = rw;
             mcb.h = rh;
+            mcb.hasRtxMvec = useRtxMvecOverlay ? 1u : 0u;
+            mcb.rtxW = extRtxW;
+            mcb.rtxH = extRtxH;
             std::memcpy(extMvecCbPtr, &mcb, sizeof(mcb));
         }
 
+        const bool depthInverted = !computeExtMvec;
         // Build row-major D3D12 clip-space matrices in double precision
         float viewToClip[16] = {};
         float clipToView[16] = {};
@@ -2567,7 +2659,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             if (invProjOk && invVpOk) {
                 for (int i = 0; i < 16; ++i) clipToView[i] = static_cast<float>(invProjD[i]);
                 matricesOk = true;
-                if (hasPrevVpD3d) {
+                if (hasPrevVpD3d && prevDepthInverted == depthInverted) {
                     double c2pD[16], p2cD[16];
                     mul4x4d(invCurVpD3d, prevVpD3d, c2pD);
                     if (invert4x4d(c2pD, p2cD)) {
@@ -2581,7 +2673,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 }
             }
         }
-        const bool doReset = forceReset || resetPending || !hasPrevVpD3d || !matricesOk;
+        const bool doReset = forceReset || resetPending || !hasPrevVpD3d || (prevDepthInverted != depthInverted) || !matricesOk;
         ++backbufferFrameId;
 
         FgConvConstants convCb = {};
@@ -2616,6 +2708,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
         if (!computeExtMvec && motionVecState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
             bIn.push_back(makeTransition(activeMvec, motionVecState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
         }
+        if (useRtxMvecOverlay) {
+            bIn.push_back(makeTransition(extRtxMvecTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            bIn.push_back(makeTransition(extRtxCompDepthTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+        }
         if (!bIn.empty()) {
             cmdList->ResourceBarrier(static_cast<UINT>(bIn.size()), bIn.data());
         }
@@ -2623,16 +2719,21 @@ void main(uint3 tid : SV_DispatchThreadID) {
         ID3D12DescriptorHeap* heaps[] = { fgDescHeap.Get() };
         cmdList->SetDescriptorHeaps(1, heaps);
 
-        // Optional external camera motion-vector pass fused into THIS single command list!
+        // Optional external camera + RTX per-object motion-vector pass fused into THIS single command list!
         if (computeExtMvec) {
             cmdList->SetComputeRootSignature(extMvecRootSig.Get());
             cmdList->SetPipelineState(extMvecPso.Get());
             cmdList->SetComputeRootConstantBufferView(0, extMvecCb->GetGPUVirtualAddress());
             cmdList->SetComputeRootDescriptorTable(1, fgGpu(8));
-            cmdList->SetComputeRootDescriptorTable(2, fgGpu(9));
+            cmdList->SetComputeRootDescriptorTable(2, fgGpu(11));
             cmdList->Dispatch((rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
-            auto bMvToSrv = makeTransition(activeMvec, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            cmdList->ResourceBarrier(1, &bMvToSrv);
+            std::vector<D3D12_RESOURCE_BARRIER> bMvDone;
+            bMvDone.push_back(makeTransition(activeMvec, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            if (useRtxMvecOverlay) {
+                bMvDone.push_back(makeTransition(extRtxMvecTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                bMvDone.push_back(makeTransition(extRtxCompDepthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            }
+            cmdList->ResourceBarrier(static_cast<UINT>(bMvDone.size()), bMvDone.data());
         }
 
         // 1. Encode RGBA16F linear -> R10G10B10A2 ST.2084 PQ (or RGBA8 SDR) backbuffer
@@ -2693,7 +2794,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         fgParams->Set("DLSSG.CameraAspectRatio", static_cast<float>(dw) / static_cast<float>(std::max(dh, 1u)));
 
         fgParams->Set("DLSSG.ColorBuffersHDR", static_cast<unsigned int>(usePqHdr ? 1u : 0u));
-        fgParams->Set("DLSSG.DepthInverted", static_cast<unsigned int>(0u));
+        fgParams->Set("DLSSG.DepthInverted", static_cast<unsigned int>(depthInverted ? 1u : 0u));
         fgParams->Set("DLSSG.CameraMotionIncluded", static_cast<unsigned int>(1u));
         fgParams->Set("DLSSG.AutomodeOverrideReset", static_cast<unsigned int>(0u));
         fgParams->Set("DLSSG.NotRenderingGameFrames", static_cast<unsigned int>(0u));
@@ -2818,6 +2919,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         if (params.hasViewProjMatrices) {
             std::memcpy(prevVpD3d, curVpD3d, sizeof(prevVpD3d));
             hasPrevVpD3d = true;
+            prevDepthInverted = depthInverted;
         }
         const double fgSubMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tFgStart).count();
         {
@@ -2884,7 +2986,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     bool ensureFeature(ID3D12Device*, HMODULE, ID3D12CommandAllocator*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, const std::function<void()>&, uint32_t, uint32_t, uint32_t, uint32_t) {
         return false;
     }
-    bool evaluateMultiFrame(ID3D12Device*, ID3D12CommandAllocator*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, const std::function<void()>&, ID3D12Resource*, uint32_t, uint32_t, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, uint32_t, uint32_t, uint32_t, uint32_t, const RtxFrameParams&, float, float, uint32_t, bool) {
+    bool evaluateMultiFrame(ID3D12Device*, ID3D12CommandAllocator*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, const std::function<void()>&, ID3D12Resource*, uint32_t, uint32_t, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, uint32_t, uint32_t, uint32_t, uint32_t, const RtxFrameParams&, float, float, uint32_t, bool, bool = true) {
         lastGeneratedCount = 0;
         return false;
     }
@@ -2893,7 +2995,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         return false;
     }
     bool ensureExternalMvecResources(ID3D12Device*, uint32_t, uint32_t) { return false; }
-    bool evaluateMultiFrameZeroCopy(ID3D12Device*, ID3D12CommandAllocator*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, ID3D12Fence*, uint64_t, uint64_t, ID3D12Resource*, D3D12_RESOURCE_STATES, uint32_t, uint32_t, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource* const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const RtxFrameParams&, float, float, uint32_t, bool, bool, uint32_t& outGenCount) {
+    bool evaluateMultiFrameZeroCopy(ID3D12Device*, ID3D12CommandAllocator*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, ID3D12Fence*, uint64_t, uint64_t, ID3D12Resource*, D3D12_RESOURCE_STATES, uint32_t, uint32_t, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource* const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const RtxFrameParams&, float, float, uint32_t, bool, bool, uint32_t& outGenCount, ID3D12Resource* = nullptr, ID3D12Resource* = nullptr, uint32_t = 0u, uint32_t = 0u) {
         outGenCount = 0u;
         lastGeneratedCount = 0u;
         return false;
@@ -2975,6 +3077,12 @@ struct RtxEngine::Impl {
     ComPtr<ID3D12Resource> ibBuf;
     ComPtr<ID3D12Resource> triMatBuf;
     ComPtr<ID3D12Resource> matBuf;
+    ComPtr<ID3D12Resource> prevDynVbBuf;       // DEFAULT copy of vbBuf[dynVertStart .. vbCapVerts) from previous frame
+    ComPtr<ID3D12Resource> dummyPrevVertBuf;   // 1-element fallback SRV when prevDynVbBuf is empty
+    uint32_t prevDynVbCap = 0;
+    bool dynLayoutRendered = false;
+    bool ovLayoutRendered = false;
+    bool instLayoutRendered = false;
     uint32_t totalVertCount = 0;
     uint32_t staticVertCount = 0;
     uint32_t dynVertCount = 0;
@@ -3053,6 +3161,12 @@ struct RtxEngine::Impl {
     uint8_t* tlasInstUploadPtr = nullptr;
     ComPtr<ID3D12Resource> instanceFirstTriBuf;
     uint32_t* instanceFirstTriPtr = nullptr;
+    ComPtr<ID3D12Resource> prevInstanceWorldBuf; // UPLOAD buffer of previous-frame float[12] row-major 3x4 transforms (t18)
+    float* prevInstanceWorldPtr = nullptr;
+    std::vector<std::array<float, 12>> curInstWorlds;
+    std::vector<uint32_t> curInstFirstTris;
+    std::vector<std::array<float, 12>> lastRenderedInstWorlds;
+    std::vector<uint32_t> lastRenderedInstFirstTris;
     ComPtr<ID3D12Resource> tlasScratch;
     uint32_t tlasInstanceCount = 0;
     uint32_t tlasInstCapacity = 0;
@@ -3103,6 +3217,9 @@ struct RtxEngine::Impl {
         ComPtr<ID3D12Resource> accumVolTex;      // RGBA32F (rgb=volumetric inscatter, a=transmittance)
         ComPtr<ID3D12Resource> volPingTex;       // RGBA16F
         ComPtr<ID3D12Resource> volPongTex;       // RGBA16F
+        ComPtr<ID3D12Resource> volHistoryTex;    // RGBA16F (previous-frame pre-spatial temporal volFog history, SRV at rest)
+        ComPtr<ID3D12Resource> prevNormDepthTex; // RGBA32F (previous-frame normal + linearDepth for disocclusion, SRV at rest)
+        bool hasVolHistory = false;
         ComPtr<ID3D12Resource> colorReadback;
         ComPtr<ID3D12Resource> depthReadback;
         ComPtr<ID3D12Resource> albedoReadback;
@@ -3126,6 +3243,7 @@ struct RtxEngine::Impl {
             rrNormRoughTex.Reset(); rrSpecHitDistTex.Reset();
             pingTex.Reset(); pongTex.Reset(); specPingTex.Reset(); specPongTex.Reset();
             accumVolTex.Reset(); volPingTex.Reset(); volPongTex.Reset();
+            volHistoryTex.Reset(); prevNormDepthTex.Reset(); hasVolHistory = false;
             colorReadback.Reset(); depthReadback.Reset();
             albedoReadback.Reset(); normDepthReadback.Reset(); volReadback.Reset();
             colorRowPitch = depthRowPitch = normDepthRowPitch = 0;
@@ -3159,6 +3277,11 @@ struct RtxEngine::Impl {
     bool prevUsedOidn = false;
     bool prevUsedRr = false;
     uint32_t dlssFrameIndex = 0;
+    uint32_t temporalFrameCounter = 0;
+    uint32_t activeTemporalSeed = 0;
+    std::chrono::steady_clock::time_point lastRenderTimeTp{};
+    bool lastRtxMvecValid = false;
+    float lastRtxMvecVp[16] = {};
     float compDepthJitterX = 0.0f;
     float compDepthJitterY = 0.0f;
 
@@ -3559,6 +3682,9 @@ struct RtxEngine::Impl {
         writeTexture2DUav(kDescUavVolPing, rt.volPingTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         writeTexture2DSrv(kDescSrvVolPong, rt.volPongTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         writeTexture2DUav(kDescUavVolPong, rt.volPongTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        writeTexture2DSrv(kDescSrvMotionVec, rt.motionVecTex.Get(), DXGI_FORMAT_R16G16_FLOAT);
+        writeTexture2DSrv(kDescSrvVolHistory, rt.volHistoryTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        writeTexture2DSrv(kDescSrvPrevNormDepth, rt.prevNormDepthTex.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT);
     }
 
     bool ensureRenderTargets(uint32_t w, uint32_t h) {
@@ -3620,6 +3746,22 @@ struct RtxEngine::Impl {
         if (!makeRt(DXGI_FORMAT_R32G32B32A32_FLOAT, rt.accumVolTex)) return false;
         if (!makeRt(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.volPingTex)) return false;
         if (!makeRt(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.volPongTex)) return false;
+        auto makeHistoryTex = [&](DXGI_FORMAT fmt, ComPtr<ID3D12Resource>& out) -> bool {
+            D3D12_RESOURCE_DESC d = {};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = w;
+            d.Height = h;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.Format = fmt;
+            d.SampleDesc.Count = 1;
+            d.Flags = D3D12_RESOURCE_FLAG_NONE;
+            auto hp = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+            return SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&out)));
+        };
+        if (!makeHistoryTex(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.volHistoryTex)) return false;
+        if (!makeHistoryTex(DXGI_FORMAT_R32G32B32A32_FLOAT, rt.prevNormDepthTex)) return false;
+        rt.hasVolHistory = false;
 
         rt.colorRowPitch = static_cast<uint32_t>(alignUp(static_cast<uint64_t>(w) * 8u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
         rt.depthRowPitch = static_cast<uint32_t>(alignUp(static_cast<uint64_t>(w) * 4u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
@@ -3785,7 +3927,7 @@ struct RtxEngine::Impl {
 
         D3D12_DESCRIPTOR_RANGE1 rLightLink = {};
         rLightLink.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        rLightLink.NumDescriptors = 8; // t9=gLightLinkMasks, t10=gLightBlockers, t11=gProjLayers, t12=gInstanceFirstTri, t13=gToonData, t14=gMeshLightTris, t15=gUdimSets, t16=gUdimTileMap
+        rLightLink.NumDescriptors = 10; // t9=gLightLinkMasks .. t16=gUdimTileMap, t17=gPrevDynVertices, t18=gPrevInstanceWorld
         rLightLink.BaseShaderRegister = 9;
         rLightLink.RegisterSpace = 0;
         rLightLink.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
@@ -3865,11 +4007,12 @@ struct RtxEngine::Impl {
         // Denoise Root Signature:
         //   param 0: CBV b0
         //   param 1: SRV t0 (input)
-        //   param 2: SRV t1 (albedo + roughness)
+        //   param 2: SRV t1 (albedo + roughness, OR volHistory in Mode 0x380)
         //   param 3: SRV t2 (normalDepth)
-        //   param 4: SRV t3 (accumSpec)
+        //   param 4: SRV t3 (accumSpec, OR motionVec in Mode 0x380)
         //   param 5: UAV u0 (output)
-        D3D12_DESCRIPTOR_RANGE1 dnRanges[5] = {};
+        //   param 6: SRV t4 (prevNormDepth in Mode 0x380)
+        D3D12_DESCRIPTOR_RANGE1 dnRanges[6] = {};
         for (int i = 0; i < 4; ++i) {
             dnRanges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
             dnRanges[i].NumDescriptors = 1;
@@ -3880,12 +4023,16 @@ struct RtxEngine::Impl {
         dnRanges[4].NumDescriptors = 1;
         dnRanges[4].BaseShaderRegister = 0;
         dnRanges[4].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+        dnRanges[5].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        dnRanges[5].NumDescriptors = 1;
+        dnRanges[5].BaseShaderRegister = 4;
+        dnRanges[5].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
 
-        D3D12_ROOT_PARAMETER1 dnParams[6] = {};
+        D3D12_ROOT_PARAMETER1 dnParams[7] = {};
         dnParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         dnParams[0].Descriptor.ShaderRegister = 0;
         dnParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 6; ++i) {
             dnParams[i + 1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             dnParams[i + 1].DescriptorTable.NumDescriptorRanges = 1;
             dnParams[i + 1].DescriptorTable.pDescriptorRanges = &dnRanges[i];
@@ -3893,7 +4040,7 @@ struct RtxEngine::Impl {
         }
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC dnRsDesc = {};
         dnRsDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-        dnRsDesc.Desc_1_1.NumParameters = 6;
+        dnRsDesc.Desc_1_1.NumParameters = 7;
         dnRsDesc.Desc_1_1.pParameters = dnParams;
 
         rsBlob.Reset(); errBlob.Reset();
@@ -3943,13 +4090,31 @@ struct RtxEngine::Impl {
             }
             writeBufferSrv(kDescMeshLightTris, meshLightTriBuf.Get(), meshLightTriCap, sizeof(RtxMeshLightTri));
         }
-        // Pre-allocate small initial instanceFirstTriBuf so t12 SRV is always valid immediately
+        // Pre-allocate small initial instanceFirstTriBuf & prevInstanceWorldBuf + dummyPrevVertBuf so t12/t17/t18 SRVs are always valid
         if (createUploadBuffer(nullptr, 64u * sizeof(uint32_t), instanceFirstTriBuf)) {
             D3D12_RANGE zIft = { 0, 0 };
             if (SUCCEEDED(instanceFirstTriBuf->Map(0, &zIft, reinterpret_cast<void**>(&instanceFirstTriPtr)))) {
                 std::memset(instanceFirstTriPtr, 0, 64u * sizeof(uint32_t));
             }
             writeBufferSrv(kDescInstanceFirstTri, instanceFirstTriBuf.Get(), 64u, sizeof(uint32_t));
+        }
+        if (createUploadBuffer(nullptr, 64u * 12u * sizeof(float), prevInstanceWorldBuf)) {
+            D3D12_RANGE zPiw = { 0, 0 };
+            if (SUCCEEDED(prevInstanceWorldBuf->Map(0, &zPiw, reinterpret_cast<void**>(&prevInstanceWorldPtr))) && prevInstanceWorldPtr) {
+                std::memset(prevInstanceWorldPtr, 0, 64u * 12u * sizeof(float));
+                for (uint32_t ii = 0; ii < 64u; ++ii) {
+                    prevInstanceWorldPtr[ii * 12u + 0u] = 1.0f;
+                    prevInstanceWorldPtr[ii * 12u + 5u] = 1.0f;
+                    prevInstanceWorldPtr[ii * 12u + 10u] = 1.0f;
+                }
+            }
+            writeBufferSrv(kDescPrevInstanceWorld, prevInstanceWorldBuf.Get(), 64u, sizeof(float) * 12u);
+        }
+        {
+            RtxVertex zeroVert = {};
+            if (createUploadBuffer(&zeroVert, sizeof(RtxVertex), dummyPrevVertBuf)) {
+                writeBufferSrv(kDescPrevDynVertices, dummyPrevVertBuf.Get(), 1u, sizeof(RtxVertex));
+            }
         }
         // Persistent upload buffers for real-time UDIM lookup tables (t15=gUdimSets, t16=gUdimTileMap)
         const size_t udimSetBytes = static_cast<size_t>(kMaxUdimSets) * sizeof(RtxUdimSet);
@@ -4038,10 +4203,16 @@ struct RtxEngine::Impl {
         if (staticUvStaging && staticUvStagingPtr) { staticUvStaging->Unmap(0, nullptr); staticUvStagingPtr = nullptr; }
         if (tlasInstUpload && tlasInstUploadPtr) { tlasInstUpload->Unmap(0, nullptr); tlasInstUploadPtr = nullptr; }
         if (instanceFirstTriBuf && instanceFirstTriPtr) { instanceFirstTriBuf->Unmap(0, nullptr); instanceFirstTriPtr = nullptr; }
+        if (prevInstanceWorldBuf && prevInstanceWorldPtr) { prevInstanceWorldBuf->Unmap(0, nullptr); prevInstanceWorldPtr = nullptr; }
         rtSlots[0].reset(); rtSlots[1].reset(); activeRtSlot = -1;
         skyEnvTex.Reset(); skyMargBuf.Reset(); skyCondBuf.Reset();
         matTextures.clear(); matTexRevs.clear(); dummyTex.Reset();
         tlasBuf.Reset(); tlasScratch.Reset(); tlasInstUpload.Reset(); instanceFirstTriBuf.Reset();
+        prevInstanceWorldBuf.Reset(); prevDynVbBuf.Reset(); dummyPrevVertBuf.Reset(); prevDynVbCap = 0;
+        curInstWorlds.clear(); curInstFirstTris.clear();
+        lastRenderedInstWorlds.clear(); lastRenderedInstFirstTris.clear();
+        dynLayoutRendered = ovLayoutRendered = instLayoutRendered = false;
+        lastRtxMvecValid = false;
         staticBlasRecords.clear(); staticBlasScratch.Reset();
         staticTlasInstances.clear(); staticTlasFirstTri.clear(); dynTlasInstances.clear(); dynTlasFirstTri.clear();
         pendingDynRefit = false; pendingDynUvOnly = false; pendingDynStart = pendingDynCount = 0;
@@ -4341,28 +4512,44 @@ struct RtxEngine::Impl {
         for (uint32_t i = 0; i < newCount; ++i) {
             descs[i].InstanceID = i;
         }
-        if (newCount > tlasInstCapacity || !tlasInstUpload || !tlasInstUploadPtr || !instanceFirstTriBuf || !instanceFirstTriPtr) {
+        if (newCount > tlasInstCapacity || !tlasInstUpload || !tlasInstUploadPtr || !instanceFirstTriBuf || !instanceFirstTriPtr || !prevInstanceWorldBuf || !prevInstanceWorldPtr) {
             if (waitBeforeRealloc) waitGpu();
             if (tlasInstUpload && tlasInstUploadPtr) { tlasInstUpload->Unmap(0, nullptr); tlasInstUploadPtr = nullptr; }
             if (instanceFirstTriBuf && instanceFirstTriPtr) { instanceFirstTriBuf->Unmap(0, nullptr); instanceFirstTriPtr = nullptr; }
+            if (prevInstanceWorldBuf && prevInstanceWorldPtr) { prevInstanceWorldBuf->Unmap(0, nullptr); prevInstanceWorldPtr = nullptr; }
             tlasInstUpload.Reset();
             instanceFirstTriBuf.Reset();
+            prevInstanceWorldBuf.Reset();
             tlasInstCapacity = std::max<uint32_t>(newCount * 2u, 64u);
             if (!createUploadBuffer(nullptr, static_cast<size_t>(tlasInstCapacity) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), tlasInstUpload) ||
-                !createUploadBuffer(nullptr, static_cast<size_t>(tlasInstCapacity) * sizeof(uint32_t), instanceFirstTriBuf)) {
+                !createUploadBuffer(nullptr, static_cast<size_t>(tlasInstCapacity) * sizeof(uint32_t), instanceFirstTriBuf) ||
+                !createUploadBuffer(nullptr, static_cast<size_t>(tlasInstCapacity) * sizeof(float) * 12u, prevInstanceWorldBuf)) {
                 tlasInstCapacity = 0;
                 return false;
             }
             D3D12_RANGE zRange = { 0, 0 };
             if (FAILED(tlasInstUpload->Map(0, &zRange, reinterpret_cast<void**>(&tlasInstUploadPtr))) || !tlasInstUploadPtr ||
-                FAILED(instanceFirstTriBuf->Map(0, &zRange, reinterpret_cast<void**>(&instanceFirstTriPtr))) || !instanceFirstTriPtr) {
+                FAILED(instanceFirstTriBuf->Map(0, &zRange, reinterpret_cast<void**>(&instanceFirstTriPtr))) || !instanceFirstTriPtr ||
+                FAILED(prevInstanceWorldBuf->Map(0, &zRange, reinterpret_cast<void**>(&prevInstanceWorldPtr))) || !prevInstanceWorldPtr) {
                 tlasInstCapacity = 0;
                 return false;
             }
+            std::memset(prevInstanceWorldPtr, 0, static_cast<size_t>(tlasInstCapacity) * sizeof(float) * 12u);
+            for (uint32_t ii = 0; ii < tlasInstCapacity; ++ii) {
+                prevInstanceWorldPtr[ii * 12u + 0u] = 1.0f;
+                prevInstanceWorldPtr[ii * 12u + 5u] = 1.0f;
+                prevInstanceWorldPtr[ii * 12u + 10u] = 1.0f;
+            }
             writeBufferSrv(kDescInstanceFirstTri, instanceFirstTriBuf.Get(), tlasInstCapacity, sizeof(uint32_t));
+            writeBufferSrv(kDescPrevInstanceWorld, prevInstanceWorldBuf.Get(), tlasInstCapacity, sizeof(float) * 12u);
         }
         std::memcpy(tlasInstUploadPtr, descs.data(), static_cast<size_t>(newCount) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
         std::memcpy(instanceFirstTriPtr, firstTris.data(), static_cast<size_t>(newCount) * sizeof(uint32_t));
+        curInstWorlds.resize(newCount);
+        for (uint32_t i = 0; i < newCount; ++i) {
+            std::memcpy(curInstWorlds[i].data(), &descs[i].Transform[0][0], sizeof(float) * 12u);
+        }
+        curInstFirstTris = firstTris;
         tlasInstanceCount = newCount;
         return true;
     }
@@ -4374,6 +4561,15 @@ struct RtxEngine::Impl {
         if (dynVbStaging && dynVbStagingPtr) { dynVbStaging->Unmap(0, nullptr); dynVbStagingPtr = nullptr; }
         if (tlasInstUpload && tlasInstUploadPtr) { tlasInstUpload->Unmap(0, nullptr); tlasInstUploadPtr = nullptr; }
         if (instanceFirstTriBuf && instanceFirstTriPtr) { instanceFirstTriBuf->Unmap(0, nullptr); instanceFirstTriPtr = nullptr; }
+        if (prevInstanceWorldBuf && prevInstanceWorldPtr) { prevInstanceWorldBuf->Unmap(0, nullptr); prevInstanceWorldPtr = nullptr; }
+        prevDynVbBuf.Reset();
+        prevDynVbCap = 0;
+        dynLayoutRendered = ovLayoutRendered = instLayoutRendered = false;
+        curInstWorlds.clear(); curInstFirstTris.clear();
+        lastRenderedInstWorlds.clear(); lastRenderedInstFirstTris.clear();
+        lastRtxMvecValid = false;
+        rtSlots[0].hasVolHistory = false;
+        rtSlots[1].hasVolHistory = false;
         dynVbStaging.Reset();
         dynVbStagingCap = 0;
         dynStagingSeeded = false;
@@ -4399,6 +4595,7 @@ struct RtxEngine::Impl {
         tlasScratch.Reset();
         tlasInstUpload.Reset();
         instanceFirstTriBuf.Reset();
+        prevInstanceWorldBuf.Reset();
         tlasInstanceCount = tlasInstCapacity = 0;
         tlasBufCapacity = tlasScratchCapacity = 0;
         baseTlasInstances.clear();
@@ -5117,6 +5314,21 @@ struct RtxEngine::Impl {
         writeBufferSrv(kDescIndices, ibBuf.Get(), ibCapIndices, sizeof(uint32_t));
         writeBufferSrv(kDescTriMat, triMatBuf.Get(), tmCapTris, sizeof(uint32_t));
         writeBufferSrv(kDescMaterials, matBuf.Get(), matCapCount, sizeof(RtxMaterial));
+        // Allocate optional previous-frame dynamic/overlay vertex buffer for exact per-vertex motion vectors
+        prevDynVbBuf.Reset();
+        prevDynVbCap = 0u;
+        const uint32_t needPrevDynVerts = (vbCapVerts > dynVertStart) ? (vbCapVerts - dynVertStart) : 0u;
+        if (needPrevDynVerts > 0u) {
+            auto rdPrev = makeBufferDesc(std::max<uint64_t>(static_cast<uint64_t>(needPrevDynVerts) * sizeof(RtxVertex), 256u));
+            if (SUCCEEDED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdPrev, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&prevDynVbBuf)))) {
+                prevDynVbCap = needPrevDynVerts;
+                writeBufferSrv(kDescPrevDynVertices, prevDynVbBuf.Get(), prevDynVbCap, sizeof(RtxVertex));
+            } else if (dummyPrevVertBuf) {
+                writeBufferSrv(kDescPrevDynVertices, dummyPrevVertBuf.Get(), 1u, sizeof(RtxVertex));
+            }
+        } else if (dummyPrevVertBuf) {
+            writeBufferSrv(kDescPrevDynVertices, dummyPrevVertBuf.Get(), 1u, sizeof(RtxVertex));
+        }
 
         hasScene = true;
         pendingMatUpload = false;
@@ -5336,6 +5548,23 @@ struct RtxEngine::Impl {
             vbBuf = newVb;
             vbCapVerts = static_cast<uint32_t>(nextVbCap);
             writeBufferSrv(kDescVertices, vbBuf.Get(), vbCapVerts, sizeof(RtxVertex));
+            const uint32_t needPrev = (vbCapVerts > dynVertStart) ? (vbCapVerts - dynVertStart) : 0u;
+            if (needPrev > prevDynVbCap) {
+                ComPtr<ID3D12Resource> newPrev;
+                auto rdPrev = makeBufferDesc(std::max<uint64_t>(static_cast<uint64_t>(needPrev) * sizeof(RtxVertex), 256u));
+                if (SUCCEEDED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdPrev, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&newPrev)))) {
+                    if (prevDynVbBuf) keepAlive.push_back(prevDynVbBuf);
+                    prevDynVbBuf = newPrev;
+                    prevDynVbCap = needPrev;
+                    writeBufferSrv(kDescPrevDynVertices, prevDynVbBuf.Get(), prevDynVbCap, sizeof(RtxVertex));
+                } else {
+                    if (prevDynVbBuf) keepAlive.push_back(prevDynVbBuf);
+                    prevDynVbBuf.Reset();
+                    prevDynVbCap = 0u;
+                    if (dummyPrevVertBuf) writeBufferSrv(kDescPrevDynVertices, dummyPrevVertBuf.Get(), 1u, sizeof(RtxVertex));
+                }
+                ovLayoutRendered = false;
+            }
         }
         if (growIb) {
             keepAlive.push_back(ibBuf);
@@ -5750,6 +5979,11 @@ struct RtxEngine::Impl {
         oidnAuxDirty = true;
         nextCpuOidnTarget = 16u;
         dlssResetPending = true;
+        ovLayoutRendered = false;
+        instLayoutRendered = false;
+        lastRtxMvecValid = false;
+        rtSlots[0].hasVolHistory = false;
+        rtSlots[1].hasVolHistory = false;
         return true;
     }
 
@@ -6369,6 +6603,12 @@ struct RtxEngine::Impl {
         oidnAuxDirty = true;
         nextCpuOidnTarget = 16u;
         dlssResetPending = true;
+        if (!reuseExistingDyn) dynLayoutRendered = false;
+        ovLayoutRendered = false;
+        instLayoutRendered = false;
+        lastRtxMvecValid = false;
+        rtSlots[0].hasVolHistory = false;
+        rtSlots[1].hasVolHistory = false;
         return true;
     }
 
@@ -6927,10 +7167,20 @@ struct RtxEngine::Impl {
 
         if (!ensureRenderTargets(width, height)) return false;
 
-        // Detect camera, light, sky, or mode change -> reset temporal accumulation
+        auto nowRenderTp = std::chrono::steady_clock::now();
+        float frameTimeDeltaMs = 16.67f;
+        if (lastRenderTimeTp.time_since_epoch().count() > 0) {
+            frameTimeDeltaMs = static_cast<float>(std::chrono::duration<double, std::milli>(nowRenderTp - lastRenderTimeTp).count());
+            frameTimeDeltaMs = std::clamp(frameTimeDeltaMs, 4.0f, 100.0f);
+        }
+        lastRenderTimeTp = nowRenderTp;
+
+        // Detect camera, light, sky, or mode change -> reset progressive sample accumulation.
+        // Keep DLSS-RR temporal history intact across normal inInteraction transitions (no 1-spp noise flash!),
+        // but reset DLSS-RR when exiting Fast Orbit Boost (where SSS/AO shading model switches back to full quality).
         const bool modeTransition = (fastOrbit != lastFastOrbit) || (params.inInteraction != lastInInteraction);
         bool changed = params.forceResetAccum || (sampleIdx == 0) || modeTransition;
-        if (modeTransition) {
+        if (lastFastOrbit && !fastOrbit) {
             dlssResetPending = true;
         }
         if (!changed) {
@@ -6972,21 +7222,26 @@ struct RtxEngine::Impl {
                 }
             }
         }
+        bool volSigChanged = (params.volFogMode != lastVolFogMode);
+        if (!volSigChanged && params.volFogMode != 0u) {
+            for (int vi = 0; vi < 15; ++vi) {
+                if (std::fabs(curVolSig[vi] - lastVolFogSig[vi]) > 1e-5f) {
+                    volSigChanged = true;
+                    break;
+                }
+            }
+        }
         if (!changed) {
             if (std::fabs(params.skyIntensity - lastSkyInt) > 1e-4f ||
                 std::fabs(params.skyColorTint[0] - lastSkyTint[0]) > 1e-4f ||
                 std::fabs(params.skyColorTint[1] - lastSkyTint[1]) > 1e-4f ||
                 std::fabs(params.skyColorTint[2] - lastSkyTint[2]) > 1e-4f ||
                 params.onlyArnoldPrimary != lastOnlyArnold ||
-                params.volFogMode != lastVolFogMode ||
+                volSigChanged ||
                 raytracedDofActive != lastDofActive ||
                 curToonLightHash != lastToonLightHash ||
                 lights.size() != lastLights.size()) {
                 changed = true;
-            } else if (params.volFogMode != 0u) {
-                for (int vi = 0; vi < 15; ++vi) {
-                    if (std::fabs(curVolSig[vi] - lastVolFogSig[vi]) > 1e-5f) { changed = true; break; }
-                }
             }
             if (!changed && raytracedDofActive) {
                 for (int di = 0; di < 6; ++di) {
@@ -7015,6 +7270,27 @@ struct RtxEngine::Impl {
             lastToonLightHash = curToonLightHash;
             lastLights = lights;
         }
+        // Advance spatiotemporal RNG/QMC seed on every moving/playback frame (sampleIdx == 0)
+        // so DLSS-RR and volumetric fog temporal accumulation always integrate fresh decorrelated samples!
+        if (sampleIdx == 0u) {
+            activeTemporalSeed = temporalFrameCounter++;
+        }
+
+        // Prepare exact per-vertex & per-instance previous-frame motion-vector state BEFORE FrameCB fill!
+        const bool frameHasPrevDyn = pendingDynRefit && !pendingDynUvOnly && dynLayoutRendered && hasPrevFrame &&
+                                     prevDynVbBuf && dynVertCount > 0u && dynVertCount <= prevDynVbCap;
+        const bool frameHasPrevOv = pendingOvRefit && !pendingOvUvOnly && ovLayoutRendered && hasPrevFrame &&
+                                    prevDynVbBuf && overlayVertCount > 0u && overlayVertStart >= dynVertStart &&
+                                    (overlayVertStart - dynVertStart + overlayVertCount) <= prevDynVbCap;
+        bool frameHasPrevInst = false;
+        uint32_t validPrevInstCount = 0u;
+        if (pendingInstTlas && instLayoutRendered && hasPrevFrame && prevInstanceWorldPtr &&
+            !curInstWorlds.empty() && curInstWorlds.size() == lastRenderedInstWorlds.size() &&
+            curInstFirstTris == lastRenderedInstFirstTris && curInstWorlds.size() <= tlasInstCapacity) {
+            std::memcpy(prevInstanceWorldPtr, lastRenderedInstWorlds.data(), curInstWorlds.size() * sizeof(float) * 12u);
+            frameHasPrevInst = true;
+            validPrevInstCount = static_cast<uint32_t>(curInstWorlds.size());
+        }
 
         // Upload lights
         uint32_t lCount = static_cast<uint32_t>(std::min<size_t>(lights.size(), kMaxLights));
@@ -7038,7 +7314,15 @@ struct RtxEngine::Impl {
         }
 
         FrameCBData cb = {};
-        std::memcpy(cb.invViewProj, params.invViewProj, sizeof(cb.invViewProj));
+        if (params.hasInvViewProjRel) {
+            std::memcpy(cb.invViewProj, params.invViewProjRel, sizeof(cb.invViewProj));
+            std::memcpy(cb.camRayOrigin, params.camWorldOrigin, sizeof(cb.camRayOrigin));
+        } else {
+            std::memcpy(cb.invViewProj, params.invViewProj, sizeof(cb.invViewProj));
+            cb.camRayOrigin[0] = 0.0f;
+            cb.camRayOrigin[1] = 0.0f;
+            cb.camRayOrigin[2] = 0.0f;
+        }
         std::memcpy(cb.viewProj, params.viewProj, sizeof(cb.viewProj));
         std::memcpy(cb.skyInvRot, params.skyInvRot, sizeof(cb.skyInvRot));
         std::memcpy(cb.camPos, params.camPos, sizeof(cb.camPos));
@@ -7064,7 +7348,8 @@ struct RtxEngine::Impl {
         cb.indirectClamp = params.indirectClamp;
         cb.maxDiffDepth = params.inInteraction ? std::min(params.maxDiffDepth, 1u) : params.maxDiffDepth;
         cb.maxSpecDepth = params.inInteraction ? std::min(params.maxSpecDepth, 1u) : params.maxSpecDepth;
-        cb.useDlss = (useDlss || wantDlssFg) ? 1u : 0u;
+        const bool volActive = (params.volFogMode != 0u) || hasAnyVolumeMesh;
+        cb.useDlss = (useDlss || wantDlssFg || volActive) ? 1u : 0u;
         std::memcpy(cb.prevViewProj, hasPrevFrame ? prevFrameViewProj : params.viewProj, sizeof(cb.prevViewProj));
         cb.jitterOffset[0] = jitterX;
         cb.jitterOffset[1] = jitterY;
@@ -7074,7 +7359,6 @@ struct RtxEngine::Impl {
                 ? std::clamp(params.maxTransDepth, 0u, 4u)
                 : std::clamp(params.maxTransDepth, 0u, 12u));
         cb.maxVolumeDepth = std::clamp(params.maxVolumeDepth, 0u, 8u);
-        const bool volActive = (params.volFogMode != 0u) || hasAnyVolumeMesh;
         cb.volFogMode = params.volFogMode;
         cb.volFogDensity = std::max(params.volFogDensity, 0.0f);
         cb.volFogAniso = std::clamp(params.volFogAniso, -0.95f, 0.95f);
@@ -7097,7 +7381,10 @@ struct RtxEngine::Impl {
         cb.sceneFlags = (hasAnyNonOpaqueOrTrans ? 1u : 0u)
                       | (params.inInteraction ? 2u : 0u)
                       | (fastOrbit ? 4u : 0u)
-                      | (hasAnyVolumeMesh ? 8u : 0u);
+                      | (hasAnyVolumeMesh ? 8u : 0u)
+                      | (frameHasPrevDyn ? 16u : 0u)
+                      | (frameHasPrevOv ? 32u : 0u)
+                      | (frameHasPrevInst ? 64u : 0u);
         std::memcpy(cb.camRight, params.camRight, sizeof(cb.camRight));
         cb.dofApertureRadius = raytracedDofActive ? std::max(params.dofApertureRadius, 0.0f) : 0.0f;
         std::memcpy(cb.camUp, params.camUp, sizeof(cb.camUp));
@@ -7114,6 +7401,30 @@ struct RtxEngine::Impl {
         cb.toonCastShadows = params.toonCastShadows;
         std::memcpy(cb.toonLightDirFlags, params.toonLightDirFlags, sizeof(cb.toonLightDirFlags));
         std::memcpy(cb.toonLightColorLum, params.toonLightColorLum, sizeof(cb.toonLightColorLum));
+        cb.temporalSeed = activeTemporalSeed;
+        cb.dynVertStart = dynVertStart;
+        cb.overlayVertStart = overlayVertStart;
+        cb.prevInstCount = validPrevInstCount;
+        if (params.hasViewProjMatrices) {
+            const double v02 = static_cast<double>(params.viewMatrix[0 * 4 + 2]);
+            const double v12 = static_cast<double>(params.viewMatrix[1 * 4 + 2]);
+            const double v22 = static_cast<double>(params.viewMatrix[2 * 4 + 2]);
+            const double v32 = static_cast<double>(params.viewMatrix[3 * 4 + 2]);
+            const double zEyeBias = static_cast<double>(params.camPos[0]) * v02
+                                  + static_cast<double>(params.camPos[1]) * v12
+                                  + static_cast<double>(params.camPos[2]) * v22 + v32;
+            cb.revDepthViewCol2[0] = static_cast<float>(v02);
+            cb.revDepthViewCol2[1] = static_cast<float>(v12);
+            cb.revDepthViewCol2[2] = static_cast<float>(v22);
+            cb.revDepthViewCol2[3] = static_cast<float>(zEyeBias);
+            cb.revDepthProjCoeffs[0] = params.projMatrix[2 * 4 + 2];
+            cb.revDepthProjCoeffs[1] = params.projMatrix[3 * 4 + 2];
+            cb.revDepthProjCoeffs[2] = params.projMatrix[2 * 4 + 3];
+            cb.revDepthProjCoeffs[3] = params.projMatrix[3 * 4 + 3];
+            cb.hasRevDepthCoeffs = 1u;
+        } else {
+            cb.hasRevDepthCoeffs = 0u;
+        }
         std::memcpy(frameCbPtr, &cb, sizeof(cb));
 
         uint32_t newSampleCount = sampleIdx + spp;
@@ -7121,19 +7432,20 @@ struct RtxEngine::Impl {
         // Denoiser decision (computed BEFORE cmdAlloc->Reset() so Zero-Copy shared interop slots can be prepared cleanly!)
         //   effMode 0: Off (raw path-traced diff + spec combine)
         //   effMode 1: GPU Fast (dual-channel multi-pass A-Trous on DX12 GPU)
-        //   effMode 2: Hybrid (fast GPU A-Trous while dragging or < 16 spp; Intel OIDN AI on settled >= 16 spp!)
+        //   effMode 2: Hybrid (fast GPU A-Trous while dragging or < 16 spp; Intel OIDN AI on settled >= 16 spp, or >= 4 spp for GPU raytraced DOF!)
         //   effMode 3: NVIDIA DLSS 4.5+ Ray Reconstruction (unified GPU AI denoise + upscale; no A-Trous, no OIDN!)
         bool useOidn = false;
-        if (!useDlssRr && effMode == 2u && !params.inInteraction && !params.inPlayback && newSampleCount >= 16u) {
+        const uint32_t minOidnSpp = raytracedDofActive ? 4u : 16u;
+        if (!useDlssRr && effMode == 2u && !params.inInteraction && !params.inPlayback && newSampleCount >= minOidnSpp) {
             if (!oidnInitTried) {
                 oidnInitTried = true;
                 oidn.init(cachedShaderDir);
             }
             if (oidn.available) {
                 if (oidn.deviceType != OidnBackend::kDevCpu) {
-                    // CUDA / HIP / SYCL GPU OIDN (~3-18 ms): run on every idle frame >= 16 spp
+                    // CUDA / HIP / SYCL GPU OIDN (~3-18 ms): run on every idle frame >= minOidnSpp
                     useOidn = true;
-                } else {
+                } else if (newSampleCount >= 16u) {
                     // CPU OIDN: run at doubling milestones (16, 32, 64, 128, 256, 512) or final target / batch
                     if (newSampleCount >= nextCpuOidnTarget || newSampleCount >= params.targetSamples || spp >= 16u) {
                         useOidn = true;
@@ -7144,6 +7456,7 @@ struct RtxEngine::Impl {
                 }
             }
         }
+        const bool dlssReset = dlssResetPending || params.forceResetAccum || !hasPrevFrame || (prevUsedOidn != useOidn) || (prevUsedRr != useDlssRr);
         const bool runGpuAtrous = (!useDlssRr) && (!raytracedDofActive) && (effMode >= 1u) && !useOidn;
         const bool copyAuxForOidn = useOidn && (raytracedDofActive || oidnAuxDirty || oidn.bufW != width || oidn.bufH != height);
 
@@ -7195,6 +7508,35 @@ struct RtxEngine::Impl {
         cmdAlloc->Reset();
         cmdList->Reset(cmdAlloc.Get(), nullptr);
 
+        // Snapshot previous-frame dynamic/overlay vertices on GPU BEFORE refits overwrite vbBuf (~0.013ms VRAM DMA!)
+        if (frameHasPrevDyn || frameHasPrevOv) {
+            D3D12_RESOURCE_BARRIER bSnapIn[2] = {
+                makeTransition(vbBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                makeTransition(prevDynVbBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)
+            };
+            cmdList->ResourceBarrier(2, bSnapIn);
+            if (frameHasPrevDyn) {
+                cmdList->CopyBufferRegion(
+                    prevDynVbBuf.Get(), 0ull,
+                    vbBuf.Get(), static_cast<uint64_t>(dynVertStart) * sizeof(RtxVertex),
+                    static_cast<uint64_t>(dynVertCount) * sizeof(RtxVertex)
+                );
+            }
+            if (frameHasPrevOv) {
+                const uint64_t ovRelOff = static_cast<uint64_t>(overlayVertStart - dynVertStart) * sizeof(RtxVertex);
+                cmdList->CopyBufferRegion(
+                    prevDynVbBuf.Get(), ovRelOff,
+                    vbBuf.Get(), static_cast<uint64_t>(overlayVertStart) * sizeof(RtxVertex),
+                    static_cast<uint64_t>(overlayVertCount) * sizeof(RtxVertex)
+                );
+            }
+            D3D12_RESOURCE_BARRIER bSnapOut[2] = {
+                makeTransition(vbBuf.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                makeTransition(prevDynVbBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            };
+            cmdList->ResourceBarrier(2, bSnapOut);
+        }
+
         // Fuse all pending material, static UV, dynamic refit, and overlay refit GPU work into THIS single GPU submit!
         if (pendingMatUpload) {
             recordPendingMatUpload(cmdList.Get());
@@ -7233,16 +7575,18 @@ struct RtxEngine::Impl {
         uint32_t gy = (height + 7u) / 8u;
         cmdList->Dispatch(gx, gy, 1);
 
-        // Transition PT outputs to SRV for split diffuse/specular denoise
+        // Transition PT outputs to SRV for split diffuse/specular denoise (plus motionVecTex when volActive!)
         RtSlot& rt = rtSlots[activeRtSlot];
-        D3D12_RESOURCE_BARRIER b1[5] = {
+        const bool mvAlreadySrv = volActive;
+        D3D12_RESOURCE_BARRIER b1[6] = {
             makeTransition(rt.accumTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             makeTransition(rt.accumSpecTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             makeTransition(rt.albedoTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             makeTransition(rt.normDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            makeTransition(rt.accumVolTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            makeTransition(rt.accumVolTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            makeTransition(rt.motionVecTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         };
-        cmdList->ResourceBarrier(volActive ? 5u : 4u, b1);
+        cmdList->ResourceBarrier(volActive ? 6u : 4u, b1);
 
         // 2A. Multi-Pass Firefly-Clamped Specular A-Trous Denoiser (GPU A-Trous path only; skipped for OIDN so AI sees raw signal!)
         const uint32_t steps[5] = { 1u, 2u, 4u, 8u, 16u };
@@ -7277,6 +7621,7 @@ struct RtxEngine::Impl {
                 cmdList->SetComputeRootDescriptorTable(3, gpuHandle(kDescSrvNormDepth));
                 cmdList->SetComputeRootDescriptorTable(4, gpuHandle(kDescSrvAccumSpec));
                 cmdList->SetComputeRootDescriptorTable(5, gpuHandle(outSlot));
+                cmdList->SetComputeRootDescriptorTable(6, gpuHandle(kDescSrvPrevNormDepth));
                 cmdList->Dispatch(gx, gy, 1);
                 ++cbSlot;
 
@@ -7327,6 +7672,7 @@ struct RtxEngine::Impl {
             cmdList->SetComputeRootDescriptorTable(3, gpuHandle(kDescSrvNormDepth));
             cmdList->SetComputeRootDescriptorTable(4, gpuHandle(specSrvForCombine));
             cmdList->SetComputeRootDescriptorTable(5, gpuHandle(outSlot));
+            cmdList->SetComputeRootDescriptorTable(6, gpuHandle(kDescSrvPrevNormDepth));
             cmdList->Dispatch(gx, gy, 1);
             ++cbSlot;
 
@@ -7345,28 +7691,80 @@ struct RtxEngine::Impl {
             }
         }
 
-        // 2C. Depth-Aware Volumetric Fog A-Trous Denoiser (Mode 0x300, ONLY when volActive!)
+        // 2C. Motion-Vector-Guided Temporal Reprojection (Mode 0x380) + Depth-Aware Spatial A-Trous (Mode 0x300) for Volumetric Fog
         ID3D12Resource* finalVolTex = nullptr;
-        uint32_t volPasses = 0u;
+        uint32_t spatialVolPasses = 0u;
         if (volActive) {
-            bool doVolDenoise = (params.volFogMode == 1u || hasAnyVolumeMesh) && (effMode != 0u) && (newSampleCount < 64u);
-            volPasses = !doVolDenoise ? 1u : (params.inInteraction ? 2u : ((newSampleCount <= 16u) ? 3u : 2u));
+            const bool isStochasticVol = (params.volFogMode == 1u || hasAnyVolumeMesh);
+            const bool doVolDenoise = isStochasticVol && (effMode != 0u) && (newSampleCount < 64u);
+            const bool useTemporalVol = isStochasticVol && (effMode != 0u) && (sampleIdx == 0u) &&
+                                        rt.hasVolHistory && !dlssReset && !volSigChanged;
+            spatialVolPasses = doVolDenoise
+                ? (params.inInteraction ? 2u : ((newSampleCount <= 16u) ? 2u : 1u))
+                : 0u;
+
+            // Pass 0 (Mode 0x380): Temporal reprojection + 3x3 depth-aware firefly clamp -> rt.volPingTex (RGBA16F)
+            DenoiseCBData tvcb = {};
+            tvcb.width = width;
+            tvcb.height = height;
+            tvcb.stepSize = 1u;
+            tvcb.sampleCount = doVolDenoise ? newSampleCount : 0u;
+            tvcb.passIndex = 0x380u;
+            tvcb.totalPasses = 1u + spatialVolPasses;
+            tvcb.phiColor = 2.0f;
+            tvcb.phiNormal = 16.0f;
+            tvcb.temporalAlpha = params.inInteraction ? 0.14f : 0.20f;
+            tvcb.temporalFlags = useTemporalVol ? 1u : 0u;
+            std::memcpy(denoiseCbPtr + cbSlot * 256u, &tvcb, sizeof(tvcb));
+
+            cmdList->SetComputeRootConstantBufferView(0, denoiseCbBuf->GetGPUVirtualAddress() + cbSlot * 256u);
+            cmdList->SetComputeRootDescriptorTable(1, gpuHandle(kDescSrvAccumVolFog));
+            cmdList->SetComputeRootDescriptorTable(2, gpuHandle(kDescSrvVolHistory));
+            cmdList->SetComputeRootDescriptorTable(3, gpuHandle(kDescSrvNormDepth));
+            cmdList->SetComputeRootDescriptorTable(4, gpuHandle(kDescSrvMotionVec));
+            cmdList->SetComputeRootDescriptorTable(5, gpuHandle(kDescUavVolPing));
+            cmdList->SetComputeRootDescriptorTable(6, gpuHandle(kDescSrvPrevNormDepth));
+            cmdList->Dispatch(gx, gy, 1);
+            ++cbSlot;
+
+            // Persist pre-spatial temporally accumulated fog & current linear depth for next frame (prevents recursive spatial blur!)
+            D3D12_RESOURCE_BARRIER bHistIn[4] = {
+                makeTransition(rt.volPingTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                makeTransition(rt.volHistoryTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                makeTransition(rt.normDepthTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                makeTransition(rt.prevNormDepthTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)
+            };
+            cmdList->ResourceBarrier(4, bHistIn);
+            cmdList->CopyResource(rt.volHistoryTex.Get(), rt.volPingTex.Get());
+            cmdList->CopyResource(rt.prevNormDepthTex.Get(), rt.normDepthTex.Get());
+            D3D12_RESOURCE_BARRIER bHistOut[4] = {
+                makeTransition(rt.volPingTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                               (spatialVolPasses > 0u) ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                makeTransition(rt.volHistoryTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                makeTransition(rt.normDepthTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                makeTransition(rt.prevNormDepthTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            };
+            cmdList->ResourceBarrier(4, bHistOut);
+            rt.hasVolHistory = true;
+            finalVolTex = rt.volPingTex.Get();
+
+            // Spatial Depth-Aware A-Trous passes (step 1, 2) reading from temporally stabilized volPingTex!
             const uint32_t vSteps[3] = { 1u, 2u, 4u };
-            for (uint32_t p = 0; p < volPasses; ++p) {
+            for (uint32_t sp = 0; sp < spatialVolPasses; ++sp) {
                 DenoiseCBData vcb = {};
                 vcb.width = width;
                 vcb.height = height;
-                vcb.stepSize = vSteps[p];
-                vcb.sampleCount = doVolDenoise ? newSampleCount : 0u;
-                vcb.passIndex = 0x300u | (doVolDenoise ? p : 0xFFu);
-                vcb.totalPasses = volPasses;
+                vcb.stepSize = vSteps[sp];
+                vcb.sampleCount = newSampleCount;
+                vcb.passIndex = 0x300u | (sp + 1u); // pass 0 firefly clamp already done in Mode 0x380!
+                vcb.totalPasses = spatialVolPasses;
                 vcb.phiColor = 2.0f;
                 vcb.phiNormal = 16.0f;
                 std::memcpy(denoiseCbPtr + cbSlot * 256u, &vcb, sizeof(vcb));
 
-                uint32_t inSlot = (p == 0u) ? kDescSrvAccumVolFog : (((p & 1u) == 1u) ? kDescSrvVolPing : kDescSrvVolPong);
-                uint32_t outSlot = ((p & 1u) == 0u) ? kDescUavVolPing : kDescUavVolPong;
-                ID3D12Resource* outTex = ((p & 1u) == 0u) ? rt.volPingTex.Get() : rt.volPongTex.Get();
+                uint32_t inSlot = ((sp & 1u) == 0u) ? kDescSrvVolPing : kDescSrvVolPong;
+                uint32_t outSlot = ((sp & 1u) == 0u) ? kDescUavVolPong : kDescUavVolPing;
+                ID3D12Resource* outTex = ((sp & 1u) == 0u) ? rt.volPongTex.Get() : rt.volPingTex.Get();
                 finalVolTex = outTex;
 
                 cmdList->SetComputeRootConstantBufferView(0, denoiseCbBuf->GetGPUVirtualAddress() + cbSlot * 256u);
@@ -7375,21 +7773,17 @@ struct RtxEngine::Impl {
                 cmdList->SetComputeRootDescriptorTable(3, gpuHandle(kDescSrvNormDepth));
                 cmdList->SetComputeRootDescriptorTable(4, gpuHandle(specSrvForCombine));
                 cmdList->SetComputeRootDescriptorTable(5, gpuHandle(outSlot));
+                cmdList->SetComputeRootDescriptorTable(6, gpuHandle(kDescSrvPrevNormDepth));
                 cmdList->Dispatch(gx, gy, 1);
                 ++cbSlot;
 
-                if (p + 1u < volPasses) {
-                    auto trOut = makeTransition(outTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                    ID3D12Resource* nextOut = (((p + 1u) & 1u) == 0u) ? rt.volPingTex.Get() : rt.volPongTex.Get();
-                    if (p > 0u) {
-                        D3D12_RESOURCE_BARRIER tr2[2] = {
-                            trOut,
-                            makeTransition(nextOut, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-                        };
-                        cmdList->ResourceBarrier(2, tr2);
-                    } else {
-                        cmdList->ResourceBarrier(1, &trOut);
-                    }
+                if (sp + 1u < spatialVolPasses) {
+                    ID3D12Resource* nextOut = (((sp + 1u) & 1u) == 0u) ? rt.volPongTex.Get() : rt.volPingTex.Get();
+                    D3D12_RESOURCE_BARRIER tr2[2] = {
+                        makeTransition(outTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        makeTransition(nextOut, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                    };
+                    cmdList->ResourceBarrier(2, tr2);
                 }
             }
         }
@@ -7457,7 +7851,6 @@ struct RtxEngine::Impl {
         bool zeroCopyDispatched = false;
         const uint16_t* directColorPtr = nullptr;
         const float* directDepthPtr = nullptr;
-        const bool dlssReset = dlssResetPending || params.forceResetAccum || !hasPrevFrame || (prevUsedOidn != useOidn) || (prevUsedRr != useDlssRr) || (changed && spp > 1u);
 
         if (useDlss && !useOidn) {
             // Fast single-submit GPU path:
@@ -7466,7 +7859,9 @@ struct RtxEngine::Impl {
             std::vector<D3D12_RESOURCE_BARRIER> bDlssIn;
             bDlssIn.push_back(makeTransition(finalColorTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
             bDlssIn.push_back(makeTransition(rt.ndcDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
-            bDlssIn.push_back(makeTransition(rt.motionVecTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            if (!mvAlreadySrv) {
+                bDlssIn.push_back(makeTransition(rt.motionVecTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            }
             if (useDlssRr) {
                 bDlssIn.push_back(makeTransition(rt.rrDiffAlbedoTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
                 bDlssIn.push_back(makeTransition(rt.rrSpecAlbedoTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
@@ -7477,16 +7872,8 @@ struct RtxEngine::Impl {
 
             bool dlssOk = false;
             if (useDlssRr) {
-                float viewMtxCopy[16];
-                float projMtxCopy[16];
-                float* pViewMtx = nullptr;
-                float* pProjMtx = nullptr;
-                if (params.hasViewProjMatrices) {
-                    std::memcpy(viewMtxCopy, params.viewMatrix, sizeof(viewMtxCopy));
-                    std::memcpy(projMtxCopy, params.projMatrix, sizeof(projMtxCopy));
-                    pViewMtx = viewMtxCopy;
-                    pProjMtx = projMtxCopy;
-                }
+                const float* pViewMtx = params.hasViewProjMatrices ? params.viewMatrix : nullptr;
+                const float* pProjMtx = params.hasViewProjMatrices ? params.projMatrix : nullptr;
                 dlssOk = dlss.evaluateRr(
                     cmdList.Get(),
                     finalColorTex,
@@ -7500,6 +7887,7 @@ struct RtxEngine::Impl {
                     pProjMtx,
                     width, height,
                     -jitterX, -jitterY,
+                    frameTimeDeltaMs,
                     dlssReset
                 );
             } else {
@@ -7576,7 +7964,7 @@ struct RtxEngine::Impl {
                 if (finalVolTex) {
                     bRestore.push_back(makeTransition(finalVolTex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 }
-                if (volPasses > 1u) {
+                if (spatialVolPasses > 0u) {
                     ID3D12Resource* otherVol = (finalVolTex == rt.volPingTex.Get()) ? rt.volPongTex.Get() : rt.volPingTex.Get();
                     bRestore.push_back(makeTransition(otherVol, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 }
@@ -7722,12 +8110,15 @@ struct RtxEngine::Impl {
             bRestore.push_back(makeTransition(rt.normDepthTex.Get(), (!doZeroCopyNow && copyAuxForOidn) ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             bRestore.push_back(makeTransition(finalColorTex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             bRestore.push_back(makeTransition(rt.compDepthTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            if (mvAlreadySrv) {
+                bRestore.push_back(makeTransition(rt.motionVecTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            }
             if (volActive) {
                 bRestore.push_back(makeTransition(rt.accumVolTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 if (finalVolTex) {
                     bRestore.push_back(makeTransition(finalVolTex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 }
-                if (volPasses > 1u) {
+                if (spatialVolPasses > 0u) {
                     ID3D12Resource* otherVol = (finalVolTex == rt.volPingTex.Get()) ? rt.volPongTex.Get() : rt.volPingTex.Get();
                     bRestore.push_back(makeTransition(otherVol, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 }
@@ -7959,6 +8350,15 @@ struct RtxEngine::Impl {
         prevUsedRr = useDlssRr;
         dlssResetPending = false;
         ++dlssFrameIndex;
+        dynLayoutRendered = true;
+        ovLayoutRendered = true;
+        instLayoutRendered = true;
+        lastRenderedInstWorlds = curInstWorlds;
+        lastRenderedInstFirstTris = curInstFirstTris;
+        lastRtxMvecValid = (cb.useDlss != 0u);
+        if (lastRtxMvecValid) {
+            std::memcpy(lastRtxMvecVp, params.viewProj, sizeof(lastRtxMvecVp));
+        }
 
         sampleIdx = newSampleCount;
         if (zeroCopyDispatched) {
@@ -8406,6 +8806,9 @@ void RtxEngine::resetAccumulation() {
         m_impl->lastInInteraction = false;
         m_impl->prevUsedOidn = false;
         m_impl->prevUsedRr = false;
+        m_impl->lastRtxMvecValid = false;
+        m_impl->rtSlots[0].hasVolHistory = false;
+        m_impl->rtSlots[1].hasVolHistory = false;
         m_impl->dlssFg.resetHistory();
     }
 }
@@ -8537,6 +8940,29 @@ bool RtxEngine::evaluateExternalFrameGenZeroCopy(
     // Wait ONLY for the PREVIOUS frame's FG command list (already finished!), NOT current frame's in-flight DXR!
     m_impl->waitFgCmdDone();
 
+    // Reuse exact RTX per-vertex / per-instance motion vectors in Full-Viewport FG whenever RTX rendered THIS exact frame!
+    ID3D12Resource* rtxMvTex = nullptr;
+    ID3D12Resource* rtxCdTex = nullptr;
+    uint32_t rtxMvW = 0u, rtxMvH = 0u;
+    if (m_impl->lastRtxMvecValid && m_impl->activeRtSlot >= 0) {
+        const auto& rt = m_impl->rtSlots[m_impl->activeRtSlot];
+        if (rt.motionVecTex && rt.compDepthTex && rt.w > 0u && rt.h > 0u) {
+            bool vpMatch = true;
+            for (int mi = 0; mi < 16; ++mi) {
+                if (std::fabs(params.viewProj[mi] - m_impl->lastRtxMvecVp[mi]) > 1e-4f) {
+                    vpMatch = false;
+                    break;
+                }
+            }
+            if (vpMatch) {
+                rtxMvTex = rt.motionVecTex.Get();
+                rtxCdTex = rt.compDepthTex.Get();
+                rtxMvW = rt.w;
+                rtxMvH = rt.h;
+            }
+        }
+    }
+
     const uint64_t waitVal = std::max(glReadyFenceVal, m_impl->pendingGlInteropFenceVal);
     const uint64_t dxDone = ++m_impl->interopFenceVal;
     RtxFrameParams extParams = params;
@@ -8561,7 +8987,11 @@ bool RtxEngine::evaluateExternalFrameGenZeroCopy(
         extParams.dlssFgMultiplier,
         forceReset,
         true,
-        outGenCount
+        outGenCount,
+        rtxMvTex,
+        rtxCdTex,
+        rtxMvW,
+        rtxMvH
     );
     if (!ok) {
         return false;

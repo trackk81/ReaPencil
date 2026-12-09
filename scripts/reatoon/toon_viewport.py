@@ -112,7 +112,8 @@ _TOON_NODE_TYPES = (
     'aiDivide', 'aiPow', 'aiNegate', 'aiComplement', 'aiAbs', 'aiMin', 'aiMax', 'aiShuffle',
     'aiRgbToFloat', 'aiFloatToRgba', 'aiCompare', 'aiSwitch', 'aiUserDataColor', 'aiUserDataFloat',
     'aiAmbientOcclusion', 'aiCurvature', 'aiTriplanar', 'aiNoise', 'aiCellNoise', 'aiFacingRatio',
-    'aiNormalMap', 'aiBump2d', 'bump2d', 'luminance', 'fractal', 'noise', 'cloth', 'simplexNoise',
+    'aiNormalMap', 'aiBump2d', 'aiBump3d', 'bump2d', 'displacementShader', 'aiDisplacementShader', 'aiVectorMap',
+    'luminance', 'fractal', 'noise', 'cloth', 'simplexNoise',
     'blendColors', 'multiplyDivide', 'plusMinusAverage', 'gammaCorrect', 'condition', 'rgbToHsv', 'hsvToRgb',
     'colorCorrect', 'colorComposite', 'colorMath', 'colorCondition', 'colorConstant',
     'floatMath', 'floatComposite', 'floatCondition', 'checker', 'grid', 'bulge',
@@ -1533,10 +1534,12 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             )
             if not is_scalar_pbr_edit:
                 _dirty_sgs_full.update(sgs)
-                if ntype == 'file' or is_conn:
+                if ntype in ('file', 'aiImage') or is_conn:
                     _dirty_sgs_has_file.update(sgs)
                 if is_conn:
                     _dirty_sgs_has_conn.update(sgs)
+            if ntype in ('displacementShader', 'aiDisplacementShader', 'aiVectorMap') or attr_name in ('displacementShader', 'aiDisplacementShader'):
+                _geom_dirty = True
             affected = sgs & _active_sgs
             if not affected:
                 # Node only feeds unassigned shadingEngines: skip viewport rebuild!
@@ -1794,6 +1797,9 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_set_last_bucket_pbr_optics'):
         lib.rp_toon_set_last_bucket_pbr_optics.argtypes = [c.c_float, c.c_float, c.c_float]
         lib.rp_toon_set_last_bucket_pbr_optics.restype = None
+    if hasattr(lib, 'rp_toon_set_last_bucket_displacement'):
+        lib.rp_toon_set_last_bucket_displacement.argtypes = [c.c_int, c.c_float, c.c_int]
+        lib.rp_toon_set_last_bucket_displacement.restype = None
     if hasattr(lib, 'rp_toon_set_last_bucket_rtx_proj_extras'):
         lib.rp_toon_set_last_bucket_rtx_proj_extras.argtypes = [
             c.c_int, c.c_int, c.c_int,
@@ -7222,103 +7228,403 @@ def _sync_sky_dome_ibl():
     return True
 
 
-def _height_to_normal_rgba(hmap, depth):
+def _height_to_normal_rgba(hmap, depth, arnold_scale=False):
     """Convert a 2D height map to a tangent-space normal RGBA texture (edge-clamped, seam-free for UDIMs)."""
-    padded = np.pad(hmap.astype(np.float32, copy=False), 1, mode='edge')
+    h_f32 = hmap.astype(np.float32, copy=False)
+    padded = np.pad(h_f32, 1, mode='edge')
     gx = padded[1:-1, 2:] - padded[1:-1, :-2]
     gy = padded[2:, 1:-1] - padded[:-2, 1:-1]
-    scale = float(depth) * 2.5
+    d = float(depth)
+    if arnold_scale:
+        # Arnold aiBump2d/aiBump3d/autobump use physical height units (typically 0.005..0.1 on 1K-4K maps)
+        # where central-difference gradient scales with resolution, while avoiding harsh clipping at depth>=1.0.
+        res_ref = min(max(float(h_f32.shape[0]), float(h_f32.shape[1])) * 0.125, 128.0)
+        gain = res_ref / (1.0 + 30.0 * abs(d))
+        scale = d * gain
+    else:
+        scale = d * 2.5
     nx = -gx * scale
     ny = -gy * scale
-    nz = np.ones_like(hmap, dtype=np.float32)
+    nz = np.ones_like(h_f32, dtype=np.float32)
     inv_len = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-8)
-    nmap = np.ones((hmap.shape[0], hmap.shape[1], 4), dtype=np.float32)
+    nmap = np.ones((h_f32.shape[0], h_f32.shape[1], 4), dtype=np.float32)
     nmap[..., 0] = (nx * inv_len) * 0.5 + 0.5
     nmap[..., 1] = (ny * inv_len) * 0.5 + 0.5
     nmap[..., 2] = (nz * inv_len) * 0.5 + 0.5
     return nmap
 
 
+def _resize_rgba_bilinear(arr, target_h, target_w):
+    """Fast bilinear resize of an (H, W, 4) float32 array in NumPy."""
+    sh, sw = arr.shape[0], arr.shape[1]
+    if sh == target_h and sw == target_w:
+        return arr
+    ys = np.linspace(0.0, max(sh - 1, 0), target_h, dtype=np.float32)
+    xs = np.linspace(0.0, max(sw - 1, 0), target_w, dtype=np.float32)
+    y0 = np.floor(ys).astype(np.int32)
+    x0 = np.floor(xs).astype(np.int32)
+    y1 = np.minimum(y0 + 1, sh - 1)
+    x1 = np.minimum(x0 + 1, sw - 1)
+    wy = (ys - y0)[:, None, None]
+    wx = (xs - x0)[None, :, None]
+    c00 = arr[y0[:, None], x0[None, :]]
+    c10 = arr[y0[:, None], x1[None, :]]
+    c01 = arr[y1[:, None], x0[None, :]]
+    c11 = arr[y1[:, None], x1[None, :]]
+    return ((c00 * (1.0 - wx) + c10 * wx) * (1.0 - wy) + (c01 * (1.0 - wx) + c11 * wx) * wy).astype(np.float32)
+
+
+def _rnm_blend_normals_rgba(base_rgba, detail_rgba, base_strength=1.0, detail_strength=1.0):
+    """Combine two [0,1]-encoded tangent-space normal maps via Reoriented Normal Mapping (RNM)."""
+    th = max(base_rgba.shape[0], detail_rgba.shape[0])
+    tw = max(base_rgba.shape[1], detail_rgba.shape[1])
+    b_arr = _resize_rgba_bilinear(base_rgba, th, tw)
+    d_arr = _resize_rgba_bilinear(detail_rgba, th, tw)
+
+    t = b_arr[..., :3].astype(np.float32) * 2.0 - 1.0
+    t[..., :2] *= float(base_strength)
+    t_len = np.sqrt(np.sum(t * t, axis=-1, keepdims=True) + 1e-8)
+    t = t / t_len
+    t[..., 2] = np.maximum(t[..., 2], 1e-3) + 1.0
+
+    u = d_arr[..., :3].astype(np.float32) * 2.0 - 1.0
+    u[..., :2] *= float(detail_strength)
+    u_len = np.sqrt(np.sum(u * u, axis=-1, keepdims=True) + 1e-8)
+    u = u / u_len
+    u[..., 0] = -u[..., 0]
+    u[..., 1] = -u[..., 1]
+    u[..., 2] = np.maximum(u[..., 2], 1e-3)
+
+    dot_tu = np.sum(t * u, axis=-1, keepdims=True)
+    r = t * (dot_tu / np.maximum(t[..., 2:3], 1e-4)) - u
+    inv_len = 1.0 / np.sqrt(np.sum(r * r, axis=-1, keepdims=True) + 1e-8)
+    r *= inv_len
+    out = np.ones((th, tw, 4), dtype=np.float32)
+    out[..., :3] = r * 0.5 + 0.5
+    return out
+
+
+def _eval_normal_node_rgba(nc_src, depth=0):
+    """Recursively evaluate aiNormalMap / bump2d / aiBump2d / aiBump3d into (nmap_rgba, strength, sig) for active tile."""
+    if not nc_src or depth > 6 or not cmds.objExists(nc_src):
+        return None, 1.0, None
+    nt = cmds.nodeType(nc_src)
+
+    if nt == 'aiNormalMap':
+        strength = _get_float(nc_src, 'strength', 1.0)
+        inv_x = _get_bool(nc_src, 'invertX', False)
+        inv_y = _get_bool(nc_src, 'invertY', False)
+        inv_z = _get_bool(nc_src, 'invertZ', False)
+        col_to_signed = _get_bool(nc_src, 'colorToSigned', True)
+        in_src, in_plug = _source_node(nc_src, 'input')
+        if not in_src:
+            return None, 1.0, None
+        _, arr, sig = _evaluate_color_source(in_src, out_plug=in_plug)
+        if arr is None:
+            return None, 1.0, None
+        out = arr.astype(np.float32, copy=True)
+        if not col_to_signed:
+            # Input is already signed [-1, 1] float normals -> pack into [0, 1] storage
+            out[..., :3] = out[..., :3] * 0.5 + 0.5
+        if inv_x:
+            out[..., 0] = 1.0 - out[..., 0]
+        if inv_y:
+            out[..., 1] = 1.0 - out[..., 1]
+        if inv_z:
+            out[..., 2] = 1.0 - out[..., 2]
+        out[..., 3] = 1.0
+        nsig = ('aiNormalMap', sig, inv_x, inv_y, inv_z, col_to_signed)
+        return out, strength, nsig
+
+    if nt in ('bump2d', 'aiBump2d', 'aiBump3d'):
+        is_arnold = nt in ('aiBump2d', 'aiBump3d')
+        b_depth = _get_float(nc_src, 'bumpHeight' if is_arnold else 'bumpDepth', 1.0)
+        interp = 0 if is_arnold else int(_get_float(nc_src, 'bumpInterp', 0.0))
+        bv_src, bv_plug = _source_node(nc_src, 'bumpMap' if is_arnold else 'bumpValue')
+        bump_arr, bump_str, bump_sig = None, 1.0, None
+        if bv_src:
+            b_c, arr, sig = _evaluate_color_source(bv_src, out_plug=bv_plug)
+            if arr is not None:
+                if interp == 1:  # Maya bump2d Tangent Space Normals
+                    bump_arr = arr.astype(np.float32, copy=False)
+                    bump_str = b_depth
+                    bump_sig = ('normal_bump_ts', sig)
+                else:
+                    _, hmap = _extract_plug_scalar(arr, b_c, bv_src, bv_plug)
+                    if hmap is None:
+                        hmap = arr[..., 0].astype(np.float32)
+                    bump_arr = _height_to_normal_rgba(hmap, b_depth, arnold_scale=is_arnold)
+                    bump_str = 1.0
+                    bump_sig = ('bump2normal', nt, sig, bv_plug, round(b_depth, 5))
+
+        # Support chained normal input (e.g. aiNormalMap.outValue -> aiBump2d.normal / aiBump3d.normal / bump2d.normalCamera!)
+        chain_src, _ = _source_node(nc_src, 'normal' if is_arnold else 'normalCamera')
+        chain_arr, chain_str, chain_sig = None, 1.0, None
+        if chain_src:
+            chain_arr, chain_str, chain_sig = _eval_normal_node_rgba(chain_src, depth + 1)
+
+        if chain_arr is not None and bump_arr is not None:
+            blended = _rnm_blend_normals_rgba(chain_arr, bump_arr, base_strength=chain_str, detail_strength=bump_str)
+            return blended, 1.0, ('rnm_normal_chain', chain_sig, round(chain_str, 4), bump_sig, round(bump_str, 4))
+        if bump_arr is not None:
+            return bump_arr, bump_str, bump_sig
+        if chain_arr is not None:
+            return chain_arr, chain_str, chain_sig
+    return None, 1.0, None
+
+
 def _extract_normal_map(shader):
-    """Extract normalCamera (aiNormalMap or bump2d/aiBump2d) into a tangent-space normal RGBA texture (UDIM-aware)."""
+    """Extract normalCamera (aiNormalMap / bump2d / aiBump2d / aiBump3d + chained normal inputs) into tangent-space RGBA (UDIM-aware)."""
     global _active_udim_tile
     nc_src, _ = _source_node(shader, 'normalCamera')
     if not nc_src or not cmds.objExists(nc_src):
         return -1, 1.0
-    nt = cmds.nodeType(nc_src)
-    if nt == 'aiNormalMap':
-        strength = _get_float(nc_src, 'strength', 1.0)
-        in_src, in_plug = _source_node(nc_src, 'input')
-        if in_src:
-            udim_tiles = _collect_udim_tiles_in_subgraph(in_src)
-            if udim_tiles:
-                tile_ids = {}
-                tile_sigs = []
-                prev_tile = _active_udim_tile
-                try:
-                    for tile in udim_tiles:
-                        _active_udim_tile = tile
-                        _, arr, sig = _evaluate_color_source(in_src, out_plug=in_plug)
-                        if arr is not None:
-                            tid = _upload_texture_array(arr, ('normal_map', sig))
-                            if tid >= 0:
-                                tile_ids[tile] = tid
-                                tile_sigs.append((tile, sig))
-                finally:
-                    _active_udim_tile = prev_tile
-                if tile_ids:
-                    vid = _upload_udim_set(tile_ids, ('udim_normal_map', tuple(tile_sigs)))
-                    if vid >= 0:
-                        return vid, strength
-            _, arr, sig = _evaluate_color_source(in_src, out_plug=in_plug)
-            if arr is not None:
-                tid = _upload_texture_array(arr, ('normal_map', sig))
-                return tid, strength
-    elif nt in ('bump2d', 'aiBump2d'):
-        depth = _get_float(nc_src, 'bumpHeight' if nt == 'aiBump2d' else 'bumpDepth', 1.0)
-        interp = 0 if nt == 'aiBump2d' else int(_get_float(nc_src, 'bumpInterp', 0.0))
-        bv_src, bv_plug = _source_node(nc_src, 'bumpMap' if nt == 'aiBump2d' else 'bumpValue')
-        if bv_src:
-            udim_tiles = _collect_udim_tiles_in_subgraph(bv_src)
-            if udim_tiles:
-                tile_ids = {}
-                tile_sigs = []
-                prev_tile = _active_udim_tile
-                try:
-                    for tile in udim_tiles:
-                        _active_udim_tile = tile
-                        b_c, arr, sig = _evaluate_color_source(bv_src, out_plug=bv_plug)
-                        if arr is None:
-                            continue
-                        if interp == 1:
-                            tid = _upload_texture_array(arr, ('normal_bump_ts', sig))
-                        else:
-                            _, hmap = _extract_plug_scalar(arr, b_c, bv_src, bv_plug)
-                            if hmap is None:
-                                hmap = arr[..., 0].astype(np.float32)
-                            nmap = _height_to_normal_rgba(hmap, depth)
-                            tid = _upload_texture_array(nmap, ('bump2normal', sig, bv_plug, round(depth, 4)))
-                        if tid >= 0:
-                            tile_ids[tile] = tid
-                            tile_sigs.append((tile, sig))
-                finally:
-                    _active_udim_tile = prev_tile
-                if tile_ids:
-                    vid = _upload_udim_set(tile_ids, ('udim_bump2normal', interp, bv_plug, round(depth, 4), tuple(tile_sigs)))
-                    if vid >= 0:
-                        return vid, (depth if interp == 1 else 1.0)
-            b_c, arr, sig = _evaluate_color_source(bv_src, out_plug=bv_plug)
-            if arr is not None:
-                if interp == 1:  # Tangent Space Normals
-                    tid = _upload_texture_array(arr, ('normal_bump_ts', sig))
-                    return tid, depth
-                _, hmap = _extract_plug_scalar(arr, b_c, bv_src, bv_plug)
-                if hmap is None:
-                    hmap = arr[..., 0].astype(np.float32)
-                nmap = _height_to_normal_rgba(hmap, depth)
-                tid = _upload_texture_array(nmap, ('bump2normal', sig, bv_plug, round(depth, 4)))
-                return tid, 1.0
+    udim_tiles = _collect_udim_tiles_in_subgraph(nc_src)
+    if udim_tiles:
+        tile_ids = {}
+        tile_sigs = []
+        eff_strength = 1.0
+        prev_tile = _active_udim_tile
+        try:
+            for tile in udim_tiles:
+                _active_udim_tile = tile
+                nmap, nstr, nsig = _eval_normal_node_rgba(nc_src)
+                if nmap is not None:
+                    tid = _upload_texture_array(nmap, ('normal_node', nsig))
+                    if tid >= 0:
+                        tile_ids[tile] = tid
+                        tile_sigs.append((tile, nsig))
+                        eff_strength = nstr
+        finally:
+            _active_udim_tile = prev_tile
+        if tile_ids:
+            vid = _upload_udim_set(tile_ids, ('udim_normal_node', round(eff_strength, 4), tuple(tile_sigs)))
+            if vid >= 0:
+                return vid, eff_strength
+        return -1, 1.0
+
+    nmap, nstr, nsig = _eval_normal_node_rgba(nc_src)
+    if nmap is not None:
+        tid = _upload_texture_array(nmap, ('normal_node', nsig))
+        if tid >= 0:
+            return tid, nstr
     return -1, 1.0
+
+
+def _sg_displacement_autobump_info(sg):
+    """Query Arnold aiDispAutobump / aiDispHeight hints across member meshes of sg."""
+    has_any_attr = False
+    want_autobump = False
+    heights = []
+    try:
+        members = cmds.sets(sg, q=True) or []
+        seen = set()
+        for m in members[:32]:
+            base = m.split('.')[0]
+            if base in seen or not cmds.objExists(base):
+                continue
+            seen.add(base)
+            nt = cmds.nodeType(base)
+            shape = base
+            if nt == 'transform':
+                sh = cmds.listRelatives(base, s=True, ni=True, f=True) or []
+                shape = sh[0] if sh else ''
+            if not shape or not cmds.objExists(shape) or cmds.nodeType(shape) != 'mesh':
+                continue
+            if cmds.attributeQuery('aiDispAutobump', n=shape, ex=True):
+                has_any_attr = True
+                if bool(cmds.getAttr(shape + '.aiDispAutobump')):
+                    want_autobump = True
+            if cmds.attributeQuery('aiDispHeight', n=shape, ex=True):
+                h = float(cmds.getAttr(shape + '.aiDispHeight') or 1.0)
+                if abs(h) > 1e-6:
+                    heights.append(h)
+    except Exception:
+        pass
+    avg_h = (sum(heights) / len(heights)) if heights else 1.0
+    # Default autobump ON when Arnold attribute is absent so scalar displacement maps always show crisp micro-detail
+    return (want_autobump if has_any_attr else True), avg_h
+
+
+def _eval_displacement_tile(disp_src, disp_plug, disp_mode, vec_enc):
+    """Evaluate active UDIM tile of a displacement source into (disp_rgba_f32, scalar_hmap_or_None, sig)."""
+    c_val, arr, sig = _evaluate_color_source(disp_src, out_plug=disp_plug)
+    if arr is None:
+        return None, None, None
+    if disp_mode == 1:
+        _, hmap = _extract_plug_scalar(arr, c_val, disp_src, disp_plug)
+        if hmap is None:
+            hmap = arr[..., 0].astype(np.float32)
+        else:
+            hmap = hmap.astype(np.float32, copy=False)
+        out = np.zeros((hmap.shape[0], hmap.shape[1], 4), dtype=np.float32)
+        out[..., 0] = hmap
+        out[..., 1] = hmap
+        out[..., 2] = hmap
+        out[..., 3] = 1.0
+        return out, hmap, ('disp_scalar', sig, disp_plug)
+    # Vector displacement (Object / Tangent / World VDM)
+    out = arr.astype(np.float32, copy=True)
+    if vec_enc == 1:
+        # Signed normalized [0..1] -> [-1..1]
+        out[..., :3] = out[..., :3] * 2.0 - 1.0
+    out[..., 3] = 1.0
+    return out, None, ('disp_vdm', sig, disp_plug, disp_mode, vec_enc)
+
+
+def _extract_displacement_map(sg, spec, shader=None):
+    """Extract shadingEngine.displacementShader (Scalar / Vector VDM, UDIM-aware) + optional Arnold aiDispAutobump.
+
+    Populates spec['disp_tex_id'], spec['disp_scale'], spec['disp_mode'], and RNM-blends
+    high-frequency autobump micro-normals into spec['normal_tex_id'] when enabled.
+    """
+    global _active_udim_tile
+    spec.setdefault('disp_tex_id', -1)
+    spec.setdefault('disp_scale', 0.0)
+    spec.setdefault('disp_mode', 0)
+
+    disp_node, disp_out_plug = _source_node(sg, 'displacementShader', 'aiDisplacementShader')
+    if not disp_node or not cmds.objExists(disp_node):
+        return
+
+    nt = cmds.nodeType(disp_node)
+    disp_src = None
+    disp_plug = None
+    disp_scale = 1.0
+    disp_mode = 0  # 1=scalar normal, 2=object VDM, 3=tangent VDM, 4=world VDM
+    vec_enc = 0    # 0=float absolute, 1=signed normalized [0..1]->[-1..1]
+
+    if nt in ('displacementShader', 'aiDisplacementShader'):
+        disp_scale = _get_float(disp_node, 'scale', 1.0)
+        vd_src, vd_plug = _source_node(disp_node, 'vectorDisplacement')
+        if vd_src and cmds.objExists(vd_src):
+            vec_space = int(_get_float(disp_node, 'vectorSpace', 1.0))
+            vec_enc = int(_get_float(disp_node, 'vectorEncoding', 0.0))
+            if cmds.nodeType(vd_src) == 'aiVectorMap':
+                disp_scale *= _get_float(vd_src, 'scale', 1.0)
+                if _get_bool(vd_src, 'tangentSpace', True):
+                    vec_space = 2
+                if _get_bool(vd_src, 'colorToSigned', False):
+                    vec_enc = 1
+                in_s, in_p = _source_node(vd_src, 'input')
+                if in_s:
+                    vd_src, vd_plug = in_s, in_p
+            disp_src, disp_plug = vd_src, vd_plug
+            disp_mode = 4 if vec_space == 0 else (3 if vec_space == 2 else 2)
+        else:
+            sd_src, sd_plug = _source_node(disp_node, 'displacement')
+            if sd_src and cmds.objExists(sd_src):
+                if cmds.nodeType(sd_src) == 'aiVectorMap':
+                    disp_scale *= _get_float(sd_src, 'scale', 1.0)
+                    vec_space = 2 if _get_bool(sd_src, 'tangentSpace', True) else 1
+                    vec_enc = 1 if _get_bool(sd_src, 'colorToSigned', False) else 0
+                    in_s, in_p = _source_node(sd_src, 'input')
+                    if in_s:
+                        disp_src, disp_plug = in_s, in_p
+                        disp_mode = 3 if vec_space == 2 else 2
+                else:
+                    disp_src, disp_plug = sd_src, sd_plug
+                    disp_mode = 1
+    elif nt == 'aiVectorMap':
+        disp_scale = _get_float(disp_node, 'scale', 1.0)
+        vec_space = 2 if _get_bool(disp_node, 'tangentSpace', True) else 1
+        vec_enc = 1 if _get_bool(disp_node, 'colorToSigned', False) else 0
+        in_s, in_p = _source_node(disp_node, 'input')
+        if in_s:
+            disp_src, disp_plug = in_s, in_p
+            disp_mode = 3 if vec_space == 2 else 2
+    else:
+        disp_src, disp_plug = disp_node, disp_out_plug
+        disp_mode = 1
+
+    if not disp_src or disp_mode == 0 or abs(disp_scale) < 1e-7:
+        return
+
+    want_autobump, avg_mesh_h = _sg_displacement_autobump_info(sg) if disp_mode == 1 else (False, 1.0)
+    eff_autobump_depth = disp_scale * avg_mesh_h
+    nc_src = None
+    if want_autobump and shader and cmds.objExists(shader):
+        nc_src, _ = _source_node(shader, 'normalCamera')
+
+    disp_tiles = _collect_udim_tiles_in_subgraph(disp_src)
+    norm_tiles = _collect_udim_tiles_in_subgraph(nc_src) if nc_src else []
+    all_tiles = sorted(set(disp_tiles) | set(norm_tiles), key=lambda kv: (kv[1], kv[0]))
+
+    if all_tiles:
+        disp_tile_ids = {}
+        disp_tile_sigs = []
+        norm_tile_ids = {}
+        norm_tile_sigs = []
+        prev_tile = _active_udim_tile
+        try:
+            for tile in all_tiles:
+                _active_udim_tile = tile
+                d_rgba, hmap, d_sig = _eval_displacement_tile(disp_src, disp_plug, disp_mode, vec_enc)
+                if d_rgba is not None:
+                    dtid = _upload_texture_array(d_rgba, ('disp_tex', d_sig))
+                    if dtid >= 0:
+                        disp_tile_ids[tile] = dtid
+                        disp_tile_sigs.append((tile, d_sig))
+                if want_autobump:
+                    ab_arr = _height_to_normal_rgba(hmap, eff_autobump_depth, arnold_scale=True) if hmap is not None else None
+                    base_n, base_str, base_sig = _eval_normal_node_rgba(nc_src) if nc_src else (None, 1.0, None)
+                    if base_n is not None and ab_arr is not None:
+                        comb = _rnm_blend_normals_rgba(base_n, ab_arr, base_strength=base_str, detail_strength=1.0)
+                        csig = ('rnm_disp_ab', base_sig, round(base_str, 4), d_sig, round(eff_autobump_depth, 5))
+                        ntid = _upload_texture_array(comb, csig)
+                        if ntid >= 0:
+                            norm_tile_ids[tile] = ntid
+                            norm_tile_sigs.append((tile, csig))
+                    elif ab_arr is not None:
+                        asig = ('disp_autobump', d_sig, round(eff_autobump_depth, 5))
+                        ntid = _upload_texture_array(ab_arr, asig)
+                        if ntid >= 0:
+                            norm_tile_ids[tile] = ntid
+                            norm_tile_sigs.append((tile, asig))
+                    elif base_n is not None:
+                        bsig = ('normal_node', base_sig)
+                        ntid = _upload_texture_array(base_n, bsig)
+                        if ntid >= 0:
+                            norm_tile_ids[tile] = ntid
+                            norm_tile_sigs.append((tile, bsig))
+        finally:
+            _active_udim_tile = prev_tile
+
+        if disp_tile_ids:
+            d_vid = _upload_udim_set(disp_tile_ids, ('udim_disp_tex', disp_mode, tuple(disp_tile_sigs)))
+            if d_vid >= 0:
+                spec['disp_tex_id'] = d_vid
+                spec['disp_scale'] = float(disp_scale)
+                spec['disp_mode'] = int(disp_mode)
+        if want_autobump and norm_tile_ids:
+            n_vid = _upload_udim_set(norm_tile_ids, ('udim_disp_autobump', tuple(norm_tile_sigs)))
+            if n_vid >= 0:
+                spec['normal_tex_id'] = n_vid
+                spec['normal_strength'] = 1.0
+        return
+
+    # Single-tile (non-UDIM) displacement
+    d_rgba, hmap, d_sig = _eval_displacement_tile(disp_src, disp_plug, disp_mode, vec_enc)
+    if d_rgba is None:
+        return
+    dtid = _upload_texture_array(d_rgba, ('disp_tex', d_sig))
+    if dtid >= 0:
+        spec['disp_tex_id'] = dtid
+        spec['disp_scale'] = float(disp_scale)
+        spec['disp_mode'] = int(disp_mode)
+    if want_autobump and hmap is not None:
+        ab_arr = _height_to_normal_rgba(hmap, eff_autobump_depth, arnold_scale=True)
+        base_n, base_str, base_sig = _eval_normal_node_rgba(nc_src) if nc_src else (None, 1.0, None)
+        if base_n is not None:
+            comb = _rnm_blend_normals_rgba(base_n, ab_arr, base_strength=base_str, detail_strength=1.0)
+            csig = ('rnm_disp_ab', base_sig, round(base_str, 4), d_sig, round(eff_autobump_depth, 5))
+            ntid = _upload_texture_array(comb, csig)
+        else:
+            asig = ('disp_autobump', d_sig, round(eff_autobump_depth, 5))
+            ntid = _upload_texture_array(ab_arr, asig)
+        if ntid >= 0:
+            spec['normal_tex_id'] = ntid
+            spec['normal_strength'] = 1.0
 
 
 def _subgraph_uses_uv1(node, uv1_nodes, depth=0):
@@ -9562,7 +9868,10 @@ def extract_shading_engine(sg, uv1_nodes=None, include_maya_standard=False):
             shader = cand
     if not shader or not cmds.objExists(shader):
         return None
-    return _extract_shader_node(shader, uv1_nodes=uv1_nodes, include_maya_standard=include_maya_standard)
+    spec = _extract_shader_node(shader, uv1_nodes=uv1_nodes, include_maya_standard=include_maya_standard)
+    if spec is not None:
+        _extract_displacement_map(sg, spec, shader=shader)
+    return spec
 
 
 def _face_ranges(mesh_path, face_indices):
@@ -9696,6 +10005,12 @@ def _push_bucket_to_cpp(sg, spec, targets_str):
             float(spec.get('pbr_thin_film_thickness', 0.0)),
             float(spec.get('pbr_thin_film_ior', 1.5)),
             float(spec.get('pbr_trans_dispersion', 0.0)),
+        )
+    if hasattr(_library, 'rp_toon_set_last_bucket_displacement'):
+        _library.rp_toon_set_last_bucket_displacement(
+            int(spec.get('disp_tex_id', -1)),
+            float(spec.get('disp_scale', 0.0)),
+            int(spec.get('disp_mode', 0)),
         )
     if int(spec['toon_mode']) == 2 and hasattr(_library, 'rp_toon_set_last_bucket_rtx_proj_extras'):
         proj_layers = spec.get('rtx_proj_layers') or ()

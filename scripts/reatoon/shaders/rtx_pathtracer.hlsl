@@ -251,6 +251,17 @@ cbuffer FrameCB : register(b0) {
     uint gToonCastShadows;
     float4 gToonLightDirFlags[4];
     float4 gToonLightColorLum[4];
+    // Spatiotemporal seed & exact per-vertex / per-instance previous-frame motion vectors
+    uint gTemporalSeed;
+    uint gDynVertStart;
+    uint gOverlayVertStart;
+    uint gPrevInstCount;
+    // Exact FP64-derived Reversed-Z (1=near, 0=far) projection coefficients + camera-relative ray origin
+    // Prevents FP32 ray-unprojection 10x10 block quantization & FP16 depth collapse on Maya default persp (near=0.1)!
+    float4 gRevDepthViewCol2;   // xyz = viewMtx col 2, w = zEyeBias at gCamPos
+    float4 gRevDepthProjCoeffs; // x = revProj[2][2], y = revProj[3][2], z = revProj[2][3], w = revProj[3][3]
+    uint gHasRevDepthCoeffs;
+    float3 gCamRayOrigin;       // Exact world origin added after camera-relative gInvViewProj unprojection
 };
 
 RaytracingAccelerationStructure gScene : register(t0);
@@ -270,6 +281,8 @@ StructuredBuffer<RtxToonData> gToonData : register(t13);
 StructuredBuffer<RtxMeshLightTri> gMeshLightTris : register(t14);
 StructuredBuffer<RtxUdimSet> gUdimSets : register(t15);
 StructuredBuffer<int> gUdimTileMap : register(t16);
+StructuredBuffer<RtxVertex> gPrevDynVertices : register(t17);
+StructuredBuffer<float3x4> gPrevInstanceWorld : register(t18);
 
 bool isLightLinked(uint objId, uint lightIdx) {
     if (gLightLinkObjCount == 0u || objId >= gLightLinkObjCount) return true;
@@ -413,6 +426,66 @@ float rand01(inout uint rng) {
 
 float2 rand2(inout uint rng) {
     return float2(rand01(rng), rand01(rng));
+}
+
+// --- Spatiotemporal Blue Noise (4x4 Tile-Hashed Bayer Multi-Jitter + Golden-Ratio/R2 Sequence) ---
+// Optimal 2x2 & 4x4 local blue-noise stratification with per-tile PCG flip/transpose + Cranley-Patterson
+// shift to eliminate macro-scale diagonal lattice striping (e.g. IGN ~14.9px diagonal hatching in bright beams).
+static const uint kBayer4[16] = {
+     0u,  8u,  2u, 10u,
+    12u,  4u, 14u,  6u,
+     3u, 11u,  1u,  9u,
+    15u,  7u, 13u,  5u
+};
+
+uint bayer4TileIdx(uint2 px, uint tileHash) {
+    uint lx = px.x & 3u;
+    uint ly = px.y & 3u;
+    if ((tileHash & 1u) != 0u) lx ^= 3u;
+    if ((tileHash & 2u) != 0u) ly ^= 3u;
+    if ((tileHash & 4u) != 0u) {
+        uint tmp = lx; lx = ly; ly = tmp;
+    }
+    return kBayer4[(ly << 2u) | lx];
+}
+
+float ignBlue1D(uint2 px, uint seq, uint dim) {
+    uint2 tile = px >> 2u;
+    uint h = pcgHash((tile.x * 73856093u) ^ (tile.y * 19349663u) ^ ((dim + 1u) * 83492791u));
+    uint idx = bayer4TileIdx(px, h);
+    float cp = float((h >> 8u) & 0xFFFFu) * (1.0f / 65536.0f);
+    float base = (float(idx) + 0.5f) * (1.0f / 16.0f) + cp;
+    return frac(base + 0.6180339887f * float(seq + 1u));
+}
+
+float2 ignBlue2D(uint2 px, uint seq, uint dim) {
+    uint2 tile = px >> 2u;
+    uint h0 = pcgHash((tile.x * 73856093u) ^ (tile.y * 19349663u) ^ ((dim * 2u + 1u) * 83492791u));
+    uint h1 = pcgHash(h0 ^ 0x9E3779B9u);
+    uint uIdx = bayer4TileIdx(px, h0);
+    // Orthogonal 4x4 multi-jittered companion index: every 2x2 block spans all 4 quarters in BOTH u & v,
+    // and all 16 (u_hi, v_hi) cells in [0,1)^2 are hit exactly once per 4x4 tile!
+    uint uHi = uIdx >> 2u;
+    uint uLo = uIdx & 3u;
+    uint vIdx = ((uHi ^ uLo) << 2u) | (uHi ^ 2u);
+    float2 cp = float2(
+        float((h0 >> 8u) & 0xFFFFu),
+        float((h1 >> 8u) & 0xFFFFu)
+    ) * (1.0f / 65536.0f);
+    float2 base = (float2(float(uIdx), float(vIdx)) + 0.5f) * (1.0f / 16.0f) + cp;
+    return frac(base + float(seq + 1u) * float2(0.7548776662f, 0.5698402910f));
+}
+
+// Reversed-Z [1=near, 0=far] hardware NDC depth for DLSS / DLSS-RR / Direct RTX DLSS-FG.
+// Uses FP64-derived eye-space projection coefficients to avoid FP32 cancellation even at far=1e9.
+float computeReversedNdcDepth(float3 worldPos, float4 clipP) {
+    if (gHasRevDepthCoeffs != 0u) {
+        float zEye = dot(worldPos - gCamPos, gRevDepthViewCol2.xyz) + gRevDepthViewCol2.w;
+        float zClipRev = zEye * gRevDepthProjCoeffs.x + gRevDepthProjCoeffs.y;
+        float wClip    = zEye * gRevDepthProjCoeffs.z + gRevDepthProjCoeffs.w;
+        return saturate(zClipRev / max(wClip, 1e-6f));
+    }
+    return saturate((clipP.w - clipP.z) / max(2.0f * clipP.w, 1e-6f));
 }
 
 float luminance(float3 c) {
@@ -1178,7 +1251,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
             float pVal;
             float3 shdN = normalize(gN);
             float shdFr = saturate(abs(dot(shdN, dir)));
-            uint shdRng = 0x9e3779b9u ^ triIdx ^ (gSampleIndex * 1664525u);
+            uint shdRng = 0x9e3779b9u ^ triIdx ^ ((gTemporalSeed + gSampleIndex) * 1664525u);
             evalWorldProjLayer(gProjLayers[m.transProjLayer], hitPos, shdN, isFront, hitUv, shdFr, shdRng, pVal);
             trW *= pVal;
         } else if (m.pbrTexIdx >= 0) {
@@ -1299,6 +1372,7 @@ struct SurfaceHit {
     bool valid;
     float t;
     float3 pos;
+    float3 prevPos;
     float3 geomN;
     float3 shadN;
     float2 uv;
@@ -1308,11 +1382,33 @@ struct SurfaceHit {
     bool frontFace;
 };
 
+float3 getPrevLocalPos(uint vi, float3 curLocalPos) {
+    if (vi >= gDynVertStart) {
+        if (vi < gOverlayVertStart) {
+            if ((gSceneFlags & 16u) != 0u) return gPrevDynVertices[vi - gDynVertStart].pos;
+        } else {
+            if ((gSceneFlags & 32u) != 0u) return gPrevDynVertices[vi - gDynVertStart].pos;
+        }
+    }
+    return curLocalPos;
+}
+
+float2 computeScreenMotionVec(float4 clipP, float3 prevWorldPos) {
+    float4 prevClip = mul(gPrevViewProj, float4(prevWorldPos, 1.0f));
+    if (prevClip.w > 1e-4f && clipP.w > 1e-4f) {
+        float2 curNdc = clipP.xy / clipP.w;
+        float2 prevNdc = prevClip.xy / prevClip.w;
+        return (prevNdc - curNdc) * 0.5f * float2(float(gWidth), float(gHeight));
+    }
+    return float2(float(gWidth) * 2.0f, float(gHeight) * 2.0f);
+}
+
 SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
     SurfaceHit hit;
     hit.valid = false;
     hit.t = 1e20f;
     hit.pos = float3(0, 0, 0);
+    hit.prevPos = float3(0, 0, 0);
     hit.geomN = float3(0, 1, 0);
     hit.shadN = float3(0, 1, 0);
     hit.uv = float2(0, 0);
@@ -1374,7 +1470,8 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
     }
 
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-        uint triIdx = gInstanceFirstTri[q.CommittedInstanceID()] + q.CommittedPrimitiveIndex();
+        uint instId = q.CommittedInstanceID();
+        uint triIdx = gInstanceFirstTri[instId] + q.CommittedPrimitiveIndex();
         float2 bary = q.CommittedTriangleBarycentrics();
         float b0 = 1.0f - bary.x - bary.y;
         uint i0 = gIndices[triIdx * 3u + 0u];
@@ -1394,6 +1491,18 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
         hit.valid = true;
         hit.t = q.CommittedRayT();
         hit.pos = p0 * b0 + p1 * bary.x + p2 * bary.y;
+        if (mask == 0x01u && gUseDlss != 0u) {
+            float3 pv0 = getPrevLocalPos(i0, v0.pos);
+            float3 pv1 = getPrevLocalPos(i1, v1.pos);
+            float3 pv2 = getPrevLocalPos(i2, v2.pos);
+            float3 prevLocal = pv0 * b0 + pv1 * bary.x + pv2 * bary.y;
+            float3x4 prevO2w = ((gSceneFlags & 64u) != 0u && instId < gPrevInstCount)
+                ? gPrevInstanceWorld[instId]
+                : o2w;
+            hit.prevPos = mul(prevO2w, float4(prevLocal, 1.0f));
+        } else {
+            hit.prevPos = hit.pos;
+        }
         float3 n0 = unpackOctNormal(v0.octNormal);
         float3 n1 = unpackOctNormal(v1.octNormal);
         float3 n2 = unpackOctNormal(v2.octNormal);
@@ -1426,7 +1535,7 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
         if (dot(hit.shadN, hit.geomN) < 0.0f) {
             hit.shadN = hit.geomN;
         }
-        // Tangent-space normal map perturbation
+        // Tangent-space normal map perturbation (with mirrored-UV bitangent handedness)
         RtxMaterial m = gMaterials[hit.matId];
         if (m.normalTexIdx >= 0 && m.normalStrength > 1e-4f) {
             float3 mapN = sampleMatTex(m.normalTexIdx, hit.uv).xyz * 2.0f - 1.0f;
@@ -1435,12 +1544,15 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
             float2 duv2 = v2.uv - v0.uv;
             float det = duv1.x * duv2.y - duv1.y * duv2.x;
             if (abs(det) > 1e-8f) {
-                float3 T = (e1 * duv2.y - e2 * duv1.y) / det;
+                float invDet = 1.0f / det;
+                float3 T = (e1 * duv2.y - e2 * duv1.y) * invDet;
+                float3 B_raw = (e2 * duv1.x - e1 * duv2.x) * invDet;
                 T = T - hit.shadN * dot(T, hit.shadN);
                 float tLen = length(T);
                 if (tLen > 1e-6f) {
                     T /= tLen;
-                    float3 B = cross(hit.shadN, T);
+                    float bSign = (dot(cross(hit.shadN, T), B_raw) < 0.0f) ? -1.0f : 1.0f;
+                    float3 B = cross(hit.shadN, T) * bSign;
                     hit.shadN = normalize(T * mapN.x + B * mapN.y + hit.shadN * max(mapN.z, 1e-3f));
                 }
             }
@@ -1916,6 +2028,7 @@ float3 evalBSDF(EvalMat em, float3 N, float3 V, float3 L, out float pdf) {
 // lobeType: 0=diffuse, 1=spec/coat, 2=transmission (refraction), 3=random-walk SSS
 bool sampleBSDF(
     EvalMat em, float3 N, float3 V, inout uint rng, inout float rayLambda, float qmcWlU,
+    bool useQmcBsdf, float uLobeQmc, float2 xiQmc,
     out float3 L, out float3 weight, out float pdf, out uint lobeType, out float sampledIor
 ) {
     sampledIor = em.specIOR;
@@ -1927,8 +2040,8 @@ bool sampleBSDF(
     buildOrthonormalBasis(N, T, B);
     float3 Vlocal = float3(dot(V, T), dot(V, B), ndotv);
 
-    float uLobe = rand01(rng);
-    float2 xi = rand2(rng);
+    float uLobe = useQmcBsdf ? uLobeQmc : rand01(rng);
+    float2 xi = useQmcBsdf ? xiQmc : rand2(rng);
 
     if (uLobe < pCoat && pCoat > 0.0f) {
         float3 Hlocal = sampleGGXVNDF(Vlocal, em.coatAlpha, xi);
@@ -2222,31 +2335,54 @@ float evalLightImportanceW(RtxLight cand, float3 pos, float3 N, bool isPrimary) 
     }
     float3 toC = cand.pos - pos;
     float d2 = max(dot(toC, toC), 1e-3f);
+    float dist = sqrt(d2);
+    float dec = 1.0f;
     if (cand.decay.w > cand.decay.z + 1e-5f) {
         float farB = cand.decay.w + ((cand.type == 3u) ? (cand.extra.x + cand.extra.y) : ((cand.type == 4u) ? cand.radius : 0.0f));
-        if (d2 >= farB * farB) return 0.0f;
+        if (dist >= farB) return 0.0f;
+        dec = evalLightDecay(cand.decay, max(dist - ((cand.type == 3u) ? 0.5f * (cand.extra.x + cand.extra.y) : ((cand.type == 4u) ? cand.radius : 0.0f)), 0.0f));
+        if (dec <= 1e-5f) return 0.0f;
+    } else if (cand.decay.y > cand.decay.x + 1e-5f) {
+        dec = evalLightDecay(cand.decay, dist);
+        if (dec <= 1e-5f) return 0.0f;
     }
-    float invD = rsqrt(d2);
-    float3 lDirApprox = toC * invD;
+    float3 lDirApprox = toC / dist;
     float nd = dot(N, lDirApprox);
     if (cand.type == 3u) {
         float3 qN = normalize(cand.dir);
         float h = dot(pos - cand.pos, qN);
         if (h <= 1e-4f) return 0.0f;
+        float cosL = dot(-lDirApprox, qN);
+        float spread = clamp(cand.extra.z, 0.01f, 1.0f);
+        float spreadAtten = 1.0f;
+        if (spread < 0.999f) {
+            // Allow quad half-extent slack so wide spread quads never falsely zero out nearby receivers
+            float qRad = length(float2(cand.extra.x, cand.extra.y));
+            float sinSlack = saturate(qRad / max(dist, 1e-3f));
+            float minCos = max(cos(spread * 0.5f * PI) - sinSlack, 0.0f);
+            if (cosL <= minCos) return 0.0f;
+            spreadAtten = smoothstep(minCos, min(minCos + 0.15f, 1.0f), cosL);
+        }
         nd = max(nd, 0.1f);
         bool isNorm = ((cand.flags & 4u) != 0u);
         float areaMul = isNorm ? 1.0f : max(cand.extra.w, 1e-4f);
-        return basePower * areaMul * nd / max(d2, max(cand.extra.w, 1e-2f));
+        return basePower * dec * spreadAtten * areaMul * nd * max(cosL, 0.08f) / max(d2, max(cand.extra.w, 1e-2f));
     }
     if (cand.type == 4u) {
         nd = max(nd, 0.15f);
         bool isNorm = ((cand.flags & 4u) != 0u);
         float areaMul = isNorm ? 1.0f : max(cand.extra.w, 1e-4f);
-        return basePower * areaMul * nd / max(d2, max(cand.radius * cand.radius, 1e-2f));
+        return basePower * dec * areaMul * nd / max(d2, max(cand.radius * cand.radius, 1e-2f));
     }
     if (nd <= 0.0f) return 0.0f;
-    if (cand.type == 2u && dot(-lDirApprox, normalize(cand.dir)) <= cand.extra.x) return 0.0f;
-    return basePower * nd / max(d2, cand.radius * cand.radius + 1e-3f);
+    if (cand.type == 2u) {
+        float cosT = dot(-lDirApprox, normalize(cand.dir));
+        if (cosT <= cand.extra.x) return 0.0f;
+        float atten = (cand.extra.y > cand.extra.x + 1e-5f) ? smoothstep(cand.extra.x, cand.extra.y, cosT) : 1.0f;
+        if (cand.extra.z > 1e-4f) atten *= pow(max(cosT, 0.0f), cand.extra.z);
+        return basePower * dec * atten * nd / max(d2, cand.radius * cand.radius + 1e-3f);
+    }
+    return basePower * dec * nd / max(d2, cand.radius * cand.radius + 1e-3f);
 }
 
 void evalAnalyticalLightsSplit(
@@ -2612,9 +2748,28 @@ float3 evalSssExitDirect(float3 pos, float3 outGeomN, float3 outN, uint objId, i
         uint endIdx = gLightCount;
         float lightPickScale = 1.0f;
         if (gLightCount > 4u) {
-            startIdx = min((uint)(rand01(rng) * float(gLightCount)), gLightCount - 1u);
-            endIdx = startIdx + 1u;
-            lightPickScale = float(gLightCount);
+            float wSum = 0.0f;
+            uint pickIdx = 0u;
+            float pickW = 0.0f;
+            [loop]
+            for (uint li = 0u; li < gLightCount; ++li) {
+                if (!isLightLinked(objId, li)) continue;
+                float w = evalLightImportanceW(gLights[li], pos, outN, true);
+                if (w <= 0.0f) continue;
+                wSum += w;
+                if (rand01(rng) * wSum < w) {
+                    pickIdx = li;
+                    pickW = w;
+                }
+            }
+            if (wSum > 0.0f && pickW > 0.0f) {
+                startIdx = pickIdx;
+                endIdx = pickIdx + 1u;
+                lightPickScale = wSum / pickW;
+            } else {
+                startIdx = gLightCount;
+                endIdx = gLightCount;
+            }
         }
         for (uint i = startIdx; i < endIdx; ++i) {
             if (!isLightLinked(objId, i)) continue;
@@ -2702,9 +2857,43 @@ float3 evalVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout uint
         uint endIdx = gLightCount;
         float lightPickScale = 1.0f;
         if (gLightCount > 4u) {
-            startIdx = min((uint)(rand01(rng) * float(gLightCount)), gLightCount - 1u);
-            endIdx = startIdx + 1u;
-            lightPickScale = float(gLightCount);
+            float wSum = 0.0f;
+            uint pickIdx = 0u;
+            float pickW = 0.0f;
+            [loop]
+            for (uint li = 0u; li < gLightCount; ++li) {
+                RtxLight cand = gLights[li];
+                float bp = luminance(cand.colorInt);
+                if (bp <= 1e-7f) continue;
+                float w = bp;
+                if (cand.type != 0u) {
+                    float3 toC = cand.pos - pos;
+                    float d2 = max(dot(toC, toC), 1e-3f);
+                    float dist = sqrt(d2);
+                    float3 lDir = toC / dist;
+                    if (cand.type == 2u && dot(-lDir, normalize(cand.dir)) <= cand.extra.x) continue;
+                    if (cand.type == 3u && dot(pos - cand.pos, normalize(cand.dir)) <= 1e-4f) continue;
+                    float dec = evalLightDecay(cand.decay, dist);
+                    if (dec <= 1e-5f) continue;
+                    bool isNorm = ((cand.flags & 4u) != 0u);
+                    float areaMul = ((cand.type == 3u || cand.type == 4u) && !isNorm) ? max(cand.extra.w, 1e-4f) : 1.0f;
+                    w = bp * dec * areaMul / max(d2, cand.radius * cand.radius + 1e-2f);
+                }
+                if (w <= 0.0f) continue;
+                wSum += w;
+                if (rand01(rng) * wSum < w) {
+                    pickIdx = li;
+                    pickW = w;
+                }
+            }
+            if (wSum > 0.0f && pickW > 0.0f) {
+                startIdx = pickIdx;
+                endIdx = pickIdx + 1u;
+                lightPickScale = wSum / pickW;
+            } else {
+                startIdx = gLightCount;
+                endIdx = gLightCount;
+            }
         }
         for (uint i = startIdx; i < endIdx; ++i) {
             RtxLight lt = gLights[i];
@@ -2813,9 +3002,44 @@ float3 evalMeshVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout 
         uint endIdx = gLightCount;
         float lightPickScale = 1.0f;
         if (gLightCount > 4u) {
-            startIdx = min((uint)(rand01(rng) * float(gLightCount)), gLightCount - 1u);
-            endIdx = startIdx + 1u;
-            lightPickScale = float(gLightCount);
+            float wSum = 0.0f;
+            uint pickIdx = 0u;
+            float pickW = 0.0f;
+            [loop]
+            for (uint li = 0u; li < gLightCount; ++li) {
+                RtxLight cand = gLights[li];
+                if (cand.volumeScale <= 1e-5f) continue;
+                float bp = luminance(cand.colorInt) * cand.volumeScale;
+                if (bp <= 1e-7f) continue;
+                float w = bp;
+                if (cand.type != 0u) {
+                    float3 toC = cand.pos - pos;
+                    float d2 = max(dot(toC, toC), 1e-3f);
+                    float dist = sqrt(d2);
+                    float3 lDir = toC / dist;
+                    if (cand.type == 2u && dot(-lDir, normalize(cand.dir)) <= cand.extra.x) continue;
+                    if (cand.type == 3u && dot(pos - cand.pos, normalize(cand.dir)) <= 1e-4f) continue;
+                    float dec = evalLightDecay(cand.decay, dist);
+                    if (dec <= 1e-5f) continue;
+                    bool isNorm = ((cand.flags & 4u) != 0u);
+                    float areaMul = ((cand.type == 3u || cand.type == 4u) && !isNorm) ? max(cand.extra.w, 1e-4f) : 1.0f;
+                    w = bp * dec * areaMul / max(d2, cand.radius * cand.radius + 1e-2f);
+                }
+                if (w <= 0.0f) continue;
+                wSum += w;
+                if (rand01(rng) * wSum < w) {
+                    pickIdx = li;
+                    pickW = w;
+                }
+            }
+            if (wSum > 0.0f && pickW > 0.0f) {
+                startIdx = pickIdx;
+                endIdx = pickIdx + 1u;
+                lightPickScale = wSum / pickW;
+            } else {
+                startIdx = gLightCount;
+                endIdx = gLightCount;
+            }
         }
         for (uint i = startIdx; i < endIdx; ++i) {
             RtxLight lt = gLights[i];
@@ -2908,7 +3132,7 @@ float3 evalMeshVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout 
 }
 
 void integrateMeshVolumeSegment(
-    float3 segOrig, float3 rayDir, float segLen, RtxMaterial vm, uint bounce,
+    float3 segOrig, float3 rayDir, float segLen, RtxMaterial vm, uint bounce, float qmcVolU,
     inout uint rng, inout float3 throughput, inout float3 radOut, inout float hitAlpha, inout float sampleAlpha
 ) {
     float baseD = max(vm.baseWeight, 0.0f);
@@ -2916,7 +3140,7 @@ void integrateMeshVolumeSegment(
     float clampedLen = min(segLen, 50000.0f);
     bool hasNoise = (vm.transProjLayer >= 0);
     bool fastMode = ((gSceneFlags & 2u) != 0u);
-    uint steps = hasNoise ? (fastMode ? 6u : 12u) : (fastMode ? 4u : 8u);
+    uint steps = hasNoise ? (fastMode ? 6u : 12u) : (fastMode ? 6u : 8u);
     if (bounce > 0u) steps = min(steps, 2u);
     float stepLen = clampedLen / float(steps);
     float3 transCol = clamp(vm.transColor, float3(1e-4f, 1e-4f, 1e-4f), float3(1.0f, 1.0f, 1.0f));
@@ -2931,7 +3155,8 @@ void integrateMeshVolumeSegment(
 
     [loop]
     for (uint k = 0u; k < steps; ++k) {
-        float t = stepLen * (float(k) + rand01(rng));
+        float uStep = (bounce == 0u) ? frac(qmcVolU + float(k) * 0.61803399f) : rand01(rng);
+        float t = stepLen * (float(k) + uStep);
         float3 p = segOrig + rayDir * t;
         float d = baseD;
         if (hasNoise) {
@@ -3046,7 +3271,7 @@ bool clipRaySpotCone(float3 ro, float3 rd, float3 apex, float3 axis, float cosOu
     }
 }
 
-float4 evalAtmosphericVolume(float3 camPos, float3 rayDir, float tGeom, bool hasGeomHit, inout uint rng) {
+float4 evalAtmosphericVolume(float3 camPos, float3 rayDir, float tGeom, bool hasGeomHit, float qmcVolU, float qmcVolPickU, inout uint rng) {
     float maxD = max(gVolFogMaxDist, 1.0f);
     // Mode 1 (aiAtmosphereVolume): unbounded (1e6) on sky rays so distant spotlights/cones outside
     // geometry never clip in mid-air (100% Arnold parity!); Mode 2 (aiFog): bounded by maxD on sky rays.
@@ -3118,29 +3343,120 @@ float4 evalAtmosphericVolume(float3 camPos, float3 rayDir, float tGeom, bool has
     float invN = 1.0f / float(nVol);
     float3 accumIn = float3(0.0f, 0.0f, 0.0f);
 
-    // Light loop: count ONLY finite lights with volumeScale > 0 so scenes with many non-volumetric lights
-    // (e.g. 36 fill lights with aiVolume=0 + 1 fog spotlight with aiVolume=1) never waste samples on aiVolume=0!
+    // Ray-clipped importance-weighted volumetric light selection:
+    //   1) Clip [t0, t1] against decay sphere / spot cone / quad half-space FIRST so out-of-cone lights get weight 0!
+    //   2) If <= 2 intersecting lights: evaluate ALL deterministically (zero light-selection variance!).
+    //   3) If > 2 intersecting lights: Top-1 deterministic (zero variance on dominant beam!) + 1 weighted RIS over the rest!
     if (gLightCount > 0u) {
-        uint volCount = 0u;
+        uint intersectCount = 0u;
+        uint topIdx0 = 0xFFFFFFFFu;
+        uint topIdx1 = 0xFFFFFFFFu;
+        float topW0 = 0.0f;
+        float topW1 = 0.0f;
+        float totalW = 0.0f;
+        [loop]
         for (uint vi = 0u; vi < gLightCount; ++vi) {
             RtxLight vlt = gLights[vi];
-            if (vlt.volumeScale > 1e-5f && vlt.type != 0u) {
-                ++volCount;
+            if (vlt.volumeScale <= 1e-5f || vlt.type == 0u) continue;
+            float vt0 = 0.0f;
+            float vt1 = tEnd;
+            if (vlt.decay.w > vlt.decay.z + 1e-4f) {
+                float clipR = vlt.decay.w + ((vlt.type == 4u) ? vlt.radius : 0.0f);
+                if (!clipRaySphereInterval(camPos, rayDir, vlt.pos, clipR, vt0, vt1)) continue;
+            }
+            if (vlt.type == 2u) {
+                if (!clipRaySpotCone(camPos, rayDir, vlt.pos, normalize(vlt.dir), vlt.extra.x, vt0, vt1)) continue;
+            } else if (vlt.type == 3u) {
+                if (!clipRayHalfSpace(camPos, rayDir, vlt.pos, normalize(vlt.dir), vt0, vt1)) continue;
+            }
+            if (vt1 <= vt0 + 1e-4f) continue;
+
+            float vDelta = dot(vlt.pos - camPos, rayDir);
+            float vDperp = max(length((camPos + rayDir * vDelta) - vlt.pos), 1e-2f);
+            float vDtheta = abs(atan2(vt1 - vDelta, vDperp) - atan2(vt0 - vDelta, vDperp));
+            if (vDtheta < 1e-6f) continue;
+            bool vIsNorm = ((vlt.flags & 4u) != 0u);
+            float vAreaMul = ((vlt.type == 3u || vlt.type == 4u) && !vIsNorm) ? max(vlt.extra.w, 1e-4f) : 1.0f;
+            float vMidT = clamp(vDelta, vt0, vt1);
+            float vTrMid = exp(-sigmaTLum * (vMidT + vDperp));
+            float w = max(luminance(vlt.colorInt) * vlt.volumeScale * vAreaMul * (vDtheta / vDperp) * vTrMid, 1e-7f);
+            ++intersectCount;
+            totalW += w;
+            if (w > topW0) {
+                topW1 = topW0; topIdx1 = topIdx0;
+                topW0 = w;     topIdx0 = vi;
+            } else if (w > topW1) {
+                topW1 = w;     topIdx1 = vi;
             }
         }
-        if (volCount > 0u) {
-            bool pickOne = (volCount > 2u);
-            uint targetVol = pickOne ? min((uint)(rand01(rng) * float(volCount)), volCount - 1u) : 0u;
-            float lightPickScale = pickOne ? float(volCount) : 1.0f;
-            uint seenVol = 0u;
-            for (uint i = 0u; i < gLightCount; ++i) {
-                RtxLight lt = gLights[i];
-                if (lt.volumeScale <= 1e-5f || lt.type == 0u) continue;
-                if (pickOne && seenVol != targetVol) { ++seenVol; continue; }
-                ++seenVol;
-                bool castVolShd = ((lt.flags & 16u) != 0u);
 
-            // Local light (1=Point, 2=Spot, 3=Quad Area): tighten [t0, t1] + Equi-Angular sampling (cancels 1/r^2!)
+        uint evalVolIds[2];
+        float evalVolScales[2];
+        uint evalVolCount = 0u;
+        if (intersectCount == 1u && topIdx0 != 0xFFFFFFFFu) {
+            evalVolIds[0] = topIdx0;
+            evalVolScales[0] = 1.0f;
+            evalVolCount = 1u;
+        } else if (intersectCount == 2u && topIdx0 != 0xFFFFFFFFu && topIdx1 != 0xFFFFFFFFu) {
+            evalVolIds[0] = topIdx0; evalVolScales[0] = 1.0f;
+            evalVolIds[1] = topIdx1; evalVolScales[1] = 1.0f;
+            evalVolCount = 2u;
+        } else if (intersectCount > 2u && topIdx0 != 0xFFFFFFFFu) {
+            evalVolIds[0] = topIdx0;
+            evalVolScales[0] = 1.0f;
+            evalVolCount = 1u;
+            float wRestSum = max(totalW - topW0, 0.0f);
+            if (wRestSum > 1e-8f) {
+                float uPick = qmcVolPickU * wRestSum;
+                float runW = 0.0f;
+                uint pickIdx = 0xFFFFFFFFu;
+                float pickW = 0.0f;
+                [loop]
+                for (uint vi = 0u; vi < gLightCount; ++vi) {
+                    if (vi == topIdx0) continue;
+                    RtxLight vlt = gLights[vi];
+                    if (vlt.volumeScale <= 1e-5f || vlt.type == 0u) continue;
+                    float vt0 = 0.0f;
+                    float vt1 = tEnd;
+                    if (vlt.decay.w > vlt.decay.z + 1e-4f) {
+                        float clipR = vlt.decay.w + ((vlt.type == 4u) ? vlt.radius : 0.0f);
+                        if (!clipRaySphereInterval(camPos, rayDir, vlt.pos, clipR, vt0, vt1)) continue;
+                    }
+                    if (vlt.type == 2u) {
+                        if (!clipRaySpotCone(camPos, rayDir, vlt.pos, normalize(vlt.dir), vlt.extra.x, vt0, vt1)) continue;
+                    } else if (vlt.type == 3u) {
+                        if (!clipRayHalfSpace(camPos, rayDir, vlt.pos, normalize(vlt.dir), vt0, vt1)) continue;
+                    }
+                    if (vt1 <= vt0 + 1e-4f) continue;
+                    float vDelta = dot(vlt.pos - camPos, rayDir);
+                    float vDperp = max(length((camPos + rayDir * vDelta) - vlt.pos), 1e-2f);
+                    float vDtheta = abs(atan2(vt1 - vDelta, vDperp) - atan2(vt0 - vDelta, vDperp));
+                    if (vDtheta < 1e-6f) continue;
+                    bool vIsNorm = ((vlt.flags & 4u) != 0u);
+                    float vAreaMul = ((vlt.type == 3u || vlt.type == 4u) && !vIsNorm) ? max(vlt.extra.w, 1e-4f) : 1.0f;
+                    float vMidT = clamp(vDelta, vt0, vt1);
+                    float vTrMid = exp(-sigmaTLum * (vMidT + vDperp));
+                    float w = max(luminance(vlt.colorInt) * vlt.volumeScale * vAreaMul * (vDtheta / vDperp) * vTrMid, 1e-7f);
+                    pickIdx = vi;
+                    pickW = w;
+                    runW += w;
+                    if (runW >= uPick) break;
+                }
+                if (pickIdx != 0xFFFFFFFFu && pickW > 1e-8f) {
+                    evalVolIds[1] = pickIdx;
+                    evalVolScales[1] = wRestSum / pickW;
+                    evalVolCount = 2u;
+                }
+            }
+        }
+
+        for (uint ei = 0u; ei < evalVolCount; ++ei) {
+            uint i = evalVolIds[ei];
+            float lightPickScale = evalVolScales[ei];
+            RtxLight lt = gLights[i];
+            bool castVolShd = ((lt.flags & 16u) != 0u);
+
+            // Local light (1=Point, 2=Spot, 3=Quad Area, 4=Mesh Light): tighten [t0, t1] + Equi-Angular sampling (cancels 1/r^2!)
             {
                 float t0 = 0.0f;
                 float t1 = tEnd;
@@ -3165,7 +3481,7 @@ float4 evalAtmosphericVolume(float3 camPos, float3 rayDir, float tGeom, bool has
 
                 float3 locSum = float3(0.0f, 0.0f, 0.0f);
                 for (uint k = 0u; k < nVol; ++k) {
-                    float u = (float(k) + rand01(rng)) * invN;
+                    float u = (float(k) + frac(qmcVolU + float(ei) * 0.61803399f)) * invN;
                     float theta = lerp(thetaA, thetaB, u);
                     float tanT = tan(theta);
                     float t = clamp(delta + Dperp * tanT, t0, t1);
@@ -3234,8 +3550,6 @@ float4 evalAtmosphericVolume(float3 camPos, float3 rayDir, float tGeom, bool has
                 }
                 accumIn += sigmaS * (locSum * (invN * lightPickScale));
             }
-            if (pickOne) break;
-        }
         }
     }
 
@@ -3679,28 +3993,33 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float firstRoughness = 1.0f;
     float3 firstNormal = float3(0, 0, 0);
     float firstLinDepth = 0.0f;
-    float firstNdcDepth = 1.0f;   // Strict [0, 1] HW NDC depth for DLSS / DLSS-RR
+    float firstNdcDepth = 0.0f;   // Reversed-Z [1=near, 0=far] HW NDC depth for DLSS / DLSS-RR / Direct RTX DLSS-FG
     float firstCompDepth = 3.0f;  // Composite depth sentinel: [0..1] = geom hit, 2.0 = visible sky, 3.0 = miss/non-RTX
     float2 firstMotionVec = float2(0.0f, 0.0f);
     float hitAlpha = 0.0f;
 
-    // Per-pixel Cranley-Patterson shifts for low-discrepancy R2 QMC sampling (3x lower variance!)
+    // Per-pixel seed for secondary bounces & dispersion
     uint pxSeed = pcgHash(tid.x * 1664525u ^ (tid.y * 1013904223u + 374761393u));
-    float2 cpSky = rand2(pxSeed);
-    float2 cpArea = rand2(pxSeed);
-    float2 cpDof = rand2(pxSeed);
 
     uint spp = max(gSppThisFrame, 1u);
 
     for (uint s = 0u; s < spp; ++s) {
         uint sampleNum = gSampleIndex + s;
-        uint rng = pcgHash(tid.x + tid.y * 1973u + sampleNum * 9277u + 17u);
+        // Spatiotemporal sequence advances on every moving/playback frame (gTemporalSeed) AND progressive sample!
+        uint sampleSeq = gTemporalSeed + sampleNum;
+        uint rng = pcgHash(tid.x + tid.y * 1973u + sampleSeq * 9277u + 17u);
         float sampleAlpha = 0.0f;
         float3 sampleAlbedo = float3(0, 0, 0);
         float3 sampleNormal = float3(0, 0, 0);
 
-        float2 qmcSkyXi = frac(cpSky + float(sampleNum + 1u) * float2(0.7548776662f, 0.5698402910f));
-        float2 qmcAreaXi = frac(cpArea + float(sampleNum + 1u) * float2(0.6180339887f, 0.3247179572f));
+        // Spatiotemporal Blue Noise (IGN + R2 QMC) for primary sky, area lights, DOF, BSDF & volumetric fog!
+        float2 qmcSkyXi   = ignBlue2D(tid.xy, sampleSeq, 0u);
+        float2 qmcAreaXi  = ignBlue2D(tid.xy, sampleSeq, 1u);
+        float2 qmcDofXi   = ignBlue2D(tid.xy, sampleSeq, 2u);
+        float  qmcBsdfU   = ignBlue1D(tid.xy, sampleSeq, 3u);
+        float2 qmcBsdfXi  = ignBlue2D(tid.xy, sampleSeq, 4u);
+        float  qmcVolU    = ignBlue1D(tid.xy, sampleSeq, 5u);
+        float  qmcVolPick = ignBlue1D(tid.xy, sampleSeq, 6u);
 
         // Subpixel jitter: exact Halton(2,3) jitter for DLSS temporal super-resolution on 1-spp interactive frames,
         // or R2 quasi-Monte Carlo subpixel jitter for multi-sample progressive AA.
@@ -3716,22 +4035,21 @@ void main(uint3 tid : SV_DispatchThreadID) {
         // NDC: x in [-1,1], y in [-1,1] (bottom-up to match OpenGL glTexSubImage2D directly!)
         float2 ndc = float2(uvScreen.x * 2.0f - 1.0f, uvScreen.y * 2.0f - 1.0f);
 
-        // Unproject at NDC z = -1.0 (near plane) and z = 0.0 (mid-depth, w ~= 0.5/near) instead of z = +1.0
-        // (far plane, w = 1/far). This prevents FP32 catastrophic cancellation in pFar.w when Maya cameras use
-        // huge farClipPlane values (e.g. 1e8 - 1e9), which otherwise flips rayDir backwards across a line in NDC!
+        // Camera-relative unprojection at NDC z = -1.0 (near plane) and z = 0.0 (mid-depth, w ~= 0.5/near):
+        // gInvViewProj has camera translation stripped in FP64 (inv(proj) * camRotScale), preventing catastrophic
+        // FP32 cancellation when Maya's default persp nearClipPlane=0.1 scales large world camPos by 1/near = 10x!
         float4 pNear = mul(gInvViewProj, float4(ndc, -1.0f, 1.0f));
         float4 pMid  = mul(gInvViewProj, float4(ndc,  0.0f, 1.0f));
         pNear.xyz /= pNear.w;
         pMid.xyz  /= pMid.w;
 
-        float3 rayOrig = pNear.xyz;
+        float3 rayOrig = pNear.xyz + gCamRayOrigin;
         float3 rayDir = normalize(pMid.xyz - pNear.xyz);
 
         // Physical Thin-Lens Depth of Field (flat-field focus plane matching Arnold persp_camera)
         if (dofActive) {
             float cosPin = dot(rayDir, gCamFwd);
             if (cosPin > 1e-4f) {
-                float2 qmcDofXi = frac(cpDof + float(sampleNum + 1u) * float2(0.7548776662f, 0.5698402910f));
                 float2 lensXY = sampleThinLensAperture(qmcDofXi, gDofBlades, gDofRotation, gDofCurvature, gDofAspectRatio) * gDofApertureRadius;
                 float3 focusPt = gCamPos + rayDir * (gDofFocusDist / cosPin);
                 float3 lensOrig = gCamPos + gCamRight * lensXY.x + gCamUp * lensXY.y;
@@ -3805,9 +4123,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 if (bounce == 0u) crossedPrimaryVolMesh = true;
                 float volSegLen = hit.valid ? hit.t : 50000.0f;
                 if (pathIsPrimarySpec) {
-                    integrateMeshVolumeSegment(rayOrig, rayDir, volSegLen, gMaterials[volMeshMatId], bounce, rng, throughput, radSpec, hitAlpha, sampleAlpha);
+                    integrateMeshVolumeSegment(rayOrig, rayDir, volSegLen, gMaterials[volMeshMatId], bounce, qmcVolU, rng, throughput, radSpec, hitAlpha, sampleAlpha);
                 } else {
-                    integrateMeshVolumeSegment(rayOrig, rayDir, volSegLen, gMaterials[volMeshMatId], bounce, rng, throughput, radDiff, hitAlpha, sampleAlpha);
+                    integrateMeshVolumeSegment(rayOrig, rayDir, volSegLen, gMaterials[volMeshMatId], bounce, qmcVolU, rng, throughput, radDiff, hitAlpha, sampleAlpha);
                 }
             }
 
@@ -3835,13 +4153,14 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 if (s == 0u) {
                     firstLinDepth = tVolGeom;
                 }
-                sampleVolFog = evalAtmosphericVolume(camRayOrig, rayDir, tVolGeom, hit.valid, rng);
+                sampleVolFog = evalAtmosphericVolume(camRayOrig, rayDir, tVolGeom, hit.valid, qmcVolU, qmcVolPick, rng);
                 sampleDidVolFog = true;
             }
 
             // Effective indirect firefly clamp (preserves crisp mirror reflections on rough < 0.04 while
-            // eliminating glossy white speckle fireflies on rough >= 0.04 ceiling/columns/bulbs!)
-            float effClamp = (pathIsPrimarySpec && primaryRough < 0.04f) ? 35.0f : min(gIndirectClamp, 10.0f);
+            // eliminating glossy white speckle fireflies on rough >= 0.04 during orbit/playback!)
+            float baseIndClamp = ((gSceneFlags & 2u) != 0u) ? 6.0f : 10.0f;
+            float effClamp = (pathIsPrimarySpec && primaryRough < 0.04f) ? 35.0f : min(gIndirectClamp, baseIndClamp);
 
             // Interior homogeneous medium tracking: Beer-Lambert absorption & volume scattering (e.g. Honey!)
             if (inMedium && hit.valid && medDepth > 1e-5f) {
@@ -3914,10 +4233,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 if (bounce == 0u && s == 0u && gUseDlss != 0u) {
                     float3 farPos = rayOrig + rayDir * 10000.0f;
                     float4 curClip = mul(gViewProj, float4(farPos, 1.0f));
-                    float4 prevClip = mul(gPrevViewProj, float4(farPos, 1.0f));
-                    float2 curNdc = curClip.xy / max(abs(curClip.w), 1e-6f);
-                    float2 prevNdc = prevClip.xy / max(abs(prevClip.w), 1e-6f);
-                    firstMotionVec = (prevNdc - curNdc) * 0.5f * float2(float(gWidth), float(gHeight));
+                    firstMotionVec = computeScreenMotionVec(curClip, farPos);
                 }
                 bool visibleSkyHit = false;
                 if (gSkyIntensity > 0.0f) {
@@ -3939,7 +4255,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                                 sampleNormal = -rayDir;
                             }
                             if (s == 0u && !hasToonDepth) {
-                                firstNdcDepth = 1.0f;  // True far-plane depth for DLSS / DLSS-RR
+                                firstNdcDepth = 0.0f;  // Reversed-Z far-plane depth (0=far) for DLSS / DLSS-RR
                                 firstCompDepth = 2.0f; // Unambiguous visible SkyDome sentinel (never collides with distant geometry!)
                                 firstAlbedo = max(skyCol, float3(0.05f, 0.05f, 0.05f));
                                 firstRrDiffAlbedo = saturate(skyCol);
@@ -4032,7 +4348,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                         if (s == 0u && !hasToonDepth) {
                             float4 clipP = mul(gViewProj, float4(hit.pos, 1.0f));
                             float rawNdcDepth = saturate((clipP.z / max(clipP.w, 1e-6f)) * 0.5f + 0.5f);
-                            firstNdcDepth = rawNdcDepth;
+                            firstNdcDepth = computeReversedNdcDepth(hit.pos, clipP);
                             firstCompDepth = rawNdcDepth;
                             firstLinDepth = hit.t;
                             firstNormal = hit.shadN;
@@ -4041,10 +4357,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                             firstRrSpecAlbedo = float3(0.0f, 0.0f, 0.0f);
                             firstRoughness = 1.0f;
                             if (gUseDlss != 0u) {
-                                float4 prevClip = mul(gPrevViewProj, float4(hit.pos, 1.0f));
-                                float2 curNdc = clipP.xy / max(abs(clipP.w), 1e-6f);
-                                float2 prevNdc = prevClip.xy / max(abs(prevClip.w), 1e-6f);
-                                firstMotionVec = (prevNdc - curNdc) * 0.5f * float2(float(gWidth), float(gHeight));
+                                firstMotionVec = computeScreenMotionVec(clipP, hit.prevPos);
                             }
                         }
                     } else if (!hit.frontFace) {
@@ -4135,13 +4448,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
                         firstLinDepth = hitDistFromCam;
                         float4 clipP = mul(gViewProj, float4(hit.pos, 1.0f));
                         float rawNdcDepth = saturate((clipP.z / max(clipP.w, 1e-6f)) * 0.5f + 0.5f);
-                        firstNdcDepth = rawNdcDepth;
+                        firstNdcDepth = computeReversedNdcDepth(hit.pos, clipP);
                         firstCompDepth = rawNdcDepth;
                         if (gUseDlss != 0u) {
-                            float4 prevClip = mul(gPrevViewProj, float4(hit.pos, 1.0f));
-                            float2 curNdc = clipP.xy / max(abs(clipP.w), 1e-6f);
-                            float2 prevNdc = prevClip.xy / max(abs(prevClip.w), 1e-6f);
-                            firstMotionVec = (prevNdc - curNdc) * 0.5f * float2(float(gWidth), float(gHeight));
+                            firstMotionVec = computeScreenMotionVec(clipP, hit.prevPos);
                         }
                     }
                 }
@@ -4322,13 +4632,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     if (bounce == 0u && !hasToonDepth) {
                         float4 clipP = mul(gViewProj, float4(hit.pos, 1.0f));
                         float rawNdcDepth = saturate((clipP.z / max(clipP.w, 1e-6f)) * 0.5f + 0.5f);
-                        firstNdcDepth = rawNdcDepth;
+                        firstNdcDepth = computeReversedNdcDepth(hit.pos, clipP);
                         firstCompDepth = rawNdcDepth;
                         if (gUseDlss != 0u) {
-                            float4 prevClip = mul(gPrevViewProj, float4(hit.pos, 1.0f));
-                            float2 curNdc = clipP.xy / max(abs(clipP.w), 1e-6f);
-                            float2 prevNdc = prevClip.xy / max(abs(prevClip.w), 1e-6f);
-                            firstMotionVec = (prevNdc - curNdc) * 0.5f * float2(float(gWidth), float(gHeight));
+                            firstMotionVec = computeScreenMotionVec(clipP, hit.prevPos);
                         }
                     }
                 }
@@ -4417,8 +4724,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
             float bsdfPdf;
             uint lobeType = 0u;
             float sampledIor = em.specIOR;
-            float qmcWlU = frac(0.61803399f * float(gSampleIndex + s) + float(pcgHash(pxSeed ^ 0x9E3779B9u) & 0x00FFFFFFu) * (1.0f / 16777216.0f));
-            if (!sampleBSDF(em, N, V, rng, rayLambda, qmcWlU, nextDir, bsdfWeight, bsdfPdf, lobeType, sampledIor)) break;
+            float qmcWlU = frac(0.61803399f * float(sampleSeq) + float(pcgHash(pxSeed ^ 0x9E3779B9u) & 0x00FFFFFFu) * (1.0f / 16777216.0f));
+            if (!sampleBSDF(em, N, V, rng, rayLambda, qmcWlU, (bounce == 0u), qmcBsdfU, qmcBsdfXi, nextDir, bsdfWeight, bsdfPdf, lobeType, sampledIor)) break;
 
             if (lobeType == 3u) {
                 // --- 3D Hardware Single-Channel Random-Walk SSS (Exact Arnold Chiang-Kutz-Burley 2016) ---

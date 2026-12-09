@@ -1,22 +1,30 @@
-// ReaPencil Dual-Channel Multi-Pass A-Trous Denoiser (CS 6.5)
-//   Mode 1 (passIndex & 0x100): Multi-pass firefly-clamped Specular A-Trous (rough < 0.04 mirrors untouched!)
-//   Mode 0 (passIndex < 0x100): Multi-pass demodulated Diffuse A-Trous + final combine with denoised gSpecTex
+// ReaPencil Dual-Channel Multi-Pass A-Trous Denoiser & Volumetric Temporal Reprojection (CS 6.5)
+//   Mode 4 (passIndex & 0x380 == 0x380): Motion-Vector-Guided Temporal Reprojection + Variance Clamp for Volumetric Fog
+//   Mode 3 (passIndex & 0x300 == 0x300): Depth-Aware Spatial A-Trous for Volumetric Fog
+//   Mode 2 (passIndex & 0x200 == 0x200): Lightweight 3x3 Firefly Despeckle + Combine for OIDN
+//   Mode 1 (passIndex & 0x100 == 0x100): Multi-pass firefly-clamped Specular A-Trous (rough < 0.04 mirrors untouched!)
+//   Mode 0 (passIndex < 0x100):          Multi-pass demodulated Diffuse A-Trous + final combine with denoised gSpecTex
 
 cbuffer DenoiseCB : register(b0) {
     uint gWidth;
     uint gHeight;
     uint gStepSize;
     uint gSampleCount;   // 0 = denoise OFF (raw diff + spec combine)
-    uint gPassIndex;     // low 8 bits = pass idx, bit 8 (0x100) = specular pass mode
+    uint gPassIndex;     // low 8 bits = pass idx, bit 8 (0x100)=spec, 0x200=OIDN pre, 0x300=vol spatial, 0x380=vol temporal
     uint gTotalPasses;
     float gPhiColor;
     float gPhiNormal;
+    float gTemporalAlpha;
+    uint gTemporalFlags; // bit0 = enable motion-vector temporal reprojection from gAlbedo (volHistory)
+    uint gPad0;
+    uint gPad1;
 };
 
 Texture2D<float4> gInput : register(t0);
-Texture2D<float4> gAlbedo : register(t1);       // rgb = firstAlbedo, a = firstRoughness
-Texture2D<float4> gNormalDepth : register(t2);  // xyz = shadN, w = linearDepth
-Texture2D<float4> gSpecTex : register(t3);      // denoised (or raw) specular for final combine
+Texture2D<float4> gAlbedo : register(t1);        // rgb = firstAlbedo, a = firstRoughness (or volHistoryTex in Mode 0x380)
+Texture2D<float4> gNormalDepth : register(t2);   // xyz = shadN, w = linearDepth
+Texture2D<float4> gSpecTex : register(t3);       // denoised specular (or motionVecTex in Mode 0x380)
+Texture2D<float4> gPrevNormDepth : register(t4); // previous-frame linear depth for Mode 0x380 disocclusion checks
 RWTexture2D<float4> gOutput : register(u0);
 
 static const float kKernel[3] = { 1.0f, 2.0f / 3.0f, 1.0f / 6.0f };
@@ -34,6 +42,93 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float4 centerIn = gInput.Load(int3(p, 0));
     float4 centerAlb = gAlbedo.Load(int3(p, 0));
     float4 centerND = gNormalDepth.Load(int3(p, 0));
+
+    // =========================================================================
+    // MODE 4 (0x380): Motion-Vector-Guided Temporal Reprojection for Volumetric Fog
+    //   t0 = current accumVolTex, t1 = prev volHistoryTex, t2 = cur normDepthTex,
+    //   t3 = cur motionVecTex (prevPixel - curPixel), t4 = prevNormDepthTex.
+    //   Uses depth-validated 2x2 bilinear reprojection + 3x3 depth-aware variance
+    //   clamping for zero ghosting while eliminating low-spp fog sparkles!
+    // =========================================================================
+    if ((gPassIndex & 0x380u) == 0x380u) {
+        float3 curVol = max(centerIn.rgb, float3(0.0f, 0.0f, 0.0f));
+        float curTr = saturate(centerIn.a);
+        if (gSampleCount == 0u) {
+            gOutput[tid.xy] = float4(curVol, curTr);
+            return;
+        }
+        float cD = centerND.w;
+        bool curIsSky = (cD >= 5e5f);
+        float phiD = max(0.06f * min(cD, 1e4f), 0.25f);
+
+        // Depth-aware 3x3 neighborhood moments of current volumetric fog
+        float3 m1 = float3(0.0f, 0.0f, 0.0f);
+        float3 m2 = float3(0.0f, 0.0f, 0.0f);
+        float mW = 0.0f;
+        [unroll]
+        for (int j = -1; j <= 1; ++j) {
+            [unroll]
+            for (int i = -1; i <= 1; ++i) {
+                int2 q = clamp(p + int2(i, j), int2(0, 0), maxCoord);
+                float qD = gNormalDepth.Load(int3(q, 0)).w;
+                float wGeo = (curIsSky && qD >= 5e5f) ? 1.0f : exp(-abs(cD - qD) / phiD);
+                if (wGeo < 0.20f && (i != 0 || j != 0)) continue;
+                float3 qV = max(gInput.Load(int3(q, 0)).rgb, float3(0.0f, 0.0f, 0.0f));
+                m1 += qV * wGeo;
+                m2 += qV * qV * wGeo;
+                mW += wGeo;
+            }
+        }
+        float3 localMean = (mW > 1e-4f) ? (m1 / mW) : curVol;
+        float3 localStd = (mW > 1e-4f)
+            ? sqrt(max(m2 / mW - localMean * localMean, float3(0.0f, 0.0f, 0.0f)))
+            : float3(0.0f, 0.0f, 0.0f);
+
+        // Despike extreme single-pixel volumetric fireflies on low-spp interactive frames
+        if (gSampleCount <= 16u && mW > 1e-4f) {
+            curVol = min(curVol, localMean + localStd * 1.75f + localMean * 0.25f + float3(0.015f, 0.015f, 0.015f));
+        }
+
+        // Motion-vector-guided temporal reprojection with depth disocclusion & variance clamping
+        if ((gTemporalFlags & 1u) != 0u) {
+            float2 mv = gSpecTex.Load(int3(p, 0)).xy;
+            float2 prevPos = float2(p) + float2(0.5f, 0.5f) + mv;
+            if (all(prevPos >= float2(0.5f, 0.5f)) && all(prevPos <= float2(float(gWidth) - 0.5f, float(gHeight) - 0.5f))) {
+                float2 baseF = prevPos - float2(0.5f, 0.5f);
+                int2 b0 = int2(floor(baseF));
+                float2 f = saturate(baseF - float2(b0));
+                float3 hSum = float3(0.0f, 0.0f, 0.0f);
+                float hW = 0.0f;
+                [unroll]
+                for (int oy = 0; oy <= 1; ++oy) {
+                    [unroll]
+                    for (int ox = 0; ox <= 1; ++ox) {
+                        int2 tp = clamp(b0 + int2(ox, oy), int2(0, 0), maxCoord);
+                        float prevD = gPrevNormDepth.Load(int3(tp, 0)).w;
+                        bool prevIsSky = (prevD >= 5e5f);
+                        if (prevIsSky != curIsSky) continue;
+                        float relD = curIsSky ? 0.0f : (abs(prevD - cD) / max(min(cD, prevD), 1.0f));
+                        if (!curIsSky && relD >= 0.22f) continue;
+                        float bw = ((ox == 0) ? (1.0f - f.x) : f.x) * ((oy == 0) ? (1.0f - f.y) : f.y);
+                        float dw = curIsSky ? 1.0f : exp(-relD * 6.0f);
+                        float w = bw * dw;
+                        hSum += max(gAlbedo.Load(int3(tp, 0)).rgb, float3(0.0f, 0.0f, 0.0f)) * w;
+                        hW += w;
+                    }
+                }
+                if (hW > 1e-4f) {
+                    float3 histCol = hSum / hW;
+                    float3 boxMin = max(localMean - localStd * 1.8f - float3(0.01f, 0.01f, 0.01f), float3(0.0f, 0.0f, 0.0f));
+                    float3 boxMax = localMean + localStd * 1.8f + localMean * 0.25f + float3(0.02f, 0.02f, 0.02f);
+                    float3 clampedHist = clamp(histCol, boxMin, boxMax);
+                    float effAlpha = lerp(0.55f, saturate(gTemporalAlpha), saturate(hW * 2.0f));
+                    curVol = lerp(clampedHist, curVol, effAlpha);
+                }
+            }
+        }
+        gOutput[tid.xy] = float4(max(curVol, float3(0.0f, 0.0f, 0.0f)), curTr);
+        return;
+    }
 
     // =========================================================================
     // MODE 3 (0x300): Depth-Aware Atmospheric Volumetric Fog A-Trous Denoiser
