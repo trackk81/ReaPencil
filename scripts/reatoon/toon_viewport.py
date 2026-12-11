@@ -5142,7 +5142,10 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
 
     if ntype == 'aiRampFloat':
         in_src, in_plug = _source_node(node, 'input')
-        if in_src:
+        uv_input = _arnold_uv_ramp_input(node)
+        if uv_input is not None:
+            s_in, ch_2d, sig_in = uv_input
+        elif in_src:
             c_in, arr_in, sig_in = _evaluate_color_source(in_src, depth + 1, out_plug=in_plug)
             s_in, ch_2d = _extract_plug_scalar(arr_in, c_in, in_src, in_plug, depth + 1)
             sig_in = (sig_in, in_plug)
@@ -5181,7 +5184,10 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
 
     if ntype == 'aiRampRgb':
         in_src, in_plug = _source_node(node, 'input')
-        if in_src:
+        uv_input = _arnold_uv_ramp_input(node)
+        if uv_input is not None:
+            s_in, ch_2d, sig_in = uv_input
+        elif in_src:
             c_in, arr_in, sig_in = _evaluate_color_source(in_src, depth + 1, out_plug=in_plug)
             s_in, ch_2d = _extract_plug_scalar(arr_in, c_in, in_src, in_plug, depth + 1)
             sig_in = (sig_in, in_plug)
@@ -5846,6 +5852,38 @@ def _to_scalar_2d(const_s, arr, th, tw):
         return np.full((th, tw), float(const_s), dtype=np.float32)
     s2 = arr[..., 0] if arr.ndim == 3 else arr
     return _resize_2d(s2, th, tw).astype(np.float32, copy=False)
+
+
+def _arnold_uv_ramp_input(node):
+    """Arnold U/V ramps use surface UVs even when Input has a connection.
+
+    Keep the UDIM tile origin until the ramp wrap is applied: a V ramp
+    clamped over tiles 1021+ must evaluate at its final stop, not at local V
+    or at a connected roughness texture. Arrays follow the bottom-up layout
+    used by file textures and GPU uploads.
+    """
+    mode = int(_get_float(node, 'type', 0.0))
+    if mode not in (1, 2):
+        return None
+    tile = _active_udim_tile or (0, 0)
+    wrap = int(_get_float(node, 'wrap', 1.0))
+    offset = _get_float(node, 'offset', 0.0)
+    offset_scale = _get_float(node, 'offsetScale', 1.0)
+    res = DEFAULT_TEX_RES
+    t = (np.arange(res, dtype=np.float32) + np.float32(0.5)) / res
+    t = t + np.float32(tile[mode - 1])
+    # MtoA wrapUvs does not wrap the ordinary surface UV path. The ramp
+    # wrap mode below controls these coordinates (verified against Arnold).
+    t = t + np.float32(offset * offset_scale)
+    if wrap == 0:
+        t = t - np.floor(t)
+    elif wrap == 2:
+        t = np.float32(1.0) - np.abs(np.mod(t, np.float32(2.0)) - np.float32(1.0))
+    else:
+        t = np.clip(t, 0.0, 1.0)
+    ch = np.broadcast_to(t[None, :] if mode == 1 else t[:, None], (res, res))
+    sig = ('arnold_uv_ramp', mode, tile, wrap, offset, offset_scale, res)
+    return 0.0, ch, sig
 
 
 def _eval_scalar_input(node, attr, default=0.0, depth=0):
