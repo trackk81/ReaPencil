@@ -18,6 +18,9 @@ uniform bool scopeEnabled = false;
 uniform bool hasSceneDepth = false;
 uniform int sceneDepthSamples = 1;
 uniform bool checkCenterDepth = true;
+uniform vec4 sheetAtlasLayout = {0,0,0,0};
+uniform texture2D sheetAtlasTexture;
+uniform sampler2D sheetAtlasSampler = sampler_state { Texture = <sheetAtlasTexture>; TEXTURE_MIN_FILTER = NEAREST; TEXTURE_MAG_FILTER = NEAREST; TEXTURE_WRAP_S = CLAMP_TO_EDGE; TEXTURE_WRAP_T = CLAMP_TO_EDGE; };
 uniform texture2D scopeTexture;
 uniform sampler2D scopeSampler = sampler_state { Texture = <scopeTexture>; TEXTURE_MIN_FILTER = NEAREST; TEXTURE_MAG_FILTER = NEAREST; TEXTURE_WRAP_S = CLAMP_TO_EDGE; TEXTURE_WRAP_T = CLAMP_TO_EDGE; };
 uniform texture2D sceneDepthTexture;
@@ -37,6 +40,7 @@ attribute VERTEXDATA {
     float objectId;
 };
 attribute FRAGMENTDATA {
+    float secondSheetOwner;
     vec3 lineWorldPosition;
     vec4 planeA;
     vec4 planeB;
@@ -99,12 +103,19 @@ GLSLShader RTGeometry {
         }
         vec2 axis=(sb-sa)/max(dot(sb-sa,sb-sa),1e-20);
         vec2 gradient=axis*(endU-startU);
+        bool openBoundary=all(equal(GS_IN[0].faceA,vec3(0.0))) || all(equal(GS_IN[1].faceA,vec3(0.0)));
+        // Intersections carry the two contributing mesh IDs at opposite ends.
+        bool crossing=GS_IN[0].objectId!=GS_IN[1].objectId;
+        // Profile submission duplicates the one incident normal on open edges.
+        bool samePlane=all(equal(GS_IN[0].faceA,GS_IN[1].faceA));
+        float sheetOwner=(openBoundary || samePlane || crossing)?GS_IN[0].objectId:0.0;
         for(int i=0;i<4;i++) {
             vec4 p=i<2?first:last;float sign=(i%2)==0?1.0:-1.0;
             p.xy+=side*p.w*sign;
             gl_Position=p;GS_OUT.planeA=pa;GS_OUT.planeB=pb;
             GS_OUT.profileLine=vec3(gradient,startU-dot(gradient,sa));
-            GS_OUT.strip=vec2(sign*(lineWidth+1.0)*.5,0.0);
+            GS_OUT.strip=vec2(sign*(lineWidth+1.0)*.5,sheetOwner);
+            GS_OUT.secondSheetOwner=GS_IN[1].objectId;
             GS_OUT.lineWorldPosition=mix(GS_IN[0].worldPosition,GS_IN[1].worldPosition,i<2?low:high);
             vec2 screenFirst=(first.xy/first.w*.5+.5)*viewportSize+viewportOrigin;
             GS_OUT.centerLine=vec3(perpendicular,-dot(perpendicular,screenFirst));
@@ -114,6 +125,7 @@ GLSLShader RTGeometry {
     }
 }
 GLSLShader RTPixel {
+#include "sheet_occlusion.ogsfh"
     vec2 knot(int i,bool alpha){vec4 v=texelFetch(profileSampler,ivec2(i%1024,i/1024),0);return alpha?v.zw:v.xy;}
     float profile(float u,bool alpha){
         int n=alpha?alphaKnotCount:widthKnotCount;
@@ -126,21 +138,22 @@ GLSLShader RTPixel {
     float depthAt(ivec2 pixel,ivec2 size) {
         return texelFetch(sceneDepthSampler,clamp(pixel,ivec2(0),size-1),0).r;
     }
-    float smoothSurfaceDepth(ivec2 base,vec2 f,ivec2 size,float d00,float d10,float d01,float d11,float span,float quant) {
+    float sampleSurfaceDepth(ivec2 base,vec2 f,ivec2 size,float d00,float d10,float d01,float d11,out float curvature,out float oneSidedCurvature) {
         float dm0=depthAt(base+ivec2(-1,0),size),dp0=depthAt(base+ivec2(2,0),size);
         float dm1=depthAt(base+ivec2(-1,1),size),dp1=depthAt(base+ivec2(2,1),size);
         float d0m=depthAt(base+ivec2(0,-1),size),d0p=depthAt(base+ivec2(0,2),size);
         float d1m=depthAt(base+ivec2(1,-1),size),d1p=depthAt(base+ivec2(1,2),size);
         float gx0=d10-d00,gx1=d11-d01,gy0=d01-d00,gy1=d11-d10;
-        float cx0=max(abs((d00-dm0)-gx0),abs((dp0-d10)-gx0));
-        float cx1=max(abs((d01-dm1)-gx1),abs((dp1-d11)-gx1));
-        float cy0=max(abs((d00-d0m)-gy0),abs((d0p-d01)-gy0));
-        float cy1=max(abs((d10-d1m)-gy1),abs((d1p-d11)-gy1));
+        vec2 left=abs(vec2((d00-dm0)-gx0,(d01-dm1)-gx1));
+        vec2 right=abs(vec2((dp0-d10)-gx0,(dp1-d11)-gx1));
+        vec2 bottom=abs(vec2((d00-d0m)-gy0,(d10-d1m)-gy1));
+        vec2 top=abs(vec2((d0p-d01)-gy0,(d1p-d11)-gy1));
+        float leftError=max(left.x,left.y),rightError=max(right.x,right.y);
+        float bottomError=max(bottom.x,bottom.y),topError=max(top.x,top.y);
         float twist=abs((d00+d11)-(d10+d01));
-        float cmax=max(max(max(cx0,cx1),max(cy0,cy1)),twist);
-        if(cmax>0.45*span+4.0*quant)return 2.0;
-        float zb=mix(mix(d00,d10,f.x),mix(d01,d11,f.x),f.y);
-        return zb+0.25*cmax;
+        curvature=max(twist,max(max(leftError,rightError),max(bottomError,topError)));
+        oneSidedCurvature=max(twist,max(min(leftError,rightError),min(bottomError,topError)));
+        return mix(mix(d00,d10,f.x),mix(d01,d11,f.x),f.y);
     }
     float surfaceDepth(vec4 plane,vec2 xy,float fallback) {
         if(abs(plane.z)<1e-7)return fallback;
@@ -206,9 +219,20 @@ GLSLShader RTPixel {
             float lineZ=gl_FragCoord.z;
             // Bound depth quantization/float rounding, independent of scene scale.
             float quant=max(2.0/16777215.0,2.0*abs(uintBitsToFloat(floatBitsToUint(lineZ)+1u)-lineZ));
+            // Reuse the same depth footprint if the crease test also needs it.
+            float depthSpan=sceneZ-sceneNear;
+            float curvature=-1.0,oneSidedCurvature=0.0,foregroundZ=2.0;
+            vec2 fraction=clamp(center-vec2(base),vec2(0.0),vec2(1.0));
             if(lineZ>sceneNear+quant && lineZ<=sceneZ+quant && sceneZ<0.999995){
-                float smoothZ=smoothSurfaceDepth(base,clamp(center-vec2(base),vec2(0.0),vec2(1.0)),size,d00,d10,d01,d11,sceneZ-sceneNear,quant);
-                if(smoothZ<sceneZ)sceneZ=smoothZ;
+                foregroundZ=sampleSurfaceDepth(base,fraction,size,d00,d10,d01,d11,curvature,oneSidedCurvature);
+                if(curvature<=0.45*depthSpan+4.0*quant)sceneZ=min(sceneZ,foregroundZ+0.25*curvature);
+                else if(oneSidedCurvature<=4.0*quant){
+                    // At an open edge, outer taps may land on the next feather.
+                    // Require both rows and columns to continue the inner plane
+                    // on a common side within the depth buffer's precision.
+                    bool openEdge=all(equal(PS_IN.planeA,vec4(0.0))) || all(equal(PS_IN.planeB,vec4(0.0)));
+                    if(openEdge)sceneZ=min(sceneZ,foregroundZ+0.25*oneSidedCurvature);
+                }
             }
             if(lineZ>sceneZ+quant){
                 bool va=abs(PS_IN.planeA.z)>1e-7,vb=abs(PS_IN.planeB.z)>1e-7;
@@ -229,9 +253,17 @@ GLSLShader RTPixel {
                     // camera away from the line, so all 4 surrounding pixels are closer than lineZ.
                     // Verify that the 2x2 depth buffer matches the concave plane valley min(zA, zB).
                     if(!(va && vb && concaveValleyVisible(vec2(base)-center,lineZ,quant,d00,d10,d01,d11,ga,gb)))discard;
+                    // A hidden edge can also fit the two incident planes inside one pixel.
+                    // Require a tighter curvature bound here to preserve genuine concave contacts.
+                    if(curvature<0.0){
+                        foregroundZ=sampleSurfaceDepth(base,fraction,size,d00,d10,d01,d11,curvature,oneSidedCurvature);
+                    }
+                    if(curvature<=0.08*depthSpan+4.0*quant && lineZ>foregroundZ+0.25*curvature+guard)discard;
                 }
             }
         }
+        if(sheetAtlasLayout.x>0.0 && PS_IN.strip.y>0.5 &&
+           hiddenBySheet(int(PS_IN.strip.y+0.5)-1,int(PS_IN.secondSheetOwner+0.5)-1,PS_IN.lineWorldPosition))discard;
         vec2 xy=(gl_FragCoord.xy-viewportOrigin)/viewportSize*2.0-1.0;
         // The center test already decides visibility against the scene depth.
         // A second per-fragment hardware test clips the expanded strip on its own surface.

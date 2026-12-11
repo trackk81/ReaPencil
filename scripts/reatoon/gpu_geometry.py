@@ -314,6 +314,26 @@ class GPUScene:
     def __del__(self):
         self.close()
 
+    def update_triangle_slots(self, mesh_indices):
+        """Keep BVH leaf and face IDs stable when Maya changes a polygon's diagonal."""
+        packets=[]
+        for i in mesh_indices:
+            slots=self._mesh_triangle_indices[i]
+            if not len(slots):
+                continue
+            local_ids=self._triangle_local_ids[slots]
+            packet=np.empty((len(slots),4),np.int32)
+            packet[:,0]=slots
+            packet[:,1:]=self.meshes[i]['triangles'][local_ids]+self.offsets[i]
+            packets.append(packet)
+        if packets:
+            updates=np.concatenate(packets) if len(packets)>1 else packets[0]
+            buffer=self.runtime.buffer(updates)
+            try:
+                self.runtime.run('update_triangle_slots',len(updates),self.triangles,buffer,len(updates),local_size=64)
+            finally:
+                buffer.close()
+
     def update(self, vertices, changed_meshes=None):
         r = self.runtime
         changed=None if changed_meshes is None else sorted(set(map(int,changed_meshes)))

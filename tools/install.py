@@ -35,6 +35,7 @@ def install(modules_dir=None, install_dir=None):
     files += list((ROOT / 'plug-ins').rglob('*.dll'))
     files += list((ROOT / 'scripts').glob('*.mel'))
     files += list((ROOT / 'scripts').rglob('*.ogsfx'))
+    files += list((ROOT / 'scripts').rglob('*.ogsfh'))
     files += list((ROOT / 'scripts').rglob('*.dxil'))
     if (ROOT / 'THIRD_PARTY_NOTICES.txt').is_file():
         files.append(ROOT / 'THIRD_PARTY_NOTICES.txt')

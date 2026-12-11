@@ -35,7 +35,8 @@
 using namespace MHWRender;
 struct ProfileRange {size_t first,count,slow;int64_t owner;};
 struct ProfileData {std::vector<ProfileRange> ranges;std::vector<double> world;std::vector<int64_t> ids,flags;std::vector<float> normals,fixed;};
-struct Group {int alpha=-1;ProfileData profile;std::vector<float> positions,a,neighbors,mapUV;float width,color[4];unsigned style;int reuse=-1;MBoundingBox box;};
+struct GPUGroup;
+struct Group {std::shared_ptr<GPUGroup> uploaded;int alpha=-1;ProfileData profile;std::vector<float> positions,a,neighbors,mapUV;float width,color[4];unsigned style;MBoundingBox box;};
 struct Style {int colorMap=-1,widthMap=-1;float mapAmount[2]={0,0},mapDash[2]={0,0};int mapFacing=0;bool surface=false,profiled=false;std::vector<float> table;unsigned nw=0,na=0,revision=0,uploaded=~0u;double angles[3]={-30,90,0};int outline=0;MTexture* texture=nullptr; MTexture* brushTexture=nullptr; std::vector<unsigned char> brush; unsigned brushWidth=0,brushHeight=0,brushRevision=0,brushUploaded=~0u; float brushParams[4]={0,1,1,24}; float patternParams[4]={0,20,3,0.6f}; float brushScale=1,brushOpacity=1;float width=0,color[4]={0,0,0,1};float depth[4]={0,0,1,1};float alphaDepth[4]={0,0,1,1};};
 static std::vector<Style> styles;
 struct AlphaMask {std::vector<float> distance;unsigned w,h;MTexture* texture=nullptr;};
@@ -83,7 +84,9 @@ struct LegacyGroup {
 using LegacyFrame=std::vector<LegacyGroup>;
 static std::shared_ptr<LegacyFrame> legacyPending,legacyCurrent;
 static bool retainedMode=true;
-static std::vector<Group> groups;
+// rt_reuse indices refer to the last Python submission. Maya can coalesce
+// several submissions before uploading any of them to its VP2 render items.
+static std::vector<std::shared_ptr<Group>> groups, submittedGroups;
 static MMatrix vp;static int vw=0,vh=0;static unsigned version=0;
 static size_t lastGroup=0,lastStart=0;
 static std::string effect,profileEffect,surfaceEffect,surfaceProfileEffect,brushEffect;
@@ -101,11 +104,11 @@ extern "C" __declspec(dllexport) void rt_style_maps(unsigned id,int color,int wi
 }
 extern "C" __declspec(dllexport) void rt_map_dash(unsigned id,float length,float gap){if(styles.size()<=id)styles.resize(id+1);styles[id].mapDash[0]=length;styles[id].mapDash[1]=gap;}
 extern "C" __declspec(dllexport) void rt_map_uv(const float* uv,unsigned count){
-    auto& g=groups.at(lastGroup);g.mapUV.resize(g.positions.size()/3*4,0);
+    auto& g=*groups.at(lastGroup);g.mapUV.resize(g.positions.size()/3*4,0);
     std::copy_n(uv,size_t(count)*8,g.mapUV.data()+lastStart*4);
 }
 extern "C" __declspec(dllexport) void rt_map_uv_vertices(const float* uv,unsigned count){
-    auto& g=groups.back();g.mapUV.assign(uv,uv+size_t(count)*4);
+    auto& g=*groups.back();g.mapUV.assign(uv,uv+size_t(count)*4);
 }
 static void uploadBrushMaps(){
     auto manager=MRenderer::theRenderer()->getTextureManager();
@@ -138,14 +141,14 @@ extern "C" __declspec(dllexport) void rt_style_profiles(unsigned id,int active,c
 }
 
 extern "C" __declspec(dllexport) void rt_profile_metadata(const double* world,const int64_t* ids,const int64_t* flags,unsigned n){
-    auto& g=groups.at(lastGroup);auto& p=g.profile;
+    auto& g=*groups.at(lastGroup);auto& p=g.profile;
     p.ranges.push_back({p.flags.size(),n,size_t(std::count_if(flags,flags+n,[](int64_t f){return !(f&(512|1024));})),int64_t(int(g.a[lastStart*4+3]+.5f)>>1)});
     p.world.insert(p.world.end(),world,world+size_t(n)*6);p.ids.insert(p.ids.end(),ids,ids+size_t(n)*2);p.flags.insert(p.flags.end(),flags,flags+n);
     p.normals.insert(p.normals.end(),g.a.begin()+lastStart*4,g.a.end());p.fixed.resize(p.flags.size()*2,0.f);
 }
 // Explicit drawing coordinates remain attached to the stroke, not camera tracing.
 extern "C" __declspec(dllexport) void rt_profile_fixed(const float* u,unsigned n){
-    auto& p=groups.at(lastGroup).profile;
+    auto& p=groups.at(lastGroup)->profile;
     if(size_t(n)>p.flags.size())throw std::runtime_error("Invalid surface profile coordinates");
     std::copy(u,u+size_t(n)*2,p.fixed.end()-size_t(n)*2);
 }
@@ -383,6 +386,63 @@ extern "C" __declspec(dllexport) void rt_scope(const char* panel,const float* va
 }
 extern "C" __declspec(dllexport) void rt_depth_mode(int enabled){checkCenterDepth=enabled!=0;}
 extern "C" __declspec(dllexport) int rt_depth_status(){return depthStatus;}
+// Camera-independent geometry for verifying occlusion between thin planar sheets.
+static MTexture* sheetTexture=nullptr;
+static std::vector<float> sheetPixels;
+static float sheetLayout[4]={};
+static unsigned sheetWidth=0,sheetHeight=0;
+static bool sheetUploadPending=false;
+static uint64_t sheetRevision=0;
+
+extern "C" __declspec(dllexport) void rt_sheet_atlas(const float* nodes,unsigned nodeCount,
+        const float* planes,unsigned sheetCount,const float* edges,unsigned edgeCount,unsigned ownerCount){
+    sheetUploadPending=true;
+    sheetWidth=sheetHeight=0;
+    std::fill_n(sheetLayout,4,0.f);
+    sheetPixels.clear();
+    size_t planeOffset=size_t(ownerCount)+2ull*nodeCount;
+    size_t edgeOffset=planeOffset+3ull*sheetCount;
+    size_t texels=edgeOffset+edgeCount;
+    if(!nodes||!planes||!edges||sheetCount<2||!nodeCount||!edgeCount||!ownerCount||texels>4096ull*4096)return;
+    try {
+        unsigned width=unsigned(std::min<size_t>(4096,texels));
+        unsigned height=unsigned((texels+width-1)/width);
+        sheetPixels.resize(size_t(width)*height*4,0.f);
+        for(unsigned i=0;i<sheetCount;++i){
+            unsigned owner=unsigned(planes[size_t(i)*12+3]);
+            if(owner<ownerCount)sheetPixels[size_t(owner)*4]=1.f;
+        }
+        std::copy_n(nodes,size_t(nodeCount)*8,sheetPixels.data()+size_t(ownerCount)*4);
+        std::copy_n(planes,size_t(sheetCount)*12,sheetPixels.data()+planeOffset*4);
+        std::copy_n(edges,size_t(edgeCount)*4,sheetPixels.data()+edgeOffset*4);
+        sheetLayout[0]=float(ownerCount);sheetLayout[1]=float(nodeCount);
+        sheetLayout[2]=float(planeOffset);sheetLayout[3]=float(edgeOffset);
+        sheetWidth=width;sheetHeight=height;
+    } catch(const std::bad_alloc&){sheetPixels.clear();}
+}
+static void uploadSheetAtlas(){
+    if(!sheetUploadPending)return;
+    auto* manager=MRenderer::theRenderer()->getTextureManager();
+    if(!manager)return;
+    sheetUploadPending=false;
+    if(sheetTexture){
+        MTextureDescription previous;sheetTexture->textureDescription(previous);
+        if(previous.fWidth!=sheetWidth || previous.fHeight!=sheetHeight){
+            manager->releaseTexture(sheetTexture);sheetTexture=nullptr;
+        }
+    }
+    if(sheetWidth && sheetHeight){
+        MTextureDescription d;d.setToDefault2DTexture();
+        d.fWidth=sheetWidth;d.fHeight=sheetHeight;d.fFormat=kR32G32B32A32_FLOAT;
+        d.fBytesPerRow=sheetWidth*4*sizeof(float);d.fBytesPerSlice=sheetHeight*d.fBytesPerRow;
+        if(sheetTexture && !sheetTexture->update(sheetPixels.data(),false,d.fBytesPerRow)){
+            manager->releaseTexture(sheetTexture);sheetTexture=nullptr;
+        }
+        if(!sheetTexture)sheetTexture=manager->acquireTexture(
+            (std::string("ReaPencilSheetOcclusion_")+std::to_string(++sheetRevision)).c_str(),d,sheetPixels.data(),false);
+    }
+    std::vector<float>().swap(sheetPixels);
+}
 static void uploadScopes(){
     auto manager=MRenderer::theRenderer()->getTextureManager();
     for(auto& pair:scopes){auto& scope=pair.second;if(scope.uploaded==scope.revision)continue;
@@ -466,6 +526,13 @@ static void preDraw(MDrawContext& context,const MRenderItemList&,MShaderInstance
         }else depthStatus=2;
     }
     shader->setParameter("sceneDepthSamples",gCachedDepthSamples);shader->setParameter("hasSceneDepth",hasDepth);shader->setParameter("checkCenterDepth",checkCenterDepth);
+    static const float noSheets[4]={};
+    unsigned display=context.getDisplayStyle();
+    bool solid=(display&(MFrameContext::kGouraudShaded|MFrameContext::kFlatShaded)) &&
+        !(display&(MFrameContext::kXray|MFrameContext::kBoundingBox|MFrameContext::kBackfaceCulling|MFrameContext::kShadeActiveOnly));
+    bool useSheets=sheetTexture && hasDepth && checkCenterDepth && gCachedHasEye && solid;
+    if(useSheets){MTextureAssignment a;a.texture=sheetTexture;useSheets=bool(shader->setParameter("sheetAtlasTexture",a));}
+    shader->setParameter("sheetAtlasLayout",useSheets?sheetLayout:noSheets);
     shader->setParameter("viewportOrigin",gCachedViewportOrigin);
     if(gCachedHasEye)shader->setParameter("eyeVector",gCachedEyeVec);
     shader->setParameter("planeMatrix",gCachedPlaneMatrix);
@@ -510,7 +577,13 @@ extern "C" __declspec(dllexport) int rt_add(const double* p,unsigned n,float wid
     catch(...){legacyPending.reset();return 0;}
 }
 extern "C" __declspec(dllexport) unsigned rt_group_count(){return unsigned(groups.size());}
-extern "C" __declspec(dllexport) void rt_reuse(unsigned first,unsigned count){for(unsigned i=0;i<count;i++){groups.emplace_back();groups.back().reuse=int(first+i);}passBegin=groups.size();}
+extern "C" __declspec(dllexport) void rt_reuse(unsigned first,unsigned count){
+    for(size_t i=0;i<count;++i){
+        const size_t prior=size_t(first)+i;
+        groups.push_back(prior<submittedGroups.size()?submittedGroups[prior]:nullptr);
+    }
+    passBegin=groups.size();
+}
 extern "C" __declspec(dllexport) void rt_begin_pass(){passBegin=groups.size();}
 extern "C" __declspec(dllexport) void rt_style(unsigned id,float width,const float* color){
     if(styles.size()<=id)styles.resize(size_t(id)+1);activeStyle=id;
@@ -522,7 +595,7 @@ extern "C" __declspec(dllexport) void rt_style(unsigned id,float width,const flo
 }
 extern "C" __declspec(dllexport) void rt_style_surface(unsigned id,int enabled){if(styles.size()<=id)styles.resize(size_t(id)+1);styles[id].surface=enabled!=0;}
 extern "C" __declspec(dllexport) void rt_surface_neighbors(const double* points,unsigned count){
-    auto& g=groups.at(lastGroup);for(size_t i=0;i<size_t(count)*6;i++)g.neighbors[lastStart*3+i]=float(points[i]);
+    auto& g=*groups.at(lastGroup);for(size_t i=0;i<size_t(count)*6;i++)g.neighbors[lastStart*3+i]=float(points[i]);
 }
 extern "C" __declspec(dllexport) void rt_style_depth(unsigned id,const float* parameters){
     if(styles.size()<=id)styles.resize(size_t(id)+1);
@@ -537,13 +610,18 @@ extern "C" __declspec(dllexport) void rt_style_alpha_depth(unsigned id,const flo
 extern "C" __declspec(dllexport) int rt_add_retained(const double* points,const float* normals,unsigned count,float width,const float* color){
     if(!count)return 1;
     try {
-        Group* target=nullptr;
+        size_t target=groups.size();
         for(size_t j=passBegin;j<groups.size();j++){
-            auto& candidate=groups[j];
-            if(candidate.alpha<0 && candidate.style==activeStyle && candidate.positions.size()/6+count<=1048576){target=&candidate;break;}
+            auto& candidate=*groups[j];
+            if(candidate.alpha<0 && candidate.style==activeStyle && candidate.positions.size()/6+count<=1048576){target=j;break;}
         }
-        if(!target){groups.emplace_back();target=&groups.back();target->style=activeStyle;target->width=width;for(int k=0;k<3;k++)target->color[k]=color[k];target->color[3]=1;}
-        auto& g=*target;size_t start=g.positions.size()/3;lastGroup=size_t(target-groups.data());lastStart=start;
+        if(target==groups.size()){
+            auto fresh=std::make_shared<Group>();
+            fresh->style=activeStyle;fresh->width=width;
+            for(int k=0;k<3;k++)fresh->color[k]=color[k];fresh->color[3]=1;
+            groups.push_back(std::move(fresh));
+        }
+        auto& g=*groups[target];size_t start=g.positions.size()/3;lastGroup=target;lastStart=start;
         g.positions.resize((start+size_t(count)*2)*3);g.a.resize((start+size_t(count)*2)*4);if(styles[activeStyle].surface)g.neighbors.resize(g.positions.size());
         double low[3]={points[0],points[1],points[2]},high[3]={points[0],points[1],points[2]};
         for(size_t i=0;i<size_t(count)*2;i++)for(int k=0;k<3;k++){
@@ -556,7 +634,7 @@ extern "C" __declspec(dllexport) int rt_add_retained(const double* points,const 
 }
 extern "C" __declspec(dllexport) int rt_add_alpha(const double* points,const float* uv,unsigned count,int mask,unsigned objectId){
  if(mask<0||size_t(mask)>=alphaMasks.size()||!count||!points||!uv||count>1048576)return 0;
- try{groups.emplace_back();auto& g=groups.back();g.alpha=mask;g.style=activeStyle;g.width=styles[activeStyle].width;std::copy_n(styles[activeStyle].color,4,g.color);
+ try{groups.push_back(std::make_shared<Group>());auto& g=*groups.back();g.alpha=mask;g.style=activeStyle;g.width=styles[activeStyle].width;std::copy_n(styles[activeStyle].color,4,g.color);
   size_t n=size_t(count)*3;g.positions.resize(n*3);g.a.resize(n*4);
   double lo[3]={points[0],points[1],points[2]},hi[3]={points[0],points[1],points[2]};
   for(size_t i=0;i<n;i++){for(int k=0;k<3;k++){double p=points[i*3+k];g.positions[i*3+k]=float(p);lo[k]=std::min(lo[k],p);hi[k]=std::max(hi[k],p);}g.a[i*4]=uv[i*2];g.a[i*4+1]=uv[i*2+1];g.a[i*4+2]=float(objectId);g.a[i*4+3]=1;}
@@ -564,9 +642,9 @@ extern "C" __declspec(dllexport) int rt_add_alpha(const double* points,const flo
  }catch(...){return 0;}
 }
 extern "C" __declspec(dllexport) int rt_add_alpha_depth(const double* p,const float* uv,unsigned count,int mask,unsigned id){
- if(!rt_add_alpha(p,uv,count,mask,id))return 0;auto& g=groups.back();for(size_t i=3;i<g.a.size();i+=4)g.a[i]=0;return 1;
+ if(!rt_add_alpha(p,uv,count,mask,id))return 0;auto& g=*groups.back();for(size_t i=3;i<g.a.size();i+=4)g.a[i]=0;return 1;
 }
-extern "C" __declspec(dllexport) void rt_end(){legacyCurrent=legacyPending;legacyPending.reset();++version;}
+extern "C" __declspec(dllexport) void rt_end(){submittedGroups=groups;legacyCurrent=legacyPending;legacyPending.reset();++version;}
 struct GPUGroup {
     std::vector<std::pair<MString,MVertexBuffer*>> streams;
     std::vector<std::unique_ptr<MVertexBuffer>> vertices;
@@ -700,7 +778,7 @@ class Draw:public MPxSubSceneOverride {
         container.clear();resources.reset();boundGroups.clear();
     }
     void failed(MSubSceneContainer& container){
-        clear(container);frameCache.reset();fallbacks.clear();
+        clear(container);frameCache.reset();groups.clear();submittedGroups.clear();fallbacks.clear();
         MGlobal::displayWarning("ReaPencil: retained GPU allocation/shader unavailable; switching to the legacy GPU viewport.");
         MGlobal::executePythonCommand("import reatoon.retained_viewport as r; r._device_error='Retained GPU allocation/shader unavailable'; r.vp.request_refresh()",false,false);
     }
@@ -751,7 +829,7 @@ public:
             if(!anyActive){
                 clear(container);
                 frameCache.reset();
-                groups.clear();
+                groups.clear();submittedGroups.clear();
                 legacyCurrent.reset();
                 legacyPending.reset();
                 gRetainedDirty=true;
@@ -770,13 +848,14 @@ public:
             if(!retainedMode){clear(container);frameCache.reset();fallbacks[destination.asChar()]=legacyCurrent;return;}
         }
         fallbacks.clear();
-        uploadScopes();uploadProfiles();uploadAlpha();uploadBrushMaps();
+        uploadSheetAtlas();uploadScopes();uploadProfiles();uploadAlpha();uploadBrushMaps();
         auto manager=MRenderer::theRenderer()->getShaderManager();
         if(!frameCache || frameCache->revision!=version){
             auto next=std::make_shared<GPUFrame>();
-            for(unsigned j=0;j<groups.size();j++){
-                auto& g=groups[j];
-                if(g.reuse>=0){if(!frameCache||unsigned(g.reuse)>=frameCache->groups.size())throw std::runtime_error("Invalid retained group reuse");next->groups.push_back(frameCache->groups[g.reuse]);continue;}
+            for(auto& slot:submittedGroups){
+                if(!slot)throw std::runtime_error("Invalid retained group reuse");
+                auto& g=*slot;
+                if(g.uploaded){next->groups.push_back(g.uploaded);continue;}
                 unsigned n=unsigned(g.positions.size()/3);if(!n)continue;
                 auto shaderOwner=acquireGroupShader(manager,g);
                 auto* shader=shaderOwner.get();
@@ -803,7 +882,7 @@ public:
                 auto ib=std::make_unique<MIndexBuffer>(MGeometry::kUnsignedInt32);
                 auto ids=static_cast<unsigned*>(ib->acquire(n,true));if(!ids)throw std::runtime_error("Index allocation failed");
                 for(unsigned i=0;i<n;i++)ids[i]=i;ib->commit(ids);
-                gpu.indices=std::move(ib);next->groups.push_back(block);
+                gpu.indices=std::move(ib);g.uploaded=block;next->groups.push_back(std::move(block));
                 std::vector<float>().swap(g.mapUV);std::vector<float>().swap(g.neighbors);std::vector<float>().swap(g.positions);std::vector<float>().swap(g.a);
             }
             next->revision=version;frameCache=std::move(next);groups.clear();
@@ -859,13 +938,15 @@ MStatus uninitializePlugin(MObject){
     MStateManager::releaseBlendState(alphaDepthBlend);MStateManager::releaseDepthStencilState(alphaDepthWrite);alphaDepthBlend=nullptr;alphaDepthWrite=nullptr;
     MStateManager::releaseBlendState(lineBlend);MStateManager::releaseRasterizerState(lineRaster);MStateManager::releaseDepthStencilState(lineDepth);MStateManager::releaseDepthStencilState(lineDepthManual);
     lineBlend=nullptr;lineRaster=nullptr;lineDepth=nullptr;lineDepthManual=nullptr;
-    legacyCurrent.reset();legacyPending.reset();groups.clear();
+    legacyCurrent.reset();legacyPending.reset();groups.clear();submittedGroups.clear();
     shaderCache.clear();
     auto renderer=MRenderer::theRenderer();
     if(renderer){auto manager=renderer->getTextureManager();for(auto& pair:scopes)if(pair.second.texture)manager->releaseTexture(pair.second.texture);}
     for(auto& s:styles)if(renderer){if(s.texture)renderer->getTextureManager()->releaseTexture(s.texture);if(s.brushTexture)renderer->getTextureManager()->releaseTexture(s.brushTexture);}
     for(auto& m:brushMaps)if(renderer&&m.texture)renderer->getTextureManager()->releaseTexture(m.texture);brushMaps.clear();
     for(auto& a:alphaMasks)if(renderer&&a.texture)renderer->getTextureManager()->releaseTexture(a.texture);alphaMasks.clear();
+    if(renderer && sheetTexture)renderer->getTextureManager()->releaseTexture(sheetTexture);
+    sheetTexture=nullptr;
     styles.clear();scopes.clear();
     return MDrawRegistry::deregisterSubSceneOverrideCreator(classification,registrant);
 }

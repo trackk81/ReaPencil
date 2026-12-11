@@ -29,7 +29,7 @@ def copy(source,relative):
     target=stage/relative;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(source,target)
 for folder in ('scripts','plug-ins','rendererDesc'):
     for path in (ROOT/folder).rglob('*'):
-        if path.is_file() and path.suffix in ('.py','.mel','.mll','.dll','.xml','.ogsfx','.dxil','.hlsl') and '__pycache__' not in path.parts:
+        if path.is_file() and path.suffix in ('.py','.mel','.mll','.dll','.xml','.ogsfx','.ogsfh','.dxil','.hlsl') and '__pycache__' not in path.parts:
             if path.suffix == '.dll' and path.name.lower().startswith(('amd_fidelityfx_', 'libxess', 'libxefg', 'libxell', 'nvngx_')):
                 continue
             copy(path,path.relative_to(ROOT))

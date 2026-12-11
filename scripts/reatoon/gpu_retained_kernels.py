@@ -17,3 +17,11 @@ def payload(source,name,end):
     return k
 
 SOURCE=payload(BASE,'intersections','__kernel void preserve_cross(')+payload(PAGED,'page_intersections','__kernel void page_local_candidates(')
+SOURCE += """
+__kernel void update_triangle_slots(__global int *triangles, __global const int4 *updates, int count) {
+    int i = get_global_id(0);
+    if (i >= count) return;
+    int4 u = updates[i];
+    vstore3(u.yzw, u.x, triangles);
+}
+"""

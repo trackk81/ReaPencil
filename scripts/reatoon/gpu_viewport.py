@@ -86,10 +86,33 @@ def _raw_local(fn):
     return np.ctypeslib.as_array((scalar*(fn.numVertices()*3)).from_address(address)).reshape(-1,3).copy()
 
 
+def _deformation_inputs(dep):
+    """A Maya shape may animate individual point components without an inMesh connection."""
+    try:
+        if dep.findPlug('inMesh',False).isDestination:
+            return True,False
+        points=dep.findPlug('pnts',False)
+        if points.isDestination:
+            return True,True
+        for i in range(points.numConnectedElements()):
+            element=points.connectionByPhysicalIndex(i)
+            if element.isDestination or any(element.child(k).isDestination for k in range(element.numChildren())):
+                return True,True
+    except RuntimeError:
+        return True,False
+    return False,False
+
+
+def _world_points(local, matrix):
+    # Match MPoint * MMatrix in the native exporter. BLAS can fuse these
+    # products and make an unchanged vertex fail the exact deformation check.
+    world = np.einsum('ij,jk->ik', local, matrix[:3,:3], dtype=np.float64, optimize=False)
+    world += matrix[3,:3]
+    return world
+
+
 def _raw_world(fn, path):
-    local=_raw_local(fn)
-    matrix=np.asarray(path.inclusiveMatrix(),np.float64).reshape(4,4)
-    return local@matrix[:3,:3]+matrix[3,:3]
+    return _world_points(_raw_local(fn), np.asarray(path.inclusiveMatrix(), np.float64).reshape(4,4))
 
 
 def _smooth_input(fn,path,fast_fn=None):
@@ -107,6 +130,11 @@ def _smooth_input(fn,path,fast_fn=None):
         'openSubdivFaceVaryingBoundary','openSubdivSmoothTriangles','openSubdivVertexBoundary'))
     creases=[]
     if fast_fn is not None:
+        # A geometry connection may replace the polygon layout while keeping
+        # the same counts and control points. That also changes subdivision.
+        polygon_counts, polygon_vertices = fast_fn.getVertices()
+        creases.extend((np.asarray(polygon_counts,np.int32).tobytes(),
+                        np.asarray(polygon_vertices,np.int32).tobytes()))
         for getter in (fast_fn.getCreaseEdges,fast_fn.getCreaseVertices):
             try:
                 ids,weights=getter()
@@ -121,7 +149,7 @@ def _smooth_input(fn,path,fast_fn=None):
     return points,matrix,(values,*creases)
 
 
-def _smooth_world(fn,path,divisions):
+def _smooth_local_points(fn,divisions):
     """Evaluate the same viewport subdivision, then copy its native point array.
 
     The detached data owner stays alive through the copy. No scene node,
@@ -132,7 +160,15 @@ def _smooth_world(fn,path,divisions):
     options.setDivisions(divisions);options.setSmoothUVs(False)
     owner=om1.MFnMeshData().create()
     smooth=om1.MFnMesh(fn.generateSmoothMesh(owner,options))
-    return _raw_world(smooth,path)
+    return _raw_local(smooth)
+
+
+def _polygon_layout(faces):
+    if isinstance(faces,np.ndarray) and faces.ndim==2:
+        return np.full(len(faces),faces.shape[1],np.int32),faces.reshape(-1)
+    if hasattr(faces,'flat_indices'):
+        return faces.counts,faces.flat_indices
+    return np.fromiter((len(f) for f in faces),np.int32,count=len(faces)),np.concatenate(faces)
 
 
 class _NullRetainedGPU:
@@ -166,6 +202,9 @@ class _NullRetainedGPU:
 class LiveScene:
     def __init__(self, camera_path, settings, camera,retained=False,geometry_cache=None):
         started=time.perf_counter()
+        self.retained=retained
+        self.retriangulated_meshes=set()
+        self._pending_triangle_uploads=set()
         from . import viewport_alpha, retained_viewport, retained_geometry
         self._topo_pool = None
         self._topo_futures = []
@@ -270,10 +309,7 @@ class LiveScene:
             self.level_plugs.append((dep.findPlug('displaySmoothMesh',False),dep.findPlug('smoothLevel',False)))
             cur_mat=np.asarray(path.inclusiveMatrix(),np.float64).reshape(4,4)
             self.world_matrices.append(cur_mat)
-            try:
-                is_def=bool(dep.findPlug('inMesh',False).isDestination)
-            except RuntimeError:
-                is_def=True
+            is_def,mesh['_animated_tweaks']=_deformation_inputs(dep)
             self.deformable.append(is_def)
             mesh['_world_matrix']=cur_mat
             mesh['_deformable']=is_def
@@ -350,6 +386,23 @@ class LiveScene:
                 self.dynamic_set.add(idx)
                 self.dynamic_indices.append(idx)
                 self.static_indices = [i for i in self.static_indices if i != idx]
+
+    def refresh_tweak_connections(self,node_hash):
+        """Update each instance of a shape after a control-point input changes."""
+        for i in self.dirty_dependencies.get(node_hash,()):
+            if i in self.deleted_slots or self.node_handle_by_idx[i].hashCode()!=node_hash:
+                continue
+            mesh=self.scene['meshes'][i]
+            is_def,tweaks=_deformation_inputs(om.MFnDependencyNode(self.paths[i].node()))
+            if tweaks or mesh.get('_animated_tweaks'):
+                mesh['_animated_tweaks']=tweaks
+                mesh['_deformable']=self.deformable[i]=is_def
+                mesh['_has_rigid_edge_template']=False
+                self._deferred_rigid_vertex_meshes.discard(i)
+                if is_def and i not in self.dynamic_set:
+                    self.dynamic_set.add(i)
+                    self.dynamic_indices.append(i)
+                    self.static_indices=[idx for idx in self.static_indices if idx!=i]
 
     def apply_incremental_mesh_changes(self, camera_path, settings, camera):
         """Incrementally tombstone deleted meshes and append newly duplicated/created visible meshes
@@ -501,10 +554,7 @@ class LiveScene:
                 self.level_plugs.append((dep.findPlug('displaySmoothMesh', False), dep.findPlug('smoothLevel', False)))
                 cur_mat = np.asarray(path.inclusiveMatrix(), np.float64).reshape(4, 4)
                 self.world_matrices.append(cur_mat)
-                try:
-                    is_def = bool(dep.findPlug('inMesh', False).isDestination)
-                except RuntimeError:
-                    is_def = True
+                is_def,mesh['_animated_tweaks']=_deformation_inputs(dep)
                 self.deformable.append(is_def)
                 mesh['_world_matrix'] = cur_mat
                 mesh['_deformable'] = is_def
@@ -566,11 +616,11 @@ class LiveScene:
                 cur_m = self.world_matrices[i]
                 if self.smooth_levels[i]:
                     local = self.smooth_local[i]
-                    if local is not None:
-                        world = local @ cur_m[:3, :3] + cur_m[3, :3]
-                    else:
+                    if local is None:
                         fn.syncObject()
-                        world = _smooth_world(fn, path, self.smooth_levels[i])
+                        local = _smooth_local_points(fn, self.smooth_levels[i])
+                        self.smooth_local[i] = local
+                    world = _world_points(local, cur_m)
                 else:
                     fn.syncObject()
                     world = _raw_world(fn, path)
@@ -583,7 +633,50 @@ class LiveScene:
         if self._gpu_vertices_stale_meshes:
             stale = sorted(self._gpu_vertices_stale_meshes)
             self._gpu_vertices_stale_meshes.clear()
-            self.gpu.update(self.positions, changed_meshes=stale)
+            self._upload_vertices(stale)
+
+    def _upload_vertices(self, changed):
+        if self._pending_triangle_uploads and getattr(self.gpu,'retain_planes',False):
+            self.gpu.update(self.positions,changed_meshes=changed,retriangulated_meshes=self._pending_triangle_uploads)
+        else:
+            self.gpu.update(self.positions,changed_meshes=changed)
+        self._pending_triangle_uploads.clear()
+
+    def _refresh_triangles(self,i,triangles,triangle_faces,polygon_layout):
+        mesh=self.scene['meshes'][i]
+        if triangles.shape!=np.shape(mesh['triangles']) or not np.array_equal(triangle_faces,mesh['triangle_faces']):
+            raise ValueError('Mesh triangle-to-face layout changed; rebuild required')
+        if np.array_equal(triangles,mesh['triangles']):
+            return False
+        counts,corners=polygon_layout()
+        old_counts,old_corners=_polygon_layout(mesh['faces'])
+        if not np.array_equal(counts,old_counts) or not np.array_equal(corners,old_corners):
+            raise ValueError('Mesh polygon connectivity changed; rebuild required')
+        if mesh.get('_gpu_alpha',{}).get('groups'):
+            raise ValueError('Alpha contour triangle UVs changed; rebuild required')
+        mesh['triangles']=np.ascontiguousarray(triangles,np.int32)
+        mesh.pop('_gpu_topology',None)
+        mesh.pop('_brush_map_uvs',None)
+        mesh.pop('_preview_map_intersector',None)
+        mesh['_has_rigid_edge_template']=False
+        mesh['_live_retriangulated']=True
+        self.retriangulated_meshes.add(i)
+        self._pending_triangle_uploads.add(i)
+        return True
+
+    def _refresh_maya_triangles(self,i,fn):
+        counts,ids=fn.getTriangles()
+        triangles=np.asarray(ids,np.int32).reshape(-1,3)
+        mesh=self.scene['meshes'][i]
+        if mesh.get('alpha_boundary'):
+            import hashlib
+            if hashlib.sha256(triangles).digest()!=mesh['_alpha_binding'].get('source_triangulation'):
+                raise ValueError('Alpha cutout source triangles changed; rebuild required')
+            return False
+        if np.array_equal(triangles,mesh['triangles']):
+            return False
+        faces=np.repeat(np.arange(len(counts),dtype=np.int32),np.asarray(counts,np.int32))
+        return self._refresh_triangles(i,triangles,faces,fn.getVertices)
 
     def finish_topology_precompute(self):
         futures = getattr(self, '_topo_futures', None)
@@ -609,7 +702,7 @@ class LiveScene:
         """
         cache={}
         for i,mesh in enumerate(self.scene['meshes']):
-            if i in self.deleted_slots or self.paths[i] is None or '_native_evaluated' not in mesh or mesh.get('alpha_boundary'):continue
+            if i in self.deleted_slots or self.paths[i] is None or '_native_evaluated' not in mesh or mesh.get('alpha_boundary') or mesh.get('_live_retriangulated'):continue
             fn=self.functions[i];path=self.paths[i];fn.syncObject()
             display,level=self.level_plugs[i]
             current_level=max(0,level.asInt()) if display.asInt() else 0
@@ -630,6 +723,7 @@ class LiveScene:
     def update(self, defer_gpu_sync=False):
         """Borrow raw doubles only while copying; never retain Maya-owned pointers."""
         changed = []
+        self.retriangulated_meshes.clear()
         from . import viewport
         dirty_all=viewport._geometry_dirty_all
         viewport._geometry_dirty_all=False
@@ -669,7 +763,8 @@ class LiveScene:
                 continue
             # Ultra-fast path for rigid-animated meshes with cached local edge templates:
             # skip reading/transforming all vertices when intersections are deferred/off!
-            if (defer_gpu_sync and not is_def and not mat_same
+            shape_dirty=self.node_handle_by_idx[i].hashCode() in dirty
+            if (defer_gpu_sync and not is_def and not mat_same and not shape_dirty
                     and mesh_dict.get('_has_rigid_edge_template')
                     and not mesh_dict.get('alpha_boundary')
                     and not mesh_dict.get('_surface_strokes')
@@ -680,31 +775,30 @@ class LiveScene:
                 changed.append(i)
                 continue
             # Fast affine-transform path for rigid smooth meshes (e.g. mech armor driven by constraints/joints)
-            if not is_def and not mat_same and self.smooth_levels[i] and not mesh_dict.get('alpha_boundary'):
-                prev_m=self.world_matrices[i]
+            if not is_def and not mat_same and not shape_dirty and self.smooth_levels[i] and not mesh_dict.get('alpha_boundary'):
                 local=self.smooth_local[i]
-                if local is None and abs(float(np.linalg.det(prev_m[:3,:3])))>1e-12:
-                    s0,s1=self.gpu.offsets[i:i+2]
-                    local=(self.positions[s0:s1]-prev_m[3,:3])@np.linalg.inv(prev_m[:3,:3])
+                if local is None:
+                    fn.syncObject()
+                    local=_smooth_local_points(fn,self.smooth_levels[i])
                     self.smooth_local[i]=local
-                if local is not None:
-                    world=local@cur_m[:3,:3]+cur_m[3,:3]
-                    self.world_matrices[i]=cur_m
-                    mesh_dict['_world_matrix']=cur_m
-                    self._deferred_rigid_vertex_meshes.discard(i)
-                    if self.smooth_inputs[i] is not None:
-                        self.smooth_inputs[i]=(self.smooth_inputs[i][0],cur_m,self.smooth_inputs[i][2])
-                    if mesh_dict.get('_surface_strokes'):
-                        from .surface_strokes import update
-                        update(mesh_dict,world)
-                    start,end=self.gpu.offsets[i:i+2]
-                    if len(world)==end-start and not np.array_equal(world,self.positions[start:end]):
-                        self.positions[start:end]=world
-                        changed.append(i)
-                    continue
+                world=_world_points(local,cur_m)
+                self.world_matrices[i]=cur_m
+                mesh_dict['_world_matrix']=cur_m
+                self._deferred_rigid_vertex_meshes.discard(i)
+                if self.smooth_inputs[i] is not None:
+                    self.smooth_inputs[i]=(self.smooth_inputs[i][0],cur_m,self.smooth_inputs[i][2])
+                if mesh_dict.get('_surface_strokes'):
+                    from .surface_strokes import update
+                    update(mesh_dict,world)
+                start,end=self.gpu.offsets[i:i+2]
+                if len(world)==end-start and not np.array_equal(world,self.positions[start:end]):
+                    self.positions[start:end]=world
+                    changed.append(i)
+                continue
             fn.syncObject()
             if (fn.numVertices(),fn.numPolygons())!=counts:
                 raise ValueError('GPU topology changed; rebuild required')
+            tri_changed=False
             if self.smooth_levels[i]:
                 display,level=self.level_plugs[i]
                 if (max(0,level.asInt()) if display.asInt() else 0)!=self.smooth_levels[i]:
@@ -723,15 +817,25 @@ class LiveScene:
                     # need a matrix multiply on the cached subdivided local vertices.
                     local=self.smooth_local[i]
                     if local is None:
-                        prev_m=previous[1]
-                        if abs(float(np.linalg.det(prev_m[:3,:3])))>1e-12:
-                            s0,s1=self.gpu.offsets[i:i+2]
-                            local=(self.positions[s0:s1]-prev_m[3,:3])@np.linalg.inv(prev_m[:3,:3])
-                            self.smooth_local[i]=local
-                    if local is not None:
-                        world=local@current[1][:3,:3]+current[1][3,:3]
+                        local=_smooth_local_points(fn,self.smooth_levels[i])
+                        self.smooth_local[i]=local
+                    world=_world_points(local,current[1])
                 else:
                     self.smooth_local[i]=None
+                if world is None and self.retained:
+                    # outSmoothMesh can differ from the exporter's subdivision
+                    # even when its polygon connectivity matches.
+                    if '_native_evaluated' in mesh_dict:
+                        from . import native_mesh
+                        uniform=bool(mesh_dict['_native_evaluated'].get('uniform_style_provenance'))
+                        exact=native_mesh.evaluate(path,self.smooth_levels[i],purpose='viewport',uniform=uniform,exporter_ready=True)
+                        tri_changed=self._refresh_triangles(i,exact['triangles'],exact['triangle_faces'],
+                                                            lambda:(exact['face_counts'],exact['face_indices']))
+                    else:
+                        from . import smooth_geometry
+                        exact=smooth_geometry.evaluate(path,True,'viewport',need_edge_provenance=False,as_arrays=True)
+                        tri_changed=self._refresh_maya_triangles(i,exact['fn'])
+                    world=exact['world_points']
                 if world is None:
                     plug=self.smooth_plugs[i]
                     if plug=='unprobed':
@@ -766,7 +870,7 @@ class LiveScene:
                         owner=plug.asMObject()
                         world=_raw_world(om1.MFnMesh(owner),path)
                     else:
-                        world=_smooth_world(fn,path,self.smooth_levels[i])
+                        world=_world_points(_smooth_local_points(fn,self.smooth_levels[i]),cur_m)
                 self.smooth_inputs[i]=current
                 self.world_matrices[i]=cur_m
                 mesh_dict['_world_matrix']=cur_m
@@ -774,6 +878,10 @@ class LiveScene:
                 world=_raw_world(fn,path)
                 self.world_matrices[i]=cur_m
                 mesh_dict['_world_matrix']=cur_m
+                if self.retained and (is_def or shape_dirty):
+                    fn2=self.fast_functions[i]
+                    fn2.syncObject()
+                    tri_changed=self._refresh_maya_triangles(i,fn2)
             self._deferred_rigid_vertex_meshes.discard(i)
             if mesh_dict.get('_surface_strokes'):
                 from .surface_strokes import update
@@ -784,7 +892,7 @@ class LiveScene:
             start,end=self.gpu.offsets[i:i+2]
             if len(world)!=end-start:
                 raise ValueError('Smoothed GPU topology changed; rebuild required')
-            if not np.array_equal(world,self.positions[start:end]):
+            if tri_changed or not np.array_equal(world,self.positions[start:end]):
                 self.positions[start:end]=world
                 if not is_def and mat_same:
                     # Local vertices of a static mesh were edited (Component Move/Sculpt/etc.):
@@ -812,7 +920,7 @@ class LiveScene:
                     self._gpu_vertices_stale_meshes.update(changed)
                     self.sync_gpu_vertices()
                 else:
-                    self.gpu.update(self.positions,changed_meshes=changed)
+                    self._upload_vertices(changed)
         self.changed_meshes=changed
         return bool(changed)
 

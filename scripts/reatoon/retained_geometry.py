@@ -92,6 +92,11 @@ def candidates(mesh,face_styles,styles,selected_edges=None,cache=None,defer_nonm
                     cache['evaluate_rigid'](mesh,data)
                     return data
             cache.pop('rigid_template',None)
+            if mesh.get('_deformable', True):
+                # The rigid template omitted flat silhouette-only edges. An edit may
+                # fold or flatten them, so reselect from current geometry on each
+                # update instead of switching to an all-edges deformation template.
+                cache['reselect_edited_edges']=True
             mesh['_has_rigid_edge_template']=False
         if 'crease_template' in cache and 'evaluate_crease' in cache:
             data=cache['crease_template'];cache['evaluate_crease'](mesh,data)
@@ -182,7 +187,10 @@ def candidates(mesh,face_styles,styles,selected_edges=None,cache=None,defer_nonm
     want_rigid=(cache is not None and 'evaluate_rigid' in cache and not mesh.get('_deformable',True)
                 and not np.any(nonmanifold) and not mesh.get('alpha_boundary') and not mesh.get('_surface_strokes')
                 and rigid_scale_ok)
-    want_crease_tpl=(not want_rigid and cache is not None and 'evaluate_crease' in cache
+    # Direct point animation used rigid flat-edge pruning on a fresh export.
+    # Re-evaluate that selection as its points move.
+    use_deform_template=cache is not None and not (cache.get('reselect_edited_edges') or mesh.get('_animated_tweaks'))
+    want_crease_tpl=(not want_rigid and use_deform_template and 'evaluate_crease' in cache
                      and not np.any(nonmanifold) and has_crease_style
                      and all(s.get('outline') for s in styles if s.get('crease')))
     static_base=static.copy() if want_crease_tpl else None
@@ -282,7 +290,7 @@ def candidates(mesh,face_styles,styles,selected_edges=None,cache=None,defer_nonm
         data['normal0']=data['parameters'][:,0,:3];data['normal1']=data['parameters'][:,1,:3]
         cache['crease_template']=data;cache['evaluate_crease'](mesh,data)
         return data
-    if not want_rigid and cache is not None and 'evaluate' in cache and not np.any(nonmanifold) and not has_crease_style:
+    if not want_rigid and use_deform_template and 'evaluate' in cache and not np.any(nonmanifold) and not has_crease_style:
         keep=(owners>=0)&((static!=0)|dynamic)
         present=counts>0;present1=counts>1
         triangles=np.full((num_edges,6),-1,np.int32)

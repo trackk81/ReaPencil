@@ -76,7 +76,11 @@ def transform_mesh(mesh,path,evaluated,config):
         if signature is not None:_failures[key]=(signature,message)
         while len(_failures)>128:_failures.popitem(last=False)
         mesh['viewport_alpha_fallback']=message;_warn(message)
-    else:mesh.clear();mesh.update(candidate)
+    else:
+        # Cut vertices carry barycentric weights in the original Maya triangles.
+        # Rebuild their bindings if a deformed quad chooses a different diagonal.
+        candidate['_alpha_binding']['source_triangulation']=hashlib.sha256(np.ascontiguousarray(mesh['triangles'],np.int32)).digest()
+        mesh.clear();mesh.update(candidate)
     return mesh
 
 def enabled():return bool(cmds.optionVar(q=OPTION)) if cmds.optionVar(exists=OPTION) else True

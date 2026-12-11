@@ -70,6 +70,31 @@ class RigidCandidateWorkerTests(unittest.TestCase):
                 expected = bool(abs(np.linalg.det(basis)) > 1e-12)
                 data = candidates(self.mesh(basis), self.owners, [self.style], cache={'evaluate_rigid': None})
                 self.assertEqual('local_points' in data, expected)
+
+    def test_edited_rigid_mesh_reselects_flattened_and_folded_edges(self):
+        points = np.array([[-1., -1., 0.], [0., -1., 0.], [1., -1., 0.],
+                           [-1., 1., 0.], [0., 1., 0.], [1., 1., 0.]])
+        faces = [[0, 1, 4, 3], [1, 2, 5, 4]]
+        triangles = [[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4]]
+        owners = [0, 0]
+        for crease in (False, True):
+            with self.subTest(crease=crease):
+                style = [dict(outline=True, open_edges=True, crease=crease, crease_angle=25.)]
+                mesh = dict(vertices=points.copy(), faces=faces, triangles=triangles,
+                            triangle_faces=[0, 0, 1, 1], _world_matrix=np.eye(4), _deformable=False)
+                cache = dict(evaluate_rigid=None, evaluate=None, evaluate_crease=None)
+                initial = candidates(mesh, owners, style, cache=cache)
+                self.assertIn('rigid_template', cache)
+                self.assertEqual(len(initial['edge_ids']), 6)
+                mesh['_deformable'] = True
+                for height, expected in ((0., 6), (1., 7), (0., 6), (-1., 7)):
+                    mesh['vertices'] = points.copy()
+                    mesh['vertices'][[2, 5], 2] = height
+                    reference = candidates(mesh, owners, style)
+                    actual = candidates(mesh, owners, style, cache=cache)
+                    self.assertEqual(len(actual['edge_ids']), expected)
+                    for field in ('edge_ids', 'points', 'owners', 'dynamic', 'static_flags'):
+                        np.testing.assert_array_equal(actual[field], reference[field])
         for y, expected in ((1.+4.9e-5, True), (1.+5.1e-5, False)):
             with self.subTest(y=y):
                 basis = np.diag([1., y, 1.])

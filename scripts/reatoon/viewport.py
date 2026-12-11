@@ -181,9 +181,14 @@ def request_refresh(graph_changed=False,style_changed=False):
         except Exception:
             pass
     """Coalesce editor/DG changes; never redraw inside a DG deletion callback."""
-    global _refresh_pending,_gpu_graph_dirty,_gpu_style_dirty
+    global _gpu_graph_dirty,_gpu_style_dirty
     _gpu_graph_dirty |= graph_changed;_gpu_style_dirty |= style_changed
     _invalidate()
+    _request_redraw()
+
+
+def _request_redraw():
+    global _refresh_pending
     if _refresh_pending or _exiting or cmds.about(batch=True):return
     from maya import utils
     _refresh_pending=True
@@ -303,7 +308,12 @@ def _node_dirty_plug(node, plug, *_):
                 return
             if _in_playback:
                 return
-            if om.MFnDependencyNode(node).typeName in ('polyCrease', 'polySoftEdge') or 'crease' in base_name.lower():
+            kind = om.MFnDependencyNode(node).typeName
+            # Maya wires the tool handle to a transform's worldMatrix. Moving
+            # the handle does not change the mesh or its hard/soft edge flags.
+            if kind == 'polySoftEdge' and base_name == 'manipMatrix':
+                return
+            if kind in ('polyCrease', 'polySoftEdge') or 'crease' in base_name.lower():
                 _gpu_rebuild = True
                 _smooth_rebuild_only = False
             if node.hasFn(om.MFn.kMesh) and base_name in ('pnts', 'pt', 'outMesh', 'inMesh', 'tweaks'):
@@ -627,6 +637,8 @@ def _attribute_changed(message, *args):
             if base_name in _IGNORED_ATTR_NAMES:
                 return
             kind=om.MFnDependencyNode(plug.node()).typeName
+            if kind == 'polySoftEdge' and base_name == 'manipMatrix':
+                return
             if kind=='displayLayer':
                 return
             if kind=='objectSet' and is_display_set(om.MFnDependencyNode(plug.node()).name()):
@@ -685,6 +697,11 @@ def _attribute_changed(message, *args):
             if kind == 'mesh' and base_name in ('pnts', 'pt', 'outMesh', 'inMesh', 'tweaks'):
                 if _gpu_scene is not None and hasattr(_gpu_scene, 'mark_deformable_node'):
                     _gpu_scene.mark_deformable_node(node_hash)
+            if (kind == 'mesh' and base_name in ('pnts', 'pntx', 'pnty', 'pntz',
+                                                  'controlPoints', 'xValue', 'yValue', 'zValue')
+                    and message & (om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken)
+                    and _gpu_scene is not None and not _gpu_scene.empty):
+                _gpu_scene.refresh_tweak_connections(node_hash)
             if (message & om.MNodeMessage.kConnectionMade) and (base_name in _DRIVEN_TRANSFORM_PLUGS or base_name == 'inMesh'):
                 try:
                     n_obj = plug.node()
@@ -708,7 +725,11 @@ def _attribute_changed(message, *args):
             if kind in ('polyCrease','polySoftEdge') or 'crease' in name.lower():
                 _gpu_rebuild=True;_smooth_rebuild_only=False
                 request_refresh()
-            if name in ('reaPencilAlphaBoundary','uvSet','intermediateObject','edgeSmoothing','enabledSmoothMesh',
+            # A new mesh input can have identical point and face counts but
+            # different connectivity, normals, materials or UV assignments.
+            input_replaced = (kind == 'mesh' and base_name == 'inMesh'
+                              and message & (om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken))
+            if input_replaced or name in ('reaPencilAlphaBoundary','uvSet','intermediateObject','edgeSmoothing','enabledSmoothMesh',
                         'displaySmoothMesh','smoothLevel','renderSmoothLevel','useSmoothPreviewForRender',
                         'smoothDrawType','useGlobalSmoothDrawType','boundaryRule','keepHardEdge',
                         'keepBorder','propagateEdgeHardness','keepMapBorders','smoothUVs') or name.startswith(('osd','uvSet')):
@@ -1137,7 +1158,8 @@ def _start_callbacks():
 
 def _release_gpu_scene(*_):
     global _gpu_scene,_gpu_rebuild,_native_last_groups,_graph_mode,_visibility_dirty,_incremental_mesh_dirty
-    from . import preview_maps, retained_viewport, view_scope
+    from . import preview_maps, retained_viewport, view_scope, viewport_sheets
+    viewport_sheets.reset()
     preview_maps.reset_scene()
     view_scope.reset()
     _visibility_dirty = False
@@ -1145,6 +1167,7 @@ def _release_gpu_scene(*_):
     _pending_watch_handles.clear()
     _incremental_changed_hashes.clear()
     _incremental_reexport_hashes.clear()
+    retained_viewport._visibility_dirty_deferred = False
     retained_viewport._intersections_deferred = False
     retained_viewport._flush_intersections = False
     scene=_gpu_scene;_gpu_scene=None;_gpu_rebuild=True;_native_last_groups=None
@@ -1671,8 +1694,9 @@ def register(plugin_fn):
 def unregister(plugin_fn):
     global _registered, _snapshot, _intersection_cache, _prepared_edges, _static_draw_cache, _gpu_scene
     global _native_plugin, _native_lib, _native_last_groups
-    from . import fast_viewport
+    from . import fast_viewport, viewport_sheets
     fast_viewport.shutdown()
+    viewport_sheets.bind(None)
     _stop_callbacks()
     if _native_plugin:
         cmds.unloadPlugin(_native_plugin)

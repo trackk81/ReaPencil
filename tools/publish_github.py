@@ -23,7 +23,7 @@ def prepare():
         (stage/name).unlink(missing_ok=True)
     entries=[]
     for folder in ('scripts','plug-ins','rendererDesc'):
-        entries.extend(p for p in (ROOT/folder).rglob('*') if p.is_file() and p.suffix in ('.py','.mel','.mll','.dll','.ogsfx','.dxil','.hlsl','.xml') and p.name not in ASSET_ONLY_DLLS and '__pycache__' not in p.parts)
+        entries.extend(p for p in (ROOT/folder).rglob('*') if p.is_file() and p.suffix in ('.py','.mel','.mll','.dll','.ogsfx','.ogsfh','.dxil','.hlsl','.xml') and p.name not in ASSET_ONLY_DLLS and '__pycache__' not in p.parts)
     entries.extend(ROOT/p for p in ['native/viewport_retained.cpp','native/viewport_retained227.cpp','native/viewport_fast.cpp','native/viewport_draw.cpp','native/viewport_preview_toon.cpp','native/rtx_engine.h','native/rtx_engine.cpp','native/render_view.cpp','native/mesh_export.cpp','native/cpu_profile_segments.h','native/cpu_brush.cpp','native/cpu_geometry.cpp','native/cpu_intersections.h','native/cpu_visibility.h',
         'tools/install.py','tools/package_portable.py','tools/publish_github.py','tools/build_native.ps1','tools/build_mesh_native.ps1','tools/build_brush_native.ps1','tools/build_cpu_native.ps1','tools/build_image_native.ps1','tools/build_toon.ps1',
         'distribution/README_PUBLIC.md','distribution/INSTALL_KO.md','distribution/INSTALL.cmd','distribution/CHECK.cmd','distribution/SETUP.py','distribution/CHECK.py',
@@ -33,7 +33,8 @@ def prepare():
         'native/fsr_backend.cpp', 'native/fsr_backend.h', 'native/xess_upscaler.cpp', 'native/xess_upscaler.h',
         'tools/fetch_fsr_sdk.py', 'tools/get_xess_sdk.ps1',
         'docs/release_1116.md', 'tests/test_texture_budget.py', 'tests/test_texture_cache.py',
-        'tests/test_retained_rigid_worker.py',
+        'tests/test_retained_rigid_worker.py', 'tests/test_sheet_occlusion.py', 'tests/test_viewport_world_points.py',
+        'docs/release_1117.md',
     ))
     entries.extend(p for p in (ROOT/'native/fsr_sdk').rglob('*.h') if p.is_file())
     entries.extend(p for p in (ROOT/'THIRD_PARTY_LICENSES').rglob('*')

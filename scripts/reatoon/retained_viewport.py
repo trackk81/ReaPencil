@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 from maya import cmds
 from maya.api import OpenMaya as om
-from . import viewport as vp,maya_scene,line_graph,renderer,retained_geometry
+from . import viewport as vp,maya_scene,line_graph,renderer,retained_geometry,viewport_sheets
 from .gpu_viewport import LiveScene
 
 INTERSECTIONS_OPTION='reaPencilPreviewIntersections'
@@ -27,6 +27,7 @@ _fixed_batches=0
 _intersections_deferred=False
 _flush_intersections=False
 _visibility_dirty_deferred=False
+_settle_timer_pending=False
 _cand_pool=None
 
 
@@ -90,13 +91,38 @@ def _defer_intersections_active():
         return False
 
 
+def _queue_settled_refresh():
+    global _settle_timer_pending
+    if _settle_timer_pending or cmds.about(batch=True):
+        return
+    from PySide6.QtCore import QTimer
+    _settle_timer_pending = True
+    QTimer.singleShot(500, _finish_when_idle)
+
+
+def _finish_when_idle():
+    global _settle_timer_pending
+    _settle_timer_pending = False
+    if (vp._exiting or not vp._registered or vp._gpu_scene is None
+            or not (_intersections_deferred or _visibility_dirty_deferred)):
+        return
+    from PySide6.QtWidgets import QApplication
+    # MFrameContext describes the last draw. Query live input here so that a
+    # single time step also finishes when Maya sends no DragRelease event.
+    if _is_playback_or_scrub() or QApplication.mouseButtons():
+        _queue_settled_refresh()
+    else:
+        on_playback_stop()
+
+
 def on_drag_release(*_):
     global _intersections_deferred,_flush_intersections
     if not _intersections_deferred:
         return
     _intersections_deferred=False
     _flush_intersections=True
-    vp.request_refresh()
+    mark_dirty()
+    vp._request_redraw()
 
 
 def on_playback_stop(*_):
@@ -233,6 +259,7 @@ def bind(lib):
     _library=lib
     from . import viewport_alpha_gpu,preview_maps
     viewport_alpha_gpu.bind(lib);preview_maps.bind(lib)
+    viewport_sheets.bind(lib)
     lib.rt_effect.argtypes=[c.c_char_p];lib.rt_effect.restype=None
     lib.rt_add_retained.argtypes=[c.c_void_p,c.c_void_p,c.c_uint,c.c_float,c.POINTER(c.c_float)]
     lib.rt_add_retained.restype=c.c_int
@@ -314,6 +341,7 @@ def _evaluate_crease(mesh,data):
 def _switch(mode):
     global _mode,_key,_passes,_geometry_style_key,_deferred_entries,_deferred_camera_key
     if _mode!=mode:
+        viewport_sheets.reset()
         if vp._gpu_scene is not None:vp._gpu_scene.close()
         vp._gpu_scene=None;vp._gpu_rebuild=True;vp._native_last_groups=None
         _key=None;_passes=None;_geometry_style_key=None;_mode=mode
@@ -370,6 +398,7 @@ def prepare(camera_name,aspect,draw_api=4,destination=''):
         elif vp._gpu_scene is not None and not vp._gpu_rebuild:
             if _is_playback_or_scrub():
                 _visibility_dirty_deferred=True
+                _queue_settled_refresh()
             elif _has_newly_visible_mesh():
                 if vp._retained_native and not vp._gpu_scene.empty and _passes is not None:
                     vp._incremental_mesh_dirty=True
@@ -505,6 +534,7 @@ def _prepare(camera_name,aspect,destination=""):
     global _intersections_deferred,_flush_intersections
     from . import surface_lines,preview_brush_navigation as navigation,preview_maps
     started=time.perf_counter()
+    viewport_sheets.refresh_materials()
     flushing=_flush_intersections
     _flush_intersections=False
     key=(vp._generation,vp._gpu_rebuild,vp._gpu_graph_dirty,vp._gpu_style_dirty,surface_lines.preview_revision(),_preset_token(camera_name,aspect,destination))
@@ -562,6 +592,7 @@ def _prepare(camera_name,aspect,destination=""):
         for n in nodes:
             if not cmds.getAttr(n+'.lineGraphMode'):cmds.setAttr(n+'.lineGraphMode',True)
     if vp._graph_mode and not lines:
+        viewport_sheets.reset()
         _library.rt_begin();_library.rt_end();_key=key
         navigation.reset()
         vp._last_report=dict(state='ready',backend='retained_gpu',segments=0,submitted_segments=0,reason='empty_line_graph')
@@ -661,6 +692,13 @@ def _prepare(camera_name,aspect,destination=""):
             vp._gpu_scene.generation=vp._generation;_passes=None
             live=vp._gpu_scene;rebuilt=True;changed=False
         t_update_ms=(time.perf_counter()-t_u0)*1000.0
+    if changed and getattr(live, 'retriangulated_meshes', ()):
+        # A Maya polygon can keep all its corners while changing its internal
+        # diagonals. Templates index triangle vertices and must follow that edit.
+        for item in _passes or ():
+            for i in live.retriangulated_meshes:
+                item.get('edge_cache', {}).pop(i, None)
+                item.get('deferred_cache', {}).pop(i, None)
     if inc_added and not rebuilt:
         changed = True
         live.changed_meshes = list(set(getattr(live, 'changed_meshes', ())) | set(inc_added))
@@ -674,6 +712,7 @@ def _prepare(camera_name,aspect,destination=""):
         changed = True
         live.changed_meshes = list(getattr(live, 'changed_meshes', ()))
     if inc_delete_only and not has_active_cross and not rebuilt and not changed and not vp._gpu_graph_dirty and not vp._gpu_style_dirty and not _deferred_entries:
+        viewport_sheets.sync(live, removed=inc_removed)
         _key=(vp._generation,vp._gpu_rebuild,vp._gpu_graph_dirty,vp._gpu_style_dirty,surface_lines.preview_revision(),_preset_token(camera_name,aspect,destination))
         vp._last_report.update(geometry_generation=vp._generation,geometry_updated=False,retained_geometry_reused=True,
                               mesh_count=len(live.active_name_to_idx),triangles=live._total_triangles,
@@ -698,6 +737,8 @@ def _prepare(camera_name,aspect,destination=""):
                 base=dict(renderer.DEFAULTS,**settings)
                 item['styles']=[dict(dict(base,**table.get(n,{})),**{k:v for k,v in old.items() if k.startswith('_')}) for old,n in zip(item['styles'],item['style_nodes'])]
         vp._gpu_style_dirty=False
+    sheet_changes = getattr(live, 'changed_meshes', ()) if changed else ()
+    viewport_sheets.sync(live, sheet_changes, inc_removed)
     drawing_dirty=surface_lines.sync_preview(live.scene)
     if drawing_dirty:
         live._has_surface_strokes = True
@@ -761,7 +802,8 @@ def _prepare(camera_name,aspect,destination=""):
             blocks=[list(range(b,min(b+block_size,len(meshes)))) for b in range(0,len(meshes),block_size)]
         live.retained_blocks=blocks
     blocks_id=id(blocks)
-    dirty=set(getattr(live,'changed_meshes',[]))|drawing_dirty
+    dirty=(set(live.changed_meshes) if changed else set())|drawing_dirty
+    dirty.update(inc_removed)  # Reused ranges must not retain a removed mesh's edges.
     # Style refresh can replace pass dictionaries while retaining the same
     # geometry signature. Those fresh passes have no native range/cache map.
     reuse=(partial and (changed or bool(drawing_dirty) or flushing) and not rebuilt and not graph_dirty and not preset_motion and geometry_style_key==_geometry_style_key
@@ -898,6 +940,7 @@ def _prepare(camera_name,aspect,destination=""):
                 else:
                     pass_reports.append(report)
                 _intersections_deferred=True
+                _queue_settled_refresh()
             else:
                 if hasattr(live, 'sync_gpu_vertices'):
                     live.sync_gpu_vertices()
@@ -1066,7 +1109,7 @@ def _prepare(camera_name,aspect,destination=""):
     navigation.end(_key,complete=not reuse)
     vp._last_report=dict(state='ready',backend='retained_gpu',segments=total,submitted_segments=total,
         edge_candidates=edge_total,intersection_segments=cross_total,batches=batch_count,
-        mesh_count=len(live.scene['meshes']),triangles=live._total_triangles,
+        mesh_count=len(live.scene['meshes'])-len(getattr(live,'deleted_slots',())),triangles=live._total_triangles,
         smooth_mesh_count=live._smooth_mesh_count,
         geometry_generation=vp._generation,geometry_updated=changed,reused_mesh_passes=reused_meshes,rebuilt_mesh_passes=rebuilt_meshes,update_block_size=block_size,prepare_ms=(time.perf_counter()-started)*1000,
         t_update_ms=t_update_ms,t_cand_ms=t_cand_ms,t_submit_ms=t_submit_ms,

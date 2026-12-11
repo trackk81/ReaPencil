@@ -1,4 +1,4 @@
-# ReaPencil 1.1.16 설치 및 점검
+# ReaPencil 1.1.17 설치 및 점검
 
 지원 대상: **Windows 64비트 / Maya 2025**. 다른 Maya 버전과 macOS/Linux용 바이너리는 포함하지 않습니다.
 

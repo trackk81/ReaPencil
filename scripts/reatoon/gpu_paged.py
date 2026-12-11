@@ -95,6 +95,7 @@ class _Page:
         self.dirty=False;self.changed=set();self.backing_bytes=0
         self.geometry_version=0;self.backing_versions={}
         self._precomputed=None
+        self.retriangulated=set()
 
     def freeze(self,keep_core=False):
         gpu=self.gpu
@@ -130,6 +131,7 @@ class _Page:
             self.gpu=GPUScene(self.meshes,max_intersections=(262144 if (shared_scratch is not None or any(m.get("_retain_topology") for m in self.meshes)) else 32768),
                               runtime=runtime,intersections_only=self.intersections_only,shared_scratch=shared_scratch,precomputed=pre)
             self.gpu.clip_edges=True
+            self.retriangulated.clear()  # The new page uses current triangle indices.
         elif self.frozen is not None:
             entries=self.frozen
             for name,size,path in entries:
@@ -143,6 +145,10 @@ class _Page:
                 setattr(self.gpu,name,buffer)
             if full:self.frozen=None
         if self.dirty:
+            if self.retriangulated:
+                self.gpu.update_triangle_slots(self.retriangulated)
+                self.backing_versions.pop('triangles',None)
+                self.retriangulated.clear()
             changed_list=sorted(self.changed) or None
             verts=None if (changed_list is not None and len(changed_list)<len(self.meshes)) else np.concatenate([m['vertices'] for m in self.meshes])
             self.gpu.update(verts,changed_meshes=changed_list)
@@ -333,7 +339,7 @@ class PagedGPUScene:
         self.cross_cache = None
         return True
 
-    def update(self,vertices,changed_meshes=None):
+    def update(self,vertices,changed_meshes=None,retriangulated_meshes=()):
         changed=set(range(len(self.meshes)) if changed_meshes is None else changed_meshes)
         for index in changed:
             start,end=self.offsets[index:index+2];points=vertices[start:end]
@@ -343,6 +349,11 @@ class PagedGPUScene:
         for i,page in enumerate(self.pages):
             if changed.intersection(page.ids):
                 page.dirty=True;dirty.add(i);page.changed.update(j for j,k in enumerate(page.ids) if k in changed)
+                if retriangulated_meshes:
+                    local={j for j,k in enumerate(page.ids) if k in retriangulated_meshes}
+                    if local:
+                        page._precomputed=None
+                        page.retriangulated.update(local)
         for cache in self._pass_caches.values():
             for k in list(cache['within']):
                 if k in dirty:
