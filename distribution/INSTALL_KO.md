@@ -1,4 +1,4 @@
-# ReaPencil 0.8.73 다른 PC 설치 및 테스트
+# ReaPencil 1.1.16 설치 및 점검
 
 지원 대상: **Windows 64비트 / Maya 2025**. 다른 Maya 버전과 macOS/Linux용 바이너리는 포함하지 않습니다.
 
@@ -33,7 +33,7 @@ CHECK.cmd "D:\Autodesk\Maya2025\bin\mayapy.exe"
 - `examples/RevToon_Intersections.ma`는 교차선 테스트용 예제입니다. 본인 장면에서는 복사본으로 테스트하세요.
 - 처음 GPU 커널 또는 CPU 가속 코드를 컴파일할 때는 이후 실행보다 오래 걸릴 수 있습니다.
 
-GPU 뷰포트에는 그래픽 드라이버의 **OpenCL 및 fp64(double precision)** 지원이 필요합니다. CUDA Toolkit이나 별도 Python GPU 패키지는 필요하지 않습니다. 현재 실제 GPU 검증 장치는 RTX 4070이며 다른 GPU 모델은 점검 도구로 확인해야 합니다. Maya 기본 NumPy를 변경하지 마세요. Numba 0.61.2와 llvmlite 0.44.0은 별도 폴더에 설치됩니다.
+GPU 라인 프리뷰에는 그래픽 드라이버의 **OpenCL 및 fp64(double precision)** 지원이 필요합니다. RTX 프리뷰에는 Direct3D 12와 DXR 1.1을 지원하는 GPU가 필요합니다. 프리뷰 옵션의 **RTX 업스케일러**에서 NVIDIA DLSS, AMD FSR 또는 Intel XeSS를 선택할 수 있습니다. Numba 0.61.2와 llvmlite 0.44.0은 별도 폴더에 설치되며 라인 프리뷰는 Maya 기본 NumPy를 사용합니다.
 
 ## Pencil+가 없는 PC에서 이전
 
@@ -49,7 +49,7 @@ GPU 뷰포트에는 그래픽 드라이버의 **OpenCL 및 fp64(double precision
 
 ## GitHub 업데이트
 
-처음 이 배포본을 설치한 다음부터 **ReaPencil → 업데이트 확인… / 업데이트 설치…**를 사용할 수 있습니다. 공개 저장소 `trackk81/ReaPencil`의 새 정식 Release를 확인합니다. **다운로드 및 설치 예약**을 누른 뒤 작업을 저장하고 모든 Maya를 종료하세요. 설치 완료 알림 후 Maya를 다시 실행하면 새 버전이 적용됩니다. GitHub 로그인은 필요하지 않습니다. 다운로드 및 모든 내부 파일을 검증하며, 교체 실패 시 기존 파일을 복구합니다.
+**ReaPencil → 업데이트**에서 공개 저장소의 최신 정식 릴리스를 확인할 수 있습니다. 새 버전이 있으면 다운로드와 파일 검증을 진행합니다. 작업을 저장하고 Maya를 닫으면 설치 도우미가 파일을 교체하고 Maya를 다시 실행합니다.
 
 추가 교차선 가림 검사는 원근 카메라의 가시선에 적용됩니다. 직교 카메라와 은선은 기존 VP2 가림 처리를 유지합니다. 모든 Pencil+ 기능과 결과가 동일하거나 30/60 FPS로 동작한다는 보장은 없습니다.
 

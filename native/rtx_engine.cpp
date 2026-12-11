@@ -2,6 +2,8 @@
 #define NOMINMAX
 #endif
 #include "rtx_engine.h"
+#include "fsr_backend.h"
+#include "xess_upscaler.h"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -28,6 +30,7 @@
 #include <immintrin.h>
 #include <intrin.h>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #include <type_traits>
@@ -771,7 +774,71 @@ std::wstring findDlssFgDllDir(const std::string& hintDir) {
 }
 
 // NVIDIA DLSS 4.5+ (v310.9.16 Super Resolution K/L/M & Ray Reconstruction RR2 Preset F) DX12 Backend
-struct DlssBackend {
+struct TemporalTargets {
+    ComPtr<ID3D12Resource> outTex;          // RGBA16F (displayW x displayH)
+    ComPtr<ID3D12Resource> outReadback;     // readback (displayW x displayH)
+    uint8_t* outReadbackPtr = nullptr;      // persistently mapped for zero-copy glTexSubImage2D!
+    ComPtr<ID3D12Resource> inUploadBuf;     // staging upload (renderW x renderH) for OIDN -> DLSS path
+    uint8_t* inUploadPtr = nullptr;
+    uint32_t outRowPitch = 0;
+    uint32_t inUploadPitch = 0;
+
+    void releaseTargets() {
+        if (inUploadBuf && inUploadPtr) { inUploadBuf->Unmap(0, nullptr); inUploadPtr = nullptr; }
+        if (outReadback && outReadbackPtr) { D3D12_RANGE wr = { 0, 0 }; outReadback->Unmap(0, &wr); outReadbackPtr = nullptr; }
+        inUploadBuf.Reset();
+        outTex.Reset();
+        outReadback.Reset();
+        inUploadPitch = outRowPitch = 0;
+    }
+
+    bool allocateTargets(ID3D12Device* dev, uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh,
+                         bool allocateInputUpload = true) {
+        releaseTargets();
+        D3D12_RESOURCE_DESC td = {};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = dw;
+        td.Height = dh;
+        td.DepthOrArraySize = 1;
+        td.MipLevels = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        td.SampleDesc.Count = 1;
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        auto hpDef = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        if (FAILED(dev->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&outTex)))) {
+            releaseTargets();
+            return false;
+        }
+        outRowPitch = static_cast<uint32_t>(alignUp(static_cast<uint64_t>(dw) * 8u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        auto hpRb = makeHeapProps(D3D12_HEAP_TYPE_READBACK);
+        auto rdRb = makeBufferDesc(static_cast<uint64_t>(outRowPitch) * dh);
+        if (FAILED(dev->CreateCommittedResource(&hpRb, D3D12_HEAP_FLAG_NONE, &rdRb, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&outReadback)))) {
+            releaseTargets();
+            return false;
+        }
+        if (FAILED(outReadback->Map(0, nullptr, reinterpret_cast<void**>(&outReadbackPtr)))) {
+            releaseTargets();
+            return false;
+        }
+        if (!allocateInputUpload) return true;
+        inUploadPitch = static_cast<uint32_t>(alignUp(static_cast<uint64_t>(rw) * 8u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        auto hpUp = makeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
+        auto rdUp = makeBufferDesc(static_cast<uint64_t>(inUploadPitch) * rh);
+        if (FAILED(dev->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &rdUp, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&inUploadBuf)))) {
+            releaseTargets();
+            return false;
+        }
+        D3D12_RANGE zr = { 0, 0 };
+        if (FAILED(inUploadBuf->Map(0, &zr, reinterpret_cast<void**>(&inUploadPtr)))) {
+            releaseTargets();
+            return false;
+        }
+
+        return true;
+    }
+};
+
+struct DlssBackend : TemporalTargets {
     bool available = false;
     bool rrAvailable = false;
     bool upscalesAlpha = false;
@@ -784,13 +851,6 @@ struct DlssBackend {
     uint32_t curDisplayH = 0;
     uint32_t curMode = 0;
 
-    ComPtr<ID3D12Resource> outTex;          // RGBA16F (displayW x displayH)
-    ComPtr<ID3D12Resource> outReadback;     // readback (displayW x displayH)
-    uint8_t* outReadbackPtr = nullptr;      // persistently mapped for zero-copy glTexSubImage2D!
-    ComPtr<ID3D12Resource> inUploadBuf;     // staging upload (renderW x renderH) for OIDN -> DLSS path
-    uint8_t* inUploadPtr = nullptr;
-    uint32_t outRowPitch = 0;
-    uint32_t inUploadPitch = 0;
     float lastViewMtx[16] = {};
     float lastProjMtx[16] = {};
 
@@ -935,11 +995,7 @@ struct DlssBackend {
             NVSDK_NGX_D3D12_ReleaseFeature(handle);
             handle = nullptr;
         }
-        if (inUploadBuf && inUploadPtr) { inUploadBuf->Unmap(0, nullptr); inUploadPtr = nullptr; }
-        if (outReadback && outReadbackPtr) { D3D12_RANGE wr = { 0, 0 }; outReadback->Unmap(0, &wr); outReadbackPtr = nullptr; }
-        inUploadBuf.Reset();
-        outTex.Reset();
-        outReadback.Reset();
+        releaseTargets();
         curRenderW = curRenderH = curDisplayW = curDisplayH = curMode = 0;
         curIsRr = false;
         outRowPitch = inUploadPitch = 0;
@@ -1039,38 +1095,10 @@ struct DlssBackend {
             return false;
         }
 
-        D3D12_RESOURCE_DESC td = {};
-        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        td.Width = dw;
-        td.Height = dh;
-        td.DepthOrArraySize = 1;
-        td.MipLevels = 1;
-        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        td.SampleDesc.Count = 1;
-        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        auto hpDef = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
-        if (FAILED(dev->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&outTex)))) {
+        if (!allocateTargets(dev, rw, rh, dw, dh)) {
             releaseFeature();
             return false;
         }
-        outRowPitch = static_cast<uint32_t>(alignUp(static_cast<uint64_t>(dw) * 8u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-        auto hpRb = makeHeapProps(D3D12_HEAP_TYPE_READBACK);
-        auto rdRb = makeBufferDesc(static_cast<uint64_t>(outRowPitch) * dh);
-        if (FAILED(dev->CreateCommittedResource(&hpRb, D3D12_HEAP_FLAG_NONE, &rdRb, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&outReadback)))) {
-            releaseFeature();
-            return false;
-        }
-        outReadback->Map(0, nullptr, reinterpret_cast<void**>(&outReadbackPtr));
-        inUploadPitch = static_cast<uint32_t>(alignUp(static_cast<uint64_t>(rw) * 8u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-        auto hpUp = makeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
-        auto rdUp = makeBufferDesc(static_cast<uint64_t>(inUploadPitch) * rh);
-        if (FAILED(dev->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &rdUp, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&inUploadBuf)))) {
-            releaseFeature();
-            return false;
-        }
-        D3D12_RANGE zr = { 0, 0 };
-        inUploadBuf->Map(0, &zr, reinterpret_cast<void**>(&inUploadPtr));
-
         curRenderW = rw; curRenderH = rh;
         curDisplayW = dw; curDisplayH = dh;
         curMode = mode;
@@ -1266,6 +1294,7 @@ struct DlssFgBackend {
 #ifdef REATOON_HAS_DLSS
     NVSDK_NGX_Parameter* fgParams = nullptr;
     NVSDK_NGX_Handle* fgHandle = nullptr;
+#endif
 
     struct FgConvConstants {
         uint32_t dstW, dstH;
@@ -1290,6 +1319,7 @@ struct DlssFgBackend {
         return h;
     }
 
+#ifdef REATOON_HAS_DLSS
     bool init(ID3D12Device* dev, bool ngxInited, const RtxGpuInfo& gpu, const std::string& hintDir) {
         available = false;
         maxMultiplier = 1;
@@ -1376,6 +1406,7 @@ struct DlssFgBackend {
         return true;
     }
 
+#endif
     bool ensurePipelines(ID3D12Device* dev, HMODULE hD3d12) {
         if (encodePso && decodePso && convRootSig && extMvecPso && extMvecRootSig && fgDescHeap) return true;
         if (!dev || !hD3d12) return false;
@@ -1813,6 +1844,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         return true;
     }
 
+#ifdef REATOON_HAS_DLSS
     void releaseFeature() {
         if (fgHandle) {
             NVSDK_NGX_D3D12_ReleaseFeature(fgHandle);
@@ -2383,7 +2415,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
         return true;
     }
 
-    bool evaluateExternal(
+#endif
+    bool prepareExternalFrame(
         ID3D12Device* dev,
         HMODULE hD3d12,
         ID3D12CommandAllocator* alloc,
@@ -2394,11 +2427,12 @@ void main(uint3 tid : SV_DispatchThreadID) {
         const float* glDepth32f,
         uint32_t w, uint32_t h,
         const RtxFrameParams& params,
-        bool forceReset
+        bool forceReset,
+        ID3D12Resource* sceneMotion = nullptr, ID3D12Resource* sceneDepth = nullptr,
+        uint32_t motionW = 0, uint32_t motionH = 0
     ) {
-        lastGeneratedCount = 0;
-        if (!available || !dev || !rgba16f || !glDepth32f || w < 64u || h < 64u) return false;
-        if (!ensureFeature(dev, hD3d12, alloc, cmdList, queue, waitFn, w, h, w, h)) return false;
+        if (!dev || !rgba16f || !glDepth32f || w < 64u || h < 64u) return false;
+        if (!ensurePipelines(dev, hD3d12)) return false;
         if (!ensureExternalResources(dev, w, h)) return false;
 
         // 1. Copy RGBA16F color & R32F GL depth into mapped GPU upload buffers
@@ -2439,12 +2473,28 @@ void main(uint3 tid : SV_DispatchThreadID) {
         }
         mcb.w = w;
         mcb.h = h;
-        mcb.hasRtxMvec = 0u;
+        mcb.hasRtxMvec = (sceneMotion && sceneDepth && mcb.hasPrev) ? 1u : 0u;
+        mcb.rtxW = motionW;
+        mcb.rtxH = motionH;
         std::memcpy(extMvecCbPtr, &mcb, sizeof(mcb));
 
         // 3. Upload color/depth to GPU textures and compute exact camera motion vectors in one compute dispatch
-        alloc->Reset();
-        cmdList->Reset(alloc, nullptr);
+        if (FAILED(alloc->Reset()) || FAILED(cmdList->Reset(alloc, nullptr))) return false;
+        D3D12_SHADER_RESOURCE_VIEW_DESC motionSrv = {};
+        motionSrv.Format = DXGI_FORMAT_R16G16_FLOAT;
+        motionSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        motionSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        motionSrv.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(mcb.hasRtxMvec ? sceneMotion : nullptr, &motionSrv, fgCpu(9));
+        motionSrv.Format = DXGI_FORMAT_R32_FLOAT;
+        dev->CreateShaderResourceView(mcb.hasRtxMvec ? sceneDepth : nullptr, &motionSrv, fgCpu(10));
+        if (mcb.hasRtxMvec) {
+            D3D12_RESOURCE_BARRIER toRead[] = {
+                makeTransition(sceneMotion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                makeTransition(sceneDepth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            };
+            cmdList->ResourceBarrier(2, toRead);
+        }
         D3D12_RESOURCE_BARRIER bToCopy[2] = {
             makeTransition(extColorTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
             makeTransition(extDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)
@@ -2495,14 +2545,35 @@ void main(uint3 tid : SV_DispatchThreadID) {
             makeUavBarrier(extMvecTex.Get())
         };
         cmdList->ResourceBarrier(2, bAfterMv);
-        cmdList->Close();
+        if (mcb.hasRtxMvec) {
+            D3D12_RESOURCE_BARRIER toWrite[] = {
+                makeTransition(sceneMotion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                makeTransition(sceneDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            };
+            cmdList->ResourceBarrier(2, toWrite);
+        }
+        if (FAILED(cmdList->Close())) return false;
         ID3D12CommandList* prepLists[] = { cmdList };
         queue->ExecuteCommandLists(1, prepLists);
         waitFn();
 
         std::memcpy(prevExtVp, params.viewProj, sizeof(prevExtVp));
         hasPrevExtVp = true;
+        return true;
+    }
 
+#ifdef REATOON_HAS_DLSS
+    bool evaluateExternal(
+        ID3D12Device* dev, HMODULE hD3d12, ID3D12CommandAllocator* alloc,
+        ID3D12GraphicsCommandList* cmdList, ID3D12CommandQueue* queue,
+        const std::function<void()>& waitFn, const uint16_t* rgba16f,
+        const float* glDepth32f, uint32_t w, uint32_t h,
+        const RtxFrameParams& params, bool forceReset
+    ) {
+        lastGeneratedCount = 0;
+        if (!available || !ensureFeature(dev, hD3d12, alloc, cmdList, queue, waitFn, w, h, w, h)) return false;
+        if (!prepareExternalFrame(dev, hD3d12, alloc, cmdList, queue, waitFn,
+                                  rgba16f, glDepth32f, w, h, params, forceReset)) return false;
         // 4. Evaluate NVIDIA DLSS-G on the full composited viewport (RTX + aiToon + non-toon + background!)
         RtxFrameParams extParams = params;
         extParams.fgFillBgOnMiss = false; // Background is already present in full-viewport rgba16f
@@ -2994,7 +3065,6 @@ void main(uint3 tid : SV_DispatchThreadID) {
         lastGeneratedCount = 0;
         return false;
     }
-    bool ensureExternalMvecResources(ID3D12Device*, uint32_t, uint32_t) { return false; }
     bool evaluateMultiFrameZeroCopy(ID3D12Device*, ID3D12CommandAllocator*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, ID3D12Fence*, uint64_t, uint64_t, ID3D12Resource*, D3D12_RESOURCE_STATES, uint32_t, uint32_t, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource* const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const RtxFrameParams&, float, float, uint32_t, bool, bool, uint32_t& outGenCount, ID3D12Resource* = nullptr, ID3D12Resource* = nullptr, uint32_t = 0u, uint32_t = 0u) {
         outGenCount = 0u;
         lastGeneratedCount = 0u;
@@ -3002,6 +3072,12 @@ void main(uint3 tid : SV_DispatchThreadID) {
     }
     void releaseFeature() {}
     void shutdown() {
+        if (!isProcessShuttingDown()) {
+            releaseExternalResources();
+            encodePso.Reset(); decodePso.Reset(); convRootSig.Reset();
+            extMvecPso.Reset(); extMvecRootSig.Reset(); fgDescHeap.Reset();
+            if (hD3dCompiler) { FreeLibrary(hD3dCompiler); hD3dCompiler = nullptr; }
+        }
         available = false;
         maxMultiplier = 1;
         lastGeneratedCount = 0;
@@ -3270,6 +3346,24 @@ struct RtxEngine::Impl {
 
     // NVIDIA DLSS 4.5+ Super Resolution (K/L/M), Ray Reconstruction (RR2), & Frame Generation (DLSS-G)
     DlssBackend dlss;
+    FsrBackend fsr;
+    XessUpscaler xess;
+    TemporalTargets altTargets;
+    TemporalTargets fsrFgTargets;
+    std::atomic<uint32_t> selectedProvider{0};
+    uint64_t lastUpscaleView = 0;
+    uint32_t altQuality = 0, altDisplayW = 0, altDisplayH = 0;
+    uint32_t altRenderW = 0, altRenderH = 0;
+    std::atomic<int> temporalStatus{0};
+    mutable std::mutex temporalInfoMutex;
+    std::string temporalInfo;
+    void setTemporalInfo(const std::string& text) {
+        std::lock_guard<std::mutex> lock(temporalInfoMutex);
+        temporalInfo = text;
+    }
+
+    std::wstring pluginDirectory;
+
     DlssFgBackend dlssFg;
     float prevFrameViewProj[16] = {};
     bool hasPrevFrame = false;
@@ -4160,6 +4254,13 @@ struct RtxEngine::Impl {
 
         // Defer Intel OIDN initialization until Hybrid OIDN mode is actually needed (saves 1-3s on DLSS-RR startup!)
         cachedShaderDir = shaderDir;
+        HMODULE self = nullptr;
+        wchar_t modulePath[MAX_PATH] = {};
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&findNgxDllDir), &self) &&
+            GetModuleFileNameW(self, modulePath, MAX_PATH)) {
+            pluginDirectory = parentDirW(modulePath);
+        }
         oidnInitTried = false;
 
         // Optional: initialize NVIDIA DLSS 4.5+ Super Resolution & Ray Reconstruction (2nd-Gen Transformer)
@@ -4182,6 +4283,12 @@ struct RtxEngine::Impl {
         }
         waitGpu();
         releaseInteropResources();
+        fsr.shutdown();
+        xess.shutdown();
+        altTargets.releaseTargets();
+        fsrFgTargets.releaseTargets();
+        selectedProvider = altQuality = 0;
+        temporalStatus = 0;
         dlssFg.shutdown();
         dlss.shutdown();
         oidn.shutdown();
@@ -7109,17 +7216,38 @@ struct RtxEngine::Impl {
         // Keep the single cached DLSS handle intact across orbit start/stop (zero extra VRAM, zero NGX stalls!).
         const bool fastOrbit = params.inInteraction && (params.orbitBoostMode >= 1u);
         const bool raytracedDofActive = (!params.camIsOrtho) && (params.dofApertureRadius > 1e-5f) && (params.dofFocusDist > 1e-4f);
-        const bool wantDlssFg = params.inPlayback && (params.dlssFgMultiplier >= 2u) && dlssFg.available &&
+        if (params.cameraViewId != lastUpscaleView) {
+            lastUpscaleView = params.cameraViewId;
+            dlssResetPending = true;
+            sampleIdx = 0;
+        }
+        if (params.upscaler != selectedProvider) {
+            waitGpu();
+            if (selectedProvider == 1) fsr.shutdown();
+            if (selectedProvider == 2) xess.shutdown();
+#ifdef REATOON_HAS_DLSS
+            if (selectedProvider == 0) dlss.releaseFeature();
+#endif
+            selectedProvider = params.upscaler;
+            if (selectedProvider == 1) fsr.initialize(device.Get(), pluginDirectory);
+            altTargets.releaseTargets();
+            altQuality = 0;
+            temporalStatus = 0;
+            setTemporalInfo({});
+            dlssResetPending = true;
+            sampleIdx = 0;
+        }
+        const bool wantDlssFg = selectedProvider == 0 && params.inPlayback && (params.dlssFgMultiplier >= 2u) && dlssFg.available &&
                                 displayWidth >= 64u && displayHeight >= 64u;
         uint32_t effMode = params.enableDenoise ? params.denoiseMode : 0u;
-        bool useDlss = false;
+        bool useTemporalUpscale = false;
         bool useDlssRr = false;
         uint32_t width = (renderWidthOverride > 0u) ? renderWidthOverride : displayWidth;
         uint32_t height = (renderHeightOverride > 0u) ? renderHeightOverride : displayHeight;
 
         // When physical ray-traced Thin-Lens DOF is active, bypass pinhole temporal DLSS-RR/DLSS-SR
         // so optical bokeh converges cleanly via QMC accumulation + Intel OIDN AI denoising!
-        const bool wantDlssRr = (!raytracedDofActive) && (effMode == 3u) && dlss.rrAvailable && displayWidth >= 64u && displayHeight >= 64u;
+        const bool wantDlssRr = selectedProvider == 0 && (!raytracedDofActive) && (effMode == 3u) && dlss.rrAvailable && displayWidth >= 64u && displayHeight >= 64u;
         if (wantDlssRr) {
             uint32_t rrQualityMode = (params.dlssMode >= 1u && params.dlssMode <= 5u) ? params.dlssMode : 1u;
             uint32_t optW = displayWidth, optH = displayHeight;
@@ -7134,7 +7262,7 @@ struct RtxEngine::Impl {
                         [&]() { waitGpu(); },
                         optW, optH, displayWidth, displayHeight, rrQualityMode, true)) {
                     useDlssRr = true;
-                    useDlss = true;
+                    useTemporalUpscale = true;
                     width = optW;
                     height = optH;
                     hostDisplayColorRgba16f.resize(static_cast<size_t>(displayWidth) * displayHeight * 4u);
@@ -7144,7 +7272,7 @@ struct RtxEngine::Impl {
         if (!useDlssRr && effMode == 3u) {
             effMode = 2u;
         }
-        if (!raytracedDofActive && !useDlssRr && params.dlssMode >= 1u && params.dlssMode <= 5u && dlss.available &&
+        if (selectedProvider == 0 && !raytracedDofActive && !useDlssRr && params.dlssMode >= 1u && params.dlssMode <= 5u && dlss.available &&
             displayWidth >= 64u && displayHeight >= 64u) {
             uint32_t optW = displayWidth, optH = displayHeight;
             if (dlss.getOptimalRenderSize(displayWidth, displayHeight, params.dlssMode, false, optW, optH)) {
@@ -7157,7 +7285,7 @@ struct RtxEngine::Impl {
                         device.Get(), cmdAlloc.Get(), cmdList.Get(), queue.Get(),
                         [&]() { waitGpu(); },
                         optW, optH, displayWidth, displayHeight, params.dlssMode, false)) {
-                    useDlss = true;
+                    useTemporalUpscale = true;
                     width = optW;
                     height = optH;
                     hostDisplayColorRgba16f.resize(static_cast<size_t>(displayWidth) * displayHeight * 4u);
@@ -7165,6 +7293,49 @@ struct RtxEngine::Impl {
             }
         }
 
+        const bool fsrOrtho = selectedProvider == 1 && params.camIsOrtho && params.dlssMode != 0;
+        const bool requestAlt = selectedProvider != 0 && !fsrOrtho && !raytracedDofActive &&
+            params.dlssMode >= 1 && params.dlssMode <= 5 && displayWidth >= 64 && displayHeight >= 64;
+        if (requestAlt) {
+            if (altQuality != params.dlssMode || altDisplayW != displayWidth || altDisplayH != displayHeight) {
+                waitGpu();
+                altQuality = params.dlssMode;
+                altDisplayW = displayWidth;
+                altDisplayH = displayHeight;
+                bool ready;
+                if (selectedProvider == 1) {
+                    static constexpr float ratio[] = {1.f, 1.f, 1.5f, 1.7f, 2.f, 3.f};
+                    altRenderW = std::max(1u, static_cast<uint32_t>(std::round(displayWidth / ratio[altQuality])));
+                    altRenderH = std::max(1u, static_cast<uint32_t>(std::round(displayHeight / ratio[altQuality])));
+                    ready = fsr.initialize(device.Get(), pluginDirectory) &&
+                        fsr.ensureUpscale(altRenderW, altRenderH, displayWidth, displayHeight);
+                    setTemporalInfo(fsr.status());
+                } else {
+                    ready = xess.initialize(device.Get()) &&
+                        xess.configure(displayWidth, displayHeight, altQuality, altRenderW, altRenderH);
+                    setTemporalInfo(xess.status());
+                }
+                if (ready && !altTargets.allocateTargets(device.Get(), altRenderW, altRenderH, displayWidth, displayHeight)) {
+                    ready = false;
+                    setTemporalInfo("Could not allocate upscaling textures");
+                }
+                temporalStatus = ready ? 0 : -1;
+                dlssResetPending = true;
+            }
+            if (temporalStatus >= 0) {
+                useTemporalUpscale = true;
+                width = altRenderW;
+                height = altRenderH;
+                hostDisplayColorRgba16f.resize(static_cast<size_t>(displayWidth) * displayHeight * 4u);
+            }
+        } else if (selectedProvider != 0) {
+            if (altQuality) dlssResetPending = true;
+            altQuality = 0;
+            temporalStatus = fsrOrtho ? -1 : 0;
+            if (fsrOrtho) setTemporalInfo("FSR requires a perspective camera; using native rendering.");
+        }
+        TemporalTargets& targets = selectedProvider ? altTargets : static_cast<TemporalTargets&>(dlss);
+        if (selectedProvider == 0 && !useTemporalUpscale) temporalStatus = 0;
         if (!ensureRenderTargets(width, height)) return false;
 
         auto nowRenderTp = std::chrono::steady_clock::now();
@@ -7303,7 +7474,7 @@ struct RtxEngine::Impl {
         // Halton(2,3) sub-pixel camera jitter for single-sample interactive DLSS frames;
         // multi-spp static accumulation already jitters per-sample around pixel center!
         float jitterX = 0.0f, jitterY = 0.0f;
-        if (useDlss && sampleIdx == 0u && spp == 1u) {
+        if (useTemporalUpscale && sampleIdx == 0u && spp == 1u) {
             uint32_t hIdx = (dlssFrameIndex % 16u) + 1u;
             jitterX = haltonSeq(hIdx, 2u) - 0.5f;
             jitterY = haltonSeq(hIdx, 3u) - 0.5f;
@@ -7349,7 +7520,7 @@ struct RtxEngine::Impl {
         cb.maxDiffDepth = params.inInteraction ? std::min(params.maxDiffDepth, 1u) : params.maxDiffDepth;
         cb.maxSpecDepth = params.inInteraction ? std::min(params.maxSpecDepth, 1u) : params.maxSpecDepth;
         const bool volActive = (params.volFogMode != 0u) || hasAnyVolumeMesh;
-        cb.useDlss = (useDlss || wantDlssFg || volActive) ? 1u : 0u;
+        cb.useDlss = (useTemporalUpscale || wantDlssFg || params.fgUseSceneMotion || volActive) ? 1u : 0u;
         std::memcpy(cb.prevViewProj, hasPrevFrame ? prevFrameViewProj : params.viewProj, sizeof(cb.prevViewProj));
         cb.jitterOffset[0] = jitterX;
         cb.jitterOffset[1] = jitterY;
@@ -7468,8 +7639,8 @@ struct RtxEngine::Impl {
         bool wantZeroCopyFg = false;
         uint32_t zcFgSlotCount = 0u;
         if (wantZeroCopy) {
-            const uint32_t zcColW = useDlss ? displayWidth : width;
-            const uint32_t zcColH = useDlss ? displayHeight : height;
+            const uint32_t zcColW = useTemporalUpscale ? displayWidth : width;
+            const uint32_t zcColH = useTemporalUpscale ? displayHeight : height;
             zcColorSlot = ensureSharedTex(interopColorSlots, interopColorNext, zcColW, zcColH, DXGI_FORMAT_R16G16B16A16_FLOAT);
             zcDepthSlot = ensureSharedTex(interopDepthSlots, interopDepthNext, width, height, DXGI_FORMAT_R32_FLOAT);
             if (volActive) {
@@ -7642,7 +7813,7 @@ struct RtxEngine::Impl {
         // 2B. Multi-Pass Edge-Preserving Diffuse A-Trous Denoiser OR 1-Pass Raw Diff+Spec Combine (for Off / OIDN input)
         uint32_t numPasses = 1u;
         if (runGpuAtrous) {
-            if (params.inInteraction) numPasses = useDlss ? 1u : 2u;
+            if (params.inInteraction) numPasses = useTemporalUpscale ? 1u : 2u;
             else if (newSampleCount <= 16u) numPasses = 5u;
             else if (newSampleCount <= 64u) numPasses = 4u;
             else numPasses = 3u;
@@ -7847,12 +8018,41 @@ struct RtxEngine::Impl {
             }
         };
 
+        auto evaluateSr = [&](ID3D12Resource* input, float sampleJitterX, float sampleJitterY) {
+            bool ok = false;
+            if (selectedProvider == 1) {
+                FsrFrame frame;
+                frame.jitterX = -sampleJitterX;
+                frame.jitterY = -sampleJitterY;
+                frame.deltaMs = frameTimeDeltaMs;
+                frame.nearPlane = params.camNear;
+                frame.farPlane = params.camFar;
+                frame.verticalFov = params.camFovY;
+                std::copy_n(params.camPos, 3, frame.cameraPosition);
+                std::copy_n(params.camRight, 3, frame.cameraRight);
+                std::copy_n(params.camUp, 3, frame.cameraUp);
+                std::copy_n(params.camFwd, 3, frame.cameraForward);
+                frame.reset = dlssReset || params.dlssFgReset;
+                ok = fsr.upscale(cmdList.Get(), input, rt.ndcDepthTex.Get(), rt.motionVecTex.Get(), targets.outTex.Get(), frame);
+                setTemporalInfo(fsr.status());
+            } else if (selectedProvider == 2) {
+                ok = xess.execute(cmdList.Get(), input, rt.motionVecTex.Get(), rt.ndcDepthTex.Get(), targets.outTex.Get(),
+                                  sampleJitterX, sampleJitterY, dlssReset || params.dlssFgReset);
+                setTemporalInfo(xess.status());
+            } else {
+                ok = dlss.evaluate(cmdList.Get(), input, rt.ndcDepthTex.Get(), rt.motionVecTex.Get(),
+                                   width, height, -sampleJitterX, -sampleJitterY, dlssReset);
+            }
+            temporalStatus = ok ? 1 : -1;
+            return ok;
+        };
+
         bool dlssOutputReady = false;
         bool zeroCopyDispatched = false;
         const uint16_t* directColorPtr = nullptr;
         const float* directDepthPtr = nullptr;
 
-        if (useDlss && !useOidn) {
+        if (useTemporalUpscale && !useOidn) {
             // Fast single-submit GPU path:
             //   - DLSS-RR: Path Tracer -> 1-pass raw combine -> DLSS 4.5+ Ray Reconstruction (RR2) -> Zero-Copy Interop / Readback!
             //   - DLSS-SR: Path Tracer -> GPU A-Trous -> DLSS 4.5+ Super Resolution (K/L/M) -> Zero-Copy Interop / Readback!
@@ -7890,16 +8090,9 @@ struct RtxEngine::Impl {
                     frameTimeDeltaMs,
                     dlssReset
                 );
+                temporalStatus = dlssOk ? 1 : -1;
             } else {
-                dlssOk = dlss.evaluate(
-                    cmdList.Get(),
-                    finalColorTex,
-                    rt.ndcDepthTex.Get(),
-                    rt.motionVecTex.Get(),
-                    width, height,
-                    -jitterX, -jitterY,
-                    dlssReset
-                );
+                dlssOk = evaluateSr(finalColorTex, jitterX, jitterY);
             }
 
             // RtxCompositePass derives exact hit/sky/miss state from compDepthTex ([0..1]=geom, 2.0=sky, 3.0=miss),
@@ -7911,7 +8104,7 @@ struct RtxEngine::Impl {
             std::vector<D3D12_RESOURCE_BARRIER> bCopyIn;
             bCopyIn.push_back(makeTransition(rt.compDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
             if (dlssOk) {
-                bCopyIn.push_back(makeTransition(dlss.outTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+                bCopyIn.push_back(makeTransition(targets.outTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
                 if (needCpuAlphaPatch) {
                     bCopyIn.push_back(makeTransition(finalColorTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE));
                 }
@@ -7931,7 +8124,7 @@ struct RtxEngine::Impl {
             cmdList->ResourceBarrier(static_cast<UINT>(bCopyIn.size()), bCopyIn.data());
 
             if (doZeroCopyNow) {
-                cmdList->CopyResource(zcColorSlot->tex.Get(), dlss.outTex.Get());
+                cmdList->CopyResource(zcColorSlot->tex.Get(), targets.outTex.Get());
                 cmdList->CopyResource(zcDepthSlot->tex.Get(), rt.compDepthTex.Get());
                 if (volActive && finalVolTex && zcVolSlot) {
                     cmdList->CopyResource(zcVolSlot->tex.Get(), finalVolTex);
@@ -7939,7 +8132,7 @@ struct RtxEngine::Impl {
             } else {
                 copyTexToRb(rt.compDepthTex.Get(), rt.depthReadback.Get(), DXGI_FORMAT_R32_FLOAT, width, height, rt.depthRowPitch);
                 if (dlssOk) {
-                    copyTexToRb(dlss.outTex.Get(), dlss.outReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, displayWidth, displayHeight, dlss.outRowPitch);
+                    copyTexToRb(targets.outTex.Get(), targets.outReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, displayWidth, displayHeight, targets.outRowPitch);
                     if (needCpuAlphaPatch) {
                         copyTexToRb(finalColorTex, rt.colorReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, rt.colorRowPitch);
                     }
@@ -7978,7 +8171,7 @@ struct RtxEngine::Impl {
             bool copiedFinal = (!dlssOk) || needCpuAlphaPatch;
             bRestore.push_back(makeTransition(finalColorTex, copiedFinal ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             if (dlssOk) {
-                bRestore.push_back(makeTransition(dlss.outTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                bRestore.push_back(makeTransition(targets.outTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             }
             if (doZeroCopyNow) {
                 bRestore.push_back(makeTransition(zcColorSlot->tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON));
@@ -8041,10 +8234,10 @@ struct RtxEngine::Impl {
                     }
                 }
                 if (dlssOk) {
-                    if (!needCpuAlphaPatch && dlss.outReadbackPtr && static_cast<size_t>(dlss.outRowPitch) == static_cast<size_t>(displayWidth) * 8u) {
-                        directColorPtr = reinterpret_cast<const uint16_t*>(dlss.outReadbackPtr);
+                    if (!needCpuAlphaPatch && targets.outReadbackPtr && static_cast<size_t>(targets.outRowPitch) == static_cast<size_t>(displayWidth) * 8u) {
+                        directColorPtr = reinterpret_cast<const uint16_t*>(targets.outReadbackPtr);
                     } else {
-                        if (!unpackReadback(dlss.outReadback.Get(), displayHeight, dlss.outRowPitch, static_cast<size_t>(displayWidth) * 8u, hostDisplayColorRgba16f.data())) return false;
+                        if (!unpackReadback(targets.outReadback.Get(), displayHeight, targets.outRowPitch, static_cast<size_t>(displayWidth) * 8u, hostDisplayColorRgba16f.data())) return false;
                         if (needCpuAlphaPatch) {
                             if (unpackReadback(rt.colorReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostColorRgba16f.data())) {
                                 patchDisplayAlpha();
@@ -8061,8 +8254,8 @@ struct RtxEngine::Impl {
                 }
             }
         } else {
-            // 3. Copy final RGBA16F color & R32F composite depth (Zero-Copy Interop when !useOidn & !useDlss, else Readback)
-            const bool doZeroCopyNow = wantZeroCopy && !useOidn && !useDlss && zcColorSlot && zcDepthSlot &&
+            // 3. Copy final RGBA16F color & R32F composite depth (Zero-Copy Interop when !useOidn & !useTemporalUpscale, else Readback)
+            const bool doZeroCopyNow = wantZeroCopy && !useOidn && !useTemporalUpscale && zcColorSlot && zcDepthSlot &&
                                        zcColorSlot->w == width && zcColorSlot->h == height;
 
             std::vector<D3D12_RESOURCE_BARRIER> bCopyIn;
@@ -8170,7 +8363,7 @@ struct RtxEngine::Impl {
                 queue->ExecuteCommandLists(1, lists);
                 waitGpu();
 
-                if (!useOidn && !useDlss && rt.colorReadbackPtr && static_cast<size_t>(rt.colorRowPitch) == static_cast<size_t>(width) * 8u) {
+                if (!useOidn && !useTemporalUpscale && rt.colorReadbackPtr && static_cast<size_t>(rt.colorRowPitch) == static_cast<size_t>(width) * 8u) {
                     directColorPtr = reinterpret_cast<const uint16_t*>(rt.colorReadbackPtr);
                 } else {
                     if (!unpackReadback(rt.colorReadback.Get(), height, rt.colorRowPitch, static_cast<size_t>(width) * 8u, hostColorRgba16f.data())) return false;
@@ -8206,11 +8399,11 @@ struct RtxEngine::Impl {
             }
 
             // 5. Settled OIDN -> DLSS 4.5+ Super Resolution (2nd-Gen Transformer AI Upscale to 100% Display Resolution!)
-            if (useDlss && dlss.inUploadPtr) {
+            if (useTemporalUpscale && targets.inUploadPtr) {
                 const size_t tightRow = static_cast<size_t>(width) * 8u;
                 const uint8_t* srcBytes = reinterpret_cast<const uint8_t*>(hostColorRgba16f.data());
                 for (uint32_t y = 0; y < height; ++y) {
-                    std::memcpy(dlss.inUploadPtr + static_cast<size_t>(y) * dlss.inUploadPitch, srcBytes + y * tightRow, tightRow);
+                    std::memcpy(targets.inUploadPtr + static_cast<size_t>(y) * targets.inUploadPitch, srcBytes + y * tightRow, tightRow);
                 }
 
                 cmdAlloc->Reset();
@@ -8223,13 +8416,13 @@ struct RtxEngine::Impl {
                 dstLoc.pResource = rt.pingTex.Get();
                 dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                 D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
-                srcLoc.pResource = dlss.inUploadBuf.Get();
+                srcLoc.pResource = targets.inUploadBuf.Get();
                 srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
                 srcLoc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
                 srcLoc.PlacedFootprint.Footprint.Width = width;
                 srcLoc.PlacedFootprint.Footprint.Height = height;
                 srcLoc.PlacedFootprint.Footprint.Depth = 1;
-                srcLoc.PlacedFootprint.Footprint.RowPitch = dlss.inUploadPitch;
+                srcLoc.PlacedFootprint.Footprint.RowPitch = targets.inUploadPitch;
                 cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
                 D3D12_RESOURCE_BARRIER bDlssIn2[3] = {
@@ -8239,20 +8432,12 @@ struct RtxEngine::Impl {
                 };
                 cmdList->ResourceBarrier(3, bDlssIn2);
 
-                bool dlssOk = dlss.evaluate(
-                    cmdList.Get(),
-                    rt.pingTex.Get(),
-                    rt.ndcDepthTex.Get(),
-                    rt.motionVecTex.Get(),
-                    width, height,
-                    0.0f, 0.0f,
-                    dlssReset
-                );
+                bool dlssOk = evaluateSr(rt.pingTex.Get(), 0.f, 0.f);
 
                 if (dlssOk) {
-                    auto bOutCopy = makeTransition(dlss.outTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    auto bOutCopy = makeTransition(targets.outTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
                     cmdList->ResourceBarrier(1, &bOutCopy);
-                    copyTexToRb(dlss.outTex.Get(), dlss.outReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, displayWidth, displayHeight, dlss.outRowPitch);
+                    copyTexToRb(targets.outTex.Get(), targets.outReadback.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, displayWidth, displayHeight, targets.outRowPitch);
                 }
 
                 std::vector<D3D12_RESOURCE_BARRIER> bRes2;
@@ -8260,7 +8445,7 @@ struct RtxEngine::Impl {
                 bRes2.push_back(makeTransition(rt.ndcDepthTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 bRes2.push_back(makeTransition(rt.motionVecTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 if (dlssOk) {
-                    bRes2.push_back(makeTransition(dlss.outTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                    bRes2.push_back(makeTransition(targets.outTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 }
                 cmdList->ResourceBarrier(static_cast<UINT>(bRes2.size()), bRes2.data());
 
@@ -8269,8 +8454,8 @@ struct RtxEngine::Impl {
                 queue->ExecuteCommandLists(1, lists2);
                 waitGpu();
 
-                if (dlssOk && unpackReadback(dlss.outReadback.Get(), displayHeight, dlss.outRowPitch, static_cast<size_t>(displayWidth) * 8u, hostDisplayColorRgba16f.data())) {
-                    if (!dlss.upscalesAlpha) {
+                if (dlssOk && unpackReadback(targets.outReadback.Get(), displayHeight, targets.outRowPitch, static_cast<size_t>(displayWidth) * 8u, hostDisplayColorRgba16f.data())) {
+                    if (selectedProvider != 0 || !dlss.upscalesAlpha) {
                         patchDisplayAlpha();
                     }
                     dlssOutputReady = true;
@@ -8570,12 +8755,28 @@ const RtxGpuInfo& RtxEngine::gpuInfo() const {
 int RtxEngine::oidnDeviceType() const { return (m_impl && m_impl->oidn.available) ? m_impl->oidn.deviceType : 0; }
 const std::string& RtxEngine::oidnStatusString() const { return m_impl->oidn.status; }
 bool RtxEngine::probeOidnInstalled(const std::string& hintDir) { return !findOidnDllPath(hintDir).empty(); }
+int RtxEngine::upscalerStatus(uint32_t provider) const {
+    return m_impl && provider == m_impl->selectedProvider ? m_impl->temporalStatus.load() : 0;
+}
+
+const std::string& RtxEngine::altUpscalerInfo() const {
+    thread_local std::string snapshot;
+    std::lock_guard<std::mutex> lock(m_impl->temporalInfoMutex);
+    snapshot = m_impl->temporalInfo;
+    return snapshot;
+}
+
 bool RtxEngine::isDlssAvailable() const { return m_impl && m_impl->dlss.available; }
 bool RtxEngine::isDlssRrAvailable() const { return m_impl && m_impl->dlss.rrAvailable; }
 const std::string& RtxEngine::dlssStatusString() const { return m_impl->dlss.status; }
 bool RtxEngine::probeDlssInstalled(const std::string& hintDir) { return !findDlssDllDir(hintDir).empty(); }
 bool RtxEngine::probeDlssRrInstalled(const std::string& hintDir) { return !findDlssRrDllDir(hintDir).empty(); }
 bool RtxEngine::isDlssFgAvailable() const { return m_impl && m_impl->dlssFg.available; }
+bool RtxEngine::isFsrFgAvailable() const {
+    return m_impl && m_impl->available && m_impl->device &&
+           m_impl->fsr.initialize(m_impl->device.Get(), m_impl->pluginDirectory) &&
+           m_impl->fsr.frameGenerationAvailable();
+}
 int RtxEngine::dlssFgMaxMultiplier() const {
     if (!m_impl) return 1;
     if (m_impl->dlssFg.available) return m_impl->dlssFg.maxMultiplier;
@@ -8822,6 +9023,8 @@ void RtxEngine::resetSamplesOnly() {
 void RtxEngine::resetFrameGen() {
     if (m_impl) {
         m_impl->dlssFg.resetHistory();
+        // FSR external dispatch and readback always finish before returning to GL.
+        m_impl->fsrFgTargets.releaseTargets();
     }
 }
 bool RtxEngine::evaluateExternalFrameGen(
@@ -8832,7 +9035,99 @@ bool RtxEngine::evaluateExternalFrameGen(
     const RtxFrameParams& params,
     bool forceReset
 ) {
-    if (!m_impl || !m_impl->available || !m_impl->dlssFg.available) return false;
+    if (!m_impl || !m_impl->available) return false;
+    if (params.upscaler == 1u) {
+        auto& engine = *m_impl;
+        auto& inputs = engine.dlssFg;
+        inputs.lastGeneratedCount = 0;
+        if (!isFsrFgAvailable() || !rgba16f || !glDepth32f || width < 64u || height < 64u) return false;
+        engine.waitFgCmdDone();
+        if (engine.dx12InFlight) engine.waitGpu();
+        auto& targets = engine.fsrFgTargets;
+        const bool resized = !targets.outTex || targets.outTex->GetDesc().Width != width ||
+                             targets.outTex->GetDesc().Height != height;
+        if (!engine.fsr.ensureFrameGeneration(width, height, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, false)) return false;
+        if (resized && !targets.allocateTargets(engine.device.Get(), width, height, width, height, false)) return false;
+
+        const bool reset = forceReset || resized || inputs.resetPending || !inputs.hasPrevExtVp;
+        ID3D12Resource* sceneMotion = nullptr;
+        ID3D12Resource* sceneDepth = nullptr;
+        uint32_t motionW = 0, motionH = 0;
+        if (params.fgUseSceneMotion && engine.lastRtxMvecValid && engine.activeRtSlot >= 0 &&
+            std::equal(params.viewProj, params.viewProj + 16, engine.lastRtxMvecVp,
+                       [](float a, float b) { return std::fabs(a - b) < 1e-4f; })) {
+            const auto& rt = engine.rtSlots[engine.activeRtSlot];
+            sceneMotion = rt.motionVecTex.Get(); sceneDepth = rt.compDepthTex.Get();
+            motionW = rt.w; motionH = rt.h;
+        }
+        if (!inputs.prepareExternalFrame(engine.device.Get(), engine.hD3d12, engine.cmdAlloc.Get(),
+                engine.cmdList.Get(), engine.queue.Get(), [&engine] { engine.waitGpu(); },
+                rgba16f, glDepth32f, width, height, params, reset, sceneMotion, sceneDepth, motionW, motionH)) {
+            inputs.resetHistory();
+            return false;
+        }
+        auto* list = engine.cmdList.Get();
+        if (FAILED(engine.cmdAlloc->Reset()) || FAILED(list->Reset(engine.cmdAlloc.Get(), nullptr))) return false;
+        ID3D12Resource* inputTextures[] = {inputs.extColorTex.Get(), inputs.extDepthTex.Get(), inputs.extMvecTex.Get()};
+        D3D12_RESOURCE_BARRIER inputBarriers[3];
+        for (size_t i = 0; i < 3; ++i) inputBarriers[i] = makeTransition(inputTextures[i],
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(3, inputBarriers);
+
+        FsrFrame frame;
+        frame.deltaMs = params.fgFrameTimeMs;
+        frame.nearPlane = params.camNear;
+        frame.farPlane = params.camFar;
+        frame.verticalFov = params.camFovY;
+        std::copy_n(params.camPos, 3, frame.cameraPosition);
+        std::copy_n(params.camUp, 3, frame.cameraUp);
+        std::copy_n(params.camRight, 3, frame.cameraRight);
+        std::copy_n(params.camFwd, 3, frame.cameraForward);
+        frame.reset = reset;
+        bool generated = false;
+        const bool ok = engine.fsr.interpolate(list, inputTextures[0], inputTextures[1], inputTextures[2],
+                                               targets.outTex.Get(), frame, generated);
+        if (!ok) {
+            // Discard any partial SDK commands and application barriers together.
+            list->Close();
+            inputs.resetHistory();
+            return false;
+        }
+        for (auto& barrier : inputBarriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        list->ResourceBarrier(3, inputBarriers);
+        if (generated) {
+            auto barrier = makeTransition(targets.outTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->ResourceBarrier(1, &barrier);
+            D3D12_TEXTURE_COPY_LOCATION src = {}, dst = {};
+            src.pResource = targets.outTex.Get();
+            src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst.pResource = targets.outReadback.Get();
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, 1, targets.outRowPitch};
+            list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            list->ResourceBarrier(1, &barrier);
+        }
+        if (FAILED(list->Close())) { inputs.resetHistory(); return false; }
+        ID3D12CommandList* lists[] = {list};
+        engine.queue->ExecuteCommandLists(1, lists);
+        engine.waitGpu();
+        inputs.resetPending = false;
+        if (generated) {
+            auto& host = inputs.hostGenFrames[0];
+            const size_t rowElements = static_cast<size_t>(width) * 4;
+            host.resize(rowElements * height);
+            for (uint32_t y = 0; y < height; ++y) {
+                std::memcpy(host.data() + y * rowElements, targets.outReadbackPtr + size_t(y) * targets.outRowPitch,
+                            rowElements * sizeof(uint16_t));
+            }
+            inputs.lastGeneratedCount = 1;
+            inputs.lastGeneratedW = width;
+            inputs.lastGeneratedH = height;
+        }
+        return true;
+    }
+    if (params.upscaler != 0u || !m_impl->dlssFg.available) return false;
     if (m_impl->dx12InFlight) m_impl->waitGpu();
     return m_impl->dlssFg.evaluateExternal(
         m_impl->device.Get(),

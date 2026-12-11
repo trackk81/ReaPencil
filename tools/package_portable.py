@@ -9,12 +9,37 @@ VERSION=next(ast.literal_eval(node.value) for node in version_ast.body if isinst
 NAME='ReaPencil-'+VERSION+'-Maya2025-Windows-x64'
 stage=Path(tempfile.mkdtemp(prefix='ReaPencilDistribution_'))/NAME
 stage.mkdir()
+vendor_runtimes = {
+    'amd_fidelityfx_upscaler_dx12.dll': 'aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace',
+    'amd_fidelityfx_framegeneration_dx12.dll': 'e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6',
+    'libxess.dll': '251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7',
+    'nvngx_dlss.dll': 'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e',
+    'nvngx_dlssd.dll': 'b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee',
+    'nvngx_dlssg.dll': '8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7',
+}
+vendor_notices = (
+    'amd-fsr-sdk-2.4.0/LICENSE.md',
+    'amd-fsr-sdk-2.4.0/3rdpartynotice.md',
+    'intel-xess-sdk-3.0.2/LICENSE.txt',
+    'intel-xess-sdk-3.0.2/third-party-programs.txt',
+    'nvidia-dlss-sdk-310.9.16/LICENSE.txt',
+)
+
 def copy(source,relative):
     target=stage/relative;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(source,target)
 for folder in ('scripts','plug-ins','rendererDesc'):
     for path in (ROOT/folder).rglob('*'):
         if path.is_file() and path.suffix in ('.py','.mel','.mll','.dll','.xml','.ogsfx','.dxil','.hlsl') and '__pycache__' not in path.parts:
+            if path.suffix == '.dll' and path.name.lower().startswith(('amd_fidelityfx_', 'libxess', 'libxefg', 'libxell', 'nvngx_')):
+                continue
             copy(path,path.relative_to(ROOT))
+for name in vendor_runtimes:
+    relative = Path('plug-ins/2025') / name
+    copy(ROOT / relative, relative)
+copy(ROOT / 'THIRD_PARTY_NOTICES.txt', Path('THIRD_PARTY_NOTICES.txt'))
+for name in vendor_notices:
+    relative = Path('THIRD_PARTY_LICENSES') / name
+    copy(ROOT / relative, relative)
 copy(ROOT/'tools/install.py',Path('tools/install.py'))
 copy(ROOT/'distribution/README_PUBLIC.md',Path('README.md'))
 copy(ROOT/'docs/updates.md',Path('docs/updates.md'))
@@ -36,15 +61,13 @@ for package in ('numba-0.61.2','llvmlite-0.44.0'):
                 target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(wheel.read(entry))
                 notices.append(target.relative_to(stage).as_posix())
 assert any('numba-' in p for p in notices) and any('llvmlite-' in p for p in notices)
-(stage/'THIRD_PARTY_NOTICES.txt').write_text(
-    'Offline accelerator wheels: numba 0.61.2 and llvmlite 0.44.0 (CPython 3.11 Windows x64).\n'
-    'Downloaded from the public PyPI distribution using pinned versions.\n'
-    'Wheel contents are unmodified; upstream copyright and license notices are retained.\n'
-    +'\n'.join(notices)+'\n',encoding='utf-8')
 files=sorted(p for p in stage.rglob('*') if p.is_file())
 manifest=dict(product='ReaPencil',version=VERSION,platform='Windows x64',maya='2025',
               update_protocol=1,dependencies={'numba':'0.61.2','llvmlite':'0.44.0'},
               files={p.relative_to(stage).as_posix():hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
+for name, expected in vendor_runtimes.items():
+    if manifest['files']['plug-ins/2025/' + name] != expected:
+        raise ValueError('Redistributable SDK binary does not match the pinned upstream release: ' + name)
 (stage/'SHA256SUMS.json').write_text(json.dumps(manifest,indent=2),encoding='utf-8')
 destination=ROOT/'dist';destination.mkdir(exist_ok=True)
 archive=destination/(NAME+'.zip')

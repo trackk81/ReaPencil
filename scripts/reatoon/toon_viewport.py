@@ -19,6 +19,9 @@ from maya import cmds, utils
 from maya.api import OpenMaya as om
 from maya.api import OpenMayaRender as omr
 
+from .texture_budget import estimate_texture, weighted_map, work_budget_bytes
+from .texture_cache import PixelCache
+
 OPTION = 'reaPencilPreviewAiToon'
 SHADOW_OPTION = 'reaPencilPreviewAiToonShadows'
 SHADOW_RES_OPTION = 'reaPencilPreviewAiToonShadowRes'
@@ -37,12 +40,15 @@ _node_callbacks = []
 _watchers_stale = True
 _tex_cache = {}       # signature -> (tex_id, revision)
 _udim_cache = {}      # signature -> virtual_tex_id (>= 2048)
-_file_raw_cache = {}   # (path, cs, mtime, acescg) -> (H, W, 4) float32
-_subgraph_cache = {}   # signature -> (const_rgb, rgba_2d_or_None)
+_MIB = 1024 * 1024
+_file_raw_cache = PixelCache(128 * _MIB)   # (path, cs, mtime, acescg) -> (H, W, 4) float32
+_subgraph_cache = PixelCache(192 * _MIB, array_index=1)   # signature -> (const_rgb, rgba_2d_or_None)
 _sky_ibl_cache = {}    # signature -> (sh_27_float32, env_atlas_rgba_float32)
 _sg_spec_cache = {}    # (sg, include_maya_std, uv1_key) -> spec dict or None
-_sync_eval_cache = {}  # ephemeral per-sync (node, plug, udim_tile) -> (const_rgb, rgba_2d, sig)
+_sync_eval_cache = PixelCache(128 * _MIB, array_index=1)  # ephemeral per-sync (node, plug, udim_tile) -> (const_rgb, rgba_2d, sig)
 _in_sync_eval = False
+_sync_preblend_nodes = set()  # source names only, for replay after pixel eviction
+_collecting_layers = set()
 _sync_dep_cache = {}   # ephemeral per-sync node_name -> MFnDependencyNode for fast OpenMaya API 2.0 reads
 _sync_stat_cache = {}  # ephemeral per-sync path_str -> mtime or None (avoids repeat Z:\ network os.stat!)
 _sync_udim_cache = {}  # ephemeral per-sync node_name -> dict[(tu, tv), path_str]
@@ -129,6 +135,10 @@ _IMAGER_NODE_TYPES = frozenset(('aiImagerColorCurves', 'aiImagerExposure', 'aiIm
 RTX_OPTION = 'reaPencilPreviewRtxEnabled'
 RTX_DENOISE_OPTION = 'reaPencilPreviewRtxDenoise'
 RTX_DENOISE_MODE_OPTION = 'reaPencilPreviewRtxDenoiseMode'  # 0=Off, 1=GPU A-Trous, 2=Hybrid (GPU + AI OIDN)
+RTX_UPSCALER_OPTION = 'reaPencilPreviewRtxUpscaler'
+RTX_FSR_QUALITY_OPTION = 'reaPencilPreviewRtxFsrQuality'
+RTX_XESS_QUALITY_OPTION = 'reaPencilPreviewRtxXessQuality'
+RTX_FSR_FG_OPTION = 'reaPencilPreviewRtxFsrFrameGeneration'
 RTX_DLSS_MODE_OPTION = 'reaPencilPreviewRtxDlssMode'        # 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)
 RTX_DLSS_FG_MODE_OPTION = 'reaPencilPreviewRtxDlssFgMode'   # 0=Off, 1=Auto(Match Display Hz), 2=2x, 3=3x, 4=4x, 5=5x, 6=6x (Playback only)
 RTX_ORBIT_BOOST_OPTION = 'reaPencilPreviewRtxOrbitBoost'    # 0=Off, 1=Fast Orbit (Auto DLSS Ultra Perf + Fast Rays), 2=Hybrid 120fps (+ Async 3D Reprojection)
@@ -199,6 +209,74 @@ def rtx_oidn_info():
     return ''
 
 
+def rtx_upscaler():
+    value = int(cmds.optionVar(q=RTX_UPSCALER_OPTION)) if cmds.optionVar(exists=RTX_UPSCALER_OPTION) else 0
+    return value if value in (0, 1, 2) else 0
+
+
+def set_rtx_upscaler(provider):
+    provider = int(provider)
+    if provider not in (0, 1, 2):
+        raise ValueError('Unknown RTX upscaler')
+    cmds.optionVar(intValue=(RTX_UPSCALER_OPTION, provider))
+    _apply_rtx_options()
+    if playback_fg_mode() and cmds.play(q=True, state=True):
+        _start_rtx_fg_pump()
+    elif not playback_fg_mode():
+        _stop_rtx_fg_timer()
+
+
+def upscale_quality():
+    provider = rtx_upscaler()
+    if provider == 0:
+        return rtx_dlss_mode()
+    key = RTX_FSR_QUALITY_OPTION if provider == 1 else RTX_XESS_QUALITY_OPTION
+    quality = int(cmds.optionVar(q=key)) if cmds.optionVar(exists=key) else 2
+    return quality if quality in range(6) else 2
+
+
+def set_upscale_quality(quality):
+    provider = rtx_upscaler()
+    if provider == 0:
+        return set_rtx_dlss_mode(quality)
+    key = RTX_FSR_QUALITY_OPTION if provider == 1 else RTX_XESS_QUALITY_OPTION
+    cmds.optionVar(intValue=(key, max(0, min(5, int(quality)))))
+    _apply_rtx_options()
+
+
+def playback_fg_mode():
+    provider = rtx_upscaler()
+    if provider == 0:
+        return rtx_dlss_fg_mode()
+    if provider == 1 and cmds.optionVar(exists=RTX_FSR_FG_OPTION):
+        return min(2, max(0, int(cmds.optionVar(q=RTX_FSR_FG_OPTION))))
+    return 0
+
+
+def set_playback_fg_mode(mode):
+    if rtx_upscaler() == 0:
+        return set_rtx_dlss_fg_mode(mode)
+    if rtx_upscaler() == 1:
+        cmds.optionVar(intValue=(RTX_FSR_FG_OPTION, min(2, max(0, int(mode)))))
+        _apply_rtx_options()
+        if playback_fg_mode() and cmds.play(q=True, state=True):
+            _start_rtx_fg_pump()
+        elif not playback_fg_mode():
+            _stop_rtx_fg_timer()
+
+
+def upscaler_status():
+    if _library is not None and hasattr(_library, 'rp_toon_rtx_upscaler_status'):
+        return int(_library.rp_toon_rtx_upscaler_status())
+    return 0
+
+
+def upscaler_info():
+    if _library is not None and hasattr(_library, 'rp_toon_rtx_upscaler_info'):
+        return (_library.rp_toon_rtx_upscaler_info() or b'').decode('utf-8', errors='replace')
+    return ''
+
+
 def rtx_dlss_mode():
     """Return DLSS 4.5+ mode: 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)."""
     if cmds.optionVar(exists=RTX_DLSS_MODE_OPTION):
@@ -213,6 +291,8 @@ def set_rtx_dlss_mode(mode):
     if m < 0 or m > 5:
         m = 4
     cmds.optionVar(intValue=(RTX_DLSS_MODE_OPTION, m))
+    if rtx_upscaler() != 0:
+        return
     if _library is not None and hasattr(_library, 'rp_toon_set_rtx_dlss_mode'):
         _library.rp_toon_set_rtx_dlss_mode(m)
     else:
@@ -304,6 +384,8 @@ def set_rtx_dlss_fg_mode(mode):
     else:
         m = max(0, min(6, int(mode)))
     cmds.optionVar(intValue=(RTX_DLSS_FG_MODE_OPTION, m))
+    if rtx_upscaler() != 0:
+        return m
     if _library is not None and hasattr(_library, 'rp_toon_set_rtx_dlss_fg_mode'):
         _library.rp_toon_set_rtx_dlss_fg_mode(m)
     else:
@@ -572,6 +654,8 @@ def set_lines_before_effects(enabled):
 def _apply_rtx_options():
     if _library is None:
         return
+    if hasattr(_library, 'rp_toon_set_rtx_upscaler'):
+        _library.rp_toon_set_rtx_upscaler(rtx_upscaler())
     if hasattr(_library, 'rp_toon_set_lights_off_mode'):
         _library.rp_toon_set_lights_off_mode(int(rtx_lights_off_mode()))
     if hasattr(_library, 'rp_toon_set_lines_before_effects'):
@@ -586,10 +670,12 @@ def _apply_rtx_options():
     if hasattr(_library, 'rp_toon_set_rtx_denoise_mode'):
         _library.rp_toon_set_rtx_denoise_mode(mode)
     if hasattr(_library, 'rp_toon_set_rtx_dlss_mode'):
-        _library.rp_toon_set_rtx_dlss_mode(int(rtx_dlss_mode()))
+        _library.rp_toon_set_rtx_dlss_mode(int(upscale_quality()))
     if hasattr(_library, 'rp_toon_set_rtx_dlss_fg_mode'):
         from . import dlss_fg
-        fg_m = dlss_fg.clamp_fg_mode(int(rtx_dlss_fg_mode()), rtx_dlss_fg_max_mult())
+        fg_m = playback_fg_mode()
+        if rtx_upscaler() == 0:
+            fg_m = dlss_fg.clamp_fg_mode(fg_m, rtx_dlss_fg_max_mult())
         _library.rp_toon_set_rtx_dlss_fg_mode(fg_m)
     if hasattr(_library, 'rp_toon_set_rtx_dynamic_res'):
         _library.rp_toon_set_rtx_dynamic_res(int(rtx_dynamic_res_enabled()))
@@ -1068,7 +1154,7 @@ def _on_playback_mode_changed(state=None, *_):
                 return
         except Exception:
             pass
-        if rtx_dlss_fg_mode() != 0:
+        if playback_fg_mode() != 0:
             _start_rtx_fg_pump()
     else:
         _stop_rtx_fg_timer()
@@ -1862,6 +1948,15 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_rtx_oidn_info'):
         lib.rp_toon_rtx_oidn_info.argtypes = []
         lib.rp_toon_rtx_oidn_info.restype = c.c_char_p
+    if hasattr(lib, 'rp_toon_set_rtx_upscaler'):
+        lib.rp_toon_set_rtx_upscaler.argtypes = [c.c_int]
+        lib.rp_toon_set_rtx_upscaler.restype = None
+        lib.rp_toon_rtx_upscaler_status.argtypes = []
+        lib.rp_toon_rtx_upscaler_status.restype = c.c_int
+        lib.rp_toon_rtx_upscaler_info.argtypes = []
+        lib.rp_toon_rtx_upscaler_info.restype = c.c_char_p
+        lib.rp_toon_rtx_fsr_fg_presented.argtypes = []
+        lib.rp_toon_rtx_fsr_fg_presented.restype = c.c_uint64
     if hasattr(lib, 'rp_toon_set_rtx_dlss_mode'):
         lib.rp_toon_set_rtx_dlss_mode.argtypes = [c.c_int]
         lib.rp_toon_set_rtx_dlss_mode.restype = None
@@ -2886,7 +2981,7 @@ def _read_image_path_rgba(p_str, cs, acescg):
                 _sync_stat_cache[p_str] = None
             return None
 
-    cache_key = (p_str, cs, mtime, acescg)
+    cache_key = (os.path.normcase(os.path.normpath(p_str)), cs, mtime, acescg)
     cached = _file_raw_cache.get(cache_key)
     if cached is not None:
         return cached
@@ -2988,38 +3083,63 @@ def _predecode_scene_textures(used_sgs=None):
             for p_str in paths_to_load:
                 if not p_str or _UDIM_TOKEN_RE.search(p_str):
                     continue
-                ck = (p_str, cs)
-                if ck not in candidates:
-                    candidates[ck] = (p_str, cs, acescg)
+                identity = os.path.normcase(os.path.normpath(p_str))
+                candidates.setdefault(identity, (p_str, set()))[1].add(cs)
         except Exception:
             continue
+
+    budget = work_budget_bytes()
+    _file_raw_cache.set_limit(budget // 4)
+    _subgraph_cache.set_limit(3 * budget // 8)
+    _sync_eval_cache.set_limit(budget // 4)
     if not candidates:
-        return
+        return True
 
-    def _stat_and_decode(item):
-        p_str, cs, is_aces = item
+    def inspect_path(item):
+        identity, (path, color_spaces) = item
         try:
-            st = os.stat(p_str)
-            if not _stat.S_ISREG(st.st_mode):
-                return p_str, None, None, None
-            mtime = st.st_mtime
-            key = (p_str, cs, mtime, is_aces)
-            if key in _file_raw_cache:
-                return p_str, mtime, None, None
-            arr = _decode_image_worker(p_str, cs, is_aces)
-            return p_str, mtime, key, arr
-        except Exception:
-            return p_str, None, None, None
+            st = os.stat(path)
+            mtime = st.st_mtime if _stat.S_ISREG(st.st_mode) else None
+        except OSError:
+            mtime = None
+        keys = [(identity, cs, mtime, acescg) for cs in sorted(color_spaces)]
+        missing = [key for key in keys if key not in _file_raw_cache]
+        sizes = estimate_texture(path) if mtime is not None and missing else (None, None)
+        return path, mtime, keys, missing, sizes
 
-    items = list(candidates.values())
-    workers = min(16, max(8, os.cpu_count() or 8), len(items))
+    workers = min(16, max(8, os.cpu_count() or 8), len(candidates))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(_stat_and_decode, items))
-    for p_str, mtime, key, arr in results:
+        metadata = list(pool.map(inspect_path, candidates.items()))
+
+    # Limit speculative reads to pixels we can retain. The material extractor
+    # reads any remaining textures on demand, including non-Qt formats.
+    jobs = []
+    available = _file_raw_cache.limit - _file_raw_cache.bytes_used
+    total_output = 0
+    for path, mtime, keys, missing, (work, output) in metadata:
         if _in_sync_eval:
-            _sync_stat_cache[p_str] = mtime
-        if key is not None and arr is not None:
-            _file_raw_cache[key] = arr
+            _sync_stat_cache[path] = mtime
+        if mtime is None:
+            continue
+        reserved = output or (1024 * 1024 * 16)
+        total_output += reserved * len(missing)
+        for key in keys:
+            if key not in missing:
+                total_output += _file_raw_cache[key].nbytes
+        if os.path.splitext(path)[1].lower() in ('.png', '.jpg', '.jpeg', '.bmp', '.tga', '.tif', '.tiff'):
+            for key in missing:
+                if reserved <= available:
+                    jobs.append((key, path, work))
+                    available -= reserved
+
+    def decode(job):
+        key, path, _ = job
+        return _decode_image_worker(path, key[1], acescg)
+
+    for job, arr in weighted_map(decode, jobs, lambda job: job[2], workers):
+        if arr is not None:
+            _file_raw_cache[job[0]] = arr
+    return total_output <= _file_raw_cache.limit
 
 
 def _read_file_texture_rgba(file_node):
@@ -3844,7 +3964,166 @@ def _collect_layered_texture(node, depth=0):
     return active_layers, any_2d, target_h, target_w
 
 
-def _preblend_layered_textures(used_sgs):
+def _run_hsv_job(job):
+    arr_in, imin, imax, omin, omax, h_lut, h_id, s_lut, s_id, v_lut, v_id = job
+    lib = _library
+    if lib is not None and hasattr(lib, 'rp_toon_remap_hsv_rgba'):
+        src_c = np.ascontiguousarray(arr_in, dtype=np.float32)
+        out = np.empty_like(src_c)
+        hl = np.ascontiguousarray(h_lut, dtype=np.float32) if (not h_id and h_lut is not None) else None
+        sl = np.ascontiguousarray(s_lut, dtype=np.float32) if (not s_id and s_lut is not None) else None
+        vl = np.ascontiguousarray(v_lut, dtype=np.float32) if (not v_id and v_lut is not None) else None
+        lib.rp_toon_remap_hsv_rgba(
+            src_c.ctypes.data, out.ctypes.data, int(src_c.shape[0] * src_c.shape[1]),
+            float(imin), float(imax), float(omin), float(omax),
+            hl.ctypes.data if hl is not None else None,
+            sl.ctypes.data if sl is not None else None,
+            vl.ctypes.data if vl is not None else None,
+        )
+        return out
+    out = arr_in.copy()
+    out[..., :3] = _apply_remap_hsv_fast(arr_in[..., :3], imin, imax, omin, omax, h_lut, h_id, s_lut, s_id, v_lut, v_id)
+    return out
+
+def _run_rv_job(job):
+    arr_in, in_nt, plug, ail, ag, ao, imin, imax, omin, omax, v_lut, v_id = job
+    lib = _library
+    if lib is not None and hasattr(lib, 'rp_toon_remap_value_rgba'):
+        src_c = np.ascontiguousarray(arr_in, dtype=np.float32)
+        out = np.empty_like(src_c)
+        if 'Alpha' in plug:
+            ch_mode = 3 if in_nt == 'file' else 4
+        elif plug.endswith('G') or 'outColorG' in plug:
+            ch_mode = 1
+        elif plug.endswith('B') or 'outColorB' in plug:
+            ch_mode = 2
+        else:
+            ch_mode = 0
+        vl = np.ascontiguousarray(v_lut, dtype=np.float32) if (not v_id and v_lut is not None) else None
+        lib.rp_toon_remap_value_rgba(
+            src_c.ctypes.data, out.ctypes.data, int(src_c.shape[0] * src_c.shape[1]),
+            ch_mode, 1 if ail else 0, float(ag), float(ao),
+            float(imin), float(imax), float(omin), float(omax),
+            vl.ctypes.data if vl is not None else None,
+        )
+        return out
+    if 'Alpha' in plug:
+        if in_nt == 'file':
+            ch = (0.2126 * arr_in[..., 0] + 0.7152 * arr_in[..., 1] + 0.0722 * arr_in[..., 2]).astype(np.float32) if ail else arr_in[..., 3].astype(np.float32)
+            if abs(ag - 1.0) > 1e-5:
+                ch = ch * np.float32(ag)
+            if abs(ao) > 1e-5:
+                ch = ch + np.float32(ao)
+            ch = np.clip(ch, 0.0, 1.0)
+        else:
+            ch = np.clip(0.2126 * arr_in[..., 0] + 0.7152 * arr_in[..., 1] + 0.0722 * arr_in[..., 2], 0.0, 1.0).astype(np.float32)
+    elif plug.endswith('G') or 'outColorG' in plug:
+        ch = arr_in[..., 1].astype(np.float32)
+    elif plug.endswith('B') or 'outColorB' in plug:
+        ch = arr_in[..., 2].astype(np.float32)
+    else:
+        ch = arr_in[..., 0].astype(np.float32)
+    t = np.clip((ch - imin) / max(imax - imin, 1e-6), 0.0, 1.0)
+    cv = v_lut[np.clip(t * 511.0, 0.0, 511.0).astype(np.int32)] if (not v_id and v_lut is not None) else t
+    ov = (omin + cv * (omax - omin)).astype(np.float32)
+    out = np.empty((ch.shape[0], ch.shape[1], 4), dtype=np.float32)
+    out[..., 0] = ov
+    out[..., 1] = ov
+    out[..., 2] = ov
+    out[..., 3] = np.clip(ov, 0.0, 1.0)
+    return out
+
+def _plan_preblend_remap(node, ntype, source, source_type, plug, child_sig, arr, pending):
+    """Plan the same RGBA operation for parallel warm-up and an evicted result."""
+    use_file_alpha = ntype == 'remapValue' and source_type == 'file' and 'Alpha' in (plug or '')
+    if use_file_alpha and _source_node(source, 'alphaGain')[0]:
+        return None, None
+    imin = _get_float(node, 'inputMin', 0.0)
+    imax = _get_float(node, 'inputMax', 1.0)
+    omin = _get_float(node, 'outputMin', 0.0)
+    omax = _get_float(node, 'outputMax', 1.0)
+    if ntype == 'remapHsv':
+        sig = ('remapHsv', child_sig, _remap_hsv_sig(node))
+        if sig in _subgraph_cache or sig in pending:
+            return sig, None
+        curves = tuple(value for attr in ('hue', 'saturation', 'value') for value in _scalar_curve_lut(node, attr))
+        return sig, (arr, imin, imax, omin, omax, *curves)
+
+    indices = cmds.getAttr(f'{node}.value', multiIndices=True) or []
+    v_sig = tuple((
+        round(_get_float(node, f'value[{i}].value_Position', 0.0), 4),
+        round(_get_float(node, f'value[{i}].value_FloatValue', 0.0), 4),
+        int(_get_float(node, f'value[{i}].value_Interp', 1.0)),
+    ) for i in indices)
+    sig = ('remapValue', (child_sig, plug), round(imin, 4), round(imax, 4),
+           round(omin, 4), round(omax, 4), v_sig)
+    if sig in _subgraph_cache or sig in pending:
+        return sig, None
+    ail = _get_bool(source, 'alphaIsLuminance', False) if use_file_alpha else False
+    ag = _get_float(source, 'alphaGain', 1.0) if use_file_alpha else 1.0
+    ao = _get_float(source, 'alphaOffset', 0.0) if use_file_alpha else 0.0
+    return sig, (arr, source_type, plug or '', ail, ag, ao, imin, imax, omin, omax,
+                 *_scalar_curve_lut(node, 'value'))
+
+
+def _replay_preblend_remap(node, ntype):
+    source, plug = _source_node(node, 'color' if ntype == 'remapHsv' else 'inputValue')
+    if source not in _sync_preblend_nodes:
+        return None
+    dep = _om_dep(source)
+    if dep is None or dep.typeName not in ('file', 'ramp'):
+        return None
+    source_type = dep.typeName
+    if source_type == 'file' and _detect_udim_tiles(source):
+        return None
+    if source_type == 'ramp' and _is_facing_ratio_ramp(source):
+        return None
+    # Warm-up takes the RGBA leaf before selecting a remap input channel.
+    _, arr, child_sig = _evaluate_color_source(source, out_plug='outColor')
+    if arr is None:
+        return None
+    sig, job = _plan_preblend_remap(node, ntype, source, source_type, plug, child_sig, arr, ())
+    if sig is None:
+        return None
+    if job is None:
+        const, result = _subgraph_cache[sig]
+    else:
+        result = _run_hsv_job(job) if ntype == 'remapHsv' else _run_rv_job(job)
+        const = (1.0, 1.0, 1.0)
+        _subgraph_cache[sig] = (const, result)
+    return const, result, sig
+
+
+def _has_gpu_preblend_layer(node):
+    if not rtx_enabled():
+        return False
+    for index in cmds.getAttr(f'{node}.inputs', multiIndices=True) or []:
+        if not _get_bool(node, f'inputs[{index}].isVisible', True):
+            continue
+        for attr in ('color', 'alpha'):
+            src, plug = _source_node(node, f'inputs[{index}].{attr}')
+            if src and _extract_world_proj_chain(src, out_plug=plug) is not None:
+                return True
+    return False
+
+
+def _collect_preblend_layers(node, depth):
+    # The warm-up enters each top-level layered texture at depth zero, then
+    # uses the ordinary traversal limit within that graph. Match that entry
+    # point when a wrapper requests an evicted composite during extraction.
+    if node in _collecting_layers:
+        return [], False, 0, 0
+    if (depth and not _collecting_layers and _active_udim_tile is None
+            and node in _sync_preblend_nodes and not _has_gpu_preblend_layer(node)):
+        depth = 0
+    _collecting_layers.add(node)
+    try:
+        return _collect_layered_texture(node, depth)
+    finally:
+        _collecting_layers.remove(node)
+
+
+def _preblend_layered_textures(used_sgs, warm=True):
     """Evaluate all uncached file/ramp/remapValue/remapHsv/layeredTexture graphs in parallel waves.
 
     Phase A (main thread, pure Maya attribute reads — zero heavy NumPy work): builds immutable plans.
@@ -3859,12 +4138,17 @@ def _preblend_layered_textures(used_sgs):
     except Exception:
         hist = cmds.ls(type=['file', 'ramp', 'remapValue', 'remapHsv', 'layeredTexture']) or []
     uniq_hist = list(dict.fromkeys(hist))
-    if not uniq_hist:
+    _sync_preblend_nodes.clear()
+    _sync_preblend_nodes.update(uniq_hist)
+    if not warm or not uniq_hist:
         return
 
-    acescg = _is_acescg_workspace()
     max_workers = min(12, os.cpu_count() or 8)
 
+    # These waves are optional: the same nodes are evaluated during material
+    # extraction when a speculative batch would retain too many image buffers.
+    wave_limit = min(work_budget_bytes() // 2, _subgraph_cache.limit, _sync_eval_cache.limit)
+    planned = 0
     # Wave 1: file + place2dTexture & 2D ramp nodes (pure leaves)
     file_jobs = {}
     ramp_jobs = {}
@@ -3889,6 +4173,12 @@ def _preblend_layered_textures(used_sgs):
                     continue
                 raw = _read_file_texture_rgba(node)
                 if raw is not None:
+                    repeat = max(abs(p2d[0]), abs(p2d[1]))
+                    output_bytes = (2048 ** 2 * 16 if repeat >= 6 else
+                                    1024 ** 2 * 16 if repeat > 2 else raw.nbytes)
+                    planned += raw.nbytes + 3 * output_bytes
+                    if planned > wave_limit:
+                        return
                     file_jobs[sig] = (raw, p2d)
             except Exception:
                 continue
@@ -3906,6 +4196,9 @@ def _preblend_layered_textures(used_sgs):
                 ramp_sig_map[node] = sig
                 if sig in _subgraph_cache or sig in ramp_jobs:
                     continue
+                planned += (256 if rtype in (0, 1) and abs(p2d[4]) < 1e-4 and abs(p2d[5]) < 1e-4 else 256 ** 2) * 64
+                if planned > wave_limit:
+                    return
                 ramp_jobs[sig] = (rtype, interp_mode, sorted(entries, key=lambda e: e[0]), p2d)
             except Exception:
                 continue
@@ -3990,143 +4283,27 @@ def _preblend_layered_textures(used_sgs):
             nt = cmds.nodeType(node)
         except Exception:
             continue
-        if nt == 'remapHsv':
-            try:
-                src_n, _ = _source_node(node, 'color')
-                if not src_n:
-                    continue
-                sig_in = file_sig_map.get(src_n) or ramp_sig_map.get(src_n)
-                if not sig_in or sig_in not in _subgraph_cache:
-                    continue
-                arr_in = _subgraph_cache[sig_in][1]
-                if arr_in is None:
-                    continue
-                sig = ('remapHsv', sig_in, _remap_hsv_sig(node))
-                hsv_node_sig_map[node] = sig
-                if sig in _subgraph_cache or sig in hsv_jobs:
-                    continue
-                imin = _get_float(node, 'inputMin', 0.0)
-                imax = _get_float(node, 'inputMax', 1.0)
-                omin = _get_float(node, 'outputMin', 0.0)
-                omax = _get_float(node, 'outputMax', 1.0)
-                h_lut, h_id = _scalar_curve_lut(node, 'hue')
-                s_lut, s_id = _scalar_curve_lut(node, 'saturation')
-                v_lut, v_id = _scalar_curve_lut(node, 'value')
-                hsv_jobs[sig] = (arr_in, imin, imax, omin, omax, h_lut, h_id, s_lut, s_id, v_lut, v_id)
-            except Exception:
+        if nt not in ('remapHsv', 'remapValue'):
+            continue
+        try:
+            source, plug = _source_node(node, 'color' if nt == 'remapHsv' else 'inputValue')
+            child_sig = file_sig_map.get(source) or ramp_sig_map.get(source)
+            base = _subgraph_cache.get(child_sig)
+            if base is None or base[1] is None:
                 continue
-        elif nt == 'remapValue':
-            try:
-                in_src, in_plug = _source_node(node, 'inputValue')
-                if not in_src:
-                    continue
-                sig_child = file_sig_map.get(in_src) or ramp_sig_map.get(in_src)
-                if not sig_child or sig_child not in _subgraph_cache:
-                    continue
-                arr_in = _subgraph_cache[sig_child][1]
-                if arr_in is None:
-                    continue
-                # Skip files whose alphaGain is driven by another upstream node (rare, falls back safely)
-                in_nt = cmds.nodeType(in_src)
-                use_alpha = ('Alpha' in (in_plug or ''))
-                if use_alpha and in_nt == 'file':
-                    ag_s, _ = _source_node(in_src, 'alphaGain')
-                    if ag_s:
-                        continue
-                sig_in = (sig_child, in_plug)
-                imin = _get_float(node, 'inputMin', 0.0)
-                imax = _get_float(node, 'inputMax', 1.0)
-                omin = _get_float(node, 'outputMin', 0.0)
-                omax = _get_float(node, 'outputMax', 1.0)
-                v_idx = cmds.getAttr(f'{node}.value', multiIndices=True) or []
-                v_sig = tuple(
-                    (
-                        round(_get_float(node, f'value[{i}].value_Position', 0.0), 4),
-                        round(_get_float(node, f'value[{i}].value_FloatValue', 0.0), 4),
-                        int(_get_float(node, f'value[{i}].value_Interp', 1.0)),
-                    )
-                    for i in v_idx
-                )
-                sig = ('remapValue', sig_in, round(imin, 4), round(imax, 4), round(omin, 4), round(omax, 4), v_sig)
-                rv_node_sig_map[node] = sig
-                if sig in _subgraph_cache or sig in rv_jobs:
-                    continue
-                v_lut, v_id = _scalar_curve_lut(node, 'value')
-                ail = _get_bool(in_src, 'alphaIsLuminance', False) if (use_alpha and in_nt == 'file') else False
-                ag = _get_float(in_src, 'alphaGain', 1.0) if (use_alpha and in_nt == 'file') else 1.0
-                ao = _get_float(in_src, 'alphaOffset', 0.0) if (use_alpha and in_nt == 'file') else 0.0
-                rv_jobs[sig] = (arr_in, in_nt, in_plug or '', ail, ag, ao, imin, imax, omin, omax, v_lut, v_id)
-            except Exception:
-                continue
-
-    def _run_hsv_job(job):
-        arr_in, imin, imax, omin, omax, h_lut, h_id, s_lut, s_id, v_lut, v_id = job
-        lib = _library
-        if lib is not None and hasattr(lib, 'rp_toon_remap_hsv_rgba'):
-            src_c = np.ascontiguousarray(arr_in, dtype=np.float32)
-            out = np.empty_like(src_c)
-            hl = np.ascontiguousarray(h_lut, dtype=np.float32) if (not h_id and h_lut is not None) else None
-            sl = np.ascontiguousarray(s_lut, dtype=np.float32) if (not s_id and s_lut is not None) else None
-            vl = np.ascontiguousarray(v_lut, dtype=np.float32) if (not v_id and v_lut is not None) else None
-            lib.rp_toon_remap_hsv_rgba(
-                src_c.ctypes.data, out.ctypes.data, int(src_c.shape[0] * src_c.shape[1]),
-                float(imin), float(imax), float(omin), float(omax),
-                hl.ctypes.data if hl is not None else None,
-                sl.ctypes.data if sl is not None else None,
-                vl.ctypes.data if vl is not None else None,
-            )
-            return out
-        out = arr_in.copy()
-        out[..., :3] = _apply_remap_hsv_fast(arr_in[..., :3], imin, imax, omin, omax, h_lut, h_id, s_lut, s_id, v_lut, v_id)
-        return out
-
-    def _run_rv_job(job):
-        arr_in, in_nt, plug, ail, ag, ao, imin, imax, omin, omax, v_lut, v_id = job
-        lib = _library
-        if lib is not None and hasattr(lib, 'rp_toon_remap_value_rgba'):
-            src_c = np.ascontiguousarray(arr_in, dtype=np.float32)
-            out = np.empty_like(src_c)
-            if 'Alpha' in plug:
-                ch_mode = 3 if in_nt == 'file' else 4
-            elif plug.endswith('G') or 'outColorG' in plug:
-                ch_mode = 1
-            elif plug.endswith('B') or 'outColorB' in plug:
-                ch_mode = 2
-            else:
-                ch_mode = 0
-            vl = np.ascontiguousarray(v_lut, dtype=np.float32) if (not v_id and v_lut is not None) else None
-            lib.rp_toon_remap_value_rgba(
-                src_c.ctypes.data, out.ctypes.data, int(src_c.shape[0] * src_c.shape[1]),
-                ch_mode, 1 if ail else 0, float(ag), float(ao),
-                float(imin), float(imax), float(omin), float(omax),
-                vl.ctypes.data if vl is not None else None,
-            )
-            return out
-        if 'Alpha' in plug:
-            if in_nt == 'file':
-                ch = (0.2126 * arr_in[..., 0] + 0.7152 * arr_in[..., 1] + 0.0722 * arr_in[..., 2]).astype(np.float32) if ail else arr_in[..., 3].astype(np.float32)
-                if abs(ag - 1.0) > 1e-5:
-                    ch = ch * np.float32(ag)
-                if abs(ao) > 1e-5:
-                    ch = ch + np.float32(ao)
-                ch = np.clip(ch, 0.0, 1.0)
-            else:
-                ch = np.clip(0.2126 * arr_in[..., 0] + 0.7152 * arr_in[..., 1] + 0.0722 * arr_in[..., 2], 0.0, 1.0).astype(np.float32)
-        elif plug.endswith('G') or 'outColorG' in plug:
-            ch = arr_in[..., 1].astype(np.float32)
-        elif plug.endswith('B') or 'outColorB' in plug:
-            ch = arr_in[..., 2].astype(np.float32)
-        else:
-            ch = arr_in[..., 0].astype(np.float32)
-        t = np.clip((ch - imin) / max(imax - imin, 1e-6), 0.0, 1.0)
-        cv = v_lut[np.clip(t * 511.0, 0.0, 511.0).astype(np.int32)] if (not v_id and v_lut is not None) else t
-        ov = (omin + cv * (omax - omin)).astype(np.float32)
-        out = np.empty((ch.shape[0], ch.shape[1], 4), dtype=np.float32)
-        out[..., 0] = ov
-        out[..., 1] = ov
-        out[..., 2] = ov
-        out[..., 3] = np.clip(ov, 0.0, 1.0)
-        return out
+            arr = base[1]
+            jobs, signatures = ((hsv_jobs, hsv_node_sig_map) if nt == 'remapHsv' else (rv_jobs, rv_node_sig_map))
+            source_type = 'file' if source in file_sig_map else 'ramp'
+            sig, job = _plan_preblend_remap(node, nt, source, source_type, plug, child_sig, arr, jobs)
+            if sig is not None:
+                signatures[node] = sig
+            if job is not None:
+                planned += arr.nbytes * 5
+                if planned > wave_limit:
+                    return
+                jobs[sig] = job
+        except Exception:
+            continue
 
     if hsv_jobs or rv_jobs:
         h_items = list(hsv_jobs.items())
@@ -4165,27 +4342,17 @@ def _preblend_layered_textures(used_sgs):
     for node in lt_nodes:
         try:
             # Skip CPU pre-bake when RTX is active and this layeredTexture uses GPU projLayers (fractal/projection/aiNoise/etc.)
-            if rtx_enabled():
-                lt_idxs = cmds.getAttr(f'{node}.inputs', multiIndices=True) or []
-                has_gpu_layer = False
-                for lidx in lt_idxs:
-                    if not _get_bool(node, f'inputs[{lidx}].isVisible', True):
-                        continue
-                    for ch_attr in (f'inputs[{lidx}].color', f'inputs[{lidx}].alpha'):
-                        ch_src, ch_plug = _source_node(node, ch_attr)
-                        if ch_src and _extract_world_proj_chain(ch_src, out_plug=ch_plug) is not None:
-                            has_gpu_layer = True
-                            break
-                    if has_gpu_layer:
-                        break
-                if has_gpu_layer:
-                    continue
-            active_layers, any_2d, th, tw = _collect_layered_texture(node, depth=0)
+            if _has_gpu_preblend_layer(node):
+                continue
+            active_layers, any_2d, th, tw = _collect_preblend_layers(node, depth=0)
             if not active_layers or not any_2d:
                 continue
             sig = ('layeredTexture', tuple((i, bm, cs, asig) for i, bm, _, _, cs, _, _, asig in active_layers))
             node_to_sig[node] = sig
             if sig not in _subgraph_cache and sig not in jobs:
+                planned += th * tw * 16 * 4 + sum(getattr(a, "nbytes", 0) for layer in active_layers for a in (layer[3], layer[6]))
+                if planned > wave_limit:
+                    return
                 jobs[sig] = (active_layers, th, tw)
         except Exception:
             continue
@@ -4229,7 +4396,12 @@ def _evaluate_color_source(node, depth=0, out_plug=None):
         if ep is not None:
             return ep
 
-    res = _evaluate_color_source_impl(node, ntype, depth, out_plug)
+    res = None
+    if (_in_sync_eval and node in _sync_preblend_nodes and _active_udim_tile is None
+            and (ntype == 'remapHsv' or (ntype == 'remapValue' and ep_key == 'outValue'))):
+        res = _replay_preblend_remap(node, ntype)
+    if res is None:
+        res = _evaluate_color_source_impl(node, ntype, depth, out_plug)
     if _in_sync_eval and res is not None:
         ep_key = _eval_cache_plug_key(ntype, out_plug)
         ck = (node, ep_key) if _active_udim_tile is None else (node, ep_key, _active_udim_tile)
@@ -5056,7 +5228,7 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
         ep = _sync_eval_cache.get((node, None))
         if ep is not None:
             return ep
-        active_layers, any_2d, target_h, target_w = _collect_layered_texture(node, depth)
+        active_layers, any_2d, target_h, target_w = _collect_preblend_layers(node, depth)
         if not active_layers:
             return (0.0, 0.0, 0.0), None, ('lt_empty',)
 
@@ -10220,9 +10392,8 @@ def sync(force=False):
                         full_sgs.add(sg)
                 if full_sgs:
                     file_sgs = full_sgs & _dirty_sgs_has_file
-                    if file_sgs:
-                        _predecode_scene_textures(file_sgs)
-                    _preblend_layered_textures(full_sgs)
+                    warm = not file_sgs or _predecode_scene_textures(file_sgs)
+                    _preblend_layered_textures(full_sgs, warm=warm)
                     for sg in full_sgs:
                         uv1_set = _last_sg_uv1_nodes.get(sg)
                         uv1_key = tuple(sorted(uv1_set)) if uv1_set else ()
@@ -10236,6 +10407,7 @@ def sync(force=False):
                         updated_specs.append((sg, _sg_to_bucket_idx[sg], spec))
             finally:
                 _in_sync_eval = False
+                _sync_preblend_nodes.clear()
                 _sync_eval_cache.clear()
                 _sync_dep_cache.clear()
                 _sync_udim_cache.clear()
@@ -10397,8 +10569,8 @@ def sync(force=False):
     _in_sync_eval = True
     try:
         if sgs_to_extract:
-            _predecode_scene_textures(sgs_to_extract)
-            _preblend_layered_textures(sgs_to_extract)
+            warm = _predecode_scene_textures(sgs_to_extract)
+            _preblend_layered_textures(sgs_to_extract, warm=warm)
 
         sg_specs = {}
         for sg in used_sgs:
@@ -10415,6 +10587,7 @@ def sync(force=False):
                 sg_specs[sg] = spec
     finally:
         _in_sync_eval = False
+        _sync_preblend_nodes.clear()
         _sync_eval_cache.clear()
         _sync_dep_cache.clear()
         _sync_stat_cache.clear()

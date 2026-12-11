@@ -301,12 +301,29 @@ def show():
         ),
         align='left', wordWrap=True, height=34,
     )
+    providers = ('NVIDIA DLSS', 'AMD FSR', 'Intel XeSS')
+    provider = toon_viewport.rtx_upscaler()
+    provider_control = cmds.optionMenuGrp('reaPencilPreviewRtxUpscalerControl',
+                                          label=label('RTX upscaler', 'RTX 업스케일러'))
+    for name in providers:
+        cmds.menuItem(label=name)
+    cmds.optionMenuGrp(provider_control, e=True, select=provider + 1)
+    def select_provider(*_):
+        which = cmds.optionMenuGrp(provider_control, q=True, select=True) - 1
+        toon_viewport.set_rtx_upscaler(which)
+        cmds.refresh(force=True)
+        from maya import utils
+        utils.executeDeferred(show)
+    cmds.optionMenuGrp(provider_control, e=True, changeCommand=select_provider)
+
     denoise_items = (
         (3, label('NVIDIA DLSS Ray Reconstruction (AI Unified · Recommended)', 'NVIDIA DLSS Ray Reconstruction (AI 디노이즈+업스케일 통합 · 권장)')),
         (2, label('Hybrid: GPU Fast + AI OIDN', '하이브리드: GPU 고속 + AI OIDN')),
         (1, label('GPU Fast Only (v08 Dual-Channel A-Trous)', 'GPU 고속만 사용 (v08 À-Trous)')),
         (0, label('Off (No Denoise - Raw Noise)', '완전 끄기 (디노이즈 없음 · 원본 노이즈)')),
     )
+    if provider != 0:
+        denoise_items = denoise_items[1:]
     rtx_dn = cmds.optionMenuGrp('reaPencilPreviewRtxDenoiseModeControl', label=label('RTX denoiser mode', 'RTX 디노이저 모드'))
     for _, item_label in denoise_items:
         cmds.menuItem(label=item_label)
@@ -321,10 +338,12 @@ def show():
     cmds.optionMenuGrp(rtx_dn, e=True, changeCommand=_on_rtx_dn)
     rr_st = toon_viewport.rtx_dlss_rr_status()
     oidn_st = toon_viewport.rtx_oidn_status()
-    if rr_st == 1:
+    if provider != 0 and cur_dn == 3:
+        oidn_msg = label("Hybrid denoising is used with this upscaler.", "이 업스케일러에서는 하이브리드 디노이즈를 사용합니다.")
+    elif rr_st == 1 and provider == 0:
         oidn_msg = label('Ray Reconstruction (RR2) active — unified GPU AI denoise + upscale (no OIDN CPU round-trip).',
                          'Ray Reconstruction (RR2) 활성 — GPU 단일 AI 패스로 디노이즈+업스케일 통합 처리 (최고속)')
-    elif rr_st == -1:
+    elif rr_st == -1 and provider == 0:
         oidn_msg = label('Ray Reconstruction (nvngx_dlssd.dll) detected — auto-activates on RTX start.',
                          'Ray Reconstruction (nvngx_dlssd.dll) 설치 감지됨 — RTX 시작 시 자동 활성')
     elif oidn_st == 3:
@@ -351,20 +370,33 @@ def show():
         (4, label('Performance (50% -> 100% · Preset M, Recommended)', '성능 / Performance (50% → 100% · Preset M, 권장)')),
         (5, label('Ultra Performance (33% -> 100% · Preset L)', '울트라 성능 / Ultra Perf (33% → 100% · Preset L)')),
     )
-    rtx_dlss = cmds.optionMenuGrp('reaPencilPreviewRtxDlssModeControl', label=label('NVIDIA DLSS 4.5+ mode', 'NVIDIA DLSS 4.5+ 모드'))
+    if provider != 0:
+        dlss_items = tuple(enumerate((
+            label('Off', '끄기'), label('Native AA', '네이티브 AA'), label('Quality', '품질'),
+            label('Balanced', '균형'), label('Performance', '성능'), label('Ultra Performance', '울트라 성능'))))
+    rtx_dlss = cmds.optionMenuGrp('reaPencilPreviewRtxDlssModeControl',
+                                  label=providers[provider] + ' ' + label('quality', '품질'))
     for _, item_label in dlss_items:
         cmds.menuItem(label=item_label)
-    cur_dlss = toon_viewport.rtx_dlss_mode()
+    cur_dlss = toon_viewport.upscale_quality()
     cur_dlss_idx = next((idx + 1 for idx, (m, _) in enumerate(dlss_items) if m == cur_dlss), 5)
     cmds.optionMenuGrp(rtx_dlss, e=True, select=cur_dlss_idx)
     def _on_rtx_dlss(*_):
         sel_idx = int(cmds.optionMenuGrp(rtx_dlss, q=True, select=True)) - 1
         mode = dlss_items[sel_idx][0] if 0 <= sel_idx < len(dlss_items) else 4
-        toon_viewport.set_rtx_dlss_mode(mode)
+        toon_viewport.set_upscale_quality(mode)
         cmds.refresh(force=True)
     cmds.optionMenuGrp(rtx_dlss, e=True, changeCommand=_on_rtx_dlss)
     dlss_st = toon_viewport.rtx_dlss_status()
-    if dlss_st == 1:
+    if provider:
+        active = toon_viewport.upscaler_status()
+        if active == 1:
+            dlss_msg = providers[provider] + label(' is active.', ' 활성')
+        elif active < 0:
+            dlss_msg = toon_viewport.upscaler_info() or label('Upscaler unavailable.', '업스케일러를 사용할 수 없습니다.')
+        else:
+            dlss_msg = label('Upscaling starts in the RTX viewport.', 'RTX 뷰포트에서 업스케일링이 시작됩니다.')
+    elif dlss_st == 1:
         dlss_msg = label('DLSS 4.5+ Super Resolution active (RTX 2nd-Gen Transformer K/L/M).',
                          'DLSS 4.5+ 업스케일 활성 (RTX 2세대 Transformer K/L/M · 4배 적은 광선으로 선명한 출력)')
     elif dlss_st == -1:
@@ -381,21 +413,28 @@ def show():
     fg_gpu_name = toon_viewport.rtx_gpu_name()
     fg_gpu_series = toon_viewport.rtx_gpu_series()
     fg_raw_info = toon_viewport.rtx_dlss_fg_info()
-    fg_items = dlss_fg.mode_menu_items(fg_max_mult, lang=i18n.language())
+    if provider == 1:
+        fg_max_mult = 2
+        fg_items = [(0, label('Off', '끄기')), (1, label('Auto', '자동')), (2, '2×')]
+    elif provider == 2:
+        fg_max_mult = 1
+        fg_items = [(0, label('Off', '끄기'))]
+    else:
+        fg_items = dlss_fg.mode_menu_items(fg_max_mult, lang=i18n.language())
     rtx_fg = cmds.optionMenuGrp(
         'reaPencilPreviewRtxDlssFgModeControl',
-        label=label('DLSS Frame Generation (Playback)', 'DLSS 프레임 생성 (플레이백)'),
+        label=label('Frame generation (playback)', '프레임 생성 (재생)'),
         enable=(fg_max_mult >= 2),
     )
     for _, item_label in fg_items:
         cmds.menuItem(label=item_label)
-    cur_fg = dlss_fg.clamp_fg_mode(toon_viewport.rtx_dlss_fg_mode(), fg_max_mult)
+    cur_fg = dlss_fg.clamp_fg_mode(toon_viewport.playback_fg_mode(), fg_max_mult)
     cur_fg_idx = next((idx + 1 for idx, (m, _) in enumerate(fg_items) if m == cur_fg), 1)
     cmds.optionMenuGrp(rtx_fg, e=True, select=cur_fg_idx)
     def _on_rtx_fg(*_):
         sel_idx = int(cmds.optionMenuGrp(rtx_fg, q=True, select=True)) - 1
         mode = fg_items[sel_idx][0] if 0 <= sel_idx < len(fg_items) else 0
-        toon_viewport.set_rtx_dlss_fg_mode(mode)
+        toon_viewport.set_playback_fg_mode(mode)
         cmds.refresh(force=True)
     cmds.optionMenuGrp(rtx_fg, e=True, changeCommand=_on_rtx_fg)
     fg_msg = dlss_fg.format_fg_status(
@@ -407,6 +446,11 @@ def show():
         raw_info=fg_raw_info,
         lang=i18n.language(),
     )
+    if provider == 1:
+        fg_msg = label('FSR interpolates one frame between rendered frames during playback.',
+                       '재생 중 FSR이 렌더된 두 프레임 사이에 한 프레임을 생성합니다.')
+    elif provider == 2:
+        fg_msg = label('XeSS Super Resolution', 'XeSS 초해상도')
     cmds.text('reaPencilPreviewRtxDlssFgStatusText', label=fg_msg, align='left', wordWrap=True, height=32)
     orbit_items = (
         (0, label('Off (Keep full quality while orbiting)', '끄기 (회전 중 원본 품질 유지)')),

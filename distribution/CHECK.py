@@ -45,6 +45,8 @@ try:
     settings=maya_scene.load_settings();settings.update(enabled_smooth_mesh=True,width=160,height=120)
     maya_scene.save_settings(settings)
     cmds.select([a,b]);cmds.viewFit('persp',animate=False);cmds.select(clear=True)
+    from reatoon import retained_viewport
+    retained_viewport.set_viewport_intersections(True)
     print('Checking GPU intersections and outlines...',flush=True)
     data=viewport.build_draw_data(maya_scene._dag('perspShape'))
     report['checks']['gpu']=data.report

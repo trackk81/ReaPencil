@@ -1,3 +1,31 @@
+Intel Xe Super Sampling (XeSS) SDK 3.0.2
+Copyright (C) 2025 Intel Corporation.
+ReaPencil uses the unmodified Intel XeSS Super Resolution runtime, libxess.dll.
+Use and redistribution of this runtime are subject to the Intel Simplified
+Software License (October 2022) and the applicable third-party terms in:
+THIRD_PARTY_LICENSES/intel-xess-sdk-3.0.2/LICENSE.txt
+THIRD_PARTY_LICENSES/intel-xess-sdk-3.0.2/third-party-programs.txt
+SDK source: https://github.com/intel/xess/releases/tag/v3.0.2
+
+AMD FSR SDK 2.4.0
+Copyright (C) Advanced Micro Devices, Inc. All rights reserved.
+ReaPencil uses the signed DirectX 12 upscaler and frame-generation runtimes:
+amd_fidelityfx_upscaler_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll.
+The vendor license identifies the terms for each file, including the FSR API
+headers used to build ReaPencil. The accompanying notices are in:
+THIRD_PARTY_LICENSES/amd-fsr-sdk-2.4.0/LICENSE.md
+THIRD_PARTY_LICENSES/amd-fsr-sdk-2.4.0/3rdpartynotice.md
+SDK source: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.4.0
+
+NVIDIA DLSS SDK 310.9.16
+The Windows distribution includes NVIDIA DLSS Super Resolution, Ray
+Reconstruction and Frame Generation. Copyright NVIDIA Corporation.
+The included nvngx_dlss.dll, nvngx_dlssd.dll and nvngx_dlssg.dll are
+licensed for use with ReaPencil under the NVIDIA RTX SDKs License and
+the NVIDIA RTX Supplement contained in:
+THIRD_PARTY_LICENSES/nvidia-dlss-sdk-310.9.16/LICENSE.txt
+SDK source: https://github.com/NVIDIA/DLSS/releases/tag/v310.9.16
+
 Offline accelerator wheels: numba 0.61.2 and llvmlite 0.44.0 (CPython 3.11 Windows x64).
 Downloaded from the public PyPI distribution using pinned versions.
 Wheel contents are unmodified; upstream copyright and license notices are retained.

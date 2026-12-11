@@ -317,6 +317,7 @@ struct RtxFrameParams {
     float indirectClamp = 12.0f;
     bool enableDenoise = true;
     uint32_t denoiseMode = 3;      // 0=Off, 1=GPU A-Trous, 2=Hybrid (GPU A-Trous + Intel OIDN AI), 3=NVIDIA DLSS Ray Reconstruction
+    uint32_t upscaler = 0;         // 0=NVIDIA DLSS, 1=AMD FSR, 2=Intel XeSS
     uint32_t dlssMode = 0;         // 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)
     bool inInteraction = false;    // true while camera/object dragging -> always use fast GPU A-Trous / 1-spp RR
     uint32_t orbitBoostMode = 1;   // 0=Off (full quality), 1=Fast Orbit (fast rays, 0 extra VRAM), 2=Hybrid 120fps (Fast Orbit + Async 3D Reprojection)
@@ -343,6 +344,9 @@ struct RtxFrameParams {
     bool inPlayback = false;          // true during Maya timeline playback
     uint32_t dlssFgMultiplier = 1;    // 1=Off, 2..6=total frame multiplier (generates M-1 intermediate frames)
     bool dlssFgReset = false;         // true on playback start / loop wrap / scrub jump / discontinuity
+    float fgFrameTimeMs = 16.667f;    // Time between real viewport playback frames.
+    uint64_t cameraViewId = 0;        // Changes on Maya panel, camera DAG instance or projection type switch.
+    bool fgUseSceneMotion = false;    // Renderer owns this image's animated geometry.
     float camRight[3] = { 1.0f, 0.0f, 0.0f };
     float camUp[3] = { 0.0f, 1.0f, 0.0f };
     float camFwd[3] = { 0.0f, 0.0f, -1.0f };
@@ -436,6 +440,8 @@ public:
     static bool probeOidnInstalled(const std::string& hintDir = "");
 
     // NVIDIA DLSS 4.5+ (Super Resolution K/L/M & Ray Reconstruction RR2) status
+    int upscalerStatus(uint32_t provider) const;
+    const std::string& altUpscalerInfo() const;
     bool isDlssAvailable() const;
     bool isDlssRrAvailable() const;
     const std::string& dlssStatusString() const;
@@ -444,6 +450,7 @@ public:
 
     // NVIDIA DLSS Frame Generation (DLSS-G / Multi Frame Generation) status & outputs
     bool isDlssFgAvailable() const;
+    bool isFsrFgAvailable() const;
     int dlssFgMaxMultiplier() const;
     const std::string& dlssFgStatusString() const;
     const std::string& dlssFgLastDiag() const;

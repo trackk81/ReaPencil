@@ -1,3 +1,7 @@
 scripts/** -text
 plug-ins/** -text
 rendererDesc/** -text
+native/fsr_sdk/** -text
+THIRD_PARTY_LICENSES/amd-fsr-sdk-2.4.0/** -text
+THIRD_PARTY_LICENSES/intel-xess-sdk-3.0.2/** -text
+THIRD_PARTY_LICENSES/nvidia-dlss-sdk-310.9.16/** -text

@@ -1257,6 +1257,8 @@ static uint32_t gRtxBatchSpp = 64;
 static uint32_t gRtxMaxBounces = 5;
 static bool gRtxDenoise = true;
 static uint32_t gRtxDenoiseMode = 3; // 0=Off, 1=GPU A-Trous, 2=Hybrid (GPU A-Trous + Intel OIDN AI), 3=NVIDIA DLSS Ray Reconstruction (RR2)
+static uint32_t gRtxUpscaler = 0; // 0 = DLSS, 1 = FSR, 2 = XeSS.
+static uint64_t gFsrFgPresented = 0;
 static uint32_t gRtxDlssMode = 4;    // 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)
 static uint32_t gRtxDlssFgMode = 0;  // 0=Off, 1=Auto (Match Display Hz), 2=2x, 3=3x, 4=4x, 5=5x, 6=6x (Playback only)
 static uint32_t gRtxOrbitBoostMode = 1; // 0=Off (full quality), 1=Fast Orbit (fast rays, 0 extra VRAM), 2=Hybrid 120fps (Fast Orbit + Async 3D Reprojection)
@@ -1312,6 +1314,10 @@ struct RtxFgBurstState {
 
 static bool gUseFullViewportFgThisFrame = false;
 static std::string gSetupPanelNameThisFrame;
+static uint64_t gCameraViewId = 0;
+static std::string gTemporalPanel;
+static MDagPath gTemporalCamera;
+static bool gTemporalOrtho = false;
 static GLuint gFullFgProg = 0;
 static GLint gFullFgLocColor = -1;
 static GLint gFullFgLocDepth = -1;
@@ -10986,6 +10992,16 @@ static bool ensureRtxEngineInitialized() {
     return gRtxEngine.isAvailable();
 }
 
+static int fullViewportFgMultiplierLimit() {
+    if (gRtxUpscaler == 1u) {
+        if (!gRtxCamBasisValid || gRtxCamIsOrtho) return 1;
+        gRtxAsync.waitIdle();
+        return gRtxEngine.isFsrFgAvailable() ? 2 : 1;
+    }
+    if (gRtxUpscaler == 0u && gRtxEngine.isDlssFgAvailable()) return gRtxEngine.dlssFgMaxMultiplier();
+    return 1;
+}
+
 static bool syncRtxSceneFromMaya(
     const MString& destination,
     bool frameIsoActive,
@@ -13444,6 +13460,8 @@ public:
             fp.maxBounces = std::max(std::max(gRtxMaxBounces, arnDiffDepth + arnSpecDepth + 1u), arnTransDepth + 2u);
             fp.enableDenoise = gRtxDenoise && (gRtxDenoiseMode != 0u);
             fp.denoiseMode = gRtxDenoise ? gRtxDenoiseMode : 0u;
+            fp.upscaler = gRtxUpscaler;
+            fp.cameraViewId = gCameraViewId;
             fp.dlssMode = gRtxDlssMode;
             fp.orbitBoostMode = gRtxOrbitBoostMode;
 
@@ -13505,7 +13523,7 @@ public:
             // Resolve active DLSS Frame Generation multiplier (playback-only!)
             // When FullViewportFgPass handles FG post-composite (aiToon/hybrid), keep internal RTX FG disabled (1x)
             // so DLSS-G runs ONCE on the full unified viewport image (RTX + aiToon + non-toon + fog)!
-            const int fgMaxMult = gRtxEngine.isDlssFgAvailable() ? gRtxEngine.dlssFgMaxMultiplier() : 1;
+            const int fgMaxMult = (gRtxUpscaler == 0u && gRtxEngine.isDlssFgAvailable()) ? gRtxEngine.dlssFgMaxMultiplier() : 1;
             const uint32_t fgMult = (!gUseFullViewportFgThisFrame && isPlaying && isInteractive && gRtxDlssFgMode != 0u && fgMaxMult >= 2 && vw >= 64 && vh >= 64)
                 ? resolveDlssFgMultiplier(gRtxDlssFgMode, fgMaxMult, gRtxPlaybackEmaIntervalMs, getPrimaryDisplayHz(), gRtxPlaybackRealRenderMs)
                 : 1u;
@@ -13514,6 +13532,7 @@ public:
             }
             const bool dlssFgActive = (fgMult >= 2u);
             fp.dlssFgMultiplier = fgMult;
+            fp.fgUseSceneMotion = gRtxUpscaler == 1u && gUseFullViewportFgThisFrame;
             fp.dlssFgReset = fgDiscontinuity;
             fp.fgFillBgOnMiss = dlssFgActive && rtxOwnsAllShaded && (gRtxHandlesAiToon || !gHasAiToonBuckets);
             fp.fgBgGradient = gRtxBgGradient;
@@ -13530,8 +13549,10 @@ public:
 
             // Dynamic Resolution (50% during drag when DLSS & DLSS-FG are off; 40% when Orbit Boost is active & DLSS is off)
             bool dlssActive = (!gUseRaytracedDofThisFrame) &&
-                              (((gRtxDlssMode >= 1u && gRtxDlssMode <= 5u && gRtxEngine.isDlssAvailable()) ||
-                                (gRtxDenoise && gRtxDenoiseMode == 3u && gRtxEngine.isDlssRrAvailable())) &&
+                              (((gRtxDlssMode >= 1u && gRtxDlssMode <= 5u &&
+                                 (gRtxUpscaler ? ((gRtxUpscaler != 1u || !gRtxCamIsOrtho) && gRtxEngine.upscalerStatus(gRtxUpscaler) >= 0)
+                                               : gRtxEngine.isDlssAvailable())) ||
+                                (gRtxUpscaler == 0u && gRtxDenoise && gRtxDenoiseMode == 3u && gRtxEngine.isDlssRrAvailable())) &&
                                vw >= 64 && vh >= 64);
             useHalfRes = (!dlssActive) && (!dlssFgActive) && isInteractive && (gRtxDynamicResEnabled || gRtxOrbitBoostMode >= 1u) && inFastMotion && vw >= 256 && vh >= 256;
             float dynScale = (gRtxOrbitBoostMode >= 1u) ? 0.40f : 0.50f;
@@ -14913,7 +14934,7 @@ public:
         if (!gUseFullViewportFgThisFrame && !(gRtxFgPresentingSubFrame && gRtxFgBurst.isFullViewport)) {
             return MS::kSuccess;
         }
-        if (!gRtxEngine.isAvailable() || !gRtxEngine.isDlssFgAvailable()) return MS::kSuccess;
+        if (!gRtxEngine.isAvailable() || fullViewportFgMultiplierLimit() < 2) return MS::kSuccess;
         if (!ensureFullFgGlPipeline()) return MS::kSuccess;
 
         auto tFgPassStart = std::chrono::steady_clock::now();
@@ -15115,7 +15136,7 @@ public:
         auto tNow = std::chrono::steady_clock::now();
         const bool fgDiscontinuity = computePlaybackFgDiscontinuity(curTimelineVal, enteredPlayback, tNow);
 
-        const int fgMaxMult = gRtxEngine.dlssFgMaxMultiplier();
+        const int fgMaxMult = fullViewportFgMultiplierLimit();
         const uint32_t fgMult = (fgMaxMult >= 2)
             ? resolveDlssFgMultiplier(gRtxDlssFgMode, fgMaxMult, gRtxPlaybackEmaIntervalMs, getPrimaryDisplayHz(), gRtxPlaybackRealRenderMs)
             : 1u;
@@ -15166,6 +15187,10 @@ public:
         }
         fp.dlssFgMultiplier = fgMult;
         fp.dlssFgReset = fgDiscontinuity;
+        fp.upscaler = gRtxUpscaler;
+        fp.cameraViewId = gCameraViewId;
+        fp.fgFrameTimeMs = static_cast<float>(gRtxPlaybackEmaIntervalMs);
+        fp.fgUseSceneMotion = gRtxActiveThisFrame && gRtxHandlesAiToon && !gRtxLastFrameReprojected;
 
         // GPU-only resolve/copy of Maya viewport color (RGBA16F) & depth into single-sampled gFullFgResolveFbo
         // (works identically for both MSAA 8x and non-MSAA FBOs, with zero CPU stalls!).
@@ -15177,7 +15202,7 @@ public:
         GLenum blitDepErr = GL_NO_ERROR;
         bool resolveReady = false;
         const bool canFboBlit = (gGl.genFramebuffers && gGl.bindFramebuffer && gGl.framebufferTexture2D && gGl.blitFramebuffer);
-        const bool wantZeroCopyFg = canFboBlit && !gFullFgZcDisabled && gFullFgCopyProg != 0u &&
+        const bool wantZeroCopyFg = gRtxUpscaler == 0u && canFboBlit && !gFullFgZcDisabled && gFullFgCopyProg != 0u &&
                                     gGl.drawBuffers != nullptr && gGl.checkFramebufferStatus != nullptr &&
                                     gGlInterop.isAvailable();
 
@@ -15452,7 +15477,15 @@ public:
             }
         }
 
-        // Fallback CPU path (used only when GL_EXT_memory_object Zero-Copy interop is unavailable)
+        // The FSR path stages the composited color and depth. Invalid captures
+        // leave Maya's original frame in place and reset temporal history.
+        if (gRtxUpscaler == 1u && sampleBufs > 0 && (!resolveReady || blitDepErr != GL_NO_ERROR)) {
+            gRtxEngine.resetFrameGen();
+            restoreGl();
+            return MS::kSuccess;
+        }
+        if (gRtxUpscaler == 1u) while (glGetError() != GL_NO_ERROR) {}
+
         gFullFgReadColor.resize(static_cast<size_t>(uw) * uh * 4u);
         gFullFgReadDepth.resize(static_cast<size_t>(uw) * uh);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -15479,7 +15512,12 @@ public:
         }
         auto tFgDepEnd = std::chrono::steady_clock::now();
 
-        // Run NVIDIA DLSS-G on the unified composited viewport (RTX + aiToon + non-toon + fog)
+        if (gRtxUpscaler == 1u && glGetError() != GL_NO_ERROR) {
+            gRtxEngine.resetFrameGen();
+            restoreGl();
+            return MS::kSuccess;
+        }
+        // Interpolate the shaded image before Maya composites its UI and HUD.
         gRtxAsync.waitIdle();
         bool extOk = gRtxEngine.evaluateExternalFrameGen(gFullFgReadColor.data(), gFullFgReadDepth.data(), uw, uh, fp, fgDiscontinuity);
         auto tFgNgxEnd = std::chrono::steady_clock::now();
@@ -15532,6 +15570,7 @@ public:
 
                     // Display interpolated G1 right now over color buffer (keeping live FBO depth intact for UI/HUD!)
                     drawFullQuad(g0Ptr, g0W, g0H, nullptr, 0u, 0u, false);
+                    if (gRtxUpscaler == 1u && glGetError() == GL_NO_ERROR) ++gFsrFgPresented;
                     auto tFgDrawEnd = std::chrono::steady_clock::now();
                     restoreGl();
                     {
@@ -17206,6 +17245,19 @@ public:
             return MS::kSuccess;
         }
 
+        // Histories and deferred images can only be reused by the same view.
+        const MDagPath currentCamera = gHasMainCam ? gMainCam.mCameraPath : MDagPath();
+        const bool ortho = gRtxCamBasisValid && gRtxCamIsOrtho;
+        if (!gCameraViewId || gTemporalPanel != panelStr || !(gTemporalCamera == currentCamera) || gTemporalOrtho != ortho) {
+            gRtxAsync.waitIdle();
+            gRtxAsync.discardCompleted();
+            gRtxGlValid = false;
+            clearFgPlaybackState();
+            ++gCameraViewId;
+            gTemporalPanel = panelStr;
+            gTemporalCamera = currentCamera;
+            gTemporalOrtho = ortho;
+        }
         // Ultra-fast DLSS Frame Generation paced sub-frame presentation (~0.3-1.0ms):
         // Skips Maya scene/light/BVH sync & DX12 raytracing (and skips VP2 toon passes in full-viewport mode!)
         gRtxFgPresentingSubFrame = false;
@@ -17429,8 +17481,8 @@ public:
             // alpha outlines, post-DOF, or Post-Process so meshes + outlines + effects interpolate seamlessly together!
             const bool rtxHandlesAllScene = gRtxActiveThisFrame && gRtxHandlesAiToon;
             if (isPlayingNow && isInteractiveSetup && gRtxDlssFgMode != 0u &&
-                (!gRtxActiveThisFrame || (!rtxHandlesAllScene && (gHasAiToonBuckets || gHasNonToonObjects)) || volFogActive || gRtxEngine.hasVolumeMesh() || gAlphaMode || gUsePostDofThisFrame || gPostProcess.enabled != 0 || drawLinesBeforeFx)) {
-                if (ensureRtxEngineInitialized() && gRtxEngine.isDlssFgAvailable() && gRtxEngine.dlssFgMaxMultiplier() >= 2) {
+                (gRtxUpscaler == 1u || !gRtxActiveThisFrame || (!rtxHandlesAllScene && (gHasAiToonBuckets || gHasNonToonObjects)) || volFogActive || gRtxEngine.hasVolumeMesh() || gAlphaMode || gUsePostDofThisFrame || gPostProcess.enabled != 0 || drawLinesBeforeFx)) {
+                if (ensureRtxEngineInitialized() && fullViewportFgMultiplierLimit() >= 2) {
                     gUseFullViewportFgThisFrame = true;
                 }
             }
@@ -17701,7 +17753,7 @@ public:
                 gUsePostDofThisFrame = true;
             }
             if (isPlayingNow && isInteractiveSetup && gRtxDlssFgMode != 0u) {
-                if (ensureRtxEngineInitialized() && gRtxEngine.isDlssFgAvailable() && gRtxEngine.dlssFgMaxMultiplier() >= 2) {
+                if (ensureRtxEngineInitialized() && fullViewportFgMultiplierLimit() >= 2) {
                     gUseFullViewportFgThisFrame = true;
                 }
             }
@@ -17737,7 +17789,7 @@ public:
                 gUsePostDofThisFrame = true;
             }
             if (isPlayingNow && isInteractiveSetup && gRtxDlssFgMode != 0u) {
-                if (ensureRtxEngineInitialized() && gRtxEngine.isDlssFgAvailable() && gRtxEngine.dlssFgMaxMultiplier() >= 2) {
+                if (ensureRtxEngineInitialized() && fullViewportFgMultiplierLimit() >= 2) {
                     gUseFullViewportFgThisFrame = true;
                 }
             }
@@ -17759,7 +17811,7 @@ public:
                 gUsePostDofThisFrame = true;
             }
             if (isPlayingNow && isInteractiveSetup && gRtxDlssFgMode != 0u) {
-                if (ensureRtxEngineInitialized() && gRtxEngine.isDlssFgAvailable() && gRtxEngine.dlssFgMaxMultiplier() >= 2) {
+                if (ensureRtxEngineInitialized() && fullViewportFgMultiplierLimit() >= 2) {
                     gUseFullViewportFgThisFrame = true;
                 }
             }
@@ -18737,6 +18789,32 @@ extern "C" __declspec(dllexport) int rp_toon_rtx_oidn_status() {
     return reatoon_rtx::RtxEngine::probeOidnInstalled(hintDir) ? -1 : 0;
 }
 
+extern "C" __declspec(dllexport) void rp_toon_set_rtx_upscaler(int provider) {
+    const uint32_t value = (provider == 1 || provider == 2) ? static_cast<uint32_t>(provider) : 0u;
+    if (value == gRtxUpscaler) return;
+    gRtxAsync.waitIdle();
+    gRtxAsync.discardCompleted();
+    clearFgPlaybackState();
+    gRtxUpscaler = value;
+    gRtxGlValid = false;
+    gRtxEngine.resetAccumulation();
+}
+
+extern "C" __declspec(dllexport) int rp_toon_rtx_upscaler_status() {
+    if (!gRtxEngine.isAvailable() || gRtxDlssMode == 0u) return 0;
+    return gRtxEngine.upscalerStatus(gRtxUpscaler);
+}
+
+extern "C" __declspec(dllexport) const char* rp_toon_rtx_upscaler_info() {
+    if (!gRtxEngine.isAvailable()) return "Waiting for RTX initialization";
+    if (gRtxUpscaler == 0u) return gRtxEngine.dlssStatusString().c_str();
+    return gRtxEngine.altUpscalerInfo().c_str();
+}
+
+extern "C" __declspec(dllexport) uint64_t rp_toon_rtx_fsr_fg_presented() {
+    return gFsrFgPresented;
+}
+
 extern "C" __declspec(dllexport) void rp_toon_set_rtx_dlss_mode(int mode) {
     uint32_t m = (mode <= 0) ? 0u : static_cast<uint32_t>(std::min(mode, 5));
     if (gRtxDlssMode != m) {
@@ -18805,6 +18883,8 @@ extern "C" __declspec(dllexport) int rp_toon_rtx_dlss_rr_status() {
 extern "C" __declspec(dllexport) void rp_toon_set_rtx_dlss_fg_mode(int mode) {
     uint32_t m = (mode <= 0) ? 0u : static_cast<uint32_t>(std::min(mode, 6));
     if (gRtxDlssFgMode != m) {
+        gRtxAsync.waitIdle();
+        flushFgInteropHoldIfNeeded();
         gRtxDlssFgMode = m;
         gRtxFgBurst.clear();
         gRtxFgPresentingSubFrame = false;

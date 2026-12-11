@@ -9,3 +9,6 @@ plug-ins/2025/nvngx_dlss.dll
 plug-ins/2025/nvngx_dlssd.dll
 plug-ins/2025/nvngx_dlssg.dll
 native/dlss/
+plug-ins/2025/amd_fidelityfx_upscaler_dx12.dll
+plug-ins/2025/amd_fidelityfx_framegeneration_dx12.dll
+plug-ins/2025/libxess.dll

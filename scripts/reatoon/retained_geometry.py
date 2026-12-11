@@ -314,13 +314,15 @@ def candidates(mesh,face_styles,styles,selected_edges=None,cache=None,defer_nonm
         det=float(np.linalg.det(m3))
         if abs(det)>1e-12 and (not has_crease_style or _is_uniform_scale(m3)):
             inv3=np.linalg.inv(m3)
-            local_pts=np.ascontiguousarray((pts-mat[3,:3])@inv3,np.float64)
+            # Axis-wise contractions keep these three-component transforms out of
+            # Maya NumPy's threaded GEMM when several meshes are processed together.
+            local_pts=np.ascontiguousarray(np.einsum('...i,ij->...j', pts-mat[3,:3], inv3, optimize=False),np.float64)
             sign=-1.0 if det<0.0 else 1.0
             m3t=m3.T*sign
-            ln0=n0.astype(np.float64)@m3t
+            ln0=np.einsum('ij,jk->ik', n0.astype(np.float64, copy=False), m3t, optimize=False)
             ln0_len=np.linalg.norm(ln0,axis=1,keepdims=True)
             ln0=np.where(ln0_len>1e-12,ln0/np.maximum(ln0_len,1e-30),0.0)
-            ln1=n1.astype(np.float64)@m3t
+            ln1=np.einsum('ij,jk->ik', n1.astype(np.float64, copy=False), m3t, optimize=False)
             ln1_len=np.linalg.norm(ln1,axis=1,keepdims=True)
             ln1=np.where(ln1_len>1e-12,ln1/np.maximum(ln1_len,1e-30),0.0)
             size=len(own_k)
