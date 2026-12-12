@@ -74,7 +74,7 @@ def build_uv_lookup(mesh, counts, vertices, uv_counts, uv_ids, coordinates):
 
 
 def lookup_uv(keys, ids, coordinates, queries):
-    """Missing UVs remain NaN and are rejected only when a mapped line uses them."""
+    """NaNs mark unmapped segments so each channel can fall back independently."""
     queries = np.asarray(queries, np.int64)
     positions = np.searchsorted(keys, queries)
     good = positions < len(keys)
@@ -146,7 +146,12 @@ def edge_uv(mesh, prepared, indices, style):
     owners = np.asarray(prepared['owners'], np.int64)
     counts = np.asarray(prepared['counts'], np.int64)
     has_face = counts[indices] > 0
-    faces = np.where(has_face, np.minimum.reduceat(owners, starts)[indices], 0)
+    # Empty owner spans (including a trailing loose edge) cannot be
+    # passed to reduceat. Keep them unmapped without losing adjacent UVs.
+    occupied = counts > 0
+    face_ids = np.zeros(len(counts), np.int64)
+    face_ids[occupied] = np.minimum.reduceat(owners, starts[occupied])
+    faces = face_ids[indices]
     pairs = np.asarray(prepared['pairs'], np.int64)[indices]
     queries = faces[:, None] * len(mesh['vertices']) + pairs
     result = {}
@@ -185,9 +190,15 @@ def intersection_uv(mesh, points, triangle_ids, style):
     result = {}
     for name in wanted:
         data = _data(mesh, name)
-        tri_valid = data['triangle_valid'][safe_tids] if len(data['triangle_valid']) else np.zeros(len(triangle_ids), bool)
-        valid_row = non_degen & tri_valid
-        uv = data['triangle_uv'][safe_tids] if len(data['triangle_uv']) else np.full((len(triangle_ids), 3, 2), np.nan, np.float64)
+        # A topology edit can leave a shorter UV lookup for one update.
+        limit = min(len(data['triangle_valid']), len(data['triangle_uv']))
+        if not limit:
+            result[name] = np.full((len(points), 2, 2), np.nan)
+            continue
+        available = safe_tids < limit
+        ids = np.where(available, safe_tids, 0)
+        valid_row = non_degen & available & data['triangle_valid'][ids]
+        uv = data['triangle_uv'][ids]
         interp = uv[:, :1]+b1[..., None]*(uv[:, 1:2]-uv[:, :1])+b2[..., None]*(uv[:, 2:3]-uv[:, :1])
         result[name] = np.where(valid_row[:, None, None], interp, np.nan)
     return result

@@ -59,7 +59,9 @@ def assign_coordinates(segments,camera,project):
                 and links.get((first,records[first]['_vertex_ids'][fa]))==last)
         reverse=False
         if closed:
-            area=sum(float(np.cross(xy[k][a],xy[k][b])) for k,a,b in chain)
+            # Signed 2D cross product, also valid on NumPy without 2D cross.
+            area=sum(float(xy[k][a][0]*xy[k][b][1] - xy[k][a][1]*xy[k][b][0])
+                     for k,a,b in chain)
             clockwise=int(records[i]['settings'].get('profile_loop_direction',0))==0
             if (area>0)!=clockwise:chain=[(k,b,a) for k,a,b in reversed(chain)]
             center=np.mean([xy[k][a] for k,a,b in chain],axis=0)

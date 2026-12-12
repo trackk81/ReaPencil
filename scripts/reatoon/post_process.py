@@ -17,6 +17,8 @@ import math
 import re
 from pathlib import Path
 
+from . import post_animation as anim
+
 WINDOW = 'reaPencilPostProcessWindow'
 WORKSPACE_CONTROL = 'reaPencilPostProcessWorkspaceControl'
 NODE_NAME = 'reaPencilPostProcess'
@@ -557,7 +559,7 @@ def load_from_scene():
     return normalize_settings(DEFAULT_SETTINGS), False
 
 
-def save_to_scene(cfg=None):
+def save_to_scene(cfg=None, keys=None):
     """Persist post-processing settings onto the current Maya scene's network node."""
     global _current_settings
     if cfg is not None:
@@ -571,6 +573,7 @@ def save_to_scene(cfg=None):
             node = cmds.createNode('network', name=NODE_NAME, skipSelect=True)
     if not cmds.attributeQuery(ATTR_NAME, node=node, exists=True):
         cmds.addAttr(node, longName=ATTR_NAME, dataType='string')
+    anim.store_values(_current_settings, keys)
     payload = json.dumps(_current_settings, sort_keys=True, separators=(',', ':'))
     cmds.setAttr(f'{node}.{ATTR_NAME}', payload, type='string')
     return node
@@ -580,6 +583,7 @@ def delete_from_scene():
     """Remove saved post-processing node from the current Maya scene and reset to default."""
     global _current_settings
     node = find_scene_node()
+    anim.detach()
     if node:
         try:
             cmds = _maya_cmds()
@@ -598,7 +602,10 @@ def sync_from_scene(refresh_window=True):
     global _current_settings
     cfg, found = load_from_scene()
     _current_settings = cfg
+    anim.install()
+    anim.bind(find_scene_node() if found else None)
     push_to_gpu(_current_settings)
+    anim.evaluate()
     if refresh_window:
         refresh_ui()
     return found
@@ -640,16 +647,18 @@ def import_file(path):
     return normalize_settings(json.loads(text))
 
 
-def apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True):
+def apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True, keys=None):
     """Apply settings live to the viewport GPU, optionally saving to the scene node."""
     global _current_settings
     _current_settings = normalize_settings(cfg)
     push_to_gpu(_current_settings)
     if persist_to_scene:
         try:
-            save_to_scene(_current_settings)
-        except Exception:
-            pass
+            with anim.undo('Rea Post FX'):
+                save_to_scene(_current_settings, keys)
+        except (RuntimeError, ValueError) as exc:
+            _maya_cmds().warning(str(exc))
+            anim.evaluate()
     if do_refresh_ui:
         refresh_ui()
     _refresh_viewport()
@@ -805,10 +814,10 @@ def write_camera_dof(cam_shape, mode, enabled=None, focus_distance=None, apertur
         plug = f'{cam_shape}.{attr}'
         if cmds.attributeQuery(attr, node=cam_shape, exists=True):
             try:
-                if not cmds.getAttr(plug, lock=True):
-                    cmds.setAttr(plug, val)
-            except Exception:
-                pass
+                if cmds.getAttr(plug) != val:
+                    anim.write(plug, val)
+            except (RuntimeError, ValueError) as exc:
+                cmds.warning(str(exc))
 
     if enabled is not None:
         if use_ai:
@@ -825,9 +834,7 @@ def write_camera_dof(cam_shape, mode, enabled=None, focus_distance=None, apertur
 
     if focus_distance is not None:
         fd = max(float(focus_distance), 0.05)
-        _safe_set('focusDistance', fd)
-        if has_ai:
-            _safe_set('aiFocusDistance', fd)
+        _safe_set('aiFocusDistance' if use_ai else 'focusDistance', fd)
     if aperture_size is not None and has_ai:
         _safe_set('aiApertureSize', max(float(aperture_size), 0.0))
     if f_stop is not None:
@@ -1527,9 +1534,14 @@ def _build_post_process_widget(parent=None):
         color: #E8ECF2;
         border: 1px solid #383D47;
         border-radius: 3px;
-        padding: 1px 4px;
-        min-height: 18px;
+        padding: 0px 4px;
+        min-height: 24px;
         selection-background-color: #2B62B8;
+    }
+    QDoubleSpinBox QLineEdit, QSpinBox QLineEdit {
+        padding: 0px;
+        margin: 0px;
+        border: none;
     }
     QSlider::groove:horizontal {
         height: 4px;
@@ -1597,6 +1609,7 @@ def _build_post_process_widget(parent=None):
             self._lbl.setStyleSheet('color: #AEB5C2; font-size: 10.5px;')
             self._lbl.setCursor(QtCore.Qt.SizeHorCursor)
             self._spin = QtWidgets.QDoubleSpinBox()
+            self._spin.setMinimumHeight(max(26, self._spin.lineEdit().fontMetrics().height() + 10))
             self._spin.setRange(self._min, self._max)
             self._spin.setSingleStep(self._step)
             self._spin.setDecimals(self._decimals)
@@ -2055,19 +2068,23 @@ def _build_post_process_widget(parent=None):
             lbl.setStyleSheet('color: #C7CDD8;')
 
             self._spin = QtWidgets.QDoubleSpinBox()
+            self._spin.setMinimumHeight(max(26, self._spin.lineEdit().fontMetrics().height() + 10))
             self._spin.setDecimals(decimals)
             self._spin.setSingleStep(step)
             self._spin.setRange(
                 self._min if field_min is None else float(field_min),
                 self._max if field_max is None else float(field_max),
             )
-            self._spin.setFixedWidth(64)
+            self._spin.setFixedWidth(90)
+            self._spin.setKeyboardTracking(False)
             self._spin.valueChanged.connect(self._on_spin)
 
             self._slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
             self._slider.setRange(0, int(self._scale))
             self._slider.valueChanged.connect(self._on_slider_move)
             self._slider.sliderReleased.connect(self._on_slider_release)
+            self._slider.sliderPressed.connect(self._begin_drag)
+            self._drag_chunk = False
 
             lay.addWidget(lbl)
             lay.addWidget(self._spin)
@@ -2087,6 +2104,11 @@ def _build_post_process_widget(parent=None):
         def value(self):
             return float(self._spin.value())
 
+        def _begin_drag(self):
+            if not self._drag_chunk:
+                _maya_cmds().undoInfo(openChunk=True, chunkName='Rea Slider')
+                self._drag_chunk = True
+
         def _on_slider_move(self, iv):
             if self._syncing:
                 return
@@ -2095,12 +2117,16 @@ def _build_post_process_widget(parent=None):
             self._syncing = True
             self._spin.setValue(fv)
             self._syncing = False
-            self.valueChanged.emit(fv, False)
+            self.valueChanged.emit(fv, not self._slider.isSliderDown())
 
         def _on_slider_release(self):
-            if self._syncing:
-                return
-            self.valueChanged.emit(float(self._spin.value()), True)
+            try:
+                if not self._syncing:
+                    self.valueChanged.emit(float(self._spin.value()), True)
+            finally:
+                if self._drag_chunk:
+                    self._drag_chunk = False
+                    _maya_cmds().undoInfo(closeChunk=True)
 
         def _on_spin(self, fv):
             if self._syncing:
@@ -2211,6 +2237,8 @@ def _build_post_process_widget(parent=None):
             self._sliders = {}
             self._colors = {}
             self._pills = {}
+            self._diamonds = {}
+            self._last_ui = None
 
             root = QtWidgets.QVBoxLayout(self)
             root.setContentsMargins(8, 8, 8, 8)
@@ -2230,6 +2258,7 @@ def _build_post_process_widget(parent=None):
             self._chk_enabled.setStyleSheet('font-weight: bold; font-size: 12px;')
             self._chk_enabled.toggled.connect(lambda v: self._on_pp_change('enabled', bool(v), True))
             top_row.addWidget(self._chk_enabled, 1)
+            self._diamond(top_row, 'enabled')
             mc_lay.addLayout(top_row)
 
             self._chk_lines_before_fx = QtWidgets.QCheckBox(
@@ -2294,9 +2323,121 @@ def _build_post_process_widget(parent=None):
             self._build_bloom_section()
             self._build_lens_section()
             self._content_lay.addStretch(1)
+            for key, row in {**self._sliders, **self._colors}.items():
+                self._diamond(row.layout(), key)
+            for key, row in {**self._pills, 'lift': self._w_lift, 'gamma': self._w_gamma,
+                             'gain': self._w_gain}.items():
+                self._diamond(row.layout().itemAt(0).layout(), key)
+            self._anim_timer = QtCore.QTimer(self)
+            self._anim_timer.setInterval(100)
+            self._anim_timer.timeout.connect(self._sync_animation)
 
             self._install_selection_job()
             self.sync_from_state()
+
+        def _paths(self, key, create=False):
+            if not key.startswith('dof_'):
+                return anim.plugs(key, create)
+            if not self._cam_shape:
+                return []
+            arnold = self._cur_dof_mode() == 'arnold'
+            attr = {'enabled': 'aiEnableDOF' if arnold else 'depthOfField',
+                    'focus': 'aiFocusDistance' if arnold else 'focusDistance',
+                    'aper': 'aiApertureSize', 'fstop': 'fStop', 'blades': 'aiApertureBlades',
+                    'rot': 'aiApertureRotation', 'curv': 'aiApertureBladeCurvature',
+                    'aspect': 'aiApertureAspectRatio'}[key[4:]]
+            path = self._cam_shape+'.'+attr
+            return [path] if _maya_cmds().objExists(path) else []
+
+        def _diamond(self, layout, key):
+            button = QtWidgets.QToolButton()
+            button.setFixedSize(19, 19)
+            button.setText('◆')
+            button.setToolTip(_lbl('Set key · Right-click for key options',
+                                   '키 설정 · 우클릭으로 삭제 및 그래프 편집'))
+            button.clicked.connect(lambda *_: self._key_action(key, 'set'))
+            button.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+            button.customContextMenuRequested.connect(lambda pos: self._key_menu(key, button, pos))
+            layout.addWidget(button)
+            self._diamonds[key] = button
+
+        def _key_menu(self, key, button, pos):
+            menu = QtWidgets.QMenu(self)
+            for action, label in [('set', _lbl('Set Key', '키 설정')),
+                                  ('remove', _lbl('Delete Key at Current Time', '현재 프레임 키 삭제')),
+                                  ('graph', _lbl('Graph Editor', '그래프 에디터'))]:
+                menu.addAction(label).triggered.connect(lambda checked=False, a=action: self._key_action(key, a))
+            menu.exec_(button.mapToGlobal(pos))
+
+        def _key_action(self, key, action):
+            cmds = _maya_cmds()
+            try:
+                with anim.undo('Rea Post Key'):
+                    paths = self._paths(key, action == 'set')
+                    if not paths:
+                        cmds.warning(_lbl('No channel available', '키를 설정할 채널이 없습니다.'))
+                        return
+                    if action == 'graph':
+                        import maya.mel as mel
+                        cmds.select(paths[0].split('.')[0], replace=True)
+                        mel.eval('GraphEditor;')
+                        cmds.selectKey(paths, replace=True)
+                    else:
+                        anim.key_channels(paths, action == 'remove')
+                anim.evaluate()
+                self.sync_from_state(light=True)
+                _refresh_viewport()
+            except (RuntimeError, ValueError) as exc:
+                cmds.warning(str(exc))
+
+        def _paint_keys(self):
+            cmds = _maya_cmds()
+            t = cmds.currentTime(q=True)
+            for key, button in self._diamonds.items():
+                paths = self._paths(key)
+                state = 0
+                if paths and cmds.keyframe(paths, q=True, keyframeCount=True):
+                    state = 2 if cmds.keyframe(paths, q=True, time=(t,t), keyframeCount=True) else 1
+                if button.property('keyState') != state:
+                    button.setProperty('keyState', state)
+                    color = ('#8994A6', '#FF9BBA', '#FF484F')[state]
+                    button.setStyleSheet('QToolButton {color:'+color+';border:none;background:transparent;}'
+                                         'QToolButton:hover {background:#465265;}')
+
+        def _sync_animation(self):
+            if self._syncing or QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton:
+                return
+            try:
+                cmds = _maya_cmds()
+                info = read_camera_dof()
+                stamp = (cmds.currentTime(q=True), info, get_settings())
+                if stamp != self._last_ui:
+                    self._last_ui = stamp
+                    self.sync_from_state(light=True)
+                elif not cmds.play(q=True, state=True):
+                    self._paint_keys()
+            except (RuntimeError, ValueError):
+                self._last_ui = None
+
+        def _toggle_follow(self):
+            cmds = _maya_cmds()
+            paths = self._paths('dof_focus')
+            if not paths:
+                return
+            try:
+                if anim.focus_driver(paths[0]):
+                    anim.follow(paths[0])
+                else:
+                    targets = cmds.ls(sl=True, long=True, objectsOnly=True) or []
+                    if len(targets) != 1:
+                        cmds.warning(_lbl('Select one target', '추적할 오브젝트를 하나 선택하세요.'))
+                        return
+                    anim.follow(paths[0], targets[0])
+                    self._write_dof_param(enabled=True)
+                self.sync_camera_dof()
+                _refresh_viewport()
+            except (RuntimeError, ValueError) as exc:
+                cmds.warning(str(exc))
 
         def _install_selection_job(self):
             if self._sel_cb_id is not None:
@@ -2322,10 +2463,12 @@ def _build_post_process_widget(parent=None):
 
         def showEvent(self, event):
             super().showEvent(event)
+            self._anim_timer.start()
             self._install_selection_job()
             self.sync_selected_volume()
 
         def hideEvent(self, event):
+            self._anim_timer.stop()
             super().hideEvent(event)
 
         def closeEvent(self, event):
@@ -2369,9 +2512,11 @@ def _build_post_process_widget(parent=None):
             btn_rst_cg.setFixedHeight(24)
             btn_rst_cg.clicked.connect(self._on_reset_grading)
             hdr_row.addWidget(self._chk_color)
+            self._diamond(hdr_row, 'color_enabled')
             hdr_row.addStretch(1)
             hdr_row.addWidget(tm_lbl)
             hdr_row.addWidget(self._tm_combo)
+            self._diamond(hdr_row, 'tone_map_mode')
             hdr_row.addWidget(btn_rst_cg)
             bl.addLayout(hdr_row)
 
@@ -2452,12 +2597,13 @@ def _build_post_process_widget(parent=None):
             self._dof_mode_combo.addItem(_lbl('Maya Camera DOF (F-Stop)', 'Maya 카메라 DOF (F-Stop)'))
             self._dof_mode_combo.currentIndexChanged.connect(self._on_dof_mode_changed)
             top_dof.addWidget(self._chk_dof)
+            self._diamond(top_dof, 'dof_enabled')
             top_dof.addStretch(1)
             top_dof.addWidget(self._dof_mode_combo)
             bl.addLayout(top_dof)
 
             self._dof_focus = _FloatSliderRow(_lbl('Focus Distance', '초점 거리 (Focus)'), 0.1, 200.0, 5.0, 0.05, 100000.0, 2, 0.25)
-            self._dof_aper = _FloatSliderRow(_lbl('Aperture Size', '조리개 크기 (Aperture)'), 0.0, 3.0, 0.35, 0.0, 50.0, 3, 0.02)
+            self._dof_aper = _FloatSliderRow(_lbl('Aperture Size', '조리개 크기'), 0.0, 3.0, 0.35, 0.0, 50.0, 3, 0.02)
             self._dof_fstop = _FloatSliderRow(_lbl('F-Stop', '조리개 값 (F-Stop)'), 0.7, 22.0, 2.8, 0.1, 64.0, 2, 0.1)
             self._dof_blades = _FloatSliderRow(_lbl('Aperture Blades', '보케 날 수 (0=원형)'), 0.0, 12.0, 0.0, 0.0, 40.0, 0, 1.0)
             self._dof_rot = _FloatSliderRow(_lbl('Blade Rotation', '보케 회전 (°)'), 0.0, 360.0, 0.0, 0.0, 360.0, 1, 1.0)
@@ -2475,6 +2621,11 @@ def _build_post_process_widget(parent=None):
             for w in (self._dof_focus, self._dof_aper, self._dof_fstop, self._dof_blades,
                       self._dof_rot, self._dof_curv, self._dof_aspect):
                 bl.addWidget(w)
+            for key in ('focus', 'aper', 'fstop', 'blades', 'rot', 'curv', 'aspect'):
+                self._diamond(getattr(self, '_dof_'+key).layout(), 'dof_'+key)
+            self._follow = QtWidgets.QPushButton()
+            self._follow.clicked.connect(self._toggle_follow)
+            bl.addWidget(self._follow)
 
             self._content_lay.addWidget(card)
 
@@ -2671,6 +2822,7 @@ def _build_post_process_widget(parent=None):
             self._chk_depth_fog.setStyleSheet('font-weight: bold;')
             self._chk_depth_fog.toggled.connect(lambda v: self._on_pp_change('fog_enabled', bool(v), True))
             df_hdr.addWidget(self._chk_depth_fog, 1)
+            self._diamond(df_hdr, 'fog_enabled')
             dl.addLayout(df_hdr)
 
             for key, en, ko, lo, hi, flo, fhi, dec, stp in (
@@ -2701,7 +2853,10 @@ def _build_post_process_widget(parent=None):
 
             self._chk_bloom = QtWidgets.QCheckBox(_lbl('Enable Bloom', '블룸 활성화'))
             self._chk_bloom.toggled.connect(lambda v: self._on_pp_change('bloom_enabled', bool(v), True))
-            bl.addWidget(self._chk_bloom)
+            toggle = QtWidgets.QHBoxLayout()
+            toggle.addWidget(self._chk_bloom, 1)
+            self._diamond(toggle, 'bloom_enabled')
+            bl.addLayout(toggle)
 
             for key, en, ko, lo, hi, flo, fhi, stp in (
                 ('bloom_threshold', 'Threshold', '임계값 (Threshold)', 0.0, 4.0, 0.0, 20.0, 0.02),
@@ -2731,7 +2886,10 @@ def _build_post_process_widget(parent=None):
 
             self._chk_vig = QtWidgets.QCheckBox(_lbl('Enable Vignette', '비네팅 활성화'))
             self._chk_vig.toggled.connect(lambda v: self._on_pp_change('vignette_enabled', bool(v), True))
-            bl.addWidget(self._chk_vig)
+            toggle = QtWidgets.QHBoxLayout()
+            toggle.addWidget(self._chk_vig, 1)
+            self._diamond(toggle, 'vignette_enabled')
+            bl.addLayout(toggle)
 
             for key, en, ko, lo, hi, flo, fhi, stp in (
                 ('vignette_intensity', 'Vignette Intensity', '비네팅 강도', 0.0, 1.0, 0.0, 1.0, 0.01),
@@ -2789,6 +2947,10 @@ def _build_post_process_widget(parent=None):
             self._syncing = True
             try:
                 info = read_camera_dof()
+                if (not info['enabled'] and self._cam_shape and self._cam_shape == info['cam_shape']
+                        and self._cur_dof_mode() == 'maya'):
+                    info['mode'] = 'maya'
+                    info['focus_distance'] = _maya_cmds().getAttr(self._cam_shape+'.focusDistance')
                 self._cam_shape = info['cam_shape'] or None
                 cam_name = info['short_name'] or _lbl('(No active camera)', '(활성 카메라 없음)')
                 if info['is_ortho']:
@@ -2800,6 +2962,9 @@ def _build_post_process_widget(parent=None):
                 self._dof_mode_combo.setEnabled(bool(info['has_arnold']))
                 self._dof_aper.setVisible(not is_maya_mode)
                 self._dof_fstop.setVisible(is_maya_mode)
+                # Keep long shots editable without pinning the slider to its end.
+                if info['focus_distance'] > self._dof_focus._max:
+                    self._dof_focus._max = min(100000., info['focus_distance'] * 1.5)
                 self._dof_focus.set_value(info['focus_distance'])
                 self._dof_aper.set_value(info['aperture_size'])
                 self._dof_fstop.set_value(info['f_stop'])
@@ -2807,10 +2972,15 @@ def _build_post_process_widget(parent=None):
                 self._dof_rot.set_value(info['rotation'])
                 self._dof_curv.set_value(info['curvature'])
                 self._dof_aspect.set_value(info['aspect_ratio'])
+                paths = self._paths('dof_focus')
+                linked = bool(paths and anim.focus_driver(paths[0]))
+                self._follow.setText(_lbl('Release focus target', '초점 추적 해제') if linked else
+                                     _lbl('Track selected target', '선택 대상 초점 추적'))
+                self._dof_focus.setEnabled(not linked)
             finally:
                 self._syncing = prev_sync
 
-        def sync_from_state(self):
+        def sync_from_state(self, light=False):
             self._syncing = True
             try:
                 c = _current_settings
@@ -2839,6 +3009,9 @@ def _build_post_process_widget(parent=None):
             finally:
                 self._syncing = False
             self.sync_camera_dof()
+            self._paint_keys()
+            if light:
+                return
             self.sync_arnold_atmosphere()
             self.sync_selected_volume()
 
@@ -3009,7 +3182,7 @@ def _build_post_process_widget(parent=None):
                 self._syncing = True
                 self._chk_enabled.setChecked(True)
                 self._syncing = False
-            apply_settings(cfg, persist_to_scene=save_now, do_refresh_ui=False)
+            apply_settings(cfg, persist_to_scene=save_now, do_refresh_ui=False, keys={key, 'enabled'})
             if save_now:
                 self._update_badge()
 
@@ -3101,6 +3274,8 @@ def _build_post_process_widget(parent=None):
             self._dof_fstop.setVisible(mode == 'maya')
             if self._chk_dof.isChecked():
                 self._write_dof_param(enabled=True)
+            self.sync_camera_dof()
+            self._paint_keys()
 
         def _on_focus_selected(self):
             fd = focus_camera_on_selection(self._cam_shape)

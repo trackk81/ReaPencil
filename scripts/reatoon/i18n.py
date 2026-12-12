@@ -1,5 +1,4 @@
 """User preference localization; never translates node identifiers or attributes."""
-from maya import cmds
 from .ui_strings import STRINGS
 OPTION='reaPencilLanguage'
 ALIASES={v:k for k,v in STRINGS.items()}
@@ -10,7 +9,18 @@ def _clean_korean(text):
     return text
 for en,ko in list(STRINGS.items()):
     clean=_clean_korean(ko);STRINGS[en]=clean;ALIASES[clean]=en
-def language():return cmds.optionVar(q=OPTION) if cmds.optionVar(exists=OPTION) else 'ko'
+# Both spellings share the same Korean label. Prefer the sentence-case UI key.
+ALIASES[STRINGS['Brush settings']] = 'Brush settings'
+
+def language():
+    try:
+        from maya import cmds
+    except ImportError:
+        return 'ko'
+    if not hasattr(cmds, 'optionVar'):
+        return 'ko'
+    return cmds.optionVar(q=OPTION) if cmds.optionVar(exists=OPTION) else 'ko'
+
 def tr(value):
     if isinstance(value,(list,tuple)):return type(value)(tr(v) for v in value)
     if not isinstance(value,str):return value
@@ -24,6 +34,7 @@ def tr(value):
     return result
 
 def set_language(value):
+    from maya import cmds
     if value not in ('en','ko'):raise ValueError(value)
     cmds.optionVar(stringValue=(OPTION,value));cmds.savePrefs(general=True)
     from . import ui
@@ -51,6 +62,7 @@ def set_language(value):
     mel.eval('refreshEditorTemplates;')
 
 def show_settings():
+    from maya import cmds
     window='reaPencilSettings'
     if cmds.window(window,exists=True):cmds.deleteUI(window)
     cmds.window(window,title=tr('ReaPencil Settings'),widthHeight=(360,110),sizeable=False)

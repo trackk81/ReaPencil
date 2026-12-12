@@ -16,11 +16,11 @@ def active(style):
 
 def sample(texture, uv):
     pixels = np.asarray(texture['pixels'], np.float32)
-    if pixels.ndim != 3 or pixels.shape[2] != 3:
+    if pixels.ndim != 3 or pixels.shape[2] != 3 or not pixels.size:
         raise ValueError('Brush map must contain finite RGB samples')
     uv = np.asarray(uv, np.float64)
     if not np.isfinite(uv).all():
-        uv = np.where(np.isfinite(uv), uv, 0.0)
+        raise ValueError('Non-finite brush UVs must use the unmapped brush')
     # Maya samples are at texel centres, bottom row first (v increases upwards).
     # Clamp/wrap out-of-tile UVs smoothly instead of aborting the whole render.
     h, w = pixels.shape[:2]

@@ -6,6 +6,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from reatoon import renderer
 
 
+def eps_pixels(path, matte='white'):
+    import base64, zlib
+    import numpy as np
+    header, payload = Path(path).read_bytes().split(b'colorimage\n', 1)
+    assert b'%%ReaPencilMatte: '+matte.encode('ascii') in header
+    raw = zlib.decompress(base64.a85decode(payload.split(b'~>', 1)[0]))
+    return np.frombuffer(raw, np.uint8).reshape(64, 64, 3)
+
+
 class LineStyleTests(unittest.TestCase):
     def test_flat_width_scale_renders_and_keeps_native_backend(self):
         import tempfile,struct,zlib
@@ -53,29 +62,32 @@ class LineStyleTests(unittest.TestCase):
             self.assertTrue(np.all(rgba(invisible['paths']['beauty'])[:,:,3]==0))
             self.assertTrue(np.all(rgba(invisible['paths']['beauty'])[:,:,:3]==255))
             self.assertIn('<g opacity="0.25">',Path(faded['paths']['lines']).read_text())
-            self.assertNotIn('eps',faded['paths'])
-            self.assertIn('eps',normal['paths'])
-            self.assertTrue(any('EPS output skipped' in w for w in faded['warnings']))
+            for result in (faded, invisible):
+                np.testing.assert_array_equal(eps_pixels(result['paths']['eps']),
+                                              rgba(result['paths']['beauty'])[...,:3])
+            self.assertIn('lineto stroke',Path(normal['paths']['eps']).read_text())
+            self.assertTrue(any('white-matte' in w for w in faded['warnings']))
 
-    def test_opacity_rejects_unimplemented_mixed_or_hidden_brushes(self):
+    def test_mixed_or_hidden_opacity_requires_line_only(self):
         import tempfile
         scene=self.scene()
         with tempfile.TemporaryDirectory() as td:
             for opacity in (-.1,1.1,float('nan')):
                 with self.assertRaisesRegex(ValueError,'opacity'):
                     renderer.render(scene,str(Path(td)/'invalid'),dict(line_opacity=opacity))
-            with self.assertRaisesRegex(ValueError,'visible-only'):
+            with self.assertRaisesRegex(ValueError,'CPU line-only'):
                 renderer.render(scene,str(Path(td)/'hidden'),dict(line_opacity=.5,hidden_lines=True))
             scene['meshes'][0]['line_passes'].append(dict(line='b',priority=1,face_line_sets=['blue',None]))
-            with self.assertRaisesRegex(ValueError,'visible-only'):
+            with self.assertRaisesRegex(ValueError,'CPU line-only'):
                 renderer.render(scene,str(Path(td)/'mixed'),dict(line_opacity=.5))
 
-    def test_opacity_applies_to_png_elements_and_explicitly_skips_eps_elements(self):
+    def test_opacity_applies_to_png_and_flattened_eps_elements(self):
         import tempfile,struct,zlib
         import numpy as np
         from reatoon.render_elements import DEFAULTS
         scene=self.scene()
-        scene['render_elements']=[dict(DEFAULTS,name='png',kind='line'),dict(DEFAULTS,name='eps',kind='eps')]
+        scene['render_elements']=[dict(DEFAULTS,name='png',kind='line'),dict(DEFAULTS,name='eps',kind='eps'),
+                                  dict(DEFAULTS,name='black',kind='eps',bg_color_enable=True,bg_color=[0,0,0])]
         with tempfile.TemporaryDirectory() as td:
             result=renderer.render(scene,str(Path(td)/'elements'),dict(width=64,height=64,line_only=True,line_opacity=.5))
             byname={e['name']:e for e in result['render_elements']}
@@ -87,8 +99,11 @@ class LineStyleTests(unittest.TestCase):
                 offset+=size+12
             rgba=np.frombuffer(zlib.decompress(b''.join(parts)),np.uint8).reshape(64,257)[:,1:].reshape(64,64,4)
             self.assertEqual(rgba[:,:,3].max(),128)
-            self.assertEqual(byname['eps']['status'],'unsupported')
-            self.assertNotIn('path',byname['eps'])
+            self.assertEqual(byname['eps']['status'],'written')
+            self.assertEqual(byname['eps']['representation'],'flattened-raster-composite-white-matte')
+            expected=rgba[...,:3].astype(int)+(255-rgba[...,3,None])
+            np.testing.assert_allclose(eps_pixels(byname['eps']['path']),expected,atol=1)
+            np.testing.assert_array_equal(eps_pixels(byname['black']['path'],'custom'),rgba[...,:3])
 
     def test_collinear_connections_preserve_topology_styles_and_branches(self):
         from reatoon.stroke_graph import connect_collinear

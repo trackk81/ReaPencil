@@ -1,9 +1,7 @@
 """CPU box filter, retaining NumPy float32 accumulation order."""
 import numpy as np
-from numba import njit
 
-@njit(cache=True,nogil=True)
-def down_float32(image,scale):
+def _box_filter(image,scale):
     h,w,c=image.shape
     out=np.empty((h//scale,w//scale,c),np.float32)
     for y in range(h//scale):
@@ -15,3 +13,13 @@ def down_float32(image,scale):
                         value=np.float32(value+image[y*scale+dy,x*scale+dx,k])
                 out[y,x,k]=value/(scale*scale)
     return out
+
+
+try:
+    from numba import njit
+except ImportError:
+    def down_float32(image, scale):
+        h, w, c = image.shape
+        return image.reshape(h//scale, scale, w//scale, scale, c).mean(axis=(1, 3))
+else:
+    down_float32 = njit(cache=True, nogil=True)(_box_filter)

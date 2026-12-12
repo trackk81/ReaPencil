@@ -69,6 +69,7 @@
 #include <maya/MMatrix.h>
 #include <maya/MMatrixArray.h>
 #include <maya/MObjectHandle.h>
+#include <maya/MNodeMessage.h>
 #include <maya/MPlug.h>
 #include <maya/MPlugArray.h>
 #include <maya/MPoint.h>
@@ -1187,6 +1188,10 @@ struct RtxCachedDynGeom {
     std::vector<float> dispVec;
 };
 static std::unordered_map<unsigned long long, RtxCachedDynGeom> gRtxDynGeomCache;
+// At most one previous displacement state for the actively edited mesh.
+static RtxCachedDynGeom gPreviousDisp;
+static unsigned long long gPreviousDispKey = 0;
+static unsigned gPreviousDispGeneration = 0;
 static std::unordered_map<unsigned long long, uint64_t> gRtxStaticQuickHashes;
 static std::vector<MDagPath> gCachedDirLightPaths;
 static unsigned gCachedDirLightRev = ~0u;
@@ -1251,6 +1256,9 @@ struct RtxLiveInstancerBinding {
     bool hasCache = false;
     bool confirmedStatic = false;
     unsigned lastBucketRev = ~0u;
+    MCallbackId dirtyCallback = 0;
+    uint64_t inputRevision = 0;
+    unsigned geomGeneration = ~0u;
 };
 static std::unordered_map<std::string, RtxProxyAssetData> gRtxPendingProxyAssets;
 static std::unordered_map<std::string, RtxProxyAssetData> gRtxActiveProxyAssets;
@@ -1265,6 +1273,16 @@ static unsigned gRtxUploadedProxyRev = ~0u;
 static uint64_t gRtxUploadedInstHash = 0ull;
 static std::vector<RtxLiveProxyBinding> gRtxLiveProxies;
 static std::vector<RtxLiveInstancerBinding> gRtxLiveInstancers;
+// DG callbacks can run on worker threads. Never access bindings from a callback.
+static std::atomic<uint64_t> gInstanceInputRevision{1};
+static void onInstanceDirty(MObject&, void*) {
+    ++gInstanceInputRevision;
+}
+static void clearLiveInstancers() {
+    for (auto& li : gRtxLiveInstancers)
+        if (li.dirtyCallback) MMessage::removeCallback(li.dirtyCallback);
+    gRtxLiveInstancers.clear();
+}
 static int gRtxSkyW = 0;
 static int gRtxSkyH = 0;
 static std::vector<float> gRtxSkyRgba;
@@ -10694,7 +10712,8 @@ static bool isInstancerWorldMatSame(const RtxLiveInstancerBinding& li, double ou
 static bool allLiveInstancersConfirmedStatic() {
     if (gRtxLiveInstancers.empty()) return false;
     for (const auto& li : gRtxLiveInstancers) {
-        if (!li.instancerPath.isValid() || !li.hasCache || !li.confirmedStatic || li.lastBucketRev != gBucketRevision) {
+        if (!li.instancerPath.isValid() || !li.hasCache || !li.confirmedStatic || li.lastBucketRev != gBucketRevision ||
+            li.inputRevision != gInstanceInputRevision.load() || li.geomGeneration != gSceneGeomGeneration) {
             return false;
         }
         double curWm[16] = {};
@@ -10825,7 +10844,12 @@ static void collectLiveInstances(
         if (!li.instancerPath.isValid()) { outUnknownProto = true; return; }
         double curWm[16] = {};
         const bool wmSame = isInstancerWorldMatSame(li, curWm);
-        if (li.hasCache && li.confirmedStatic && wmSame && li.lastBucketRev == gBucketRevision) {
+        const uint64_t revision = gInstanceInputRevision.load();
+        const bool unchanged = li.inputRevision == revision && li.geomGeneration == gSceneGeomGeneration;
+        // A new opacity or displacement bucket alone doesn't move particles.
+        const bool sameFrame = li.dirtyCallback && li.lastEvalTime == curTimeVal;
+        if (li.hasCache && wmSame && unchanged &&
+            (sameFrame || (li.confirmedStatic && li.lastBucketRev == gBucketRevision))) {
             outHash ^= li.cachedHash;
             outInsts.insert(outInsts.end(), li.cachedDescs.begin(), li.cachedDescs.end());
             continue;
@@ -10898,6 +10922,8 @@ static void collectLiveInstances(
             li.confirmedStatic = false;
         }
         std::memcpy(li.lastWorldMat, curWm, sizeof(li.lastWorldMat));
+        li.inputRevision = revision;
+        li.geomGeneration = gSceneGeomGeneration;
         li.lastEvalTime = curTimeVal;
         li.lastBucketRev = gBucketRevision;
         li.cachedHash = liHash;
@@ -11350,7 +11376,7 @@ static bool syncRtxSceneFromMaya(
                         continue;
                     }
                 }
-                if (curSelHash == 0ull) curSelHash = 0x517cc1b727220a95ULL ^ static_cast<uint64_t>(selFast.length());
+                if (curSelHash == 0ull) curSelHash = 0x517cc1b727220a95ULL;
                 curSelHash = hashMix(curSelHash, dagPathKey(sp));
                 if (sp.node().hasFn(MFn::kMesh)) {
                     hashSelectedDag(sp);
@@ -11969,6 +11995,50 @@ static bool syncRtxSceneFromMaya(
     };
     const uint64_t curProxyInstHash = computeProxyInstHash();
 
+    // Reuse an unchanged mesh when switching back to a resident displacement.
+    auto prepareDynCache = [&](unsigned long long key, const MeshMaterialLookup& entry,
+                               uint64_t pose, uint64_t sig, bool nonOpaque) {
+        auto it = gRtxDynGeomCache.find(key);
+        if (it == gRtxDynGeomCache.end()) return it;
+        auto& c = it->second;
+        const int smooth = readMeshSmoothSig(entry.dagPath.node());
+        const uint64_t disp = computeEntryDispHash(entry);
+        if (c.poseHash != pose || c.smoothSig != smooth || c.vertices.empty()) {
+            return gRtxDynGeomCache.end();
+        }
+        if (c.matSig == sig && c.dispHash == disp) return it;
+        if (entry.fullBucket < 0) return gRtxDynGeomCache.end();
+        MStatus status;
+        MFnMesh mesh(entry.dagPath, &status);
+        if (!status || !c.uvHash || computeMeshUvHash(mesh,c.uvSet0,c.uvSet1) != c.uvHash)
+            return gRtxDynGeomCache.end();
+        // Changing only opacity changes the BLAS classification, never positions.
+        if (disp == c.dispHash && (c.opaqueIndices.empty() != c.nonOpaqueIndices.empty())) {
+            const auto& tri = c.opaqueIndices.empty() ? c.nonOpaqueTriMats : c.opaqueTriMats;
+            if (!tri.empty() && (tri.front() & 0xffffu) == static_cast<uint32_t>(entry.fullBucket)
+                && nonOpaque != !c.nonOpaqueIndices.empty()) {
+                c.opaqueIndices.swap(c.nonOpaqueIndices);
+                c.opaqueTriMats.swap(c.nonOpaqueTriMats);
+                c.matSig = sig;
+                return it;
+            }
+        }
+        if (disp != c.dispHash && c.vertices.size() <= 1500000u) {
+            if (gPreviousDispKey == key && gPreviousDispGeneration == gSceneGeomGeneration &&
+                gPreviousDisp.matSig == sig && gPreviousDisp.dispHash == disp &&
+                gPreviousDisp.poseHash == pose && gPreviousDisp.smoothSig == smooth &&
+                gPreviousDisp.uvHash == c.uvHash && !gPreviousDisp.vertices.empty()) {
+                std::swap(c, gPreviousDisp);
+                return it;
+            }
+            gPreviousDisp = std::move(c);
+            gPreviousDispKey = key;
+            gPreviousDispGeneration = gSceneGeomGeneration;
+            gRtxDynGeomCache.erase(it);
+        }
+        return gRtxDynGeomCache.end();
+    };
+
     // FAST PATH 1A (OVERLAY) & 1B (DYN_OVERLAY):
     // - 1A (~1-3ms): mesh add, overlay move/delete, whole-mesh shader re-assignment (zero Static/Dyn BLAS rebuild!)
     // - 1B (~3-12ms): first vertex edit on static mesh (DXR 1.1 NaN-retire + promote to Dyn BLAS),
@@ -12069,7 +12139,7 @@ static bool syncRtxSceneFromMaya(
                 }
                 const uint64_t curEntryDispHash = computeEntryDispHash(entry);
                 if (curEntryDispHash != rec.dispHash) {
-                    retireThis(0);
+                    retireThis(1);
                     continue;
                 }
                 // Static poses for unselected meshes were already checked above in staticHash (avoid duplicate 7,700-mesh scan!)
@@ -12095,12 +12165,11 @@ static bool syncRtxSceneFromMaya(
                         retireThis(0);
                         continue;
                     }
+                    if (isBucketNonOpaque(entry.fullBucket) == rec.opaque) {
+                        retireThis(1);
+                        continue;
+                    }
                     if (entry.fullBucket != rec.fullBucket) {
-                        bool nowNonOpaque = isBucketNonOpaque(entry.fullBucket);
-                        if (nowNonOpaque != !rec.opaque) {
-                            retireThis(0);
-                            continue;
-                        }
                         reatoon_rtx::RtxTriMatPatch patch;
                         patch.firstTri = rec.globalFirstTri;
                         patch.triMats.assign(rec.triCount, (rec.objId << 16u) | (static_cast<uint32_t>(entry.fullBucket) & 0xFFFFu));
@@ -12128,6 +12197,14 @@ static bool syncRtxSceneFromMaya(
                     if (itM != gActiveMeshMap.end() && computeEntryDispHash(itM->second) != b.dispHash) {
                         needDynRebuild = true;
                         break;
+                    }
+                    if (itM != gActiveMeshMap.end() && itM->second.fullBucket >= 0) {
+                        auto cache = gRtxDynGeomCache.find(b.key);
+                        if (cache != gRtxDynGeomCache.end() &&
+                            isBucketNonOpaque(itM->second.fullBucket) != !cache->second.nonOpaqueIndices.empty()) {
+                            needDynRebuild = true;
+                            break;
+                        }
                     }
                     MStatus dst;
                     MFnMesh fnD(b.dagPath, &dst);
@@ -12403,7 +12480,7 @@ static bool syncRtxSceneFromMaya(
                     if (isDyn || isOvDyn) {
                         uint64_t matSig = computeEntryMatSig(entry, mats);
                         RtxDynMeshBinding bind;
-                        auto itDC = gRtxDynGeomCache.find(kv.first);
+                        auto itDC = prepareDynCache(kv.first, entry, pHash, matSig, isBucketNonOpaque(entry.fullBucket));
                         if (itDC != gRtxDynGeomCache.end() && itDC->second.poseHash == pHash && itDC->second.matSig == matSig) {
                             if (appendCachedDyn(itDC->second, entry.dagPath, kv.first, gSlot, *dstGrp, bind)) {
                                 if (isDyn) {
@@ -12430,6 +12507,7 @@ static bool syncRtxSceneFromMaya(
                                 dstC.poseHash = pHash;
                                 dstC.uvHash = tmpBind.lastUvHash;
                                 dstC.matSig = matSig;
+                                dstC.dispHash = computeEntryDispHash(entry);
                                 dstC.numPts = tmpBind.numPts;
                                 dstC.numPolys = tmpBind.numPolys;
                                 dstC.rawNormMode = tmpBind.rawNormMode;
@@ -12760,7 +12838,7 @@ static bool syncRtxSceneFromMaya(
                 return true;
             };
             RtxDynMeshBinding bind;
-            auto itDC = gRtxDynGeomCache.find(kv.first);
+            auto itDC = prepareDynCache(kv.first, entry, pHash, matSig, matNonOpaqueBit(entry.fullBucket) != 0);
             if (itDC != gRtxDynGeomCache.end() && itDC->second.poseHash == pHash && itDC->second.matSig == matSig) {
                 if (appendDynC(itDC->second, bind)) {
                     ++visibleArnoldMeshes;
@@ -12784,6 +12862,7 @@ static bool syncRtxSceneFromMaya(
                     dstC.poseHash = pHash;
                     dstC.uvHash = tmpBind.lastUvHash;
                     dstC.matSig = matSig;
+                    dstC.dispHash = computeEntryDispHash(entry);
                     dstC.numPts = tmpBind.numPts;
                     dstC.numPolys = tmpBind.numPolys;
                     dstC.rawNormMode = tmpBind.rawNormMode;
@@ -13101,7 +13180,7 @@ static bool syncRtxSceneFromMaya(
 
     // 5. Hardware DXR 1.1 Instanced Proxies (aiStandIn / gpuCache / mayaUsdProxyShape) + MASH Instancers (MFn::kInstancer)!
     gRtxLiveProxies.clear();
-    gRtxLiveInstancers.clear();
+    clearLiveInstancers();
     std::unordered_map<std::string, uint32_t> proxyAssetToInstMesh;
     std::unordered_map<std::string, int> bucketNameToMatIdx;
     for (size_t i = 0; i < gActiveBuckets.size(); ++i) {
@@ -13419,6 +13498,11 @@ static bool syncRtxSceneFromMaya(
             }
 
             if (!liveInst.protoMap.empty()) {
+                MObject instanceNode = liveInst.instancerPath.node();
+                MStatus watchStatus;
+                liveInst.dirtyCallback = MNodeMessage::addNodeDirtyCallback(
+                    instanceNode, onInstanceDirty, nullptr, &watchStatus);
+                if (!watchStatus) liveInst.dirtyCallback = 0;
                 gRtxLiveInstancers.push_back(std::move(liveInst));
                 ++visibleArnoldMeshes;
             }
@@ -17788,13 +17872,14 @@ public:
             };
 
             // 1) Active component selections (or active object selections while in a modeling/cut tool)
+            // Hypershade DG selection needs neither a mesh wire pass nor a VP2 gizmo.
             MSelectionList selCheck;
             if (MGlobal::getActiveSelectionList(selCheck) && selCheck.length() > 0) {
-                hasActiveSelection = true;
                 for (unsigned si = 0; si < selCheck.length(); ++si) {
                     MDagPath sp;
                     MObject comp;
                     if (selCheck.getDagPath(si, sp, comp) && sp.isValid()) {
+                        hasActiveSelection = true;
                         if (!comp.isNull() || gModelingToolActive) {
                             gHasSelectedMeshComponents = true;
                             addMeshAndShapes(sp);
@@ -17807,10 +17892,10 @@ public:
             //    even when ZERO vertices/edges/faces are currently selected!
             MSelectionList hiliteCheck;
             if (MGlobal::getHiliteList(hiliteCheck) && hiliteCheck.length() > 0) {
-                hasActiveSelection = true;
                 for (unsigned hi = 0; hi < hiliteCheck.length(); ++hi) {
                     MDagPath hp;
                     if (hiliteCheck.getDagPath(hi, hp) && hp.isValid()) {
+                        hasActiveSelection = true;
                         gHasSelectedMeshComponents = true;
                         addMeshAndShapes(hp);
                     }
@@ -18857,6 +18942,7 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gRtxStaticQuickHashes.clear();
     gRtxMeshGeomCache.clear();
     gRtxDynGeomCache.clear();
+    gPreviousDisp = {};
     gCachedDirLightPaths.clear();
     gCachedDirLightRev = ~0u;
     gCachedPbrLightPaths.clear();
@@ -18873,7 +18959,7 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gRtxActiveProxyNodes.clear();
     gRtxProxyNodeByDagKey.clear();
     gRtxLiveProxies.clear();
-    gRtxLiveInstancers.clear();
+    clearLiveInstancers();
     gRtxLiveRigidMeshes.clear();
     gRtxLiveMeshLights.clear();
     gRtxRigidAnimKeys.clear();
@@ -21111,6 +21197,7 @@ MStatus initializePlugin(MObject object) {
 }
 
 MStatus uninitializePlugin(MObject) {
+    clearLiveInstancers();
     clearPanelWatchCallbacks();
     if (gToolChangedCbId) {
         MMessage::removeCallback(gToolChangedCbId);

@@ -18,7 +18,19 @@ class MapTests(unittest.TestCase):
     def test_bilinear_centres_clamp_and_domain(self):
         texture=dict(pixels=np.array([[[0,0,0],[1,1,1]],[[0,0,0],[1,1,1]]]),repeat=False,uv_domain=[0,0,1,1])
         np.testing.assert_allclose(m.sample(texture,[[0,.5],[.5,.5],[1,.5]])[:,0],[0,.5,1])
-        with self.assertRaisesRegex(ValueError,'0..1'):m.sample(texture,[[2,0]])
+        np.testing.assert_array_equal(m.sample(texture,[[2,0],[-1,0]])[:,0],[1,0])
+        texture['repeat']=True
+        np.testing.assert_allclose(m.sample(texture,[[1.25,0],[-.25,0]])[:,0],[0,1])
+
+    def test_missing_color_uv_keeps_valid_width_map(self):
+        p=self.part([[-1,0,2],[1,0,2]])
+        p['map_uvs']['missing']=np.full((1,2,2),np.nan)
+        p['settings']['brush_maps']['color']['uv_set']='missing'
+        p['settings']['brush_maps']['width']=dict(texture_id='ramp',amount=1.)
+        tex={'pixels':np.full((2,2,3),.25)}
+        batch=next(m._piece_batches(p,self.camera(True),1,{'ramp':tex}))
+        self.assertNotIn('mapped_colors',batch)
+        np.testing.assert_allclose(batch['mapped_widths'],.5)
     def test_near_clip_interpolates_world_uv_and_screen_profile(self):
         p=self.part([[-1,0,.5],[1,0,2.5]]);packed=PackedSegments();packed.parts=[p];packed.count=1
         q=_clip_packed_depth(packed,self.camera(),1).parts[0]

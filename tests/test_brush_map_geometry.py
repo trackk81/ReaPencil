@@ -53,25 +53,37 @@ class GeometryTests(unittest.TestCase):
         np.testing.assert_allclose(uv_a, [[[.5, .5], [.75, .25]]])
         np.testing.assert_allclose(uv_b, [[[2., .5], [2., .25]]])
 
-    def test_intersection_world_degenerate_triangle_is_explicit(self):
+    def test_degenerate_triangle_falls_back_per_segment(self):
         mesh, _, style = fixture()
         mesh['vertices'][2] = [4., 0., 0.]
-        with self.assertRaisesRegex(ValueError, 'degenerate.*testShape'):
-            maps.intersection_uv(mesh, np.zeros((1, 2, 3)), [0], style)
+        uv = maps.intersection_uv(mesh, np.zeros((2, 2, 3)), [0, 1], style)['']
+        self.assertTrue(np.isnan(uv[0]).all())
+        self.assertTrue(np.isfinite(uv[1]).all())
 
     def test_missing_uv_does_not_fail_an_unmapped_face(self):
         mesh, prepared, style = fixture()
         mesh['_brush_map_uvs'][''] = maps.build_uv_lookup(mesh, [3, 3], [0, 1, 2, 1, 3, 2],
                                                         [3, 0], [0, 1, 2], [[0., 0.], [1., 0.], [0., 1.]])
         maps.edge_uv(mesh, prepared, [1], style)
-        with self.assertRaisesRegex(ValueError, 'missing or invalid.*testShape'):
-            maps.intersection_uv(mesh, np.zeros((1, 2, 3)), [1], style)
+        uv = maps.intersection_uv(mesh, np.zeros((2, 2, 3)), [0, 1], style)['']
+        np.testing.assert_array_equal(uv[0], np.zeros((2, 2)))
+        self.assertTrue(np.isnan(uv[1]).all())
 
     def test_missing_export_is_explicit(self):
         mesh, prepared, style = fixture()
         del mesh['_brush_map_uvs']
-        with self.assertRaisesRegex(ValueError, 'not exported.*testShape'):
-            maps.edge_uv(mesh, prepared, [0], style)
+        self.assertTrue(np.isnan(maps.edge_uv(mesh, prepared, [0], style)['']).all())
+
+    def test_loose_edge_and_stale_triangle_lookup(self):
+        mesh, prepared, style = fixture()
+        prepared.update(owners=np.array([1, 0]), counts=np.array([2, 0]))
+        edge = maps.edge_uv(mesh, prepared, [0, 1], style)['']
+        self.assertTrue(np.isfinite(edge[0]).all())
+        self.assertTrue(np.isnan(edge[1]).all())
+        mesh['_brush_map_uvs']['']['triangle_valid'] = np.array([True])
+        uv = maps.intersection_uv(mesh, np.zeros((2, 2, 3)), [0, 1], style)['']
+        self.assertTrue(np.isfinite(uv[0]).all())
+        self.assertTrue(np.isnan(uv[1]).all())
 
     def test_packed_edges_preserve_uv_and_mapped_arrays(self):
         mesh, prepared, style = fixture()

@@ -1106,6 +1106,55 @@ float3 evalSpotGobo(RtxLight lt, float3 dirFromLight) {
     return max(slide, float3(0.0f, 0.0f, 0.0f)) * saturate(1.0f - lt.goboDensity);
 }
 
+float3 liveGraphOp(RtxWorldProjLayer pl, uint op, float4 inputColor);
+
+void evalUvInstruction(RtxWorldProjLayer pl, uint op, float2 graphUv,
+                       inout float4 live, inout float4 top, inout float4 below) {
+    // Bounded postfix arithmetic. The graph compiler rejects nesting beyond two pushes.
+    if (op == 14u) {
+        below = top;
+        top = live;
+        return;
+    } else if (op >= 15u && op <= 18u) {
+        if (op == 15u) live = top + live;
+        if (op == 16u) live = top - live;
+        if (op == 17u) live = top * live;
+        if (op == 18u) live = lerp(top, float4(pl.color,1), saturate(live.r));
+        top = below;
+    } else if (op == 19u) {
+        live.gb = pl.color.gb;
+    } else if (op == 8u) {
+        live = pl.colorTexIdx >= 0 ? sampleMatTex(pl.colorTexIdx, graphUv) : float4(pl.color, 1);
+    } else {
+        if (op == 13u) {
+            // Arnold U/V modes use unwrapped surface UVs, even with Input connected.
+            float mode = projParamVec(pl.worldToProjUv, 0u).w;
+            if (mode == 1) live.r = graphUv.x;
+            if (mode == 2) live.r = graphUv.y;
+        }
+        live = float4(liveGraphOp(pl,op,op == 10u ? float4(graphUv,0,1) : live),1);
+    }
+    uint swizzle = (pl.flags >> 20u) & 7u;
+    if (swizzle == 5u) live = dot(live.rgb,float3(.2126,.7152,.0722)).xxxx;
+    else if (swizzle != 0u) live = live[min(swizzle-1u,3u)].xxxx;
+}
+
+// Candidate and committed hits must use the same UV program and swizzles.
+float evalScalarGraph(uint start, uint end, uint target, float2 uv, uint3 ids, float2 bary) {
+    float4 live = 1, top = 0, below = 0;
+    [loop] for (uint i = start; i < end; ++i) {
+        RtxWorldProjLayer pl = gProjLayers[i];
+        float2 st = uv;
+        if (pl.flags & 0x800000u)
+            st = unpackHalf2(gVertices[ids.x].uv1Half2)*(1-bary.x-bary.y)
+               + unpackHalf2(gVertices[ids.y].uv1Half2)*bary.x + unpackHalf2(gVertices[ids.z].uv1Half2)*bary.y;
+        evalUvInstruction(pl, pl.flags >> 24u, st, live, top, below);
+        uint dst = ((pl.flags >> 8u) & 7u) | ((pl.flags >> 4u) & 8u);
+        if (dst == target) return saturate(live.r);
+    }
+    return 1;
+}
+
 float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary) {
     uint matId = (overrideMatPlus1 > 0u) ? (overrideMatPlus1 - 1u) : (gTriMat[triIdx] & 0xFFFFu);
     RtxMaterial m = gMaterials[matId];
@@ -1115,7 +1164,11 @@ float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary) {
         uint i1 = gIndices[triIdx * 3u + 1u];
         uint i2 = gIndices[triIdx * 3u + 2u];
         float2 uv = gVertices[i0].uv * (1.0f - bary.x - bary.y) + gVertices[i1].uv * bary.x + gVertices[i2].uv * bary.y;
-        op *= saturate(sampleMatTex(m.opacityTexIdx, uv).r);
+        if (m.opacityTexIdx & 0x40000000)
+            op *= evalScalarGraph(m.projLayerStart + (m.opacityTexIdx & 0x3fffffff), m.projLayerStart + m.projLayerCount,
+                                  13u, uv, uint3(i0,i1,i2), bary);
+        else
+            op *= saturate(sampleMatTex(m.opacityTexIdx, uv).r);
     }
     return saturate(op);
 }
@@ -1256,7 +1309,10 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
             float3 shdN = normalize(gN);
             float shdFr = saturate(abs(dot(shdN, dir)));
             uint shdRng = 0x9e3779b9u ^ triIdx ^ ((gTemporalSeed + gSampleIndex) * 1664525u);
-            evalWorldProjLayer(gProjLayers[m.transProjLayer], hitPos, shdN, isFront, hitUv, shdFr, shdRng, pVal);
+            if (gProjLayers[m.transProjLayer].flags >> 24u)
+                pVal = evalScalarGraph(m.transProjLayer, m.projLayerStart+m.projLayerCount, 12u, hitUv, uint3(i0,i1,i2), b);
+            else
+                evalWorldProjLayer(gProjLayers[m.transProjLayer], hitPos, shdN, isFront, hitUv, shdFr, shdRng, pVal);
             trW *= pVal;
         } else if (m.pbrTexIdx >= 0) {
             float2 b = q.CommittedTriangleBarycentrics();
@@ -1373,6 +1429,8 @@ SssBoundaryHit traceSssBoundary(float3 origin, float3 dir, float tMax) {
 
 // --- Surface Hit Structure ---
 struct SurfaceHit {
+    float3 barycentric;
+    float edgeDistance;
     bool valid;
     float t;
     float3 pos;
@@ -1495,6 +1553,10 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
         hit.valid = true;
         hit.t = q.CommittedRayT();
         hit.pos = p0 * b0 + p1 * bary.x + p2 * bary.y;
+        hit.barycentric = float3(b0, bary);
+        float twiceArea = length(cross(p1-p0, p2-p0));
+        float3 edgeDist = hit.barycentric * twiceArea / max(float3(length(p2-p1),length(p2-p0),length(p1-p0)),1e-8);
+        hit.edgeDistance = min(edgeDist.x,min(edgeDist.y,edgeDist.z));
         if (mask == 0x01u && gUseDlss != 0u) {
             float3 pv0 = getPrevLocalPos(i0, v0.pos);
             float3 pv1 = getPrevLocalPos(i1, v1.pos);
@@ -1544,6 +1606,17 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
         if (m.normalTexIdx >= 0 && m.normalStrength > 1e-4f) {
             float3 mapN = sampleMatTex(m.normalTexIdx, hit.uv).xyz * 2.0f - 1.0f;
             mapN.xy *= m.normalStrength;
+            // Independent displacement detail, reoriented in tangent space.
+            if (m.projLayerCount > 0u) {
+                RtxWorldProjLayer tail = gProjLayers[m.projLayerStart+m.projLayerCount-1u];
+                if ((tail.flags >> 24u) == 27u) {
+                    float3 t = normalize(float3(mapN.xy,max(mapN.z,.001)));
+                    t.z += 1;
+                    float3 u = sampleMatTex(tail.colorTexIdx, hit.uv).xyz*2-1;
+                    u = normalize(float3(-u.xy,max(u.z,.001)));
+                    mapN = normalize(t*(dot(t,u)/t.z)-u);
+                }
+            }
             float2 duv1 = v1.uv - v0.uv;
             float2 duv2 = v2.uv - v0.uv;
             float det = duv1.x * duv2.y - duv1.y * duv2.x;
@@ -1684,9 +1757,32 @@ float3 liveGraphOp(RtxWorldProjLayer pl, uint op, float4 inputColor) {
     return lerp(a.z,a.w,mapped);
 }
 
+// Preview shadow catcher. Estimate visibility against analytic light centers.
+float matteVisibility(float3 p, float3 n, uint objectId) {
+    float total = 0, lit = 0;
+    [loop] for (uint j=0; j<gLightCount; ++j) {
+        RtxLight light = gLights[j];
+        if (!isLightLinked(objectId,j) || !(light.flags & 1u)) continue;
+        float3 d = light.type==0 ? light.dir : light.pos-p;
+        float r = max(length(d),1e-5);
+        float3 L = d/r;
+        float w = saturate(dot(n,L))*dot(light.colorInt,float3(.2126,.7152,.0722))*light.diffScale;
+        if (light.type!=0) w /= max(r*r,1e-5);
+        if (w<=0) continue;
+        total += w;
+        float v=1;
+        if (light.flags & 8u) {
+            float3 tr = traceShadowTransmittanceRGB(p+n*.002,L,light.type==0 ? 1e15 : max(r-.004,.001));
+            v=lerp(1,dot(tr,float3(.2126,.7152,.0722)),saturate(light.shadowDensity));
+        }
+        lit += w*v;
+    }
+    return total>0 ? saturate(lit/total) : 1;
+}
+
 EvalMat evaluateMaterial(
     RtxMaterial m, float3 worldPos, float3 N, bool frontFace,
-    float2 uv0, float2 uv1, float facingRatio, inout uint rng
+    float2 uv0, float2 uv1, float facingRatio, SurfaceHit surface, float3 rayDir, inout uint rng
 ) {
     EvalMat em;
     float2 baseUv = ((m.flags & 16u) != 0u) ? uv1 : uv0;
@@ -1715,6 +1811,12 @@ EvalMat evaluateMaterial(
         coatW = saturate(coatW * sampleMatTex(m.coatTexIdx, baseUv).r);
     }
     float3 graphSss = m.sssColor;
+    float3 graphEmission = m.emissionColor;
+    float3 graphTransmission = m.transColor;
+    float3 graphSpec = m.specColor;
+    float3 graphCoat = m.coatColor;
+    float graphCoatRough = m.coatRoughness;
+    bool graphEmits = false;
     if (m.projLayerCount > 0u) {
         float4 live = 0, top = 0, below = 0;
         const uint kDynMask = (2048u | 4096u | 8192u | 16384u | 32768u | 65536u | 131072u | 262144u | 524288u);
@@ -1722,44 +1824,73 @@ EvalMat evaluateMaterial(
         for (uint pi = 0u; pi < m.projLayerCount; ++pi) {
             RtxWorldProjLayer pl = gProjLayers[m.projLayerStart + pi];
             uint op = pl.flags >> 24u;
+            if (op == 27u) continue;
+            // Arnold material modifiers follow the ordinary texture graph.
+            if (op >= 20u && op <= 26u) {
+                float4 a = projParamVec(pl.worldToProjUv,0u);
+                float4 b = projParamVec(pl.worldToProjUv,1u);
+                float3 tint = pl.color;
+                if (pl.colorTexIdx>=0) tint *= sampleMatTex(pl.colorTexIdx,baseUv).rgb;
+                float px = max(surface.t,1e-4)/max(float(gHeight),1);
+                if (op==20u) { // car paint flakes
+                    float3 coord = a.w==3 ? float3(baseUv,0) : worldPos;
+                    float seed = hash31(int3(floor(coord/max(a.x,1e-6))));
+                    float amount = (seed<saturate(a.y)) ? saturate(pl.alpha) : 0;
+                    bCol=lerp(bCol,tint,amount);
+                    rough=lerp(rough,saturate(a.z),amount);
+                    met=lerp(met,1,amount);
+                } else if (op==21u) { // shadow matte
+                    float pdf;
+                    float3 bg = a.w==0 ? evalSkyRadiance(rayDir,pdf) : a.xyz;
+                    if (pl.projTexIdx>=0) bg = sampleMatTex(pl.projTexIdx,baseUv).rgb;
+                    bCol=lerp(bg,tint,saturate(pl.alpha)*(1-matteVisibility(worldPos,surface.geomN,surface.objId)));
+                } else if (op==22u) { // wireframe
+                    float width = a.w>0 ? px*b.x : b.x;
+                    float wire = 1-smoothstep(width*.5,width*.5+px*.65,surface.edgeDistance);
+                    bCol=lerp(a.xyz,tint,wire);
+                } else if (op==23u && !frontFace) {
+                    bCol=tint;
+                    rough=a.x; met=a.y; sW=a.z;
+                } else if (op==24u) {
+                    bCol=lerp(bCol,tint,saturate(baseUv.y));
+                } else if (op==25u) { // utility
+                    if (a.x==1) bCol=surface.geomN*.5+.5;
+                    if (a.x==2 || a.x==3) bCol=N*.5+.5;
+                    if (a.x==4) bCol=surface.barycentric;
+                    if (a.x==5) bCol=float3(frac(baseUv),0);
+                    if (a.x==6) bCol=frac(baseUv.x).xxx;
+                    if (a.x==7) bCol=frac(baseUv.y).xxx;
+                    if (a.x==13 || a.x==14) bCol *= smoothstep(0,px,surface.edgeDistance);
+                    if (a.y==0) bCol *= facingRatio;
+                } else if (op==26u) {
+                    bCol *= tint;
+                }
+                continue;
+            }
             if (op != 0u) {
                 float2 graphUv = (pl.flags & 0x800000u) ? uv1 : uv0;
-                // Bounded postfix arithmetic. The graph compiler rejects nesting beyond two pushes.
-                if (op == 14u) {
-                    below = top;
-                    top = live;
-                    continue;
-                } else if (op >= 15u && op <= 18u) {
-                    if (op == 15u) live = top + live;
-                    if (op == 16u) live = top - live;
-                    if (op == 17u) live = top * live;
-                    if (op == 18u) live = lerp(top, float4(pl.color,1), saturate(live.r));
-                    top = below;
-                } else if (op == 19u) {
-                    live.gb = pl.color.gb;
-                } else if (op == 8u) {
-                    live = pl.colorTexIdx >= 0 ? sampleMatTex(pl.colorTexIdx, graphUv) : float4(pl.color, 1);
-                } else if (op == 9u) {
+                if (op == 9u) {
                     float value;
                     live = evalWorldProjLayer(pl,worldPos,N,frontFace,graphUv,facingRatio,rng,value);
+                    uint swizzle = (pl.flags >> 20u) & 7u;
+                    if (swizzle == 5u) live = dot(live.rgb,float3(.2126,.7152,.0722)).xxxx;
+                    else if (swizzle != 0u) live = live[min(swizzle-1u,3u)].xxxx;
                 } else {
-                    if (op == 13u) {
-                        // Arnold U/V modes use unwrapped surface UVs, even with Input connected.
-                        float mode = projParamVec(pl.worldToProjUv, 0u).w;
-                        if (mode == 1) live.r = graphUv.x;
-                        if (mode == 2) live.r = graphUv.y;
-                    }
-                    live = float4(liveGraphOp(pl,op,op == 10u ? float4(graphUv,0,1) : live),1);
+                    evalUvInstruction(pl, op, graphUv, live, top, below);
                 }
-                uint swizzle = (pl.flags >> 20u) & 7u;
-                if (swizzle == 5u) live = dot(live.rgb,float3(.2126,.7152,.0722)).xxxx;
-                else if (swizzle != 0u) live = live[min(swizzle-1u,3u)].xxxx;
-                uint dst = (pl.flags >> 8u) & 7u;
+                uint dst = ((pl.flags >> 8u) & 7u) | ((pl.flags >> 4u) & 8u);
+                if (dst == 12u) tWMap = saturate(live.r);
                 if (dst == 1u) bCol = live.rgb;
                 if (dst == 2u) rough = saturate(live.r);
                 if (dst == 3u) met = saturate(live.r);
                 if (dst == 4u) sW = saturate(live.r);
                 if (dst == 5u) graphSss = live.rgb;
+                if (dst == 6u) coatW = saturate(live.r);
+                if (dst == 7u) { graphEmission = live.rgb; graphEmits = true; }
+                if (dst == 8u) graphTransmission = live.rgb;
+                if (dst == 9u) graphSpec = live.rgb;
+                if (dst == 10u) graphCoat = live.rgb;
+                if (dst == 11u) graphCoatRough = live.r;
                 continue;
             }
             uint targetCh = (pl.flags >> 8u) & 3u;
@@ -1791,7 +1922,7 @@ EvalMat evaluateMaterial(
     float3 bColHdr = clamp(bCol, float3(0.0f, 0.0f, 0.0f), float3(4.0f, 4.0f, 4.0f));
     float3 bColClamped = saturate(bColHdr);
     em.baseCol = bColClamped;
-    em.specColor = saturate(m.specColor);
+    em.specColor = saturate(graphSpec);
     em.f0s = f0s;
     em.specIOR = ior;
     em.metalness = met;
@@ -1799,7 +1930,7 @@ EvalMat evaluateMaterial(
 
     // Transmission (refraction + optional Beer-Lambert volume absorption & scatter)
     em.transmission = saturate(m.transmission * tWMap) * (1.0f - met);
-    float3 tCol = saturate(m.transColor);
+    float3 tCol = saturate(graphTransmission);
     if (m.transTexIdx >= 0 && em.transmission > 1e-4f) {
         tCol *= sampleMatTex(m.transTexIdx, baseUv).rgb;
     }
@@ -1838,19 +1969,19 @@ EvalMat evaluateMaterial(
     float tRough = clamp(rough + m.transExtraRough, 0.0f, 1.0f);
     em.transAlpha = max(tRough * tRough, 0.0015f);
     em.coatWeight = saturate(coatW);
-    em.coatCol = m.coatColor;
-    float cr = clamp(m.coatRoughness, 0.02f, 1.0f);
+    em.coatCol = graphCoat;
+    float cr = clamp(graphCoatRough, 0.02f, 1.0f);
     em.coatAlpha = max(cr * cr, 0.002f);
     if (em.coatWeight > 0.05f) em.rough = min(em.rough, cr);
     em.coatIOR = max(m.coatIOR, 1.0f);
     float f0c = (em.coatIOR - 1.0f) / max(em.coatIOR + 1.0f, 1e-4f);
     em.coatF0 = f0c * f0c;
-    em.emission = m.emissionColor * m.emissionWeight;
+    em.emission = graphEmission * m.emissionWeight;
     if (m.emissionTexIdx >= 0 && m.emissionWeight > 0.0f) {
         em.emission *= sampleMatTex(m.emissionTexIdx, baseUv).rgb;
     }
     em.unlit = ((m.flags & 8u) != 0u) || (m.baseWeight <= 1e-4f && sW <= 1e-4f && met <= 1e-4f && em.coatWeight <= 1e-4f && em.transmission <= 1e-4f && rawSssW <= 1e-4f);
-    if (em.unlit && m.projLayerCount > 0u && m.emissionTexIdx < 0 && m.emissionWeight > 0.0f) {
+    if (!graphEmits && em.unlit && m.projLayerCount > 0u && m.emissionTexIdx < 0 && m.emissionWeight > 0.0f) {
         em.emission *= bColClamped;
     }
     return em;
@@ -4599,7 +4730,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             }
 
             float hitFacingRatio = saturate(abs(dot(hit.shadN, -rayDir)));
-            EvalMat em = evaluateMaterial(mat, hit.pos, hit.shadN, hit.frontFace, hit.uv, hit.uv1, hitFacingRatio, rng);
+            EvalMat em = evaluateMaterial(mat, hit.pos, hit.shadN, hit.frontFace, hit.uv, hit.uv1, hitFacingRatio, hit, rayDir, rng);
 
             // Exiting a transmissive dielectric back-face (refract out to air OR Total Internal Reflection!)
             if (inMedium && !hit.frontFace && em.transmission > 0.01f) {

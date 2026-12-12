@@ -35,6 +35,8 @@ def prepare():
         'docs/release_1116.md', 'tests/test_texture_budget.py', 'tests/test_texture_cache.py',
         'tests/test_retained_rigid_worker.py', 'tests/test_sheet_occlusion.py', 'tests/test_viewport_world_points.py',
         'docs/release_1117.md', 'docs/release_1118.md', 'docs/release_1119.md',
+        'docs/release_1120.md', 'docs/arnold_preview.md', 'tests/maya_post_animation.py',
+        'tests/maya_arnold_materials.py', 'tests/test_brush_map_geometry.py', 'tests/test_brush_maps.py',
         'tests/maya_arnold_ramp_parity.py', 'tests/maya_live_graph.py', 'tests/test_decoupled_async_editing.py',
     ))
     entries.extend(p for p in (ROOT/'native/fsr_sdk').rglob('*.h') if p.is_file())

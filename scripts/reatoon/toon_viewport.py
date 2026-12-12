@@ -61,6 +61,7 @@ _sg_to_bucket_idx = {} # sg_name -> stable C++ bucket index
 _last_sg_uv1_nodes = {}
 _last_include_maya_std = False
 _mesh_uv1_cache = {}   # (fp_name, uv_names_tuple) -> tuple of uv1 linked texture node names
+_sg_upstream = {}  # Last complete shader traversal, separate from mesh displacement watchers.
 _node_to_sgs = {}      # upstream node name -> set of dependent SG names
 _light_tex_nodes = set()  # upstream file/aiImage/color nodes feeding aiSkyDomeLight / light gobos
 _sky_dirty = False        # True when SkyDome HDRI / light texture changed (ultra-fast sky-only sync!)
@@ -115,7 +116,35 @@ _MESH_DISP_ATTRS = frozenset((
     'aiDispAutobump', 'aiDispHeight', 'aiDispZeroValue', 'aiSubdivType', 'aiSubdivIterations',
 ))
 
-_TOON_NODE_TYPES = (
+# Arnold names differ across shader generations. Resolve the real plug names
+# before looking up connections, including file, tiled and live GPU inputs.
+_ARNOLD_FIELDS = {
+    'aiOpenPBRSurface': dict(base='baseWeight', metalness='baseMetalness',
+        diffuseRoughness='baseDiffuseRoughness', specular='specularWeight',
+        specularAnisotropy='specularRoughnessAnisotropy', transmission='transmissionWeight',
+        subsurface='subsurfaceWeight', subsurfaceRadius='subsurfaceRadiusScale',
+        subsurfaceScale='subsurfaceRadius', subsurfaceAnisotropy='subsurfaceScatterAnisotropy',
+        coat='coatWeight', sheen='fuzzWeight', sheenColor='fuzzColor', sheenRoughness='fuzzRoughness',
+        emission='emissionLuminance', opacity='geometryOpacity', thinWalled='geometryThinWalled'),
+    'aiStandard': dict(base='Kd', baseColor='KdColor', specular='Ks', specularColor='KsColor',
+        specularIOR='IOR', transmission='Kt', transmissionColor='KtColor',
+        transmissionExtraRoughness='refractionRoughness', subsurface='Ksss',
+        subsurfaceColor='KsssColor', subsurfaceRadius='sssRadius', normalCamera='normal'),
+    'aiLambert': dict(base='Kd', baseColor='KdColor', normalCamera='normal'),
+    'aiCarPaint': dict(diffuseRoughness='baseRoughness'),
+    'aiStandardHair': dict(specularRoughness='roughness', specularIOR='ior', specularColor='specularTint'),
+    'aiHair': dict(baseColor='rootcolor', specular='spec', specularColor='specColor'),
+    'aiSkin': dict(baseColor='shallowScatterColor', specular='specularWeight',
+        specularIOR='specularIor', subsurface='sssWeight', subsurfaceColor='midScatterColor',
+        subsurfaceScale='globalSssRadiusMultiplier', sheen='sheenWeight',
+        opacity='opacityColor', normalCamera='normal'),
+    'aiUtility': dict(baseColor='color', specularRoughness='roughness', normalCamera='normal'),
+}
+_ARNOLD_EXTRA = tuple(_ARNOLD_FIELDS) + ('aiShadowMatte', 'aiWireframe', 'aiTwoSided',
+    'aiPassthrough', 'aiRaySwitch', 'aiSwitch', 'aiAxfShader', 'aiMaterialXShader')
+
+
+_TOON_NODE_TYPES = _ARNOLD_EXTRA + (
     'aiToon', 'aiStandardSurface', 'aiStandardVolume', 'aiLayerRgba', 'aiLayerShader', 'aiLayerFloat', 'aiMatte',
     'aiMixShader', 'aiFlat', 'aiRampRgb', 'aiRampFloat',
     'aiSkyDomeLight', 'aiAreaLight', 'aiMeshLight', 'aiPhotometricLight', 'spotLight', 'areaLight', 'aiGobo',
@@ -123,7 +152,7 @@ _TOON_NODE_TYPES = (
     'aiStandIn', 'gpuCache', 'mayaUsdProxyShape', 'instancer', 'MASH_Waiter', 'MASH_Repro',
     'aiColorCorrect', 'aiRange', 'aiComposite', 'aiMixRgba', 'aiAdd', 'aiSubtract', 'aiMultiply', 'aiClamp',
     'aiDivide', 'aiPow', 'aiNegate', 'aiComplement', 'aiAbs', 'aiMin', 'aiMax', 'aiShuffle',
-    'aiRgbToFloat', 'aiFloatToRgba', 'aiCompare', 'aiSwitch', 'aiUserDataColor', 'aiUserDataFloat',
+    'aiRgbToFloat', 'aiFloatToRgba', 'aiCompare', 'aiUserDataColor', 'aiUserDataFloat',
     'aiAmbientOcclusion', 'aiCurvature', 'aiTriplanar', 'aiNoise', 'aiCellNoise', 'aiFacingRatio',
     'aiNormalMap', 'aiBump2d', 'aiBump3d', 'bump2d', 'displacementShader', 'aiDisplacementShader', 'aiVectorMap',
     'luminance', 'fractal', 'noise', 'cloth', 'simplexNoise',
@@ -1232,30 +1261,6 @@ def _schedule_vp_refresh(delay_ms=25):
 _schedule_sky_refresh = _schedule_vp_refresh
 
 
-def _register_upstream_chain(root_obj, target_sgs):
-    """Watch and register root_obj AND its entire upstream shader/texture/remap history into _node_to_sgs."""
-    try:
-        _watch_single_obj(root_obj)
-        root_name = om.MFnDependencyNode(root_obj).name()
-        _node_to_sgs.setdefault(root_name, set()).update(target_sgs)
-        hist = cmds.listHistory(root_name, pruneDagObjects=True) or []
-        for hn in hist:
-            if hn == root_name or not cmds.objExists(hn):
-                continue
-            try:
-                nt_h = cmds.nodeType(hn)
-                if nt_h in _TOON_NODE_TYPES or nt_h not in _UNWATCHABLE_NODE_TYPES:
-                    sel = om.MSelectionList()
-                    sel.add(hn)
-                    _watch_single_obj(sel.getDependNode(0))
-                    _node_to_sgs.setdefault(hn, set()).update(target_sgs)
-            except Exception:
-                pass
-    except Exception:
-        global _watchers_stale
-        _watchers_stale = True
-
-
 def set_enabled(value):
     cmds.optionVar(intValue=(OPTION, int(bool(value))))
     if _library is not None:
@@ -1399,6 +1404,7 @@ _drag_light = False
 _preview_cpu = False
 _preview_slots = {}
 _channel_edits = {}
+_edited_plugs = {}  # destination plugs touched since the last successful bucket update
 _curve_attrs = {'aiRampRgb': ('ramp',), 'aiRampFloat': ('ramp',),
                 'remapHsv': ('hue', 'saturation', 'value'), 'remapColor': ('red', 'green', 'blue'),
                 'remapValue': ('value', 'color'), 'ramp': ('colorEntryList',)}
@@ -1492,9 +1498,11 @@ def _curve_snapshot(node, attrs):
             for j in range(item.numChildren()):
                 child = item.child(j)
                 if child.isCompound:
-                    values.extend(child.child(k).asFloat() for k in range(child.numChildren()))
+                    values.extend(child.child(k).asFloat() for k in range(child.numChildren())
+                                  if not child.isDestination and not child.child(k).isDestination)
                 else:
-                    values.append(child.asFloat() if j != 2 else child.asInt())
+                    if not child.isDestination:
+                        values.append(child.asFloat() if j != 2 else child.asInt())
     return tuple(values)
 
 
@@ -1527,7 +1535,8 @@ def _install_live_drag():
                     self.snapshots.clear()
                     # Capture the selected control before Maya processes mousePress.
                     # A selection click alone must not invalidate a material.
-                    if rtx_enabled():
+                    if rtx_enabled() and not isinstance(obj, QtWidgets.QGraphicsView) and not (
+                            isinstance(obj, QtWidgets.QWidget) and isinstance(obj.parentWidget(), QtWidgets.QGraphicsView)):
                         for node in cmds.ls(selection=True, objectsOnly=True) or ():
                             if node not in _node_to_sgs and node not in _light_tex_nodes:
                                 continue
@@ -1569,7 +1578,9 @@ def _install_live_drag():
                     self.snapshots[node] = sig
                     # Dirty propagation reaches downstream nodes too. When a drag is
                     # already identified, baseline newly observed consumers without re-uploading them.
-                    if previous != sig and (previous is not None or (not _drag_nodes and node in self.candidates)):
+                    # A dirty notification alone can be Maya evaluating an AE swatch.
+                    # Real attribute writes are handled independently in _attr_changed.
+                    if previous is not None and previous != sig:
                         _note_drag(node)
                 except RuntimeError:
                     continue
@@ -1628,15 +1639,19 @@ def release_gpu(*_, keep_cpu_cache=False):
     _sync_udim_cache.clear()
     if not keep_cpu_cache:
         _file_raw_cache.clear()
+        _axf_cache.clear()
     _subgraph_cache.clear()
     _sky_ibl_cache.clear()
     _sg_spec_cache.clear()
     _node_to_sgs.clear()
+    _sg_upstream.clear()
     _light_tex_nodes.clear()
     _live_hashes.clear()
     if _drag_filter:
         _drag_filter.stop()
     _channel_edits.clear()
+    _edited_plugs.clear()
+    _input_revisions.clear()
     _dirty_sgs.clear()
     _dirty_sgs_full.clear()
     _dirty_sgs_has_file.clear()
@@ -1752,6 +1767,8 @@ def _node_added(node, *_):
 
 
 def _node_removed(node, *_):
+    global _branch_revision
+    _branch_revision += 1
     global _watchers_stale, _all_sgs_dirty, _geom_dirty, _sky_dirty
     try:
         fn = om.MFnDependencyNode(node)
@@ -1935,6 +1952,10 @@ def _attr_changed(msg, plug, other_plug=None, *_):
     if not (msg & flags):
         return
     is_conn = bool(msg & (om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken))
+    # Both ends receive made/broken callbacks. Only the consumer changes.
+    # isDestination is already false after disconnect, so use the message bit.
+    if is_conn and not (msg & om.MNodeMessage.kIncomingDirection):
+        return
     attr_name = ''
     try:
         attr_name = plug.partialName(useLongNames=True).split('.')[0].split('[')[0]
@@ -1962,6 +1983,13 @@ def _attr_changed(msg, plug, other_plug=None, *_):
         fn_dep = om.MFnDependencyNode(node_obj)
         nname = fn_dep.name()
         ntype = fn_dep.typeName
+        # Retain inactive bindings only across edits to material destinations.
+        # A utility can still be edited while its output is disconnected.
+        global _branch_revision
+        if ntype == 'mesh' and attr_name in _MESH_DISP_ATTRS:
+            _branch_revision += 1
+        elif ntype != 'mesh':
+            _input_revisions[nname] = _input_revisions.get(nname, 0) + 1
         if nname in _light_tex_nodes:
             _sky_dirty = True
             mark_dirty()
@@ -1987,11 +2015,10 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             _dirty_sgs_full.add(nname)
             _dirty_sgs_has_file.add(nname)
             _dirty_sgs_has_conn.add(nname)
+            _edited_plugs.setdefault(nname, set()).add((nname, attr_name))
             if nname not in _active_sgs:
                 # Unassigned shadingEngine (e.g. freshly created in Hypershade): skip viewport rebuild!
                 return
-            if is_conn and other_plug is not None and not other_plug.isNull:
-                _register_upstream_chain(other_plug.node(), {nname})
             mark_dirty()
             _schedule_vp_refresh()
             return
@@ -2000,6 +2027,7 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             _dirty_sgs.update(sgs)
             for sg in sgs:
                 _channel_edits.setdefault(sg, set()).add(nname)
+                _edited_plugs.setdefault(sg, set()).add((nname, attr_name))
             is_scalar_pbr_edit = (
                 (not is_conn)
                 and ntype in ('aiStandardSurface', 'aiStandardVolume')
@@ -2016,8 +2044,6 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             if not affected:
                 # Node only feeds unassigned shadingEngines: skip viewport rebuild!
                 return
-            if is_conn and other_plug is not None and not other_plug.isNull:
-                _register_upstream_chain(other_plug.node(), affected)
             mark_dirty()
             _schedule_vp_refresh()
             return
@@ -2071,25 +2097,6 @@ def _attr_changed(msg, plug, other_plug=None, *_):
                         mark_dirty()
                         _schedule_vp_refresh()
                         return
-            except Exception:
-                pass
-        # Fallback for newly-inserted utility/remap/texture nodes not yet registered in _node_to_sgs:
-        # only walk future history on connections (never on slider drags of unassigned Hypershade nodes!).
-        if is_conn and ntype in _TOON_NODE_TYPES and _active_sgs:
-            try:
-                fut = cmds.listHistory(nname, future=True) or []
-                hit_sgs = {fn_d for fn_d in fut if fn_d in _active_sgs}
-                if hit_sgs:
-                    _register_upstream_chain(node_obj, hit_sgs)
-                    _dirty_sgs.update(hit_sgs)
-                    _dirty_sgs_full.update(hit_sgs)
-                    if ntype == 'file' or is_conn:
-                        _dirty_sgs_has_file.update(hit_sgs)
-                    if is_conn:
-                        _dirty_sgs_has_conn.update(hit_sgs)
-                    mark_dirty()
-                    _schedule_vp_refresh()
-                    return
             except Exception:
                 pass
         # Brand-new / unassigned shader, texture, or utility node being created or wired in Hypershade:
@@ -2633,6 +2640,8 @@ def register():
 
 
 def unregister():
+    from . import post_animation
+    post_animation.uninstall()
     global _library, _plugin, _dirty, _watchers_stale, _next_tex_id, _next_udim_id, _active_udim_tile
     global _drag_filter
     if _drag_filter:
@@ -6623,6 +6632,11 @@ def _resolve_source_color_and_tex(src, src_plug=None, default=(0.8, 0.8, 0.8)):
     global _active_udim_tile
     if not src:
         return default, -1
+    if (_in_sync_eval and _active_udim_tile is None and src_plug == 'outColor'
+            and cmds.nodeType(src) == 'file'):
+        resident = _resident_file_texture(src)
+        if resident >= 0:
+            return (1., 1., 1.), resident
     udim_tiles = _collect_udim_tiles_in_subgraph(src)
     if udim_tiles:
         tile_ids = {}
@@ -6656,6 +6670,11 @@ def _resolve_source_color_and_tex(src, src_plug=None, default=(0.8, 0.8, 0.8)):
 
 
 def _resolve_rgb_mean(node, attr, default=(1.0, 1.0, 1.0)):
+    return _material_channel(node, (attr,), 'mean',
+                             lambda: _resolve_rgb_mean_impl(node, attr, default))
+
+
+def _resolve_rgb_mean_impl(node, attr, default=(1.0, 1.0, 1.0)):
     """Read an RGB attribute, evaluating any connected shader/UDIM graph into its representative RGB tuple."""
     src, src_plug = _source_node(node, attr)
     if not src:
@@ -6671,6 +6690,11 @@ def _resolve_rgb_mean(node, attr, default=(1.0, 1.0, 1.0)):
 
 
 def _resolve_color_and_tex(node, attr, default=(0.8, 0.8, 0.8)):
+    return _material_channel(node, (attr,), ('color', tuple(default)),
+                             lambda: _resolve_color_and_tex_impl(node, attr, default))
+
+
+def _resolve_color_and_tex_impl(node, attr, default=(0.8, 0.8, 0.8)):
     src, src_plug = _source_node(node, attr)
     if not src:
         return _get_rgb(node, attr, default), -1
@@ -6682,11 +6706,13 @@ def _resolve_color_and_tex(node, attr, default=(0.8, 0.8, 0.8)):
 def _extract_direct_aitoon(toon_node):
     base_col, base_tex = _resolve_color_and_tex(toon_node, 'baseColor', (0.8, 0.8, 0.8))
     base_ramp_node, _ = _source_node(toon_node, 'baseTonemap')
-    base_ramp_id = _extract_ramp_lut(base_ramp_node) if base_ramp_node else -1
+    base_ramp_id = _material_channel(toon_node, ('baseTonemap',), 'toonRamp',
+                                     lambda: _extract_ramp_lut(base_ramp_node)) if base_ramp_node else -1
 
     spec_col = _get_rgb(toon_node, 'specularColor', (1.0, 1.0, 1.0))
     spec_ramp_node, _ = _source_node(toon_node, 'specularTonemap')
-    spec_ramp_id = _extract_ramp_lut(spec_ramp_node) if spec_ramp_node else -1
+    spec_ramp_id = _material_channel(toon_node, ('specularTonemap',), 'toonRamp',
+                                     lambda: _extract_ramp_lut(spec_ramp_node)) if spec_ramp_node else -1
 
     rim_col = _get_rgb(toon_node, 'rimLightColor', (1.0, 1.0, 1.0))
     emis_col = _get_rgb(toon_node, 'emissionColor', (1.0, 1.0, 1.0))
@@ -8020,10 +8046,15 @@ def _eval_normal_node_rgba(nc_src, depth=0):
     return None, 1.0, None
 
 
-def _extract_normal_map(shader):
+def _extract_normal_map(shader, normal_attr='normalCamera'):
+    return _material_channel(shader, (normal_attr,), 'normal',
+                             lambda: _extract_normal_map_impl(shader, normal_attr))
+
+
+def _extract_normal_map_impl(shader, normal_attr='normalCamera'):
     """Extract normalCamera (aiNormalMap / bump2d / aiBump2d / aiBump3d + chained normal inputs) into tangent-space RGBA (UDIM-aware)."""
     global _active_udim_tile
-    nc_src, _ = _source_node(shader, 'normalCamera')
+    nc_src, _ = _source_node(shader, normal_attr)
     if not nc_src or not cmds.objExists(nc_src):
         return -1, 1.0
     udim_tiles = _collect_udim_tiles_in_subgraph(nc_src)
@@ -8127,7 +8158,7 @@ def _eval_displacement_tile(disp_src, disp_plug, disp_mode, vec_enc):
     return out, None, ('disp_vdm', sig, disp_plug, disp_mode, vec_enc)
 
 
-def _extract_displacement_map(sg, spec, shader=None):
+def _extract_displacement_map(sg, spec, shader=None, independent_detail=False):
     """Extract shadingEngine.displacementShader (Scalar / Vector VDM, UDIM-aware) + optional Arnold aiDispAutobump.
 
     Populates spec['disp_tex_id'], spec['disp_scale'], spec['disp_mode'], and RNM-blends
@@ -8198,7 +8229,7 @@ def _extract_displacement_map(sg, spec, shader=None):
     want_autobump, avg_mesh_h = _sg_displacement_autobump_info(sg) if disp_mode == 1 else (False, 1.0)
     eff_autobump_depth = disp_scale * avg_mesh_h
     nc_src = None
-    if want_autobump and shader and cmds.objExists(shader):
+    if want_autobump and shader and not independent_detail and cmds.objExists(shader):
         nc_src, _ = _source_node(shader, 'normalCamera')
 
     disp_tiles = _collect_udim_tiles_in_subgraph(disp_src)
@@ -9465,7 +9496,9 @@ def _gpu_chain(src, plug, dst, uv1_nodes, depth=0, stack=0):
     uv = int(_subgraph_uses_uv1(src, uv1_nodes)) << 23
     for i, (node, nt, plug, op, sw) in enumerate(reversed(chain)):
         target = dst if i == len(chain)-1 else 0
-        args = (node, nt, plug, op, (op << 24) | uv | (sw << 20) | (target << 8))
+        # Bits 8..10 plus unused bit 7: bit 11 already denotes a dynamic projection.
+        destination = ((target & 7) << 8) | ((target & 8) << 4)
+        args = (node, nt, plug, op, (op << 24) | uv | (sw << 20) | destination)
         layer = _graph_instruction(*args)
         if layer is None:
             return []
@@ -9475,6 +9508,29 @@ def _gpu_chain(src, plug, dst, uv1_nodes, depth=0, stack=0):
     return layers
 
 
+def _resident_file_texture(node):
+    """Resolve an uploaded image from the same keys as _evaluate_color_source_impl.
+
+    No node-name cache: a changed path, tile list, placement or color space must
+    resolve to its own texture. A miss uses the ordinary evaluation/upload path.
+    """
+    raw, cs, _ = _get_node_texture_path_and_cs(node)
+    tiles = _detect_udim_tiles(node)
+    placement = _get_place2d_params(node)
+    if not tiles:
+        path = _resolve_node_tile_path(node, raw)
+        entry = _tex_cache.get(('tex2d', ('file', path, cs, placement)))
+        return entry[0] if entry else -1
+    ids = {}
+    for tile, path in tiles.items():
+        entry = _tex_cache.get(('tex2d', ('file', path, cs, placement)))
+        if not entry:
+            return -1
+        ids[tile] = entry[0]
+    # _upload_udim_set checks the live tile grid before allocating a descriptor.
+    return _upload_udim_set(ids, None)
+
+
 def _graph_instruction(node, nt, plug, op, flags):
     params = ()
     color = (1., 1., 1.)
@@ -9482,7 +9538,10 @@ def _graph_instruction(node, nt, plug, op, flags):
     if nt == 'operand':
         color = _get_rgb(node, plug, (0.,)*3)
     elif op == 8:
-        color, tex = _resolve_source_color_and_tex(node, plug)
+        if nt == 'file' and _in_sync_eval and _active_udim_tile is None:
+            tex = _resident_file_texture(node)
+        if tex < 0:
+            color, tex = _resolve_source_color_and_tex(node, plug)
     elif op == 10:
         ru, rv, ou, ov, rot, frame, wu, wv = _get_place2d_params(node)
         rot, frame = math.radians(rot), math.radians(frame)
@@ -9532,6 +9591,11 @@ def _graph_instruction(node, nt, plug, op, flags):
 
 
 def _resolve_base_color_with_world_proj(shader, uv1_nodes, attr='baseColor'):
+    return _material_channel(shader, (attr,), 'base',
+                             lambda: _resolve_base_color_with_world_proj_impl(shader, uv1_nodes, attr))
+
+
+def _resolve_base_color_with_world_proj_impl(shader, uv1_nodes, attr='baseColor'):
     """Resolve baseColor with full support for 3D world-space projection layers inside layeredTexture.
 
     Returns (base_col, base_tex, base_uv_set, detail_tex, detail_uv_set, detail_bm, detail_alpha, proj_layers_list).
@@ -9751,6 +9815,150 @@ def _extract_standard_surface(shader, uv1_nodes=None):
         _graph_records = previous
 
 
+# Bound to one SG compilation. Entries contain descriptors and GPU instructions,
+# never image buffers. A new table is published only after successful extraction.
+_channel_context = None
+_branch_revision = 0
+_input_revisions = {}
+
+
+def _linked_variant(node, attrs, kind, shader):
+    """Identify expensive, immutable output slots even after a temporary detach."""
+    if kind not in ('normal', 'displacement', 'opacity', 'coat', 'transmission') and not (
+            isinstance(kind, tuple) and kind[0] in ('packed', 'color', 'mean')):
+        return None
+    links = tuple(_source_node(node, attr) for attr in attrs)
+    if not any(src for src, _ in links):
+        return None
+    if kind == 'displacement' and (not rtx_enabled() or cmds.nodeType(shader) != 'aiStandardSurface'):
+        links += (_source_node(shader, 'normalCamera'),)
+    # A different utility being created or edited must not evict this branch.
+    # Include the entire upstream network even when this input is now detached.
+    upstream = set()
+    for src, _ in links:
+        if src:
+            upstream.add(src)
+            upstream.update(cmds.listHistory(src, pruneDagObjects=True) or ())
+    revisions = tuple(sorted((name, _input_revisions.get(name, 0)) for name in upstream))
+    return (_branch_revision, cmds.currentTime(query=True), links, revisions)
+
+
+def _material_channel(node, attrs, kind, build):
+    if _channel_context is None:
+        return build()
+    reusable, compiled, variants, shader = _channel_context
+    key = (node, tuple(attrs), kind)
+    variant = None
+    if key not in reusable and not _preview_cpu:
+        signature = _linked_variant(node, attrs, kind, shader)
+        if signature is not None:
+            variant = (key, signature)
+    if key in reusable or variant in variants:
+        value, records = reusable[key] if key in reusable else variants[variant]
+        if _graph_records is not None:
+            _graph_records.update(records)
+    else:
+        before = set(_graph_records or ())
+        value = build()
+        records = {i: r for i, r in (_graph_records or {}).items() if i not in before}
+    if variant is not None:
+        variants[variant] = (value, records)
+        while len(variants) > 16:
+            del variants[next(iter(variants))]
+    compiled[key] = (value, records)
+    return value
+
+
+def _changed_inputs(sg, owner):
+    """Follow changed utilities to their consuming plugs, including shared branches."""
+    pending = list(_channel_edits.get(sg, ()))
+    changed = set(_edited_plugs.get(sg, ()))
+    visited = set()
+    while pending:
+        node = pending.pop()
+        if node in visited or node == sg:
+            continue
+        visited.add(node)
+        if node == owner:
+            if not any(n == owner for n, _ in changed):
+                return None
+            continue
+        if not cmds.objExists(node) or cmds.nodeType(node) == 'mesh':
+            return None
+        for plug in cmds.listConnections(node, source=False, destination=True, plugs=True) or ():
+            dest, attr = plug.split('.', 1)
+            if dest == sg or sg in _node_to_sgs.get(dest, ()):
+                changed.add((dest, attr.split('[')[0].split('.')[0]))
+                pending.append(dest)
+    if not changed or any(n == sg and a not in ('displacementShader', 'aiDisplacementShader')
+                          for n, a in changed):
+        return None
+    return changed
+
+
+def _patch_material_channels(sg, spec, uv1_nodes):
+    entries = spec.get('_channels')
+    if not entries or not rtx_enabled():
+        return False
+    owner = spec['_channel_owner']
+    changed = _changed_inputs(sg, owner)
+    if not changed:
+        return False
+    # Match child plugs too (e.g. baseColorR, opacityG). Reassemble program
+    # offsets from the resulting channel order, not from the old layer count.
+    reusable = {}
+    for key, entry in entries.items():
+        node, attrs, kind = key
+        if any(n == node and (a in attrs or (a.endswith(tuple('RGBXYZ')) and a[:-1] in attrs))
+               for n, a in changed):
+            continue
+        if kind == 'displacement' and not spec.get('_independent_detail') and any(a in ('normalCamera', 'normal') for _, a in changed):
+            continue
+        reusable[key] = entry
+    variants = dict(spec.get('_variants', {}))
+    fresh = _compile_material(sg, owner, uv1_nodes, _last_include_maya_std, reusable, variants)
+    if fresh is None:
+        return False
+    spec.clear()
+    spec.update(fresh)
+    return True
+
+
+def _compile_material(sg, shader, uv1_nodes, include_maya_standard, reusable, variants=None):
+    global _channel_context
+    previous = _channel_context
+    compiled = {}
+    if variants is None:
+        variants = {}
+    _channel_context = (reusable, compiled, variants, shader)
+    try:
+        spec = _extract_shader_node(shader, uv1_nodes=uv1_nodes, include_maya_standard=include_maya_standard)
+        if spec is None:
+            return None
+        independent = rtx_enabled() and spec.get('toon_mode') == 2
+        spec['_independent_detail'] = independent
+        def displacement():
+            result = {}
+            _extract_displacement_map(sg, result, shader=shader, independent_detail=independent)
+            return result
+        disp = _material_channel(sg, ('displacementShader', 'aiDisplacementShader'),
+                                 'displacement', displacement)
+        if (independent and spec.get('normal_tex_id', -1) >= 0
+                and spec.get('normal_strength', 1.) > 1e-4 and 'normal_tex_id' in disp):
+            # The trailing RNM instruction keeps both independently cached textures resident.
+            detail = _make_world_proj_layer_tuple(_IDENTITY_MAT16, (0.,)*3, 1.,
+                                                  disp['normal_tex_id'], -1, -1, dyn_flags=27 << 24)
+            spec['rtx_proj_layers'] = tuple(spec.get('rtx_proj_layers', ())) + (detail,)
+            disp = {k: v for k, v in disp.items() if k not in ('normal_tex_id', 'normal_strength')}
+        spec.update(disp)
+        spec['_channels'] = compiled
+        spec['_variants'] = variants
+        spec['_channel_owner'] = shader
+        return spec
+    finally:
+        _channel_context = previous
+
+
 def _patch_graph_inputs(sg, spec):
     """Replace only instructions sourced by edited nodes. Bail out on shared CPU consumers."""
     edits = _channel_edits.get(sg)
@@ -9760,8 +9968,11 @@ def _patch_graph_inputs(sg, spec):
     names = {args[0] for _, args in records}
     if not edits <= names:
         return False
-    targets = ('', 'baseColor', 'specularRoughness', 'metalness', 'specular', 'subsurfaceColor')
-    outputs = {targets[(args[4] >> 8) & 7] for _, args in records}
+    targets = ('', 'baseColor', 'specularRoughness', 'metalness', 'specular', 'subsurfaceColor',
+               'coat', 'emissionColor', 'transmissionColor', 'specularColor', 'coatColor', 'coatRoughness',
+               'transmission', 'opacity')
+    aliases = _ARNOLD_FIELDS.get(spec.get('source_kind'), {})
+    outputs = {aliases.get(name, name) for name in (targets[((args[4] >> 8) & 7) | ((args[4] >> 4) & 8)] for _, args in records)}
     pending = list(edits)
     visited = set()
     while pending:
@@ -9794,62 +10005,161 @@ def _patch_graph_inputs(sg, spec):
             return False
         layers[i] = layer
     spec['rtx_proj_layers'] = tuple(layers)
+    # A later rewire must not resurrect instructions from before a slider edit.
+    channels = spec.get('_channels', {})
+    for key, (_, saved) in list(channels.items()):
+        if any(args[0] in edits for _, args in saved.values()):
+            del channels[key]
     return True
 
 
-def _extract_standard_surface_impl(shader, uv1_nodes=None):
-    """Extract Arnold aiStandardSurface into a real-time PBR bucket (toon_mode=2)."""
+def _opacity_channel(shader, field):
     global _active_udim_tile
-    base_weight = _get_float(shader, 'base', 1.0)
-    base_col, base_tex, base_uv_set, detail_tex, detail_uv_set, detail_bm, detail_alpha, rtx_proj_layers = (
-        _resolve_base_color_with_world_proj(shader, uv1_nodes, attr='baseColor')
-    )
-    diff_rough = _get_float(shader, 'diffuseRoughness', 0.0)
-
-    met_val = _get_float(shader, 'metalness', 0.0)
-    spec_weight = _get_float(shader, 'specular', 1.0)
-    spec_col = _get_rgb(shader, 'specularColor', (1.0, 1.0, 1.0))
-    spec_rough = _get_float(shader, 'specularRoughness', 0.2)
-    spec_ior = _get_float(shader, 'specularIOR', 1.5)
-    spec_aniso = _get_float(shader, 'specularAnisotropy', 0.0)
-    spec_rot = _get_float(shader, 'specularRotation', 0.0)
-
-    # Optional scalar maps for metalness / specularRoughness / specular / transmission -> pack into 1 RGBA pbrMapsTex
-    met_src, met_plug = _source_node(shader, 'metalness')
-    rough_src, rough_plug = _source_node(shader, 'specularRoughness')
-    for dst, node, output in ((2, rough_src, rough_plug), (3, met_src, met_plug)):
-        graph = _gpu_chain(node, output, dst, uv1_nodes)
-        if graph:
-            rtx_proj_layers.extend(graph)
-            if dst == 2:
-                rough_src, spec_rough = None, 1.
+    op_tex_id = -1
+    op_source = 0
+    alpha_cutout = 0
+    scalar_opacity = 1.0
+    op_src, op_plug = _source_node(shader, field('opacity'), 'opacityR', 'opacityG', 'opacityB')
+    if op_src and cmds.objExists(op_src):
+        op_udim_tiles = _collect_udim_tiles_in_subgraph(op_src)
+        if op_udim_tiles:
+            tile_ids = {}
+            tile_sigs = []
+            mid_fracs = []
+            any_op2d = False
+            first_op_sv = 1.0
+            use_scalar = bool(op_plug and ('Alpha' in op_plug or 'outValue' in op_plug or op_plug.endswith(('R', 'G', 'B', 'X', 'Y', 'Z'))))
+            prev_tile = _active_udim_tile
+            try:
+                for idx_t, tile in enumerate(op_udim_tiles):
+                    _active_udim_tile = tile
+                    op_const, op_arr, op_sig = _evaluate_color_source(op_src, out_plug=op_plug)
+                    if op_arr is not None:
+                        any_op2d = True
+                        if use_scalar:
+                            _, mask = _extract_plug_scalar(op_arr, op_const, op_src, op_plug)
+                            mask = np.clip(mask, 0.0, 1.0).astype(np.float32)
+                        else:
+                            mask = np.clip(op_arr[..., 0], 0.0, 1.0).astype(np.float32)
+                        mid_fracs.append(float(np.mean((mask > 0.12) & (mask < 0.88))))
+                        tid = _upload_mask_r8_array(mask, ('pbr_opacity_r8', op_sig, op_plug))
+                    else:
+                        if op_plug and ('Alpha' in op_plug or 'outValue' in op_plug):
+                            sv, _ = _extract_plug_scalar(None, op_const, op_src, op_plug)
+                            sv = float(max(0.0, min(1.0, sv)))
+                        else:
+                            sv = float(max(0.0, min(1.0, sum(op_const) / 3.0)))
+                        if idx_t == 0:
+                            first_op_sv = sv
+                        tid = _upload_mask_r8_array(np.full((1, 1), sv, dtype=np.float32), ('pbr_opacity_r8_c', op_sig, op_plug, round(sv, 5)))
+                    if tid >= 0:
+                        tile_ids[tile] = tid
+                        tile_sigs.append((tile, op_sig))
+            finally:
+                _active_udim_tile = prev_tile
+            if any_op2d and tile_ids:
+                op_tex_id = _upload_udim_set(tile_ids, ('udim_pbr_opacity_r8', op_plug, tuple(tile_sigs)))
+                avg_mid = (sum(mid_fracs) / len(mid_fracs)) if mid_fracs else 0.0
+                alpha_cutout = 1 if avg_mid < 0.25 else 0
+                op_source = 1
             else:
-                met_src, met_val = None, 1.
-    spec_src, spec_plug = _source_node(shader, 'specular')
-    graph = _gpu_chain(spec_src, spec_plug, 4, uv1_nodes)
-    if graph:
-        rtx_proj_layers.extend(graph)
-        spec_src, spec_weight = None, 1.
-    trans_w_src, trans_w_plug = _source_node(shader, 'transmission')
-    trans_weight = max(0.0, min(1.0, _get_float(shader, 'transmission', 0.0)))
-    trans_proj_local_idx = -1
-    if trans_w_src:
-        t_proj = _extract_world_proj_chain(trans_w_src, out_plug=trans_w_plug)
-        if t_proj is not None:
-            tp_tex = _upload_texture_array(t_proj['arr'], ('wproj_trans', t_proj['sig']))
-            t_out_lum = float(0.2126 * t_proj['outside_rgb'][0] + 0.7152 * t_proj['outside_rgb'][1] + 0.0722 * t_proj['outside_rgb'][2])
-            trans_proj_local_idx = len(rtx_proj_layers)
+                scalar_opacity = first_op_sv
+        else:
+            op_const, op_arr, op_sig = _evaluate_color_source(op_src, out_plug=op_plug)
+            if op_arr is not None:
+                use_scalar = bool(op_plug and ('Alpha' in op_plug or 'outValue' in op_plug or op_plug.endswith(('R', 'G', 'B', 'X', 'Y', 'Z'))))
+                if use_scalar:
+                    _, mask = _extract_plug_scalar(op_arr, op_const, op_src, op_plug)
+                    mask = np.clip(mask, 0.0, 1.0).astype(np.float32)
+                else:
+                    mask = np.clip(op_arr[..., 0], 0.0, 1.0).astype(np.float32)
+                # Check if mask is mostly binary cutout (foliage/decals) vs smooth semi-transparent
+                mid_frac = float(np.mean((mask > 0.12) & (mask < 0.88)))
+                alpha_cutout = 1 if mid_frac < 0.25 else 0
+                op_tex_id = _upload_mask_r8_array(mask, ('pbr_opacity_r8', op_sig, op_plug))
+                op_source = 1
+            else:
+                if op_plug and ('Alpha' in op_plug or 'outValue' in op_plug):
+                    sv, _ = _extract_plug_scalar(None, op_const, op_src, op_plug)
+                    scalar_opacity = float(max(0.0, min(1.0, sv)))
+                else:
+                    scalar_opacity = float(max(0.0, min(1.0, sum(op_const) / 3.0)))
+    else:
+        op_rgb = _get_rgb(shader, field('opacity'), (1.0, 1.0, 1.0))
+        scalar_opacity = float(max(0.0, min(1.0, (op_rgb[0] + op_rgb[1] + op_rgb[2]) / 3.0)))
+    return op_tex_id, op_source, alpha_cutout, scalar_opacity
+
+
+def _coat_channel(shader, field):
+    global _active_udim_tile
+    rtx_proj_layers = []
+    coat_weight = _get_float(shader, field('coat'), 0.0)
+    coat_tex_id = -1
+    coat_src, coat_plug = _source_node(shader, field('coat'))
+    if coat_src and cmds.objExists(coat_src):
+        c_proj = _extract_world_proj_chain(coat_src, out_plug=coat_plug)
+        if c_proj is not None:
+            cp_tex = _upload_texture_array(c_proj['arr'], ('wproj_coat', c_proj['sig']))
+            c_out_lum = float(0.2126 * c_proj['outside_rgb'][0] + 0.7152 * c_proj['outside_rgb'][1] + 0.0722 * c_proj['outside_rgb'][2])
             rtx_proj_layers.append(_make_world_proj_layer_tuple(
-                mat16=t_proj['mat16'], color3=(1.0, 1.0, 1.0), alpha=1.0,
-                color_tex_id=-1, proj_tex_id=tp_tex, uv_mask_tex_id=t_proj['uv_mask_tex'],
+                mat16=c_proj['mat16'], color3=(1.0, 1.0, 1.0), alpha=1.0,
+                color_tex_id=-1, proj_tex_id=cp_tex, uv_mask_tex_id=c_proj['uv_mask_tex'],
                 blend_mode=1, proj_is_alpha=True,
-                clamp_outside=t_proj['clamp_outside'], invert_proj=False,
-                target_channel=2, uv_mask_is_alpha=t_proj['uv_mask_is_alpha'],
-                outside_val=t_out_lum, is_facing_ratio=bool(t_proj.get('is_facing_ratio', False)),
-                dyn_flags=int(t_proj.get('dyn_flags', 0)),
+                clamp_outside=c_proj['clamp_outside'], invert_proj=False,
+                target_channel=1, uv_mask_is_alpha=c_proj['uv_mask_is_alpha'],
+                outside_val=c_out_lum, is_facing_ratio=bool(c_proj.get('is_facing_ratio', False)),
+                dyn_flags=int(c_proj.get('dyn_flags', 0)),
             ))
-            trans_weight = 1.0
-            trans_w_src = None
+            coat_weight = 1.0
+        else:
+            coat_udim_tiles = _collect_udim_tiles_in_subgraph(coat_src)
+            if coat_udim_tiles:
+                tile_ids = {}
+                tile_sigs = []
+                any_c2d = False
+                first_c_sv = 0.0
+                prev_tile = _active_udim_tile
+                try:
+                    for idx_t, tile in enumerate(coat_udim_tiles):
+                        _active_udim_tile = tile
+                        cc, ca, cs = _evaluate_color_source(coat_src, out_plug=coat_plug)
+                        c_sv, c_2d = _extract_plug_scalar(ca, cc, coat_src, coat_plug)
+                        if idx_t == 0:
+                            first_c_sv = float(c_sv)
+                        if c_2d is not None:
+                            any_c2d = True
+                            c_rgba = np.repeat(np.clip(c_2d, 0.0, 1.0)[..., None], 4, axis=-1).astype(np.float32)
+                            tid = _upload_texture_array(c_rgba, ('pbr_coat_tex', cs, coat_plug))
+                        else:
+                            v = max(0.0, min(1.0, float(c_sv)))
+                            c_rgba = np.full((1, 1, 4), v, dtype=np.float32)
+                            tid = _upload_texture_array(c_rgba, ('pbr_coat_tex_c', cs, coat_plug, round(v, 5)))
+                        if tid >= 0:
+                            tile_ids[tile] = tid
+                            tile_sigs.append((tile, cs))
+                finally:
+                    _active_udim_tile = prev_tile
+                if any_c2d and tile_ids:
+                    coat_tex_id = _upload_udim_set(tile_ids, ('udim_coat_tex', coat_plug, tuple(tile_sigs)))
+                    coat_weight = 1.0
+                else:
+                    coat_weight = max(0.0, min(1.0, first_c_sv))
+            else:
+                cc, ca, cs = _evaluate_color_source(coat_src, out_plug=coat_plug)
+                c_s_val, c_2d = _extract_plug_scalar(ca, cc, coat_src, coat_plug)
+                if c_2d is not None:
+                    c_rgba = np.repeat(np.clip(c_2d, 0.0, 1.0)[..., None], 4, axis=-1).astype(np.float32)
+                    coat_tex_id = _upload_texture_array(c_rgba, ('pbr_coat_tex', cs, coat_plug))
+                    coat_weight = 1.0
+                else:
+                    coat_weight = max(0.0, min(1.0, float(c_s_val)))
+    return coat_weight, coat_tex_id, rtx_proj_layers
+
+
+def _packed_channels(met_src, met_plug, rough_src, rough_plug, spec_src, spec_plug,
+                     trans_w_src, trans_w_plug):
+    global _active_udim_tile
+    met_val = spec_rough = spec_weight = trans_weight = None
     pbr_maps_tex = -1
     if met_src or rough_src or spec_src or trans_w_src:
         def _pack_pbr_channels(m_s_val, m_2d, r_s_val, r_2d, s_s_val, s_2d, t_s_val, t_2d,
@@ -9960,178 +10270,166 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
             packed = _pack_pbr_channels(m_s_val, m_2d, r_s_val, r_2d, s_s_val, s_2d, t_s_val, t_2d)
             if packed is not None:
                 pbr_maps_tex = _upload_texture_array(packed, ('pbr_maps', m_s, met_plug, r_s, rough_plug, s_s, spec_plug, t_s, trans_w_plug))
+    return pbr_maps_tex, met_val, spec_rough, spec_weight, trans_weight
+
+
+def _transmission_channel(shader, field):
+    global _active_udim_tile
+    rtx_proj_layers = []
+    trans_w_src, trans_w_plug = _source_node(shader, field('transmission'))
+    trans_weight = max(0.0, min(1.0, _get_float(shader, field('transmission'), 0.0)))
+    if trans_w_src:
+        t_proj = _extract_world_proj_chain(trans_w_src, out_plug=trans_w_plug)
+        if t_proj is not None:
+            tp_tex = _upload_texture_array(t_proj['arr'], ('wproj_trans', t_proj['sig']))
+            t_out_lum = float(0.2126 * t_proj['outside_rgb'][0] + 0.7152 * t_proj['outside_rgb'][1] + 0.0722 * t_proj['outside_rgb'][2])
+            rtx_proj_layers.append(_make_world_proj_layer_tuple(
+                mat16=t_proj['mat16'], color3=(1.0, 1.0, 1.0), alpha=1.0,
+                color_tex_id=-1, proj_tex_id=tp_tex, uv_mask_tex_id=t_proj['uv_mask_tex'],
+                blend_mode=1, proj_is_alpha=True,
+                clamp_outside=t_proj['clamp_outside'], invert_proj=False,
+                target_channel=2, uv_mask_is_alpha=t_proj['uv_mask_is_alpha'],
+                outside_val=t_out_lum, is_facing_ratio=bool(t_proj.get('is_facing_ratio', False)),
+                dyn_flags=int(t_proj.get('dyn_flags', 0)),
+            ))
+            trans_weight = 1.0
+            trans_w_src = None
+    return trans_w_src, trans_w_plug, trans_weight, rtx_proj_layers
+
+
+def _extract_standard_surface_impl(shader, uv1_nodes=None):
+    """Extract Arnold aiStandardSurface into a real-time PBR bucket (toon_mode=2)."""
+    aliases = _ARNOLD_FIELDS.get(cmds.nodeType(shader), {})
+    def field(name):
+        return aliases.get(name, name)
+    base_weight = _get_float(shader, field('base'), 1.0)
+    base_col, base_tex, base_uv_set, detail_tex, detail_uv_set, detail_bm, detail_alpha, rtx_proj_layers = (
+        _resolve_base_color_with_world_proj(shader, uv1_nodes, attr=field('baseColor'))
+    )
+    rtx_proj_layers = list(rtx_proj_layers)
+    diff_rough = _get_float(shader, field('diffuseRoughness'), 0.0)
+
+    met_val = _get_float(shader, field('metalness'), 0.0)
+    spec_weight = _get_float(shader, field('specular'), 1.0)
+    spec_col = _get_rgb(shader, field('specularColor'), (1.0, 1.0, 1.0))
+    spec_rough = _get_float(shader, field('specularRoughness'), 0.2)
+    spec_ior = _get_float(shader, field('specularIOR'), 1.5)
+    spec_aniso = _get_float(shader, field('specularAnisotropy'), 0.0)
+    spec_rot = _get_float(shader, 'specularRotation', 0.0)
+
+    # Optional scalar maps for metalness / specularRoughness / specular / transmission -> pack into 1 RGBA pbrMapsTex
+    met_src, met_plug = _source_node(shader, field('metalness'))
+    rough_src, rough_plug = _source_node(shader, field('specularRoughness'))
+    def gpu_input(attr, dst, node, output):
+        return _material_channel(shader, (field(attr),), ('gpu', dst),
+                                 lambda: _gpu_chain(node, output, dst, uv1_nodes))
+
+    for dst, node, output in ((2, rough_src, rough_plug), (3, met_src, met_plug)):
+        graph = gpu_input('specularRoughness' if dst == 2 else 'metalness', dst, node, output)
+        if graph:
+            rtx_proj_layers.extend(graph)
+            if dst == 2:
+                rough_src, spec_rough = None, 1.
+            else:
+                met_src, met_val = None, 1.
+    spec_src, spec_plug = _source_node(shader, field('specular'))
+    graph = gpu_input('specular', 4, spec_src, spec_plug)
+    if graph:
+        rtx_proj_layers.extend(graph)
+        spec_src, spec_weight = None, 1.
+    # Ray candidates have UVs but no world projection context.
+    def ray_graph(attr, dst):
+        layers = gpu_input(attr, dst, *_source_node(shader, field(attr)))
+        return layers if all((pl[6] >> 24) != 9 for pl in layers) else []
+
+    trans_layers = ray_graph('transmission', 12)
+    if trans_layers:
+        trans_w_src, trans_w_plug, trans_weight = None, None, 1.
+    else:
+        trans_w_src, trans_w_plug, trans_weight, trans_layers = _material_channel(
+            shader, (field('transmission'),), 'transmission', lambda: _transmission_channel(shader, field))
+    trans_proj_local_idx = len(rtx_proj_layers) if trans_layers else -1
+    rtx_proj_layers.extend(trans_layers)
+    # Only the fallback scalar sources share an RGBA texture. GPU programs
+    # remain independent and changing one need not rebuild the packed maps.
+    sources = (met_src, met_plug if met_src else None, rough_src, rough_plug if rough_src else None,
+               spec_src, spec_plug if spec_src else None, trans_w_src, trans_w_plug if trans_w_src else None)
+    packed_attrs = tuple(field(name) for name, src in zip(
+        ('metalness', 'specularRoughness', 'specular', 'transmission'), sources[::2]) if src)
+    pbr_maps_tex, m, r, sp, tr = _material_channel(
+        shader, packed_attrs, ('packed', sources), lambda: _packed_channels(*sources))
+    if m is not None: met_val = m
+    if r is not None: spec_rough = r
+    if sp is not None: spec_weight = sp
+    if tr is not None: trans_weight = tr
 
     # Transmission & Subsurface Scattering (exact Arnold aiStandardSurface parameters)
-    trans_col, trans_tex = _resolve_color_and_tex(shader, 'transmissionColor', (1.0, 1.0, 1.0)) if trans_weight > 0.0 else ((1.0, 1.0, 1.0), -1)
+    def bind_graph(attr, dst):
+        layers = gpu_input(attr, dst, *_source_node(shader, field(attr)))
+        rtx_proj_layers.extend(layers)
+        return bool(layers)
+
+    trans_col, trans_tex = (1., 1., 1.), -1
+    if trans_weight > 0. and not bind_graph('transmissionColor', 8):
+        trans_col, trans_tex = _resolve_color_and_tex(shader, field('transmissionColor'), trans_col)
+    bind_graph('specularColor', 9)
     trans_depth = max(0.0, _get_float(shader, 'transmissionDepth', 0.0))
     trans_scatter = _get_rgb(shader, 'transmissionScatter', (0.0, 0.0, 0.0))
     trans_scatter_aniso = max(-0.95, min(0.95, _get_float(shader, 'transmissionScatterAnisotropy', 0.0)))
-    trans_extra_rough = max(0.0, min(1.0, _get_float(shader, 'transmissionExtraRoughness', 0.0)))
-    thin_walled = 1 if _get_bool(shader, 'thinWalled', False) else 0
+    trans_extra_rough = max(0.0, min(1.0, _get_float(shader, field('transmissionExtraRoughness'), 0.0)))
+    thin_walled = 1 if _get_bool(shader, field('thinWalled'), False) else 0
     thin_film_thickness = max(0.0, _get_float(shader, 'thinFilmThickness', 0.0))
     thin_film_ior = max(1.0, _get_float(shader, 'thinFilmIOR', 1.5))
     trans_dispersion = max(0.0, _get_float(shader, 'transmissionDispersion', 0.0))
 
-    sss_weight = max(0.0, min(1.0, _get_float(shader, 'subsurface', 0.0)))
+    sss_weight = max(0.0, min(1.0, _get_float(shader, field('subsurface'), 0.0)))
     sss_col, sss_tex = (1., 1., 1.), -1
     if sss_weight > 0.0:
-        graph = _gpu_chain(*_source_node(shader, 'subsurfaceColor'), 5, uv1_nodes)
+        graph = gpu_input('subsurfaceColor', 5, *_source_node(shader, field('subsurfaceColor')))
         if graph:
             rtx_proj_layers.extend(graph)
         else:
-            sss_col, sss_tex = _resolve_color_and_tex(shader, 'subsurfaceColor', sss_col)
-    sss_radius = _resolve_rgb_mean(shader, 'subsurfaceRadius', (1.0, 1.0, 1.0)) if sss_weight > 0.0 else _get_rgb(shader, 'subsurfaceRadius', (1.0, 1.0, 1.0))
-    sss_scale = max(0.0, _get_float(shader, 'subsurfaceScale', 1.0))
-    sss_aniso = max(-0.95, min(0.95, _get_float(shader, 'subsurfaceAnisotropy', 0.0)))
+            sss_col, sss_tex = _resolve_color_and_tex(shader, field('subsurfaceColor'), sss_col)
+    sss_radius = _resolve_rgb_mean(shader, field('subsurfaceRadius'), (1.0, 1.0, 1.0)) if sss_weight > 0.0 else _get_rgb(shader, field('subsurfaceRadius'), (1.0, 1.0, 1.0))
+    sss_scale = max(0.0, _get_float(shader, field('subsurfaceScale'), 1.0))
+    sss_aniso = max(-0.95, min(0.95, _get_float(shader, field('subsurfaceAnisotropy'), 0.0)))
     sss_type = int(_get_float(shader, 'subsurfaceType', 1.0))
 
     # Clearcoat & Sheen (supports UV maps and 3D world-space planar projection masks, e.g. floor puddles!)
-    coat_weight = _get_float(shader, 'coat', 0.0)
-    coat_tex_id = -1
-    coat_src, coat_plug = _source_node(shader, 'coat')
-    if coat_src and cmds.objExists(coat_src):
-        c_proj = _extract_world_proj_chain(coat_src, out_plug=coat_plug)
-        if c_proj is not None:
-            cp_tex = _upload_texture_array(c_proj['arr'], ('wproj_coat', c_proj['sig']))
-            c_out_lum = float(0.2126 * c_proj['outside_rgb'][0] + 0.7152 * c_proj['outside_rgb'][1] + 0.0722 * c_proj['outside_rgb'][2])
-            rtx_proj_layers.append(_make_world_proj_layer_tuple(
-                mat16=c_proj['mat16'], color3=(1.0, 1.0, 1.0), alpha=1.0,
-                color_tex_id=-1, proj_tex_id=cp_tex, uv_mask_tex_id=c_proj['uv_mask_tex'],
-                blend_mode=1, proj_is_alpha=True,
-                clamp_outside=c_proj['clamp_outside'], invert_proj=False,
-                target_channel=1, uv_mask_is_alpha=c_proj['uv_mask_is_alpha'],
-                outside_val=c_out_lum, is_facing_ratio=bool(c_proj.get('is_facing_ratio', False)),
-                dyn_flags=int(c_proj.get('dyn_flags', 0)),
-            ))
-            coat_weight = 1.0
-        else:
-            coat_udim_tiles = _collect_udim_tiles_in_subgraph(coat_src)
-            if coat_udim_tiles:
-                tile_ids = {}
-                tile_sigs = []
-                any_c2d = False
-                first_c_sv = 0.0
-                prev_tile = _active_udim_tile
-                try:
-                    for idx_t, tile in enumerate(coat_udim_tiles):
-                        _active_udim_tile = tile
-                        cc, ca, cs = _evaluate_color_source(coat_src, out_plug=coat_plug)
-                        c_sv, c_2d = _extract_plug_scalar(ca, cc, coat_src, coat_plug)
-                        if idx_t == 0:
-                            first_c_sv = float(c_sv)
-                        if c_2d is not None:
-                            any_c2d = True
-                            c_rgba = np.repeat(np.clip(c_2d, 0.0, 1.0)[..., None], 4, axis=-1).astype(np.float32)
-                            tid = _upload_texture_array(c_rgba, ('pbr_coat_tex', cs, coat_plug))
-                        else:
-                            v = max(0.0, min(1.0, float(c_sv)))
-                            c_rgba = np.full((1, 1, 4), v, dtype=np.float32)
-                            tid = _upload_texture_array(c_rgba, ('pbr_coat_tex_c', cs, coat_plug, round(v, 5)))
-                        if tid >= 0:
-                            tile_ids[tile] = tid
-                            tile_sigs.append((tile, cs))
-                finally:
-                    _active_udim_tile = prev_tile
-                if any_c2d and tile_ids:
-                    coat_tex_id = _upload_udim_set(tile_ids, ('udim_coat_tex', coat_plug, tuple(tile_sigs)))
-                    coat_weight = 1.0
-                else:
-                    coat_weight = max(0.0, min(1.0, first_c_sv))
-            else:
-                cc, ca, cs = _evaluate_color_source(coat_src, out_plug=coat_plug)
-                c_s_val, c_2d = _extract_plug_scalar(ca, cc, coat_src, coat_plug)
-                if c_2d is not None:
-                    c_rgba = np.repeat(np.clip(c_2d, 0.0, 1.0)[..., None], 4, axis=-1).astype(np.float32)
-                    coat_tex_id = _upload_texture_array(c_rgba, ('pbr_coat_tex', cs, coat_plug))
-                    coat_weight = 1.0
-                else:
-                    coat_weight = max(0.0, min(1.0, float(c_s_val)))
+    if bind_graph('coat', 6):
+        coat_weight, coat_tex_id = 1., -1
+    else:
+        coat_weight, coat_tex_id, coat_layers = _material_channel(
+            shader, (field('coat'),), 'coat', lambda: _coat_channel(shader, field))
+        rtx_proj_layers.extend(coat_layers)
+    bind_graph('coatColor', 10)
+    bind_graph('coatRoughness', 11)
     coat_col = _get_rgb(shader, 'coatColor', (1.0, 1.0, 1.0))
     coat_rough = _get_float(shader, 'coatRoughness', 0.1)
     coat_ior = _get_float(shader, 'coatIOR', 1.5)
-    sheen_weight = _get_float(shader, 'sheen', 0.0)
-    sheen_col = _get_rgb(shader, 'sheenColor', (1.0, 1.0, 1.0))
-    sheen_rough = _get_float(shader, 'sheenRoughness', 0.3)
+    sheen_weight = _get_float(shader, field('sheen'), 0.0)
+    sheen_col = _get_rgb(shader, field('sheenColor'), (1.0, 1.0, 1.0))
+    sheen_rough = _get_float(shader, field('sheenRoughness'), 0.3)
 
     # Emission -> reuse emissionColor + highlightTexture slot when textured
-    emis_weight = _get_float(shader, 'emission', 0.0)
-    emis_col, emis_tex = _resolve_color_and_tex(shader, 'emissionColor', (1.0, 1.0, 1.0)) if emis_weight > 0.0 else ((0.0, 0.0, 0.0), -1)
+    emis_weight = _get_float(shader, field('emission'), 0.0)
+    emis_col, emis_tex = (0., 0., 0.), -1
+    if emis_weight > 0.:
+        emis_col = (1., 1., 1.)
+        if not bind_graph('emissionColor', 7):
+            emis_col, emis_tex = _resolve_color_and_tex(shader, 'emissionColor', emis_col)
 
     # Opacity (RGB constant or connected texture; supports compound .opacity and per-channel .opacityR/G/B)
-    op_tex_id = -1
-    op_source = 0
-    alpha_cutout = 0
-    scalar_opacity = 1.0
-    op_src, op_plug = _source_node(shader, 'opacity', 'opacityR', 'opacityG', 'opacityB')
-    if op_src and cmds.objExists(op_src):
-        op_udim_tiles = _collect_udim_tiles_in_subgraph(op_src)
-        if op_udim_tiles:
-            tile_ids = {}
-            tile_sigs = []
-            mid_fracs = []
-            any_op2d = False
-            first_op_sv = 1.0
-            use_scalar = bool(op_plug and ('Alpha' in op_plug or 'outValue' in op_plug or op_plug.endswith(('R', 'G', 'B', 'X', 'Y', 'Z'))))
-            prev_tile = _active_udim_tile
-            try:
-                for idx_t, tile in enumerate(op_udim_tiles):
-                    _active_udim_tile = tile
-                    op_const, op_arr, op_sig = _evaluate_color_source(op_src, out_plug=op_plug)
-                    if op_arr is not None:
-                        any_op2d = True
-                        if use_scalar:
-                            _, mask = _extract_plug_scalar(op_arr, op_const, op_src, op_plug)
-                            mask = np.clip(mask, 0.0, 1.0).astype(np.float32)
-                        else:
-                            mask = np.clip(op_arr[..., 0], 0.0, 1.0).astype(np.float32)
-                        mid_fracs.append(float(np.mean((mask > 0.12) & (mask < 0.88))))
-                        tid = _upload_mask_r8_array(mask, ('pbr_opacity_r8', op_sig, op_plug))
-                    else:
-                        if op_plug and ('Alpha' in op_plug or 'outValue' in op_plug):
-                            sv, _ = _extract_plug_scalar(None, op_const, op_src, op_plug)
-                            sv = float(max(0.0, min(1.0, sv)))
-                        else:
-                            sv = float(max(0.0, min(1.0, sum(op_const) / 3.0)))
-                        if idx_t == 0:
-                            first_op_sv = sv
-                        tid = _upload_mask_r8_array(np.full((1, 1), sv, dtype=np.float32), ('pbr_opacity_r8_c', op_sig, op_plug, round(sv, 5)))
-                    if tid >= 0:
-                        tile_ids[tile] = tid
-                        tile_sigs.append((tile, op_sig))
-            finally:
-                _active_udim_tile = prev_tile
-            if any_op2d and tile_ids:
-                op_tex_id = _upload_udim_set(tile_ids, ('udim_pbr_opacity_r8', op_plug, tuple(tile_sigs)))
-                avg_mid = (sum(mid_fracs) / len(mid_fracs)) if mid_fracs else 0.0
-                alpha_cutout = 1 if avg_mid < 0.25 else 0
-                op_source = 1
-            else:
-                scalar_opacity = first_op_sv
-        else:
-            op_const, op_arr, op_sig = _evaluate_color_source(op_src, out_plug=op_plug)
-            if op_arr is not None:
-                use_scalar = bool(op_plug and ('Alpha' in op_plug or 'outValue' in op_plug or op_plug.endswith(('R', 'G', 'B', 'X', 'Y', 'Z'))))
-                if use_scalar:
-                    _, mask = _extract_plug_scalar(op_arr, op_const, op_src, op_plug)
-                    mask = np.clip(mask, 0.0, 1.0).astype(np.float32)
-                else:
-                    mask = np.clip(op_arr[..., 0], 0.0, 1.0).astype(np.float32)
-                # Check if mask is mostly binary cutout (foliage/decals) vs smooth semi-transparent
-                mid_frac = float(np.mean((mask > 0.12) & (mask < 0.88)))
-                alpha_cutout = 1 if mid_frac < 0.25 else 0
-                op_tex_id = _upload_mask_r8_array(mask, ('pbr_opacity_r8', op_sig, op_plug))
-                op_source = 1
-            else:
-                if op_plug and ('Alpha' in op_plug or 'outValue' in op_plug):
-                    sv, _ = _extract_plug_scalar(None, op_const, op_src, op_plug)
-                    scalar_opacity = float(max(0.0, min(1.0, sv)))
-                else:
-                    scalar_opacity = float(max(0.0, min(1.0, sum(op_const) / 3.0)))
+    opacity_graph = ray_graph('opacity', 13)
+    if opacity_graph:
+        # Bit 30 tags a material-relative program offset for evalHitOpacity.
+        op_tex_id, op_source, alpha_cutout, scalar_opacity = 0x40000000 | len(rtx_proj_layers), 3, 0, 1.
+        rtx_proj_layers.extend(opacity_graph)
     else:
-        op_rgb = _get_rgb(shader, 'opacity', (1.0, 1.0, 1.0))
-        scalar_opacity = float(max(0.0, min(1.0, (op_rgb[0] + op_rgb[1] + op_rgb[2]) / 3.0)))
+        op_tex_id, op_source, alpha_cutout, scalar_opacity = _material_channel(
+            shader, (field('opacity'), 'opacity'), 'opacity', lambda: _opacity_channel(shader, field))
 
-    normal_tex, normal_strength = _extract_normal_map(shader)
+    normal_tex, normal_strength = _extract_normal_map(shader, field('normalCamera'))
 
     return dict(
         toon_mode=2,
@@ -10562,10 +10860,10 @@ def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
     )
 
 
-def _extract_ai_flat(shader, uv1_nodes=None):
+def _extract_ai_flat(shader, uv1_nodes=None, attr='color'):
     """Extract Arnold aiFlat (unlit flat/emissive color, supporting 2D textures & DXR dynamic nodes)."""
     base_col, base_tex, base_uv_set, detail_tex, detail_uv_set, detail_bm, detail_alpha, rtx_proj_layers = (
-        _resolve_base_color_with_world_proj(shader, uv1_nodes, attr='color')
+        _resolve_base_color_with_world_proj(shader, uv1_nodes, attr=attr)
     )
     if rtx_proj_layers:
         emis_col = (1.0, 1.0, 1.0)
@@ -10750,10 +11048,263 @@ def _extract_ai_mix_shader(shader, uv1_nodes=None, depth=0):
     return out
 
 
+_axf_cache = {}
+
+
+def _axf_preview(shader, path):
+    import json
+    import subprocess
+    import tempfile
+    import threading
+    from . import arnold_external
+    root = Path(cmds.pluginInfo('mtoa', q=True, path=True)).parent.parent
+    scale = _get_float(shader, 'uvScale', 1.)
+    key = (str(path), path.stat().st_mtime_ns, scale)
+    if key in _axf_cache:
+        state = _axf_cache[key]
+        if state['pending']:
+            state['nodes'].add(shader)
+        return state['result']
+    tmp = tempfile.TemporaryDirectory(prefix='ReaPencilAxF-')
+    state = dict(temp=tmp, nodes={shader}, pending=True, result=None)
+    _axf_cache[key] = state
+    exe = Path(os.environ['MAYA_LOCATION'])/'bin'/'mayapy.exe'
+
+    def complete(data):
+        if _axf_cache.get(key) is not state:
+            return
+        state.update(result=data, pending=False)
+        if not data:
+            cmds.warning('ReaPencil: AxF conversion did not produce a supported surface.')
+            return
+        for node in state['nodes']:
+            groups = _node_to_sgs.get(node, set()) & _active_sgs
+            _dirty_sgs.update(groups)
+            _dirty_sgs_full.update(groups)
+        if _library is not None:
+            mark_dirty()
+            _schedule_vp_refresh()
+
+    def decode():
+        data = None
+        try:
+            subprocess.run([str(exe), '-I', str(arnold_external.__file__), str(root), str(path),
+                            tmp.name, str(scale)], cwd=tmp.name, timeout=90, check=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            data = json.loads((Path(tmp.name)/'surface.json').read_text(encoding='utf8'))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        utils.executeDeferred(complete, data)
+
+    threading.Thread(target=decode, daemon=True).start()
+    return None
+
+
+def _external_surface(shader, nt, uv):
+    from . import arnold_external
+    from xml.etree.ElementTree import ParseError
+    attr = 'axfFilePath' if nt == 'aiAxfShader' else 'materialXFilePath'
+    raw = cmds.getAttr(shader+'.'+attr)
+    if not raw:
+        return None
+    path = Path(cmds.workspace(expandName=os.path.expandvars(raw)))
+    try:
+        if not path.is_file():
+            return None
+        if nt == 'aiAxfShader':
+            data = _axf_preview(shader, path)
+        else:
+            name = cmds.getAttr(shader+'.materialName') or ''
+            data = arnold_external.materialx(path, name, path.stat().st_mtime_ns)
+    except (OSError, ValueError, ParseError, KeyError):
+        return None
+    if data is None and nt != 'aiAxfShader':
+        return None
+    # Keep a bucket while decoding so completion only needs a material update.
+    spec = _extract_standard_surface(shader, uv)
+    spec['source_kind'] = nt
+    for key,val in (data or {}).items():
+        if key in spec:
+            spec[key] = tuple(val) if isinstance(val,list) else val
+    if data and data.get('image'):
+        image = Path(data['image'])
+        if image.is_file():
+            arr = _read_image_path_rgba(str(image), 'Raw' if image.suffix.lower() in ('.exr','.tx','.hdr') else 'sRGB',
+                                         _is_acescg_workspace())
+            if arr is not None:
+                spec['base_tex_id'] = _upload_texture_array(arr, ('external',str(image), image.stat().st_mtime_ns))
+                spec['base_color'] = (1.,)*3
+    return spec
+
+
+def _layered_surface(shader, uv, depth):
+    """Blend ordinary Arnold surface layers. Keep the lower layer's normal and lobe textures."""
+    combined = None
+    for i in range(1, 9):
+        if not _get_bool(shader, f'enable{i}', i == 1):
+            continue
+        src, _ = _source_node(shader, f'input{i}')
+        if not src:
+            continue
+        top = _extract_shader_node(src, uv, True, depth+1)
+        if not top:
+            continue
+        mask, plug = _source_node(shader, f'mix{i}')
+        w = 1. if mask else min(1., max(0., _get_float(shader, f'mix{i}', 1.)))
+        if not mask and w <= 0.:
+            continue
+        if combined is None or (w == 1. and not mask):
+            combined = dict(top)
+            continue
+        color = top['base_color']
+        tex = top.get('base_tex_id', -1)
+        if top.get('base_weight',1.) == 0. and top.get('emission_weight',0.) > 0.:
+            color,tex = top['emission_color'],top.get('highlight_tex_id',-1)
+        mask_id = -1
+        mat = _IDENTITY_MAT16
+        proj_tex = -1
+        flags = 0
+        if mask:
+            proj = _extract_world_proj_chain(mask, out_plug=plug)
+            if proj:
+                mat = proj['mat16']
+                flags = proj.get('dyn_flags',0)
+                proj_tex = _upload_texture_array(proj['arr'], ('layer_mask',proj['sig']))
+            else:
+                const, mask_id = _resolve_source_color_and_tex(mask, plug)
+                if mask_id < 0:
+                    w = const[0]
+        layer = _make_world_proj_layer_tuple(mat, color, w, tex, proj_tex, mask_id,
+                    blend_mode=1, proj_is_alpha=bool(mask), uv_mask_is_alpha=plug=='outAlpha', dyn_flags=flags)
+        combined['rtx_proj_layers'] = tuple(combined.get('rtx_proj_layers', ())) + (layer,)
+        if not mask:
+            for k in ('base_weight','spec_weight','spec_roughness','pbr_metalness','pbr_spec_ior',
+                      'pbr_coat_weight','pbr_coat_roughness','pbr_transmission','pbr_subsurface'):
+                if k in combined and k in top:
+                    combined[k] += (top[k]-combined[k])*w
+    if combined:
+        combined.pop('_graph_records',None)
+        combined.update(source_kind='aiLayerShader',source_node=shader)
+    return combined
+
+
+def _material_op(spec, op, color=(1., 1., 1.), params=(), alpha=1., tex=-1, aux=-1):
+    # Append a modifier after the input graph. Opcodes match evaluateMaterial.
+    layer = _make_world_proj_layer_tuple(tuple(params) + (0.,)*(16-len(params)),
+        color, alpha, tex, aux, -1, dyn_flags=op << 24)
+    spec['rtx_proj_layers'] = tuple(spec.get('rtx_proj_layers', ())) + (layer,)
+
+
+def _arnold_surface(shader, nt, uv):
+    spec = _extract_standard_surface(shader, uv)
+    spec['source_kind'] = nt
+    def value(attr, default=0.):
+        return _get_float(shader, attr, default)
+    if nt == 'aiOpenPBRSurface':
+        if spec['opacity_tex_id'] < 0 and not _source_node(shader, 'geometryOpacity')[0]:
+            spec['pbr_scalar_opacity'] = max(0., min(1., value('geometryOpacity', 1.)))
+        # OpenPBR film thickness is in micrometres, the RTX film model uses nm.
+        spec['pbr_thin_film_thickness'] *= 1000. * value('thinFilmWeight')
+        abbe = value('transmissionDispersionAbbeNumber', 20.)
+        spec['pbr_trans_dispersion'] = abbe if value('transmissionDispersionScale') > 0. else 0.
+    elif nt == 'aiLambert':
+        spec.update(spec_weight=0., spec_roughness=1.)
+    elif nt == 'aiCarPaint' and value('flakeDensity') > 0.:
+        col, tex = _resolve_color_and_tex(shader, 'flakeColor', (1.,)*3)
+        _material_op(spec, 20, col, (value('flakeScale', .001), value('flakeDensity'),
+                     value('flakeRoughness', .4), value('flakeCoordSpace')), .8, tex)
+    elif nt == 'aiStandardHair':
+        # Tinted, anisotropic surface approximation for polygon hair cards.
+        pigment = max(0., min(.9999, value('melanin')))
+        red = max(0., min(1., value('melaninRedness')))
+        absorption = tuple((1.-pigment)**((1.-red)*e + red*r)
+                           for e,r in zip((.42,.70,1.36),(.18,.43,1.15)))
+        _material_op(spec, 26, absorption)
+        spec['spec_anisotropy'] = .75
+    elif nt == 'aiHair':
+        tip, tex = _resolve_color_and_tex(shader, 'tipcolor', (1.,)*3)
+        _material_op(spec, 24, tip, tex=tex)
+        spec.update(spec_roughness=math.sqrt(2./(2.+max(0.,value('specGloss')))), spec_anisotropy=.75)
+    elif nt == 'aiSkin':
+        weights = [max(0.,value(k+'ScatterWeight')) for k in ('shallow','mid','deep')]
+        total = max(sum(weights), 1e-6)
+        radius = sum(w*value(k+'ScatterRadius') for w,k in zip(weights,('shallow','mid','deep')))/total
+        spec['pbr_sss_radius'] = (radius,)*3
+        spec['pbr_scalar_opacity'] *= value('opacity', 1.)
+        if not any(_source_node(shader, k+'ScatterColor')[0] for k in ('shallow','mid','deep')):
+            cols = [_get_rgb(shader,k+'ScatterColor',(1.,)*3) for k in ('shallow','mid','deep')]
+            spec['shadow_color'] = tuple(sum(c[i]*w for w,c in zip(weights,cols))/total for i in range(3))
+    elif nt == 'aiUtility':
+        shade = int(value('shadeMode'))
+        _material_op(spec, 25, params=(value('colorMode'), shade))
+        if shade in (0,2):
+            # Flat utility colors come from bCol in the GPU modifier.
+            spec.update(base_weight=0., spec_weight=0., emission_weight=1., emission_color=(1.,)*3)
+        elif shade in (1,3):
+            spec['spec_weight'] = 0.
+        elif shade == 5:
+            spec['pbr_metalness'] = 1.
+    return spec
+
+
+def _arnold_special(shader, nt, uv, depth):
+    def branch(attr):
+        src, plug = _source_node(shader, attr)
+        if src and cmds.nodeType(src) in _SURFACE_BRANCHES:
+            child = _extract_shader_node(src, uv, True, depth+1)
+            if child is not None:
+                return dict(child)
+        return _extract_ai_flat(shader, uv, attr)
+    if nt == 'aiTwoSided':
+        spec, back = branch('front'), branch('back')
+        flat = back.get('base_weight',1.) == 0. and back.get('emission_weight',0.) > 0.
+        color = back['emission_color' if flat else 'base_color']
+        tex = back.get('highlight_tex_id' if flat else 'base_tex_id', -1)
+        _material_op(spec, 23, color, (back.get('spec_roughness',.5),
+                     back.get('pbr_metalness',0.), back.get('spec_weight',0.)), tex=tex)
+        if spec['base_weight'] == 0. and spec['emission_weight'] > 0.:
+            spec.update(base_color=spec['emission_color'], base_tex_id=spec['highlight_tex_id'],
+                        emission_color=(1.,)*3, highlight_tex_id=-1)
+    elif nt in ('aiRaySwitch','aiPassthrough','aiSwitch'):
+        attr = {'aiRaySwitch':'camera','aiPassthrough':'passthrough'}.get(nt)
+        spec = branch(attr or 'input%d' % int(_get_float(shader,'index',0)))
+    elif nt == 'aiMatte':
+        spec = _extract_ai_flat(shader,uv)
+        spec['pbr_scalar_opacity'] = sum(_get_rgb(shader,'opacity',(1.,)*3))/3.
+    else:
+        spec = _extract_ai_flat(shader,uv,'fillColor' if nt=='aiWireframe' else 'backgroundColor')
+        bg, aux = spec['emission_color'], spec['highlight_tex_id']
+        spec.update(emission_color=(1.,)*3, highlight_tex_id=-1)
+        if nt == 'aiWireframe':
+            c,t = _resolve_color_and_tex(shader,'lineColor',(0.,)*3)
+            _material_op(spec,22,c,(*bg,float(_get_bool(shader,'rasterSpace',True)),
+                         _get_float(shader,'lineWidth',1.)),tex=t,aux=aux)
+        else:
+            c,t = _resolve_color_and_tex(shader,'shadowColor',(0.,)*3)
+            mode = _get_float(shader,'background',0)
+            _material_op(spec,21,c,(*bg,mode),_get_float(shader,'shadowOpacity',1.),t,aux if mode else -1)
+    spec.pop('_graph_records', None)
+    spec.update(source_kind=nt,source_node=shader)
+    return spec
+
+
+_SURFACE_BRANCHES = set(_ARNOLD_EXTRA) | {'aiStandardSurface','aiFlat','aiMixShader','aiToon',
+    'aiMatte','aiLayerShader','standardSurface','lambert','blinn','phong','phongE','surfaceShader'}
+
+
 def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, depth=0):
     if not shader or not cmds.objExists(shader):
         return None
     ntype = cmds.nodeType(shader)
+    if depth > 5:
+        return None
+    if ntype in ('aiAxfShader','aiMaterialXShader'):
+        return _external_surface(shader, ntype, uv1_nodes)
+    if ntype in _ARNOLD_FIELDS:
+        return _arnold_surface(shader, ntype, uv1_nodes)
+    if ntype in _ARNOLD_EXTRA:
+        return _arnold_special(shader, ntype, uv1_nodes, depth)
     if ntype == 'aiToon':
         return _extract_direct_aitoon(shader)
     if ntype == 'aiStandardSurface':
@@ -10772,10 +11323,11 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
             return _extract_layered_toon(col_src, allow_flat=True, matte_node=shader)
         if col_src and cmds.nodeType(col_src) == 'aiToon':
             return _extract_direct_aitoon(col_src)
+        return _arnold_special(shader, ntype, uv1_nodes, depth)
     if ntype == 'aiLayerRgba':
         return _extract_layered_toon(shader, allow_flat=True)
     if ntype == 'aiLayerShader':
-        return _extract_layer_shader(shader)
+        return _extract_layer_shader(shader) or _layered_surface(shader, uv1_nodes, depth)
     # Direct diagnostic/procedural node plugged into shadingEngine (e.g. aiAmbientOcclusion, aiCurvature, checker)
     if ntype in ('aiAmbientOcclusion', 'aiCurvature', 'aiTriplanar', 'aiNoise', 'aiCellNoise'):
         d_proj = _extract_world_proj_chain(shader)
@@ -10810,7 +11362,7 @@ def extract_shading_engine(sg, uv1_nodes=None, include_maya_standard=False):
     shader, _ = _source_node(sg, 'aiSurfaceShader', 'ai_surface_shader')
     if not shader:
         cand, _ = _source_node(sg, 'surfaceShader')
-        allowed = (
+        allowed = _ARNOLD_EXTRA + (
             'aiToon', 'aiStandardSurface', 'aiStandardVolume', 'aiFlat', 'aiMixShader',
             'aiMatte', 'aiLayerRgba', 'aiLayerShader',
             'aiAmbientOcclusion', 'aiCurvature', 'aiTriplanar', 'aiNoise', 'aiCellNoise',
@@ -10821,10 +11373,7 @@ def extract_shading_engine(sg, uv1_nodes=None, include_maya_standard=False):
             shader = cand
     if not shader or not cmds.objExists(shader):
         return None
-    spec = _extract_shader_node(shader, uv1_nodes=uv1_nodes, include_maya_standard=include_maya_standard)
-    if spec is not None:
-        _extract_displacement_map(sg, spec, shader=shader)
-    return spec
+    return _compile_material(sg, shader, uv1_nodes, include_maya_standard, {})
 
 
 def _face_ranges(mesh_path, face_indices):
@@ -10845,7 +11394,8 @@ _UNWATCHABLE_NODE_TYPES = frozenset((
 
 
 def _register_sg_upstream(sg):
-    """Register upstream shader/texture nodes of sg in _node_to_sgs and attach watchers via OpenMaya API 2.0."""
+    """Replace this SG's dependencies only after a complete traversal."""
+    upstream = set()
     dep = _om_dep(sg)
     if dep is None:
         return
@@ -10864,12 +11414,21 @@ def _register_sg_upstream(sg):
                 continue
             fn = om.MFnDependencyNode(obj)
             un = fn.name()
-            _node_to_sgs.setdefault(un, set()).add(sg)
+            upstream.add(un)
             if fn.typeName in _TOON_NODE_TYPES or fn.typeName not in _UNWATCHABLE_NODE_TYPES:
                 _watch_single_obj(obj)
             it_dg.next()
     except Exception:
-        pass
+        return
+    for name in _sg_upstream.get(sg, set()) - upstream:
+        groups = _node_to_sgs.get(name)
+        if groups:
+            groups.discard(sg)
+            if not groups:
+                del _node_to_sgs[name]
+    for name in upstream:
+        _node_to_sgs.setdefault(name, set()).add(sg)
+    _sg_upstream[sg] = upstream
 
 
 def _push_bucket_to_cpp(sg, spec, targets_str):
@@ -11014,7 +11573,7 @@ def _reset_cpp_sync_sig():
 
 
 def _spec_sig(spec):
-    return tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in sorted(spec.items()))
+    return tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in sorted(spec.items()) if not k.startswith('_'))
 
 
 def _patch_pbr_scalar_spec(spec):
@@ -11189,8 +11748,12 @@ def _sync_scene(force=False):
                     ck = (sg, _last_include_maya_std, uv1_key)
                     cached_spec = _sg_spec_cache.get(ck)
                     if cached_spec is not None and (
-                            (sg not in _dirty_sgs_full and _patch_pbr_scalar_spec(cached_spec))
-                            or _patch_graph_inputs(sg, cached_spec)):
+                            _patch_graph_inputs(sg, cached_spec)
+                            or _patch_material_channels(sg, cached_spec, uv1_set)
+                            or (sg not in _dirty_sgs_full and not cached_spec.get('_channels')
+                                and _patch_pbr_scalar_spec(cached_spec))):
+                        if sg in _dirty_sgs_has_conn:
+                            _register_sg_upstream(sg)
                         updated_specs.append((sg, _sg_to_bucket_idx[sg], cached_spec))
                     else:
                         full_sgs.add(sg)
@@ -11230,6 +11793,7 @@ def _sync_scene(force=False):
                     _dirty_sgs.difference_update(dirty_active)
                     for sg in dirty_active:
                         _channel_edits.pop(sg, None)
+                        _edited_plugs.pop(sg, None)
                     _dirty_sgs_full.difference_update(dirty_active)
                     _dirty_sgs_has_file.difference_update(dirty_active)
                     _dirty_sgs_has_conn.difference_update(dirty_active)
@@ -11404,6 +11968,7 @@ def _sync_scene(force=False):
     _dirty_sgs.difference_update(sgs_to_extract)
     for sg in sgs_to_extract:
         _channel_edits.pop(sg, None)
+        _edited_plugs.pop(sg, None)
     _dirty_sgs_full.difference_update(sgs_to_extract)
     _dirty_sgs_has_file.difference_update(sgs_to_extract)
     _dirty_sgs_has_conn.difference_update(sgs_to_extract)

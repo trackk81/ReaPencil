@@ -1358,10 +1358,27 @@ def render(scene, output_prefix, settings=None, depth_prepass=None, progress=Non
     raster_eps=bool(raster_vectors or frame_opacity!=1.)
     streamed_output=width*height>=1048576
     line_filter = _filter_line_samples if line_only else None
+    # Retain only the final RGB bytes for raster SVG/EPS. Reuse PNG's filtered
+    # strips so a large export never needs a second full float image.
+    export_rgb = np.empty((height, width, 3), np.uint8) if auxiliary and raster_eps else None
+    output_row = 0
+
+    def beauty_rows(rows):
+        nonlocal output_row
+        display = _white_matte_rgba(rows) if line_only else rows
+        if export_rgb is not None:
+            end = output_row + len(rows)
+            export_rgb[output_row:end] = np.clip(np.rint(display[..., :3] * 255), 0, 255)
+            output_row = end
+        return display
+
     if streamed_output:
         from .stream_image import scaled_png,depth_png,png_rows
-        scaled_png(Path(paths['beauty']),beauty,ss,_down,_white_matte_rgba if line_only else None, post_filter=line_filter)
-    else:_png(Path(paths["beauty"]), _white_matte_rgba(line_filter(_down(beauty,ss))) if line_only else _down(beauty, ss))
+        scaled_png(Path(paths['beauty']),beauty,ss,_down,beauty_rows,post_filter=line_filter)
+    else:
+        rows = _down(beauty, ss)
+        _png(Path(paths["beauty"]), beauty_rows(line_filter(rows) if line_only else rows))
+        del rows
     if auxiliary:
         if streamed_output:
             scaled_png(Path(paths['visible']),visible,ss,_down,_straight)
@@ -1397,11 +1414,11 @@ def render(scene, output_prefix, settings=None, depth_prepass=None, progress=Non
         if 'eps' in paths and not raster_eps:Path(paths['eps']).write_text('\n'.join(eps), encoding='ascii')
     if auxiliary and (raster_vectors or raster_eps):
         from . import composite_export
-        rgb=composite_export.rgb8(_down(beauty,ss));stats['vector_representation']={}
+        stats['vector_representation'] = {}
         if raster_vectors and 'lines' in paths:
-            composite_export.svg(paths['lines'],rgb);stats['vector_representation']['svg']='embedded-raster-composite-white-matte'
+            composite_export.svg(paths['lines'],export_rgb);stats['vector_representation']['svg']='embedded-raster-composite-white-matte'
         if raster_eps and 'eps' in paths:
-            composite_export.eps(paths['eps'],rgb);stats['vector_representation']['eps']='flattened-raster-composite-white-matte'
+            composite_export.eps(paths['eps'],export_rgb);stats['vector_representation']['eps']='flattened-raster-composite-white-matte'
         warnings.append('SVG/EPS mixed-effect raster composites preserve output resolution and white-matte appearance; PNG retains coverage alpha.')
     downsampled_elements={}
     for element, layer in elements:
@@ -1415,7 +1432,9 @@ def render(scene, output_prefix, settings=None, depth_prepass=None, progress=Non
                 # Pencil color elements keep coverage alpha even with a background.
                 if element['kind']=='eps':data[...,3]=1
             if element['kind']=='eps':
-                composite_export.eps(path,composite_export.rgb8(data));encoding='flattened-raster-composite-white-matte'
+                matte = 'custom' if element['bg_color_enable'] else 'white'
+                composite_export.eps(path, composite_export.rgb8(data), matte=matte)
+                encoding = 'flattened-raster-composite-' + matte + '-matte'
                 warnings.append(element['name']+': EPS contains an embedded CPU raster composite; editable Illustrator metadata is not implemented.')
             else:
                 _png(path,data);encoding='premultiplied-rgba-black'

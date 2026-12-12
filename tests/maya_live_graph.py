@@ -109,6 +109,116 @@ def check():
     vp._finish_live_drag()
     assert vp.sync() == (512,1024,4)
     vp._sync_scene = real_sync
+    # A file can feed an active shader and a disconnected editor branch.
+    # Only changes on the consumer side of a live connection may invalidate it.
+    from unittest.mock import patch
+    shader = cmds.createNode('aiStandardSurface')
+    sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True)
+    cmds.connectAttr(shader+'.outColor', sg+'.surfaceShader')
+    cmds.connectAttr(f+'.outColor', shader+'.baseColor')
+    vp._active_sgs.add(sg)
+    vp._register_sg_upstream(sg)
+    side = cmds.createNode('remapHsv')
+    vp._watch_single_obj(vp._om_dep(side).object())
+    with patch.object(vp, 'mark_dirty') as dirty, patch.object(vp, '_schedule_vp_refresh') as refresh:
+        cmds.connectAttr(f+'.outColor', side+'.color')
+        cmds.select(side, replace=True)
+        cmds.setAttr(side+'.hue[0].hue_FloatValue', .23)
+        dirty.assert_not_called()
+        refresh.assert_not_called()
+        assert sg not in vp._node_to_sgs.get(side, ())
+        cmds.connectAttr(side+'.outColor', shader+'.baseColor', force=True)
+        assert dirty.called and sg in vp._dirty_sgs_has_conn
+        vp._register_sg_upstream(sg)
+        dirty.reset_mock()
+        cmds.setAttr(side+'.hue[0].hue_FloatValue', .61)
+        assert dirty.called
+        dirty.reset_mock()
+        cmds.disconnectAttr(side+'.outColor', shader+'.baseColor')
+        assert dirty.called
+        cmds.connectAttr(f+'.outColor', shader+'.baseColor')
+        vp._register_sg_upstream(sg)
+        assert sg in vp._node_to_sgs[f] and sg not in vp._node_to_sgs.get(side, ())
+        dirty.reset_mock()
+        refresh.reset_mock()
+        cmds.setAttr(side+'.hue[0].hue_FloatValue', .11)
+        dirty.assert_not_called()
+        refresh.assert_not_called()
+    # Rewire a two-tile GPU input while a second channel and transmission
+    # projection follow the base instructions. No tile may be decoded again.
+    tiles = {(0, 0): 'test.1001.exr', (1, 0): 'test.1002.exr'}
+    cs = vp._get_node_texture_path_and_cs(f)[1]
+    placement = vp._get_place2d_params(f)
+    cmds.connectAttr(f+'.outColorR', shader+'.specularRoughness')
+    cmds.connectAttr(noise+'.outColorR', shader+'.transmission')
+    with patch.object(vp, '_detect_udim_tiles', return_value=tiles), \
+            patch.object(vp, '_in_sync_eval', True), \
+            patch.object(vp, '_resolve_source_color_and_tex', side_effect=AssertionError('tile re-evaluation')):
+        for tile, path in tiles.items():
+            key = ('tex2d', ('file', path, cs, placement))
+            vp._upload_texture_array(vp.np.ones((2, 2, 4), dtype='float32'), key)
+        vp._library.rp_toon_set_udim_set.return_value = vp.UDIM_TEX_ID_BASE
+        resident = vp._resident_file_texture(f)
+        assert resident >= vp.UDIM_TEX_ID_BASE
+        spec = vp.extract_shading_engine(sg)
+        tail = spec['rtx_proj_layers'][1]
+        trans = spec['pbr_trans_proj_local_idx']
+        for node, count in ((side, 2), (hsv, 2), (None, 0), (f, 1)):
+            vp._edited_plugs.pop(sg, None)
+            vp._channel_edits.pop(sg, None)
+            if node:
+                cmds.connectAttr(node+'.outColor', shader+'.baseColor', force=True)
+            else:
+                cmds.disconnectAttr(hsv+'.outColor', shader+'.baseColor')
+            assert vp._patch_material_channels(sg, spec, None)
+            assert spec['rtx_proj_layers'][count] is tail
+            assert spec['_graph_records'][count][0] == count
+            assert spec['pbr_trans_proj_local_idx'] == (count + trans - 1 if trans >= 0 else -1)
+            if count:
+                assert spec['rtx_proj_layers'][0][3] == resident
+                assert spec['_graph_records'][count-1][1][0] == node
+        cmds.setAttr(shader+'.metalness', .5)
+        assert vp._patch_material_channels(sg, spec, None)
+        assert spec['pbr_metalness'] == .5
+        # Both candidate opacity and shadow transmission share the resident UDIM.
+        cmds.connectAttr(side+'.outColor', shader+'.opacity')
+        cmds.connectAttr(hsv+'.outColorG', shader+'.transmission', force=True)
+        rays = vp.extract_shading_engine(sg)
+        layers = rays['rtx_proj_layers']
+        for offset, target in ((rays['pbr_trans_proj_local_idx'], 12),
+                               (rays['opacity_tex_id'] ^ 0x40000000, 13)):
+            assert offset >= 0 and layers[offset][3] == resident
+            flags = layers[offset+1][6]
+            assert ((flags >> 8) & 7) | ((flags >> 4) & 8) == target
+            if target == 12:
+                assert ((flags >> 20) & 7) == 2
+        cmds.disconnectAttr(side+'.outColor', shader+'.opacity')
+        cmds.connectAttr(noise+'.outColorR', shader+'.transmission', force=True)
+        tiles[(1, 0)] = 'other.1002.exr'
+        assert vp._resident_file_texture(f) < 0
+    vp._sync_dep_cache.clear()
+    # Restoring an unchanged branch can reuse its output. Editing the source
+    # while detached must invalidate that binding even without an active SG.
+    with patch.object(vp, '_gpu_chain', return_value=[]), patch.object(
+            vp, '_opacity_channel', wraps=vp._opacity_channel) as opacity:
+        cmds.connectAttr(side+'.outColor',shader+'.opacity')
+        vp._register_sg_upstream(sg)
+        spec = vp.extract_shading_engine(sg)
+        assert spec['opacity_tex_id'] >= 0
+        for changed in (False, True):
+            cmds.disconnectAttr(side+'.outColor',shader+'.opacity')
+            vp._edited_plugs[sg] = {(shader,'opacity')}
+            vp._channel_edits[sg] = {shader}
+            assert vp._patch_material_channels(sg,spec,None)
+            vp._register_sg_upstream(sg)
+            if changed:
+                cmds.setAttr(side+'.hue[0].hue_FloatValue',.9)
+            calls = opacity.call_count
+            cmds.connectAttr(side+'.outColor',shader+'.opacity')
+            assert vp._patch_material_channels(sg,spec,None)
+            assert opacity.call_count == calls + int(changed)
+            vp._register_sg_upstream(sg)
+    vp._active_sgs.discard(sg)
     area = cmds.createNode('areaLight')
     vp._watch_single_obj(vp._om_dep(area).object())
     cmds.connectAttr(hsv+'.outColor', area+'.color')
@@ -122,7 +232,6 @@ def check():
     cmds.disconnectAttr(hsv+'.outColor', area+'.color')
     assert vp._sky_dirty
     from PySide6 import QtWidgets, QtCore
-    from unittest.mock import patch
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     vp._node_to_sgs[hsv] = {'testSG'}
     vp._active_sgs.add('testSG')
