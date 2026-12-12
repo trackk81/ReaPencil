@@ -655,12 +655,49 @@ def apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True):
     _refresh_viewport()
 
 
-def _refresh_viewport():
-    try:
+_pp_refresh_pending = False
+
+
+def _refresh_viewport(immediate=False):
+    global _pp_refresh_pending
+    def _do_refresh_now():
+        try:
+            from . import toon_viewport
+            if toon_viewport._refresh_reapencil_viewports():
+                return
+        except Exception:
+            pass
         cmds = _maya_cmds()
         cmds.refresh(currentView=True, force=True)
+
+    try:
+        cmds = _maya_cmds()
+        if immediate or cmds.about(batch=True):
+            _pp_refresh_pending = False
+            _do_refresh_now()
+            return
+        if _pp_refresh_pending:
+            return
+        _pp_refresh_pending = True
+
+        def _do_pp_refresh():
+            global _pp_refresh_pending
+            _pp_refresh_pending = False
+            try:
+                _do_refresh_now()
+            except Exception:
+                pass
+
+        try:
+            try:
+                from PySide6 import QtCore
+            except ImportError:
+                from PySide2 import QtCore
+            QtCore.QTimer.singleShot(0, _do_pp_refresh)
+        except Exception:
+            _do_pp_refresh()
     except Exception:
-        pass
+        _pp_refresh_pending = False
 
 
 # ---------------------------------------------------------------------------

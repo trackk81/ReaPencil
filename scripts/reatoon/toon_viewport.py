@@ -107,11 +107,18 @@ _IGNORED_ATTRS = frozenset((
     'objectId', 'pixelCenter', 'matrixEyeToWorld', 'matrixWorldToEye',
     'uvCoord', 'uvFilterSize',
 ))
+_IGNORED_CONN_ATTRS = frozenset((
+    'caching', 'frozen', 'nodeState', 'isHistoricallyInteresting', 'binMembership',
+    'message', 'hardwareShader', 'swatch', 'hyperLayout', 'materialInfo',
+))
+_MESH_DISP_ATTRS = frozenset((
+    'aiDispAutobump', 'aiDispHeight', 'aiDispZeroValue', 'aiSubdivType', 'aiSubdivIterations',
+))
 
 _TOON_NODE_TYPES = (
     'aiToon', 'aiStandardSurface', 'aiStandardVolume', 'aiLayerRgba', 'aiLayerShader', 'aiLayerFloat', 'aiMatte',
     'aiMixShader', 'aiFlat', 'aiRampRgb', 'aiRampFloat',
-    'aiSkyDomeLight', 'aiAreaLight', 'aiMeshLight', 'aiPhotometricLight',
+    'aiSkyDomeLight', 'aiAreaLight', 'aiMeshLight', 'aiPhotometricLight', 'spotLight', 'areaLight', 'aiGobo',
     'lambert', 'blinn', 'phong', 'phongE', 'standardSurface', 'surfaceShader',
     'aiStandIn', 'gpuCache', 'mayaUsdProxyShape', 'instancer', 'MASH_Waiter', 'MASH_Repro',
     'aiColorCorrect', 'aiRange', 'aiComposite', 'aiMixRgba', 'aiAdd', 'aiSubtract', 'aiMultiply', 'aiClamp',
@@ -696,6 +703,9 @@ def _apply_rtx_options():
 
 
 def set_rtx_enabled(value):
+    global _all_sgs_dirty
+    _all_sgs_dirty = True
+    _sg_spec_cache.clear()
     cmds.optionVar(intValue=(RTX_OPTION, int(bool(value))))
     _apply_rtx_options()
     mark_dirty()
@@ -871,6 +881,7 @@ def _schedule_rtx_fg_present(delay_ms=8):
 
 _rtx_refine_pending = False
 _rtx_refine_timer = None
+_rtx_async_poll_timer = None
 _rtx_last_refine_ms = 0.0
 _rtx_edit_cooldown_until = 0.0
 
@@ -881,12 +892,13 @@ def _pause_rtx_refine(ms=160):
     global _rtx_refine_pending, _rtx_edit_cooldown_until
     import time as _time
     _rtx_edit_cooldown_until = max(_rtx_edit_cooldown_until, _time.perf_counter() + float(ms) * 0.001)
-    if _rtx_refine_timer is not None:
-        try:
-            if _rtx_refine_timer.isActive():
-                _rtx_refine_timer.stop()
-        except Exception:
-            pass
+    for tmr in (_rtx_refine_timer, _rtx_async_poll_timer):
+        if tmr is not None:
+            try:
+                if tmr.isActive():
+                    tmr.stop()
+            except Exception:
+                pass
     _rtx_refine_pending = False
 
 
@@ -932,12 +944,156 @@ def _is_non_viewport_editor_focused():
     return False
 
 
+def _refresh_reapencil_viewports():
+    """Refresh active ReaPencil 3D modelPanel(s) even when Hypershade, Attribute Editor, or Post-Processing has focus."""
+    try:
+        vis_panels = cmds.getPanel(vis=True) or []
+    except Exception:
+        vis_panels = []
+    rp_panels = []
+    for panel in vis_panels:
+        try:
+            if (cmds.getPanel(typeOf=panel) == 'modelPanel'
+                    and cmds.modelEditor(panel, q=True, rendererOverrideName=True) == NAME):
+                rp_panels.append(panel)
+        except Exception:
+            continue
+    if not rp_panels:
+        return False
+    if _drag_nodes:
+        # Post to Maya's paint queue. A synchronous view.refresh can re-enter
+        # the render override from a Qt timer while another draw is in flight.
+        try:
+            import maya.api.OpenMayaUI as ui
+            for panel in rp_panels:
+                ui.M3dView.getM3dViewFromModelPanel(panel).scheduleRefresh()
+            return True
+        except (RuntimeError, AttributeError):
+            pass
+    try:
+        focused = cmds.getPanel(withFocus=True) or ''
+    except Exception:
+        focused = ''
+    if focused in rp_panels:
+        cmds.refresh(currentView=True, force=True)
+        return True
+    refreshed = False
+    try:
+        import maya.OpenMayaUI as omui1
+        for panel in rp_panels:
+            try:
+                view = omui1.M3dView()
+                omui1.M3dView.getM3dViewFromModelPanel(panel, view)
+                view.refresh(False, True)
+                refreshed = True
+            except Exception:
+                continue
+    except Exception:
+        refreshed = False
+    if not refreshed:
+        cmds.refresh(force=True)
+        refreshed = True
+    return refreshed
+
+
+def _schedule_rtx_async_poll(delay_ms=16):
+    """Zero-blocking Qt poll for decoupled background DX12 RTX worker.
+
+    Checks atomic ``rp_toon_rtx_has_async_ready()`` (~0.5us) WITHOUT calling ``cmds.refresh()``
+    while the background DX12 thread renders, keeping Maya's UI, Hypershade, and sliders 100% responsive.
+    """
+    global _rtx_async_poll_timer
+    if _library is None or cmds.about(batch=True):
+        return
+    # While dragging, check the worker fence promptly but never block for it.
+    delay = 24 if _drag_nodes and delay_ms <= 32 else max(int(delay_ms), 8)
+
+    def _poll_tick():
+        if _library is None:
+            return
+        try:
+            if cmds.play(q=True, state=True):
+                return
+            if _maya_wait_cursor_active():
+                _schedule_rtx_async_poll(90)
+                return
+            from . import preview_renderers
+            if not preview_renderers.any_override_active():
+                return
+            ready = (
+                hasattr(_library, 'rp_toon_rtx_has_async_ready')
+                and bool(_library.rp_toon_rtx_has_async_ready())
+            )
+            busy = (
+                hasattr(_library, 'rp_toon_rtx_is_async_busy')
+                and bool(_library.rp_toon_rtx_is_async_busy())
+            )
+            if _vp_refresh_pending and _drag_nodes and _dirty:
+                # A queued edit will also present a completed frame.
+                _schedule_rtx_async_poll(8)
+                return
+            if ready:
+                # Present completed background DX12 frame (~0.5-1.5ms GL composite) even while Hypershade has focus!
+                _refresh_reapencil_viewports()
+                if ((hasattr(_library, 'rp_toon_rtx_has_async_ready') and _library.rp_toon_rtx_has_async_ready())
+                        or (hasattr(_library, 'rp_toon_rtx_is_async_busy') and _library.rp_toon_rtx_is_async_busy())):
+                    _schedule_rtx_async_poll(32)
+                return
+            if busy:
+                # Worker is still rendering on background thread: wait silently without touching Maya viewport!
+                _schedule_rtx_async_poll(16)
+                return
+            # Worker went idle (e.g. deferred material upload or remaining refine samples): trigger one tick
+            if hasattr(_library, 'rp_toon_rtx_needs_refine') and _library.rp_toon_rtx_needs_refine():
+                has_pending_edit = (
+                    hasattr(_library, 'rp_toon_rtx_has_pending_edit')
+                    and bool(_library.rp_toon_rtx_has_pending_edit())
+                )
+                if _drag_nodes and not has_pending_edit:
+                    # No reason to launch another accumulation pass during a drag.
+                    # The next edit or release has its own redraw.
+                    return
+                if _is_non_viewport_editor_focused() and not has_pending_edit:
+                    cur_spp = int(_library.rp_toon_rtx_samples()) if hasattr(_library, 'rp_toon_rtx_samples') else 0
+                    if cur_spp >= 8:
+                        _schedule_rtx_async_poll(350)
+                        return
+                _refresh_reapencil_viewports()
+        except Exception:
+            pass
+
+    try:
+        try:
+            from PySide6 import QtCore
+        except ImportError:
+            from PySide2 import QtCore
+        if _rtx_async_poll_timer is None:
+            _rtx_async_poll_timer = QtCore.QTimer()
+            _rtx_async_poll_timer.setSingleShot(True)
+            _rtx_async_poll_timer.timeout.connect(_poll_tick)
+        if not _rtx_async_poll_timer.isActive() or _rtx_async_poll_timer.remainingTime() > delay + 10:
+            _rtx_async_poll_timer.start(delay)
+    except Exception:
+        utils.executeDeferred(_poll_tick)
+
+
 def _schedule_rtx_refine(delay_ms=16):
     """Drive smooth interactive RTX progressive accumulation via debounced Qt QTimer + forced refresh."""
     global _rtx_refine_pending, _rtx_refine_timer
     if _library is None or not hasattr(_library, 'rp_toon_rtx_needs_refine'):
         return
     if not _library.rp_toon_rtx_needs_refine():
+        return
+    if _drag_nodes:
+        if (getattr(_library, 'rp_toon_rtx_has_async_ready', lambda: False)()
+                or getattr(_library, 'rp_toon_rtx_is_async_busy', lambda: False)()
+                or getattr(_library, 'rp_toon_rtx_has_pending_edit', lambda: False)()):
+            _schedule_rtx_async_poll(8)
+        return
+    # If background DX12 worker is currently busy and no frame is ready yet, delegate to zero-refresh async poll!
+    if (hasattr(_library, 'rp_toon_rtx_is_async_busy') and _library.rp_toon_rtx_is_async_busy()
+            and hasattr(_library, 'rp_toon_rtx_has_async_ready') and not _library.rp_toon_rtx_has_async_ready()):
+        _schedule_rtx_async_poll(16)
         return
     import time as _time
     delay = max(int(delay_ms), 16)
@@ -974,7 +1130,7 @@ def _schedule_rtx_refine(delay_ms=16):
                     hasattr(_library, 'rp_toon_rtx_has_async_ready')
                     and bool(_library.rp_toon_rtx_has_async_ready())
                 )
-                if QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton and not async_ready:
+                if QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton and not async_ready and not _drag_nodes:
                     _schedule_rtx_refine(90)
                     return
             except Exception:
@@ -988,12 +1144,16 @@ def _schedule_rtx_refine(delay_ms=16):
             # render up to 4 quick preview samples (for live shader-edit feedback) and then pause
             # background progressive accumulation so Hypershade UI, Swatches & Material Viewer never freeze!
             if _is_non_viewport_editor_focused():
+                has_pending_edit = (
+                    hasattr(_library, 'rp_toon_rtx_has_pending_edit')
+                    and bool(_library.rp_toon_rtx_has_pending_edit())
+                )
                 cur_spp = int(_library.rp_toon_rtx_samples()) if hasattr(_library, 'rp_toon_rtx_samples') else 0
-                if cur_spp >= 4:
+                if cur_spp >= 4 and not has_pending_edit:
                     _schedule_rtx_refine(450)
                     return
                 t0 = _time.perf_counter()
-                cmds.refresh(currentView=True, force=True)
+                _refresh_reapencil_viewports()
                 _rtx_last_refine_ms = (_time.perf_counter() - t0) * 1000.0
                 new_spp = int(_library.rp_toon_rtx_samples()) if hasattr(_library, 'rp_toon_rtx_samples') else cur_spp
                 if _library.rp_toon_rtx_needs_refine():
@@ -1003,7 +1163,7 @@ def _schedule_rtx_refine(delay_ms=16):
                         _schedule_rtx_refine(max(90, int(_rtx_last_refine_ms * 1.5)))
                 return
             t0 = _time.perf_counter()
-            cmds.refresh(currentView=True, force=True)
+            _refresh_reapencil_viewports()
             _rtx_last_refine_ms = (_time.perf_counter() - t0) * 1000.0
         except Exception:
             pass
@@ -1038,10 +1198,14 @@ def _schedule_vp_refresh(delay_ms=25):
     if _vp_refresh_pending or cmds.about(batch=True):
         return
     _vp_refresh_pending = True
+    live = bool(_drag_nodes) and delay_ms <= 25
 
     def _do_refresh():
         global _vp_refresh_pending
         _vp_refresh_pending = False
+        # Maya may have already consumed this edit in its own paint event.
+        if live and not _dirty and _drag_nodes:
+            return
         try:
             if _maya_wait_cursor_active():
                 _schedule_vp_refresh(120)
@@ -1049,7 +1213,7 @@ def _schedule_vp_refresh(delay_ms=25):
             from . import preview_renderers
             if not preview_renderers.any_override_active():
                 return
-            cmds.refresh(currentView=True, force=True)
+            _refresh_reapencil_viewports()
         except Exception:
             pass
 
@@ -1058,7 +1222,9 @@ def _schedule_vp_refresh(delay_ms=25):
             from PySide6 import QtCore
         except ImportError:
             from PySide2 import QtCore
-        QtCore.QTimer.singleShot(max(int(delay_ms), 16), _do_refresh)
+        # Coalesce all DG notifications from a mouse move. Do not wait an
+        # additional 16-25 ms after the graph widget has finished its edit.
+        QtCore.QTimer.singleShot(4 if live else max(int(delay_ms), 16), _do_refresh)
     except Exception:
         utils.executeDeferred(_do_refresh)
 
@@ -1077,7 +1243,8 @@ def _register_upstream_chain(root_obj, target_sgs):
             if hn == root_name or not cmds.objExists(hn):
                 continue
             try:
-                if cmds.nodeType(hn) in _TOON_NODE_TYPES:
+                nt_h = cmds.nodeType(hn)
+                if nt_h in _TOON_NODE_TYPES or nt_h not in _UNWATCHABLE_NODE_TYPES:
                     sel = om.MSelectionList()
                     sel.add(hn)
                     _watch_single_obj(sel.getDependNode(0))
@@ -1142,11 +1309,12 @@ def _on_playback_mode_changed(state=None, *_):
         except Exception:
             is_playing = False
     if is_playing:
-        if _rtx_refine_timer is not None:
-            try:
-                _rtx_refine_timer.stop()
-            except Exception:
-                pass
+        for tmr in (_rtx_refine_timer, _rtx_async_poll_timer):
+            if tmr is not None:
+                try:
+                    tmr.stop()
+                except Exception:
+                    pass
         _rtx_refine_pending = False
         try:
             from . import preview_renderers
@@ -1224,6 +1392,192 @@ def _invalidate_shadows(*_):
         _schedule_rtx_refine(80)
 
 
+_drag_filter = None
+_drag_nodes = set()
+_drag_sgs = set()
+_drag_light = False
+_preview_cpu = False
+_preview_slots = {}
+_channel_edits = {}
+_curve_attrs = {'aiRampRgb': ('ramp',), 'aiRampFloat': ('ramp',),
+                'remapHsv': ('hue', 'saturation', 'value'), 'remapColor': ('red', 'green', 'blue'),
+                'remapValue': ('value', 'color'), 'ramp': ('colorEntryList',)}
+
+
+# Maya's attrFieldSliderGrp may only send kAttributeSet at release.
+# Poll local inputs during the gesture, without evaluating texture outputs.
+_drag_inputs = {
+    'aiClamp': ('min', 'max', 'mode'),
+    'noise': ('amplitude', 'ratio', 'threshold', 'depthMax', 'frequency', 'frequencyRatio',
+              'time', 'inflection', 'invert', 'colorGain', 'colorOffset', 'alphaGain', 'alphaOffset'),
+    'fractal': ('amplitude', 'ratio', 'threshold', 'levelMin', 'levelMax', 'frequencyRatio',
+                'time', 'animated', 'inflection', 'invert', 'colorGain', 'colorOffset', 'alphaGain', 'alphaOffset'),
+    'aiNoise': ('scale', 'offset', 'octaves', 'lacunarity', 'distortion', 'amplitude', 'time', 'mode', 'color1', 'color2'),
+    'aiCellNoise': ('scale', 'offset', 'octaves', 'lacunarity', 'randomness', 'amplitude', 'time', 'mode', 'palette'),
+    'simplexNoise': ('amplitude', 'scale', 'octaves', 'ratio', 'frequencyRatio'),
+    'layeredTexture': ('color', 'alpha', 'blendMode', 'isVisible'),
+}
+_drag_types = set(_curve_attrs) | set(_drag_inputs)
+
+
+def _drag_snapshot(node, nt):
+    if nt in _curve_attrs:
+        return _curve_snapshot(node, _curve_attrs[nt])
+    values = []
+    prefixes = ('',)
+    if nt == 'layeredTexture':
+        indices = _om_find_plug(node, 'inputs').getExistingArrayAttributeIndices()
+        values.extend(indices)
+        prefixes = [f'inputs[{idx}].' for idx in indices]
+    for prefix in prefixes:
+        for attr in _drag_inputs[nt]:
+            plug = _om_find_plug(node, prefix + attr)
+            if plug is None or plug.isDestination:
+                continue
+            if plug.isCompound:
+                values.extend(plug.child(k).asFloat() for k in range(plug.numChildren())
+                              if not plug.child(k).isDestination)
+            else:
+                values.append(plug.asFloat())
+    return tuple(values)
+
+
+def _note_drag(node):
+    global _drag_light, _sky_dirty
+    affected = _node_to_sgs.get(node, set()) & _active_sgs
+    light = node in _light_tex_nodes
+    if not affected and not light:
+        return
+    for sg in affected:
+        _channel_edits.setdefault(sg, set()).add(node)
+    _drag_nodes.add(node)
+    _drag_sgs.update(affected)
+    _dirty_sgs.update(affected)
+    _dirty_sgs_full.update(affected)
+    if light:
+        _drag_light = _sky_dirty = True
+    mark_dirty()
+    _schedule_vp_refresh(16)
+
+
+def _finish_live_drag():
+    global _drag_light, _sky_dirty
+    if _drag_sgs or _drag_light:
+        for node in _drag_nodes:
+            for sg in _node_to_sgs.get(node, set()) & _drag_sgs:
+                _channel_edits.setdefault(sg, set()).add(node)
+        _dirty_sgs.update(_drag_sgs)
+        _dirty_sgs_full.update(_drag_sgs)
+        _sky_dirty |= _drag_light
+        mark_dirty()
+        _schedule_vp_refresh(16)
+    _drag_light = False
+    _drag_sgs.clear()
+    _drag_nodes.clear()
+
+
+def _drag_input_dirty(obj, *_):
+    # The pinned Attribute Editor can edit nodes outside the current selection.
+    if _drag_filter and _drag_filter.timer.isActive():
+        _drag_filter.candidates.add(om.MFnDependencyNode(obj).name())
+
+
+def _curve_snapshot(node, attrs):
+    # Maya cannot getAttr a mixed float/enum multi-compound as one value.
+    values = []
+    for attr in attrs:
+        array = _om_find_plug(node, attr)
+        for i in array.getExistingArrayAttributeIndices():
+            item = array.elementByLogicalIndex(i)
+            for j in range(item.numChildren()):
+                child = item.child(j)
+                if child.isCompound:
+                    values.extend(child.child(k).asFloat() for k in range(child.numChildren()))
+                else:
+                    values.append(child.asFloat() if j != 2 else child.asInt())
+    return tuple(values)
+
+
+def _install_live_drag():
+    global _drag_filter
+    if _drag_filter or cmds.about(batch=True):
+        return
+    try:
+        from PySide6 import QtCore, QtWidgets
+    except ImportError:
+        from PySide2 import QtCore, QtWidgets
+    app = QtWidgets.QApplication.instance()
+    if not app:
+        return
+
+    class GraphDrag(QtCore.QObject):
+        def __init__(self):
+            super().__init__()
+            self.timer = QtCore.QTimer(self)
+            self.timer.setTimerType(QtCore.Qt.PreciseTimer)
+            self.timer.setInterval(24)
+            self.timer.timeout.connect(self.tick)
+            self.snapshots = {}
+            self.candidates = set()
+
+        def eventFilter(self, obj, event):
+            kind = event.type()
+            if kind == QtCore.QEvent.MouseButtonPress and not self.timer.isActive():
+                if _library and (_active_sgs or _light_tex_nodes):
+                    self.snapshots.clear()
+                    # Capture the selected control before Maya processes mousePress.
+                    # A selection click alone must not invalidate a material.
+                    if rtx_enabled():
+                        for node in cmds.ls(selection=True, objectsOnly=True) or ():
+                            if node not in _node_to_sgs and node not in _light_tex_nodes:
+                                continue
+                            try:
+                                nt = cmds.nodeType(node)
+                                if nt in _drag_types:
+                                    self.snapshots[node] = _drag_snapshot(node, nt)
+                            except RuntimeError:
+                                pass
+                    self.timer.start()
+            elif kind in (QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.ApplicationDeactivate) and self.timer.isActive():
+                self.stop()
+            return False
+
+        def stop(self):
+            self.timer.stop()
+            self.candidates.clear()
+            self.snapshots.clear()
+            _finish_live_drag()
+
+        def tick(self):
+            if not _library or app.mouseButtons() == QtCore.Qt.NoButton:
+                self.stop()
+                return
+            if not rtx_enabled():
+                return
+            if not (self.snapshots or self.candidates or _drag_nodes):
+                return
+            # Dirty callbacks include edits made in pinned editors without a selection change.
+            for node in _drag_nodes.union(self.candidates, self.snapshots):
+                if node not in _node_to_sgs and node not in _light_tex_nodes:
+                    continue
+                try:
+                    nt = cmds.nodeType(node)
+                    if nt not in _drag_types:
+                        continue
+                    sig = _drag_snapshot(node, nt)
+                    previous = self.snapshots.get(node)
+                    self.snapshots[node] = sig
+                    # Dirty propagation reaches downstream nodes too. When a drag is
+                    # already identified, baseline newly observed consumers without re-uploading them.
+                    if previous != sig and (previous is not None or (not _drag_nodes and node in self.candidates)):
+                        _note_drag(node)
+                except RuntimeError:
+                    continue
+
+    _drag_filter = GraphDrag()
+    app.installEventFilter(_drag_filter)
+
+
 def _on_drag_release_shadows(*_):
     """Reset shadows/RTX on 3D viewport drag release, but ignore drags inside Hypershade / Node Editor."""
     if _is_non_viewport_editor_focused():
@@ -1279,6 +1633,10 @@ def release_gpu(*_, keep_cpu_cache=False):
     _sg_spec_cache.clear()
     _node_to_sgs.clear()
     _light_tex_nodes.clear()
+    _live_hashes.clear()
+    if _drag_filter:
+        _drag_filter.stop()
+    _channel_edits.clear()
     _dirty_sgs.clear()
     _dirty_sgs_full.clear()
     _dirty_sgs_has_file.clear()
@@ -1317,6 +1675,8 @@ def _watch_single_obj(obj):
             return
         _watched_node_keys.add(key)
         _node_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(obj, _attr_changed))
+        if om.MFnDependencyNode(obj).typeName in _drag_types:
+            _node_callbacks.append(om.MNodeMessage.addNodeDirtyCallback(obj, _drag_input_dirty))
         if obj.hasFn(om.MFn.kSet):
             if obj.hasFn(om.MFn.kShadingEngine):
                 snap = _sg_real_members(obj)
@@ -1328,7 +1688,7 @@ def _watch_single_obj(obj):
 
 
 _LIGHT_NODE_TYPES = frozenset((
-    'aiAreaLight', 'aiSkyDomeLight', 'aiMeshLight', 'aiPhotometricLight',
+    'aiAreaLight', 'aiSkyDomeLight', 'aiMeshLight', 'aiPhotometricLight', 'spotLight', 'areaLight',
 ))
 _MAYA_LIGHT_TYPES = frozenset((
     'pointLight', 'spotLight', 'directionalLight', 'areaLight',
@@ -1365,6 +1725,8 @@ def _node_added(node, *_):
     if t in _MAYA_LIGHT_TYPES:
         if _is_internal_preview_geom(node):
             return
+        if t in _LIGHT_NODE_TYPES:
+            _watch_single_obj(node)
         _invalidate_lights_only()
         return
     if t in _TOON_NODE_TYPES:
@@ -1572,15 +1934,20 @@ def _attr_changed(msg, plug, other_plug=None, *_):
     )
     if not (msg & flags):
         return
+    is_conn = bool(msg & (om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken))
+    attr_name = ''
     try:
         attr_name = plug.partialName(useLongNames=True).split('.')[0].split('[')[0]
-        if attr_name in _IGNORED_ATTRS:
+        if is_conn:
+            if attr_name in _IGNORED_CONN_ATTRS:
+                return
+        elif attr_name in _IGNORED_ATTRS:
             return
         node_obj = plug.node()
         if om.MFnDependencyNode(node_obj).typeName == 'aiSkyDomeLight':
             # Intensity/exposure/rotation/castShadows are read live every frame in C++;
             # color/texture connection or visibility changes require instant Python IBL reload.
-            if not (msg & (om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken)) and attr_name != 'visibility':
+            if not is_conn and attr_name != 'visibility':
                 return
         if node_obj.hasFn(om.MFn.kShadingEngine):
             # Ignore set membership (handled safely by _on_sg_members_modified) and non-shader
@@ -1590,12 +1957,31 @@ def _attr_changed(msg, plug, other_plug=None, *_):
     except Exception:
         pass
     global _watchers_stale, _geom_dirty, _sky_dirty
-    is_conn = bool(msg & (om.MNodeMessage.kConnectionMade | om.MNodeMessage.kConnectionBroken))
     try:
         node_obj = plug.node()
         fn_dep = om.MFnDependencyNode(node_obj)
         nname = fn_dep.name()
         ntype = fn_dep.typeName
+        if nname in _light_tex_nodes:
+            _sky_dirty = True
+            mark_dirty()
+            _schedule_vp_refresh(16)
+        if (not is_conn and _drag_filter and _drag_filter.timer.isActive()
+                and ntype in _TOON_NODE_TYPES and ntype not in ('aiStandardSurface', 'standardSurface', 'aiStandardVolume')):
+            _note_drag(nname)
+        if ntype == 'mesh':
+            if attr_name not in _MESH_DISP_ATTRS:
+                return
+            sgs = _node_to_sgs.get(nname)
+            if sgs:
+                for sg in sgs:
+                    _channel_edits.setdefault(sg, set()).add(nname)
+                _dirty_sgs.update(sgs)
+                _dirty_sgs_full.update(sgs)
+                if sgs & _active_sgs:
+                    mark_dirty()
+                    _schedule_vp_refresh(16)
+            return
         if node_obj.hasFn(om.MFn.kShadingEngine):
             _dirty_sgs.add(nname)
             _dirty_sgs_full.add(nname)
@@ -1612,6 +1998,8 @@ def _attr_changed(msg, plug, other_plug=None, *_):
         if nname in _node_to_sgs:
             sgs = _node_to_sgs[nname]
             _dirty_sgs.update(sgs)
+            for sg in sgs:
+                _channel_edits.setdefault(sg, set()).add(nname)
             is_scalar_pbr_edit = (
                 (not is_conn)
                 and ntype in ('aiStandardSurface', 'aiStandardVolume')
@@ -1624,8 +2012,6 @@ def _attr_changed(msg, plug, other_plug=None, *_):
                     _dirty_sgs_has_file.update(sgs)
                 if is_conn:
                     _dirty_sgs_has_conn.update(sgs)
-            if ntype in ('displacementShader', 'aiDisplacementShader', 'aiVectorMap') or attr_name in ('displacementShader', 'aiDisplacementShader'):
-                _geom_dirty = True
             affected = sgs & _active_sgs
             if not affected:
                 # Node only feeds unassigned shadingEngines: skip viewport rebuild!
@@ -1667,7 +2053,6 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             _invalidate_lights_only()
             return
         if nname in _light_tex_nodes:
-            _sky_dirty = True
             if is_conn and other_plug is not None and not other_plug.isNull:
                 try:
                     o_obj = other_plug.node()
@@ -1675,8 +2060,6 @@ def _attr_changed(msg, plug, other_plug=None, *_):
                     _light_tex_nodes.add(om.MFnDependencyNode(o_obj).name())
                 except Exception:
                     _watchers_stale = True
-            mark_dirty()
-            _schedule_sky_refresh()
             return
         if ntype in ('file', 'aiImage') and attr_name in ('fileTextureName', 'filename', 'colorSpace', 'uvTilingMode'):
             try:
@@ -1731,6 +2114,7 @@ def _remove_callbacks(cb_list):
 def _start_scene_callbacks():
     if _callbacks:
         return
+    _install_live_drag()
     _callbacks.append(om.MDGMessage.addNodeAddedCallback(_node_added, 'dependNode'))
     _callbacks.append(om.MDGMessage.addNodeRemovedCallback(_node_removed, 'dependNode'))
     _callbacks.append(om.MSceneMessage.addCallback(om.MSceneMessage.kBeforeOpen, release_gpu))
@@ -2161,6 +2545,18 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_rtx_has_async_ready'):
         lib.rp_toon_rtx_has_async_ready.argtypes = []
         lib.rp_toon_rtx_has_async_ready.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_is_async_busy'):
+        lib.rp_toon_rtx_is_async_busy.argtypes = []
+        lib.rp_toon_rtx_is_async_busy.restype = c.c_int
+    if hasattr(lib, 'rp_toon_rtx_has_pending_edit'):
+        lib.rp_toon_rtx_has_pending_edit.argtypes = []
+        lib.rp_toon_rtx_has_pending_edit.restype = c.c_int
+    if hasattr(lib, 'rp_toon_set_rtx_async_decoupled'):
+        lib.rp_toon_set_rtx_async_decoupled.argtypes = [c.c_int]
+        lib.rp_toon_set_rtx_async_decoupled.restype = None
+    if hasattr(lib, 'rp_toon_get_rtx_async_decoupled'):
+        lib.rp_toon_get_rtx_async_decoupled.argtypes = []
+        lib.rp_toon_get_rtx_async_decoupled.restype = c.c_int
     if hasattr(lib, 'rp_toon_rtx_last_reprojected'):
         lib.rp_toon_rtx_last_reprojected.argtypes = []
         lib.rp_toon_rtx_last_reprojected.restype = c.c_int
@@ -2238,6 +2634,11 @@ def register():
 
 def unregister():
     global _library, _plugin, _dirty, _watchers_stale, _next_tex_id, _next_udim_id, _active_udim_tile
+    global _drag_filter
+    if _drag_filter:
+        _drag_filter.stop()
+        _drag_filter.deleteLater()
+        _drag_filter = None
     _stop_rtx_fg_timer()
     _remove_callbacks(_callbacks)
     _remove_callbacks(_node_callbacks)
@@ -2473,15 +2874,17 @@ def _is_acescg_workspace():
         return False
 
 
-def _upload_texture_array(rgba_f32, cache_key):
+def _upload_texture_array(rgba_f32, cache_key, replace=False):
     """Upload an (H, W, 4) float32 RGBA array to C++ texture slot, deduplicated by key."""
     global _next_tex_id, _next_udim_id, _tex_revision
     if _library is None:
         return -1
+    if _preview_cpu and not replace and id(rgba_f32) in _preview_slots:
+        return _live_texture(('preview', *_preview_slots[id(rgba_f32)][1:]), rgba_f32)
     existing = _tex_cache.get(cache_key)
-    if existing is not None:
+    if existing is not None and not replace:
         return existing[0]
-    tex_id = _next_tex_id
+    tex_id = existing[0] if existing else _next_tex_id
     if tex_id >= UDIM_TEX_ID_BASE:
         tex_id = 0
         _tex_cache.clear()
@@ -2490,7 +2893,8 @@ def _upload_texture_array(rgba_f32, cache_key):
         _next_udim_id = 0
         if hasattr(_library, 'rp_toon_clear_udim_sets'):
             _library.rp_toon_clear_udim_sets()
-    _next_tex_id = tex_id + 1
+    if existing is None:
+        _next_tex_id = tex_id + 1
     rev = _tex_revision
     _tex_revision += 1
 
@@ -2570,7 +2974,7 @@ def _upload_udim_set(tile_tex_map, cache_key):
         return flat[0]
     if not hasattr(_library, 'rp_toon_set_udim_set'):
         return fallback_id
-    full_key = (cache_key, min_u, min_v, cols, rows, tuple(flat), fallback_id)
+    full_key = (min_u, min_v, cols, rows, tuple(flat), fallback_id)
     existing = _udim_cache.get(full_key)
     if existing is not None:
         return existing
@@ -3242,7 +3646,7 @@ def _apply_place2d_sample(arr, params, out_w=None, out_h=None):
     return ((c00 * (1.0 - wx) + c10 * wx) * (1.0 - wy) + (c01 * (1.0 - wx) + c11 * wx) * wy).astype(np.float32)
 
 
-def _eval_2d_maya_ramp(ramp_node, w, h):
+def _eval_2d_maya_ramp(ramp_node, w, h, lut_only=False):
     """Evaluate a 2D Maya ramp node into (H, W, 4) float32 RGBA (bottom-up v=0..1).
 
     Uses 1D strips (256x1 / 1x256) for unrotated V/U ramps (~1024x fewer pixels, identical GPU filtering)
@@ -3284,6 +3688,8 @@ def _eval_2d_maya_ramp(ramp_node, w, h):
                 cb_arr = np.asarray(cb, dtype=np.float32)
                 lut[mask] = ca_arr[None, :] * (1.0 - u[:, None]) + cb_arr[None, :] * u[:, None]
 
+    if lut_only:
+        return lut
     p2d = _get_place2d_params(ramp_node)
     no_rot = (abs(p2d[4]) < 1e-4 and abs(p2d[5]) < 1e-4)
     if rtype == 0 and no_rot:
@@ -4131,7 +4537,9 @@ def _preblend_layered_textures(used_sgs, warm=True):
     Wave 2 (remapValue, remapHsv, luminance), and Wave 3+ (bottom-up layeredTexture) into _subgraph_cache.
     """
     from concurrent.futures import ThreadPoolExecutor
-    if not used_sgs:
+    # RTX resolves its graph on demand. Prewarming all remaps here would run
+    # the CPU graph even when the shader consumes only its leaf and a LUT.
+    if not used_sgs or rtx_enabled():
         return
     try:
         hist = cmds.listHistory(list(used_sgs), pruneDagObjects=True) or []
@@ -4391,6 +4799,8 @@ def _evaluate_color_source(node, depth=0, out_plug=None):
 
     if _in_sync_eval:
         ep_key = _eval_cache_plug_key(ntype, out_plug)
+        if _preview_cpu:
+            ep_key = (ep_key, bool(depth))
         ck = (node, ep_key) if _active_udim_tile is None else (node, ep_key, _active_udim_tile)
         ep = _sync_eval_cache.get(ck)
         if ep is not None:
@@ -4402,9 +4812,15 @@ def _evaluate_color_source(node, depth=0, out_plug=None):
         res = _replay_preblend_remap(node, ntype)
     if res is None:
         res = _evaluate_color_source_impl(node, ntype, depth, out_plug)
+    if _preview_cpu and res and res[1] is not None and (depth or ntype not in ('file', 'aiImage')):
+        rgb, arr, sig = res
+        h, w = arr.shape[:2]
+        scale = min(1., 256 / max(h, w))
+        if scale < 1.:
+            arr = _resize_2d(arr, max(1, round(h * scale)), max(1, round(w * scale)))
+        res = rgb, arr, ('preview', node, out_plug, _active_udim_tile, sig)
+        _preview_slots[id(arr)] = (arr, node, out_plug, _active_udim_tile)
     if _in_sync_eval and res is not None:
-        ep_key = _eval_cache_plug_key(ntype, out_plug)
-        ck = (node, ep_key) if _active_udim_tile is None else (node, ep_key, _active_udim_tile)
         _sync_eval_cache[ck] = res
     return res
 
@@ -7113,6 +7529,23 @@ def _compute_sky_ibl_from_env(env_topdown_rgb):
     return sh_coeffs.reshape(-1), atlas_rgba
 
 
+def _watch_light_input(root):
+    if not root:
+        return
+    for name in dict.fromkeys([root] + (cmds.listHistory(root, pruneDagObjects=True) or [])):
+        try:
+            sel = om.MSelectionList()
+            sel.add(name)
+            obj = sel.getDependNode(0)
+            fn = om.MFnDependencyNode(obj)
+            if fn.typeName in _UNWATCHABLE_NODE_TYPES or obj.hasFn(om.MFn.kMesh):
+                continue
+            _watch_single_obj(obj)
+            _light_tex_nodes.add(fn.name())
+        except RuntimeError:
+            continue
+
+
 def _sync_light_gobos():
     """Evaluate Arnold aiGobo slidemap filters attached to spotLights and upload as bindless textures."""
     if _library is None or not hasattr(_library, 'rp_toon_clear_light_gobos'):
@@ -7126,6 +7559,7 @@ def _sync_light_gobos():
         for flt in flts:
             if not cmds.objExists(flt) or cmds.nodeType(flt) != 'aiGobo':
                 continue
+            _watch_light_input(flt)
             density = max(0.0, min(1.0, _get_float(flt, 'density', 0.0)))
             sscale = _get_float(flt, 'sscale', 1.0)
             tscale = _get_float(flt, 'tscale', 1.0)
@@ -7186,6 +7620,7 @@ def _sync_light_gobos():
             pass
     for al in area_lights:
         src_n, src_plug = _source_node(al, 'color')
+        _watch_light_input(src_n)
         if not src_n or not cmds.objExists(src_n):
             continue
         c_rgb, arr, sig = _evaluate_color_source(src_n, out_plug=src_plug)
@@ -7354,13 +7789,7 @@ def _sync_sky_dome_ibl():
     f27 = c.c_float * 27
     col_src, _ = _source_node(active_sky, 'color')
     if col_src and cmds.objExists(col_src):
-        _light_tex_nodes.add(col_src)
-        try:
-            _sel_lt = om.MSelectionList()
-            _sel_lt.add(col_src)
-            _watch_single_obj(_sel_lt.getDependNode(0))
-        except Exception:
-            pass
+        _watch_light_input(col_src)
     col_nt = cmds.nodeType(col_src) if (col_src and cmds.objExists(col_src)) else ''
     if col_src and col_nt in ('file', 'aiImage'):
         path = (cmds.getAttr(col_src + ('.filename' if col_nt == 'aiImage' else '.fileTextureName')) or '')
@@ -7425,6 +7854,14 @@ def _sync_sky_dome_ibl():
                     )
                 return True
 
+    if col_src and col_nt not in ('file', 'aiImage') and rtx_enabled():
+        _, image, _ = _evaluate_color_source(col_src, out_plug='outColor')
+        if image is not None and hasattr(_library, 'rp_toon_set_rtx_sky_env'):
+            env = np.ascontiguousarray(_resize_2d(image[::-1], 512, 1024), dtype=np.float32)
+            _library.rp_toon_set_sky_ibl(1, -1, 5.0, None)
+            _library.rp_toon_set_rtx_sky_env(1024, 512, env.ctypes.data_as(c.c_void_p))
+            return True
+
     # Solid-color aiSkyDomeLight (no texture attached)
     sh_const = np.zeros(27, dtype=np.float32)
     # Uniform 1.0 radiance: c0 = 4*PI * 0.282095 = 3.5449077 (tinted live by skyColorTint in C++)
@@ -7446,10 +7883,10 @@ def _height_to_normal_rgba(hmap, depth, arnold_scale=False):
     gy = padded[2:, 1:-1] - padded[:-2, 1:-1]
     d = float(depth)
     if arnold_scale:
-        # Arnold aiBump2d/aiBump3d/autobump use physical height units (typically 0.005..0.1 on 1K-4K maps)
-        # where central-difference gradient scales with resolution, while avoiding harsh clipping at depth>=1.0.
+        # Arnold aiBump2d/aiBump3d/autobump use physical height units (typically 0.005..2.0 on 1K-4K maps)
+        # where central-difference gradient scales with resolution while staying responsive across 0.01..5.0.
         res_ref = min(max(float(h_f32.shape[0]), float(h_f32.shape[1])) * 0.125, 128.0)
-        gain = res_ref / (1.0 + 30.0 * abs(d))
+        gain = res_ref / (1.0 + 1.5 * abs(d))
         scale = d * gain
     else:
         scale = d * 2.5
@@ -7641,6 +8078,14 @@ def _sg_displacement_autobump_info(sg):
                 shape = sh[0] if sh else ''
             if not shape or not cmds.objExists(shape) or cmds.nodeType(shape) != 'mesh':
                 continue
+            try:
+                sel_m = om.MSelectionList()
+                sel_m.add(shape)
+                m_obj = sel_m.getDependNode(0)
+                _watch_single_obj(m_obj)
+                _node_to_sgs.setdefault(om.MFnDependencyNode(m_obj).name(), set()).add(sg)
+            except Exception:
+                pass
             if cmds.attributeQuery('aiDispAutobump', n=shape, ex=True):
                 has_any_attr = True
                 if bool(cmds.getAttr(shape + '.aiDispAutobump')):
@@ -8290,12 +8735,12 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
             float(sc[0]), float(sc[1]), float(sc[2]), float(octs),
             float(off[0]), float(off[1]), float(off[2]), float(lac),
             float(dist), 1.0 if is_cell else 0.0, float(amp), float(mode_n),
-            float(t_val), 0.0, 0.0, 1.0,
+            float(t_val), _get_float(node, 'coordSpace', 0), 0.0, 1.0,
         )
         return dict(
             mat16=mat16,
             arr=rgba,
-            sig=('dxr_noise3d', nt, tuple(round(x, 4) for x in sc), tuple(round(x, 4) for x in off),
+            sig=('dxr_noise3d', mat16, nt, tuple(round(x, 4) for x in sc), tuple(round(x, 4) for x in off),
                  round(octs, 2), round(lac, 3), round(dist, 3), round(amp, 3), mode_n, c1, c2),
             clamp_outside=False,
             outside_rgb=c1,
@@ -8305,7 +8750,7 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
             dyn_flags=32768,
         )
 
-    if nt == 'fractal':
+    if nt == 'fractal' or (nt == 'noise' and rtx_enabled()):
         # Real-time per-pixel infinite-resolution GPU MayaFractal (dyn_flags = 524288)
         amp = max(0.0, _get_float(node, 'amplitude', 1.0))
         ratio = max(0.0, min(1.0, _get_float(node, 'ratio', 0.707)))
@@ -8315,7 +8760,9 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
         lmax = _get_float(node, 'levelMax', 9.0)
         inflection = _get_bool(node, 'inflection', False)
         invert = _get_bool(node, 'invert', False)
-        animated = _get_bool(node, 'animated', False)
+        animated = nt == 'noise' or _get_bool(node, 'animated', False)
+        if nt == 'noise':
+            lmin, lmax = 1., max(1., _get_float(node, 'depthMax', 3.))
         time_val = _get_float(node, 'time', 0.0) if animated else 0.0
         cgain = _get_rgb(node, 'colorGain', (1.0, 1.0, 1.0))
         coff = _get_rgb(node, 'colorOffset', (0.0, 0.0, 0.0))
@@ -8325,7 +8772,7 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
         mirror_u = _get_bool(p2d_node, 'mirrorU', False) if (p2d_node and cmds.objExists(p2d_node)) else False
         mirror_v = _get_bool(p2d_node, 'mirrorV', False) if (p2d_node and cmds.objExists(p2d_node)) else False
         stagger = _get_bool(p2d_node, 'stagger', False) if (p2d_node and cmds.objExists(p2d_node)) else False
-        rot_rad = float(rot) + float(rot_f)
+        rot_rad = math.radians(float(rot) + float(rot_f))
         cos_r = math.cos(rot_rad)
         sin_r = math.sin(rot_rad)
         fbits = (
@@ -8362,7 +8809,8 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
             float(ru), float(rv), float(ou), float(ov),
             float(cos_r), float(sin_r), float(amp), float(ratio),
             float(threshold), float(freq_ratio), float(lmin), float(lmax),
-            float(time_val), float(fbits), float(seed_off), 1.0,
+            float(time_val), float(fbits | (128 if nt == 'noise' else 0)), float(seed_off),
+            _get_float(node, 'frequency', 8.) if nt == 'noise' else 1.0,
         )
         return dict(
             mat16=mat16,
@@ -8871,12 +9319,227 @@ _IDENTITY_MAT16 = (
 )
 
 
+# High byte of projection flags is shared with liveGraphOp in rtx_pathtracer.hlsl.
+_LIVE_OPS = {'aiClamp': 11, 'aiRampRgb': 13, 'aiRampFloat': 13,
+             'aiColorCorrect': 1, 'reverse': 2, 'aiRange': 3, 'remapHsv': 4,
+             'remapColor': 5, 'remapValue': 6, 'clamp': 11, 'multiplyDivide': 12}
+_LIVE_PROCS = ('noise', 'fractal', 'aiNoise', 'aiCellNoise')
+
+
+def _live_lut(node, op):
+    t = np.linspace(0, 1, 512, dtype=np.float32)
+    rgba = np.ones((1, 512, 4), dtype=np.float32)
+    if op == 13:
+        entries = []
+        rgb = cmds.nodeType(node) == 'aiRampRgb'
+        for i in cmds.getAttr(node + '.ramp', multiIndices=True) or []:
+            a = f'ramp[{i}].ramp_'
+            value = _get_rgb(node, a+'Color', (0.,)*3) if rgb else (_get_float(node, a+'FloatValue', 0.),)*3
+            entries.append((_get_float(node, a+'Position', 0.), value, int(_get_float(node, a+'Interp', 1))))
+        rgba[0, :, :3] = _eval_1d_ramp_entries(entries, 512)
+    elif op == 7:
+        entries = [(_get_float(node, f'color[{i}].color_Position', 0.0),
+                    _get_rgb(node, f'color[{i}].color_Color', (0., 0., 0.)),
+                    int(_get_float(node, f'color[{i}].color_Interp', 1)))
+                   for i in cmds.getAttr(node + '.color', multiIndices=True) or []]
+        rgba[0, :, :3] = _eval_1d_ramp_entries(entries, 512) if entries else t[:, None]
+    else:
+        attrs = {4: ('hue', 'saturation', 'value'), 5: ('red', 'green', 'blue'), 6: ('value',)}
+        for i, name in enumerate(attrs[op]):
+            curve, identity = _scalar_curve_lut(node, name)
+            rgba[0, :, i] = t if identity else curve
+        if op == 6:
+            rgba[0, :, 1:3] = rgba[0, :, :1]
+    return _live_texture(('curve', node, op), rgba)
+
+
+def _live_texture(key, arr):
+    # Reserve a distinct mutable slot per semantic output. Never overwrite
+    # immutable file/UDIM cache entries or allocate a new id on each drag tick.
+    key = ('live', key)
+    cached = _tex_cache.get(key)
+    digest = hash(arr.tobytes())
+    if cached and _live_hashes.get(key) == digest:
+        return cached[0]
+    slot = _upload_texture_array(arr, key, replace=True)
+    if slot >= 0:
+        _live_hashes[key] = digest
+    return slot
+
+
+_live_hashes = {}
+
+
+_ARNOLD_BINARY = {'aiAdd': 15, 'aiSubtract': 16, 'aiMultiply': 17, 'aiLayerRgba': 18}
+_graph_records = None
+
+
+def _operand(node, attr, uv1_nodes, depth, stack):
+    src, plug = _source_node(node, attr)
+    if src:
+        return _gpu_chain(src, plug, 0, uv1_nodes, depth, stack)
+    # A scalar connection to input1R must leave G/B at their authored values.
+    if attr == 'mix2' or any(_source_node(node, attr+c)[0] for c in 'GB'):
+        return []
+    r, output = _source_node(node, attr+'R')
+    prefix = _gpu_chain(r, output, 0, uv1_nodes, depth, stack) if r else []
+    if r and not prefix:
+        return []
+    op = 19 if r else 8
+    args = (node, 'operand', attr, op, op << 24)
+    layer = _graph_instruction(*args)
+    if _graph_records is not None:
+        _graph_records[id(layer)] = (layer, args)
+    return prefix + [layer]
+
+
+def _gpu_chain(src, plug, dst, uv1_nodes, depth=0, stack=0):
+    if not src or not rtx_enabled() or not hasattr(_library, 'rp_toon_set_last_bucket_rtx_proj_extras'):
+        return []
+    chain = []
+    layers = []
+    node = src
+    while node and depth + len(chain) < 12:
+        nt = cmds.nodeType(node)
+        output = (plug or '').split('.')[-1]
+        sw = {'outColorR': 1, 'outColorG': 2, 'outColorB': 3,
+              'outputX': 1, 'outputY': 2, 'outputZ': 3}.get(output, 0)
+        if output == 'outAlpha':
+            if nt == 'file':
+                if _get_float(node, 'alphaGain', 1) != 1 or _get_float(node, 'alphaOffset', 0):
+                    return []
+                sw = 5 if _get_bool(node, 'alphaIsLuminance', False) else 4
+            elif nt not in _LIVE_PROCS:
+                return []
+        elif not sw and output not in ('outColor', 'output', 'outValue'):
+            return []
+        if nt in _ARNOLD_BINARY:
+            if stack >= 2:
+                return []
+            mix = nt == 'aiLayerRgba'
+            if mix and (not _get_bool(node, 'enable1', True) or not _get_bool(node, 'enable2', False)
+                        or any(_get_bool(node, f'enable{i}', False) for i in range(3, 9))
+                        or _get_float(node, 'mix1', 1) != 1 or cmds.getAttr(node+'.operation2', asString=True).lower() != 'over'
+                        or cmds.listConnections(node+'.input2', s=True, d=False)):
+                return []
+            level = depth + len(chain) + 1
+            left = _operand(node, 'input1', uv1_nodes, level, stack)
+            right = _operand(node, 'mix2' if mix else 'input2', uv1_nodes, level, stack+1)
+            if not left or not right:
+                return []
+            push = _make_world_proj_layer_tuple(_IDENTITY_MAT16, (0.,)*3, 1., -1, -1, -1, dyn_flags=14 << 24)
+            layers = left + [push] + right
+            chain.append((node, nt, plug, _ARNOLD_BINARY[nt], sw))
+            break
+        if nt in _LIVE_PROCS or nt in ('file', 'aiImage', 'ramp', 'aiCurvature', 'aiTriplanar'):
+            if nt == 'ramp' and (_is_facing_ratio_ramp(node) or _get_float(node, 'type', 0) > 5
+                                 or cmds.listConnections(node + '.colorEntryList', source=True, destination=False)):
+                return []
+            if (not chain and dst == 1 and nt in ('file', 'aiImage')
+                    and (_graph_records is None or not _detect_udim_tiles(node))):
+                return []
+            op = 10 if nt == 'ramp' else 8 if nt in ('file', 'aiImage') else 9
+            chain.append((node, nt, plug, op, sw))
+            break
+        if nt in ('aiRampRgb', 'aiRampFloat') and int(_get_float(node, 'type', 0)) in (1, 2):
+            chain.append((node, nt, plug, 13, sw))
+            break
+        if nt == 'aiClamp' and _get_float(node, 'mode', 0) != 0:
+            return []
+        if nt not in _LIVE_OPS:
+            return []
+        op = 7 if nt == 'remapValue' and 'outColor' in output else _LIVE_OPS[nt]
+        chain.append((node, nt, plug, op, sw))
+        attr = {4: 'color', 5: 'color', 6: 'inputValue', 7: 'inputValue', 12: 'input1'}.get(op, 'input')
+        if op == 12 and cmds.listConnections(node + '.input2', source=True, destination=False):
+            return []
+        prev, plug = _source_node(node, attr)
+        if not prev and op in (4, 5):
+            channels = [_source_node(node, attr + suffix) for suffix in 'RGB']
+            if len(set(channels)) == 1:
+                prev, plug = channels[0]
+        node = prev
+    else:
+        return []
+
+    uv = int(_subgraph_uses_uv1(src, uv1_nodes)) << 23
+    for i, (node, nt, plug, op, sw) in enumerate(reversed(chain)):
+        target = dst if i == len(chain)-1 else 0
+        args = (node, nt, plug, op, (op << 24) | uv | (sw << 20) | (target << 8))
+        layer = _graph_instruction(*args)
+        if layer is None:
+            return []
+        if _graph_records is not None:
+            _graph_records[id(layer)] = (layer, args)
+        layers.append(layer)
+    return layers
+
+
+def _graph_instruction(node, nt, plug, op, flags):
+    params = ()
+    color = (1., 1., 1.)
+    tex = lut = -1
+    if nt == 'operand':
+        color = _get_rgb(node, plug, (0.,)*3)
+    elif op == 8:
+        color, tex = _resolve_source_color_and_tex(node, plug)
+    elif op == 10:
+        ru, rv, ou, ov, rot, frame, wu, wv = _get_place2d_params(node)
+        rot, frame = math.radians(rot), math.radians(frame)
+        params = (ru, rv, ou, ov, math.cos(frame), math.sin(frame),
+                  math.cos(rot), math.sin(rot), _get_float(node, 'type', 0), wu, wv)
+        ramp = np.ones((1, 512, 4), dtype=np.float32)
+        ramp[0, :, :3] = _eval_2d_maya_ramp(node, 512, 1, lut_only=True)
+        lut = _live_texture(('ramp', node), ramp)
+    elif op == 9:
+        proc = _extract_world_proj_chain(node, out_plug=plug)
+        if not proc:
+            return None
+        params = proc['mat16']
+        flags |= proc['dyn_flags']
+        lut = _live_texture(('proc', node, plug), proc['arr'])
+    elif op == 1:
+        params = (_get_float(node, 'gamma', 1), _get_float(node, 'saturation', 1),
+                  _get_float(node, 'exposure', 0), float(_get_bool(node, 'invert', False)),
+                  *_get_rgb(node, 'multiply', (1., 1., 1.)), 0.,
+                  *_get_rgb(node, 'add', (0., 0., 0.)))
+    elif op == 18:
+        color = _get_rgb(node, 'input2', (0.,)*3)
+    elif op in (15, 16, 17):
+        pass
+    elif op == 13:
+        params = (_get_float(node, 'offset', 0), _get_float(node, 'offsetScale', 1),
+                  _get_float(node, 'wrap', 1), _get_float(node, 'type', 0))
+        lut = _live_lut(node, op)
+    elif nt == 'aiClamp':
+        if _get_float(node, 'mode', 0) != 0:
+            return None
+        params = (_get_float(node, 'min', 0),)*3 + (0.,) + (_get_float(node, 'max', 1),)*3
+    elif op == 11:
+        params = (*_get_rgb(node, 'min', (0., 0., 0.)), 0., *_get_rgb(node, 'max', (1., 1., 1.)))
+    elif op == 12:
+        params = (*_get_rgb(node, 'input2', (1., 1., 1.)), _get_float(node, 'operation', 1))
+    elif op >= 3:
+        params = tuple(_get_float(node, a, v) for a, v in
+                       (('inputMin', 0), ('inputMax', 1), ('outputMin', 0), ('outputMax', 1)))
+        if op >= 4:
+            lut = _live_lut(node, op)
+    return _make_world_proj_layer_tuple(
+        tuple(params) + (0.,) * (16-len(params)), color, 1., tex, lut, -1,
+        outside_val=float(np.mean(proc['outside_rgb'])) if op == 9 else 0.,
+        dyn_flags=flags)
+
+
+
 def _resolve_base_color_with_world_proj(shader, uv1_nodes, attr='baseColor'):
     """Resolve baseColor with full support for 3D world-space projection layers inside layeredTexture.
 
     Returns (base_col, base_tex, base_uv_set, detail_tex, detail_uv_set, detail_bm, detail_alpha, proj_layers_list).
     """
     src, src_plug = _source_node(shader, attr)
+    graph = _gpu_chain(src, src_plug, 1, uv1_nodes)
+    if graph:
+        return (1., 1., 1.), -1, int(_subgraph_uses_uv1(src, uv1_nodes)), -1, 0, 1, 1., graph
     if src and cmds.objExists(src) and cmds.nodeType(src) == 'layeredTexture':
         indices = sorted((cmds.getAttr(f'{src}.inputs', multiIndices=True) or []), reverse=True)
         layer_descs = []
@@ -8905,12 +9568,14 @@ def _resolve_base_color_with_world_proj(shader, uv1_nodes, attr='baseColor'):
                     if c_src:
                         c_c, c_a, c_s = _evaluate_color_source(c_src, out_plug=c_plug)
                     else:
-                        c_c, c_a, c_s = _get_rgb(src, f'inputs[{idx}].color', (0.0, 0.0, 0.0)), None, ('const',)
+                        c_c = _get_rgb(src, f'inputs[{idx}].color', (0.0, 0.0, 0.0))
+                        c_a, c_s = None, ('const', c_c)
                     if a_src:
                         ac, aa, asig = _evaluate_color_source(a_src, out_plug=a_plug)
                         a_c, a_a = _extract_plug_scalar(aa, ac, a_src, a_plug)
                     else:
-                        a_c, a_a, asig = _get_float(src, f'inputs[{idx}].alpha', 1.0), None, ('const',)
+                        a_c = _get_float(src, f'inputs[{idx}].alpha', 1.0)
+                        a_a, asig = None, ('const', a_c)
                     if c_a is not None:
                         any_2d = True
                         th = max(th, c_a.shape[0])
@@ -9073,6 +9738,66 @@ def _resolve_base_color_with_world_proj(shader, uv1_nodes, attr='baseColor'):
 
 
 def _extract_standard_surface(shader, uv1_nodes=None):
+    global _graph_records
+    previous, _graph_records = _graph_records, {}
+    try:
+        spec = _extract_standard_surface_impl(shader, uv1_nodes)
+        records = tuple((i, _graph_records[id(layer)][1])
+                        for i, layer in enumerate(spec['rtx_proj_layers']) if id(layer) in _graph_records)
+        if records:
+            spec['_graph_records'] = records
+        return spec
+    finally:
+        _graph_records = previous
+
+
+def _patch_graph_inputs(sg, spec):
+    """Replace only instructions sourced by edited nodes. Bail out on shared CPU consumers."""
+    edits = _channel_edits.get(sg)
+    records = spec.get('_graph_records')
+    if not edits or not records or sg in _dirty_sgs_has_conn or not rtx_enabled():
+        return False
+    names = {args[0] for _, args in records}
+    if not edits <= names:
+        return False
+    targets = ('', 'baseColor', 'specularRoughness', 'metalness', 'specular', 'subsurfaceColor')
+    outputs = {targets[(args[4] >> 8) & 7] for _, args in records}
+    pending = list(edits)
+    visited = set()
+    while pending:
+        node = pending.pop()
+        if node in visited:
+            continue
+        visited.add(node)
+        for plug in cmds.listConnections(node, source=False, destination=True, plugs=True) or []:
+            dest, attr = plug.split('.', 1)
+            if dest == spec['source_node'] and attr in outputs:
+                continue
+            if dest in names:
+                pending.append(dest)
+            elif sg in _node_to_sgs.get(dest, ()) or dest == sg:
+                return False
+    layers = list(spec['rtx_proj_layers'])
+    for i, args in records:
+        if args[0] not in edits:
+            continue
+        # Recompile if enabled layers or topology may have changed.
+        if args[3] not in (1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 19):
+            return False
+        if args[1] in ('file', 'aiImage') and args[2] == 'outAlpha':
+            # alphaIsLuminance changes the swizzle and gain may require CPU evaluation.
+            return False
+        if args[3] == 13 and layers[i][0][3] != _get_float(args[0], 'type', 0):
+            return False  # UV and custom ramps have different input graphs.
+        layer = _graph_instruction(*args)
+        if layer is None:
+            return False
+        layers[i] = layer
+    spec['rtx_proj_layers'] = tuple(layers)
+    return True
+
+
+def _extract_standard_surface_impl(shader, uv1_nodes=None):
     """Extract Arnold aiStandardSurface into a real-time PBR bucket (toon_mode=2)."""
     global _active_udim_tile
     base_weight = _get_float(shader, 'base', 1.0)
@@ -9092,7 +9817,19 @@ def _extract_standard_surface(shader, uv1_nodes=None):
     # Optional scalar maps for metalness / specularRoughness / specular / transmission -> pack into 1 RGBA pbrMapsTex
     met_src, met_plug = _source_node(shader, 'metalness')
     rough_src, rough_plug = _source_node(shader, 'specularRoughness')
+    for dst, node, output in ((2, rough_src, rough_plug), (3, met_src, met_plug)):
+        graph = _gpu_chain(node, output, dst, uv1_nodes)
+        if graph:
+            rtx_proj_layers.extend(graph)
+            if dst == 2:
+                rough_src, spec_rough = None, 1.
+            else:
+                met_src, met_val = None, 1.
     spec_src, spec_plug = _source_node(shader, 'specular')
+    graph = _gpu_chain(spec_src, spec_plug, 4, uv1_nodes)
+    if graph:
+        rtx_proj_layers.extend(graph)
+        spec_src, spec_weight = None, 1.
     trans_w_src, trans_w_plug = _source_node(shader, 'transmission')
     trans_weight = max(0.0, min(1.0, _get_float(shader, 'transmission', 0.0)))
     trans_proj_local_idx = -1
@@ -9236,7 +9973,13 @@ def _extract_standard_surface(shader, uv1_nodes=None):
     trans_dispersion = max(0.0, _get_float(shader, 'transmissionDispersion', 0.0))
 
     sss_weight = max(0.0, min(1.0, _get_float(shader, 'subsurface', 0.0)))
-    sss_col, sss_tex = _resolve_color_and_tex(shader, 'subsurfaceColor', (1.0, 1.0, 1.0)) if sss_weight > 0.0 else ((1.0, 1.0, 1.0), -1)
+    sss_col, sss_tex = (1., 1., 1.), -1
+    if sss_weight > 0.0:
+        graph = _gpu_chain(*_source_node(shader, 'subsurfaceColor'), 5, uv1_nodes)
+        if graph:
+            rtx_proj_layers.extend(graph)
+        else:
+            sss_col, sss_tex = _resolve_color_and_tex(shader, 'subsurfaceColor', sss_col)
     sss_radius = _resolve_rgb_mean(shader, 'subsurfaceRadius', (1.0, 1.0, 1.0)) if sss_weight > 0.0 else _get_rgb(shader, 'subsurfaceRadius', (1.0, 1.0, 1.0))
     sss_scale = max(0.0, _get_float(shader, 'subsurfaceScale', 1.0))
     sss_aniso = max(-0.95, min(0.95, _get_float(shader, 'subsurfaceAnisotropy', 0.0)))
@@ -10372,6 +11115,24 @@ def _patch_pbr_scalar_spec(spec):
 
 
 def sync(force=False):
+    global _preview_cpu, _subgraph_cache, DEFAULT_TEX_RES
+    if force or not _drag_nodes or not rtx_enabled() or _geom_dirty or _all_sgs_dirty:
+        return _sync_scene(force)
+    # Isolate temporary CPU results from the full-quality cache. GPU inputs
+    # remain at native resolution. Decoded source images stay in _file_raw_cache.
+    previous, resolution = _subgraph_cache, DEFAULT_TEX_RES
+    _preview_slots.clear()
+    _subgraph_cache = previous.source_view()
+    _preview_cpu, DEFAULT_TEX_RES = True, 256
+    try:
+        return _sync_scene(False)
+    finally:
+        _preview_slots.clear()
+        _preview_cpu, DEFAULT_TEX_RES = False, resolution
+        _subgraph_cache = previous
+
+
+def _sync_scene(force=False):
     """Scan scene shadingEngines and meshes, and upload aiToon buckets to reaPencilToon.mll."""
     global _dirty, _last_summary, _all_sgs_dirty, _in_sync_eval, _geom_dirty, _last_include_maya_std, _sync_acescg, _sky_dirty
     global _last_proxy_sig, _scene_extras_synced
@@ -10384,17 +11145,20 @@ def sync(force=False):
     # ULTRA-FAST SKYDOME HDRI / LIGHT-TEX ONLY PATH (~2-15ms):
     # Adding/deleting Arnold lights or editing SkyDome HDRI reloads ONLY SkyDome IBL + light gobos
     # without touching scene meshes, buckets, or BLAS!
-    if (not force and _sky_dirty and not _geom_dirty and not _all_sgs_dirty and not _dirty_sgs
+    if (not force and _sky_dirty and not _geom_dirty and not _all_sgs_dirty
             and _library is not None):
-        _sky_dirty = False
+        _light_tex_nodes.clear()
         _sync_sky_dome_ibl()
         _sync_light_gobos()
+        _sky_dirty = False
         if hasattr(_library, 'rp_toon_invalidate_lights'):
             _library.rp_toon_invalidate_lights()
         elif hasattr(_library, 'rp_toon_rtx_reset_samples'):
             _library.rp_toon_rtx_reset_samples()
-        _dirty = False
-        return _last_summary
+        if not _dirty_sgs:
+            _dirty = False
+            return _last_summary
+        sky_was_dirty = False
     _sky_dirty = False
 
     # Kick off DX12 + DXR PSO + DLSS-RR initialization on a background C++ thread immediately so it
@@ -10424,7 +11188,9 @@ def sync(force=False):
                     uv1_key = tuple(sorted(uv1_set)) if uv1_set else ()
                     ck = (sg, _last_include_maya_std, uv1_key)
                     cached_spec = _sg_spec_cache.get(ck)
-                    if sg not in _dirty_sgs_full and cached_spec is not None and _patch_pbr_scalar_spec(cached_spec):
+                    if cached_spec is not None and (
+                            (sg not in _dirty_sgs_full and _patch_pbr_scalar_spec(cached_spec))
+                            or _patch_graph_inputs(sg, cached_spec)):
                         updated_specs.append((sg, _sg_to_bucket_idx[sg], cached_spec))
                     else:
                         full_sgs.add(sg)
@@ -10462,6 +11228,8 @@ def sync(force=False):
                     _library.rp_toon_end_materials_only()
                     _reset_cpp_sync_sig()
                     _dirty_sgs.difference_update(dirty_active)
+                    for sg in dirty_active:
+                        _channel_edits.pop(sg, None)
                     _dirty_sgs_full.difference_update(dirty_active)
                     _dirty_sgs_has_file.difference_update(dirty_active)
                     _dirty_sgs_has_conn.difference_update(dirty_active)
@@ -10634,6 +11402,8 @@ def sync(force=False):
     _active_sgs.clear()
     _active_sgs.update(used_sgs)
     _dirty_sgs.difference_update(sgs_to_extract)
+    for sg in sgs_to_extract:
+        _channel_edits.pop(sg, None)
     _dirty_sgs_full.difference_update(sgs_to_extract)
     _dirty_sgs_has_file.difference_update(sgs_to_extract)
     _dirty_sgs_has_conn.difference_update(sgs_to_extract)
@@ -10746,7 +11516,7 @@ def sync(force=False):
         tuple((sg, tuple(bucket_targets.get(sg) or ()), _spec_sig(sg_specs[sg]) if sg in sg_specs else ('tombstone',)) for sg in ordered_sgs),
         proxy_sig,
     )
-    if (not force) and (_library is not None) and (cur_cpp_sig == _last_cpp_sync_sig):
+    if not force and not sky_was_dirty and _library is not None and cur_cpp_sig == _last_cpp_sync_sig:
         _sync_pending_sg_snapshots()
         _dirty = False
         return _last_summary
@@ -10807,6 +11577,7 @@ def sync(force=False):
                     pass
                 proxy_count = 0
         if force or sky_was_dirty or not _scene_extras_synced:
+            _light_tex_nodes.clear()
             has_instancers = bool(cmds.ls(type='instancer'))
             if has_pbr or proxy_count > 0 or has_instancers:
                 _sync_sky_dome_ibl()
@@ -10849,6 +11620,16 @@ def on_setup(destination):
     """Per-frame hook called from C++ PreviewToonOverride::setup()."""
     global _pending_helper
     from . import fast_targets, viewport, preview_renderers, preview_settings
+
+    # A material-only drag does not change the line helper, alpha groups or
+    # scene membership. Recheck them normally on release and structural edits.
+    if (_library is not None and _drag_nodes and _dirty and _dirty_sgs
+            and not (_geom_dirty or _all_sgs_dirty or _sky_dirty or _pending_helper
+                     or fast_targets._watching or _dirty_sgs_has_conn & _active_sgs)):
+        sync()
+        if not _dirty:
+            _library.rp_toon_set_python_dirty(0)
+        return
 
     if fast_targets._watching:
         fast_targets._watching = False

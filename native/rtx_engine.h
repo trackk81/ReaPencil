@@ -372,6 +372,11 @@ struct RtxFrameParams {
     uint32_t toonCastShadows = 0;
     float toonLightDirFlags[4][4] = {};
     float toonLightColorLum[4][4] = {};
+    // Double-buffered ping-pong DX12 <-> OpenGL Zero-Copy slot selection for decoupled background async worker
+    bool asyncZeroCopyPingPong = false;
+    uint64_t asyncHoldColorGen = 0ull;
+    uint64_t asyncHoldDepthGen = 0ull;
+    uint64_t asyncHoldVolGen = 0ull;
 };
 
 struct RtxGpuInfo {

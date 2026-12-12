@@ -34,7 +34,8 @@ def prepare():
         'tools/fetch_fsr_sdk.py', 'tools/get_xess_sdk.ps1',
         'docs/release_1116.md', 'tests/test_texture_budget.py', 'tests/test_texture_cache.py',
         'tests/test_retained_rigid_worker.py', 'tests/test_sheet_occlusion.py', 'tests/test_viewport_world_points.py',
-        'docs/release_1117.md',
+        'docs/release_1117.md', 'docs/release_1118.md', 'docs/release_1119.md',
+        'tests/maya_arnold_ramp_parity.py', 'tests/maya_live_graph.py', 'tests/test_decoupled_async_editing.py',
     ))
     entries.extend(p for p in (ROOT/'native/fsr_sdk').rglob('*.h') if p.is_file())
     entries.extend(p for p in (ROOT/'THIRD_PARTY_LICENSES').rglob('*')

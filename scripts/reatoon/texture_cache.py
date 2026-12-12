@@ -48,6 +48,14 @@ class PixelCache:
             _, (_, size) = self._entries.popitem(last=False)
             self.bytes_used -= size
 
+    def source_view(self):
+        # Share only immutable images with the bounded, temporary drag cache.
+        child = PixelCache(self.limit, self._array_index)
+        for key, (value, _) in self._entries.items():
+            if key and key[0] in ('file', 'aiImage'):
+                child[key] = value
+        return child
+
     def clear(self):
         self._entries.clear()
         self.bytes_used = 0

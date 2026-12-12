@@ -814,7 +814,7 @@ float evalMayaFractal2D(float2 uv, float4 v0, float4 v1, float4 v2, float4 v3, o
 
     float acc = 0.0f;
     float amp = 0.5f * amplitude;
-    float freq = 13.5f;
+    float freq = (fbits & 128u) ? max(v3.w, 0.001f) : 13.5f;
     float maxFreq = 2048.0f / max(max(abs(v0.x), abs(v0.y)), 0.05f);
     float seed = v3.z;
     float tOff = v3.x;
@@ -1051,11 +1051,15 @@ float4 evalWorldProjLayer(
         float4 v1 = projParamVec(pl.worldToProjUv, 1u);
         float4 v2 = projParamVec(pl.worldToProjUv, 2u);
         float4 v3 = projParamVec(pl.worldToProjUv, 3u);
-        float3 np = worldPos * v0.xyz + v1.xyz + float3(v3.x, v3.x * 0.73f, v3.x * 1.31f);
+        float3 np = (v3.y == 3 ? float3(baseUv,0) : worldPos) * v0.xyz + v1.xyz + float3(v3.x, v3.x * 0.73f, v3.x * 1.31f);
         float nv = (v2.y > 0.5f)
             ? evalCellNoise3D(np, v2.x, v2.z, (int)round(v2.w))
             : evalNoise3D(np, (int)round(v0.w), v1.w, v2.x, v2.z);
         pCol = sampleLut1D(pl.projTexIdx, nv);
+        if (v2.y == 0 && v2.w == 1) {
+            pCol.g = sampleLut1D(pl.projTexIdx,evalNoise3D(np+17.1,(int)v0.w,v1.w,v2.x,v2.z)).g;
+            pCol.b = sampleLut1D(pl.projTexIdx,evalNoise3D(np+43.7,(int)v0.w,v1.w,v2.x,v2.z)).b;
+        }
         pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
     } else if ((pl.flags & 2048u) != 0u) {
         // Real-time samplerInfo.facingRatio / aiFacingRatio
@@ -1617,6 +1621,69 @@ float3 applyMayaBlend(float3 baseCol, float3 topCol, float alpha, uint mode) {
     return lerp(baseCol, topCol, a);                                               // Over (1)
 }
 
+// Unary graph instructions use the upper byte of flags. Parameters share the
+// projection buffer, so scalar edits never replace the input texture or UDIM.
+float3 liveGraphOp(RtxWorldProjLayer pl, uint op, float4 inputColor) {
+    float4 a = projParamVec(pl.worldToProjUv, 0u);
+    float4 b = projParamVec(pl.worldToProjUv, 1u);
+    float4 c = projParamVec(pl.worldToProjUv, 2u);
+    if (op == 10u) {
+        float2 q = inputColor.xy - .5;
+        q = float2(q.x*b.x-q.y*b.y, q.x*b.y+q.y*b.x);
+        q = (q+.5)*a.xy+a.zw-.5;
+        q = float2(q.x*b.z-q.y*b.w, q.x*b.w+q.y*b.z)+.5;
+        q = lerp(saturate(q),frac(q),c.yz);
+        float2 d = q-.5;
+        float u = c.x == 0 ? q.y : c.x == 1 ? q.x : c.x == 2 ? (q.x+q.y)*.5 :
+                  c.x == 3 ? frac(atan2(d.y,d.x)/6.2831853) :
+                  c.x == 5 ? 2*max(abs(d.x),abs(d.y)) : 2*length(d);
+        return sampleLut1D(pl.projTexIdx,(saturate(u)*511+.5)/512).rgb;
+    }
+    float3 x = inputColor.rgb;
+    if (op == 13u) {
+        float u = x.r + a.x*a.y;
+        u = a.z == 0 ? frac(u) : a.z == 2 ? 1-abs(frac(u*.5)*2-1) : saturate(u);
+        return sampleLut1D(pl.projTexIdx,(u*511+.5)/512).rgb;
+    }
+    if (op == 11u) return clamp(x,a.xyz,b.xyz);
+    if (op == 12u) {
+        if (a.w == 0) return x;
+        if (a.w == 2) return x / select(abs(a.xyz) < 1e-6f, float3(1e-6f,1e-6f,1e-6f), a.xyz);
+        if (a.w == 3) return pow(max(x,0),a.xyz);
+        return x*a.xyz;
+    }
+    if (op == 1u) {
+        float3 y = pow(max(x, 0.0f), a.x > 1e-4f ? rcp(a.x) : 1.0f);
+        y = lerp(dot(y, float3(.2126,.7152,.0722)).xxx, y, a.y);
+        y = y * exp2(a.z) * b.xyz + c.xyz;
+        return max(0.0f, a.w > .5f ? 1.0f-y : y);
+    }
+    if (op == 2u) return saturate(1.0f-x);
+    float span = max(a.y-a.x, 1e-6f);
+    float3 t = saturate((x-a.x)/span);
+    if (op == 3u) return lerp(a.z, a.w, t);
+    if (op == 4u) {
+        float hi = max(x.r,max(x.g,x.b)), lo = min(x.r,min(x.g,x.b));
+        float d = max(hi-lo,1e-7f);
+        float hue = hi == x.r ? (x.g-x.b)/d : (hi == x.g ? 2+(x.b-x.r)/d : 4+(x.r-x.g)/d);
+        t = float3(frac(hue/6), saturate(d/max(hi,1e-7f)) * (hi>lo ? 1:0), saturate((hi-a.x)/span));
+    }
+    if (op == 6u || op == 7u) {
+        float v = saturate((x.r-a.x)/span);
+        float3 result = sampleLut1D(pl.projTexIdx, (v*511+.5)/512).rgb;
+        return op == 7u ? result : lerp(a.z,a.w,result);
+    }
+    float3 tc = (t*511+.5)/512;
+    float3 mapped = float3(sampleLut1D(pl.projTexIdx,tc.x).r,
+                           sampleLut1D(pl.projTexIdx,tc.y).g,
+                           sampleLut1D(pl.projTexIdx,tc.z).b);
+    if (op == 4u) {
+        float3 rgb = saturate(abs(frac(mapped.x + float3(0,2.0/3,1.0/3))*6-3)-1);
+        return lerp(a.z,a.w,mapped.z)*lerp(1.0f.xxx,rgb,saturate(mapped.y));
+    }
+    return lerp(a.z,a.w,mapped);
+}
+
 EvalMat evaluateMaterial(
     RtxMaterial m, float3 worldPos, float3 N, bool frontFace,
     float2 uv0, float2 uv1, float facingRatio, inout uint rng
@@ -1647,11 +1714,54 @@ EvalMat evaluateMaterial(
     if (m.coatTexIdx >= 0) {
         coatW = saturate(coatW * sampleMatTex(m.coatTexIdx, baseUv).r);
     }
+    float3 graphSss = m.sssColor;
     if (m.projLayerCount > 0u) {
+        float4 live = 0, top = 0, below = 0;
         const uint kDynMask = (2048u | 4096u | 8192u | 16384u | 32768u | 65536u | 131072u | 262144u | 524288u);
         [loop]
         for (uint pi = 0u; pi < m.projLayerCount; ++pi) {
             RtxWorldProjLayer pl = gProjLayers[m.projLayerStart + pi];
+            uint op = pl.flags >> 24u;
+            if (op != 0u) {
+                float2 graphUv = (pl.flags & 0x800000u) ? uv1 : uv0;
+                // Bounded postfix arithmetic. The graph compiler rejects nesting beyond two pushes.
+                if (op == 14u) {
+                    below = top;
+                    top = live;
+                    continue;
+                } else if (op >= 15u && op <= 18u) {
+                    if (op == 15u) live = top + live;
+                    if (op == 16u) live = top - live;
+                    if (op == 17u) live = top * live;
+                    if (op == 18u) live = lerp(top, float4(pl.color,1), saturate(live.r));
+                    top = below;
+                } else if (op == 19u) {
+                    live.gb = pl.color.gb;
+                } else if (op == 8u) {
+                    live = pl.colorTexIdx >= 0 ? sampleMatTex(pl.colorTexIdx, graphUv) : float4(pl.color, 1);
+                } else if (op == 9u) {
+                    float value;
+                    live = evalWorldProjLayer(pl,worldPos,N,frontFace,graphUv,facingRatio,rng,value);
+                } else {
+                    if (op == 13u) {
+                        // Arnold U/V modes use unwrapped surface UVs, even with Input connected.
+                        float mode = projParamVec(pl.worldToProjUv, 0u).w;
+                        if (mode == 1) live.r = graphUv.x;
+                        if (mode == 2) live.r = graphUv.y;
+                    }
+                    live = float4(liveGraphOp(pl,op,op == 10u ? float4(graphUv,0,1) : live),1);
+                }
+                uint swizzle = (pl.flags >> 20u) & 7u;
+                if (swizzle == 5u) live = dot(live.rgb,float3(.2126,.7152,.0722)).xxxx;
+                else if (swizzle != 0u) live = live[min(swizzle-1u,3u)].xxxx;
+                uint dst = (pl.flags >> 8u) & 7u;
+                if (dst == 1u) bCol = live.rgb;
+                if (dst == 2u) rough = saturate(live.r);
+                if (dst == 3u) met = saturate(live.r);
+                if (dst == 4u) sW = saturate(live.r);
+                if (dst == 5u) graphSss = live.rgb;
+                continue;
+            }
             uint targetCh = (pl.flags >> 8u) & 3u;
             bool isDyn = ((pl.flags & kDynMask) != 0u);
             float pScalar = 1.0f;
@@ -1704,7 +1814,7 @@ EvalMat evaluateMaterial(
 
     // Subsurface Scattering (exact Arnold aiStandardSurface blending: (1-trans)*((1-sss)*base + sss*SSS))
     float rawSssW = saturate(m.sssWeight);
-    float3 sCol = saturate(m.sssColor);
+    float3 sCol = saturate(graphSss);
     if (m.sssTexIdx >= 0 && rawSssW > 1e-4f) {
         sCol *= sampleMatTex(m.sssTexIdx, baseUv).rgb;
     }

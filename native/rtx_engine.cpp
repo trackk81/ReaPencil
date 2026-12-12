@@ -3454,8 +3454,8 @@ struct RtxEngine::Impl {
     HANDLE interopFenceHandle = nullptr;
     HANDLE interopFenceEvent = nullptr;
     uint64_t interopFenceGen = 0;
-    uint64_t interopFenceVal = 0;
-    uint64_t pendingGlInteropFenceVal = 0;
+    std::atomic<uint64_t> interopFenceVal{0};
+    std::atomic<uint64_t> pendingGlInteropFenceVal{0};
     bool interopFailed = false;
     bool fgInteropFailed = false;
     bool dx12InFlight = false;
@@ -3482,9 +3482,10 @@ struct RtxEngine::Impl {
     }
 
     void waitInteropGlDone() {
-        if (!interopFence || !interopFenceEvent || pendingGlInteropFenceVal == 0) return;
-        if (interopFence->GetCompletedValue() < pendingGlInteropFenceVal) {
-            interopFence->SetEventOnCompletion(pendingGlInteropFenceVal, interopFenceEvent);
+        const uint64_t target = pendingGlInteropFenceVal.load(std::memory_order_acquire);
+        if (!interopFence || !interopFenceEvent || target == 0) return;
+        if (interopFence->GetCompletedValue() < target) {
+            interopFence->SetEventOnCompletion(target, interopFenceEvent);
             WaitForSingleObject(interopFenceEvent, 1500);
         }
     }
@@ -3512,21 +3513,37 @@ struct RtxEngine::Impl {
         interopFenceHandle = h;
         interopFenceEvent = ev;
         interopFenceGen = ++interopTexGenCounter;
-        interopFenceVal = 0;
-        pendingGlInteropFenceVal = 0;
+        interopFenceVal.store(0, std::memory_order_release);
+        pendingGlInteropFenceVal.store(0, std::memory_order_release);
         return true;
     }
 
-    SharedTexSlot* ensureSharedTex(SharedTexSlot slots[2], int& nextSlot, uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
+    SharedTexSlot* ensureSharedTex(SharedTexSlot slots[2], int& nextSlot, uint32_t w, uint32_t h, DXGI_FORMAT fmt, bool pingPong = false, uint64_t holdGen = 0ull) {
         if (interopFailed || !device || w == 0 || h == 0) return nullptr;
-        for (int i = 0; i < 2; ++i) {
-            if (slots[i].tex && slots[i].ntHandle && slots[i].w == w && slots[i].h == h && slots[i].fmt == fmt) {
-                return &slots[i];
+        int allocIdx = nextSlot;
+        if (pingPong) {
+            if (holdGen != 0ull && slots[allocIdx].generation == holdGen) {
+                allocIdx ^= 1;
+            }
+            nextSlot = allocIdx ^ 1;
+            if (slots[allocIdx].tex && slots[allocIdx].ntHandle &&
+                slots[allocIdx].w == w && slots[allocIdx].h == h && slots[allocIdx].fmt == fmt) {
+                return &slots[allocIdx];
+            }
+        } else {
+            for (int i = 0; i < 2; ++i) {
+                if (slots[i].tex && slots[i].ntHandle && slots[i].w == w && slots[i].h == h && slots[i].fmt == fmt) {
+                    nextSlot = i ^ 1; // Ensure any subsequent async ping-pong writes to the OTHER slot!
+                    return &slots[i];
+                }
+            }
+            if (holdGen != 0ull && slots[allocIdx].generation == holdGen) {
+                allocIdx ^= 1;
             }
         }
         waitGpu();
         waitInteropGlDone();
-        SharedTexSlot& dst = slots[nextSlot];
+        SharedTexSlot& dst = slots[allocIdx];
         dst.reset();
 
         D3D12_RESOURCE_DESC d = {};
@@ -3560,7 +3577,7 @@ struct RtxEngine::Impl {
         dst.h = h;
         dst.fmt = fmt;
         dst.generation = ++interopTexGenCounter;
-        nextSlot ^= 1;
+        if (!pingPong) nextSlot = allocIdx ^ 1;
         return &dst;
     }
 
@@ -3624,8 +3641,8 @@ struct RtxEngine::Impl {
         if (interopFenceEvent) { CloseHandle(interopFenceEvent); interopFenceEvent = nullptr; }
         interopFence.Reset();
         interopFenceGen = 0;
-        interopFenceVal = 0;
-        pendingGlInteropFenceVal = 0;
+        interopFenceVal.store(0, std::memory_order_release);
+        pendingGlInteropFenceVal.store(0, std::memory_order_release);
     }
 
     bool createUploadBuffer(const void* data, size_t bytes, ComPtr<ID3D12Resource>& outBuf) {
@@ -7641,10 +7658,11 @@ struct RtxEngine::Impl {
         if (wantZeroCopy) {
             const uint32_t zcColW = useTemporalUpscale ? displayWidth : width;
             const uint32_t zcColH = useTemporalUpscale ? displayHeight : height;
-            zcColorSlot = ensureSharedTex(interopColorSlots, interopColorNext, zcColW, zcColH, DXGI_FORMAT_R16G16B16A16_FLOAT);
-            zcDepthSlot = ensureSharedTex(interopDepthSlots, interopDepthNext, width, height, DXGI_FORMAT_R32_FLOAT);
+            const bool zcPingPong = params.asyncZeroCopyPingPong;
+            zcColorSlot = ensureSharedTex(interopColorSlots, interopColorNext, zcColW, zcColH, DXGI_FORMAT_R16G16B16A16_FLOAT, zcPingPong, params.asyncHoldColorGen);
+            zcDepthSlot = ensureSharedTex(interopDepthSlots, interopDepthNext, width, height, DXGI_FORMAT_R32_FLOAT, zcPingPong, params.asyncHoldDepthGen);
             if (volActive) {
-                zcVolSlot = ensureSharedTex(interopVolSlots, interopVolNext, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                zcVolSlot = ensureSharedTex(interopVolSlots, interopVolNext, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, zcPingPong, params.asyncHoldVolGen);
             }
             if (!zcColorSlot || !zcDepthSlot || (volActive && !zcVolSlot)) {
                 wantZeroCopy = false;
@@ -8195,13 +8213,14 @@ struct RtxEngine::Impl {
             cmdList->Close();
             ID3D12CommandList* lists[] = { cmdList.Get() };
             if (doZeroCopyNow) {
-                if (pendingGlInteropFenceVal > 0) {
-                    queue->Wait(interopFence.Get(), pendingGlInteropFenceVal);
+                const uint64_t glWaitVal = pendingGlInteropFenceVal.load(std::memory_order_acquire);
+                if (glWaitVal > 0) {
+                    queue->Wait(interopFence.Get(), glWaitVal);
                 }
                 queue->ExecuteCommandLists(1, lists);
                 uint64_t dxDone = 0ull;
                 if (!wantZeroCopyFg) {
-                    dxDone = ++interopFenceVal;
+                    dxDone = interopFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
                     queue->Signal(interopFence.Get(), dxDone);
                 }
                 dx12InFlight = true;
@@ -8338,13 +8357,14 @@ struct RtxEngine::Impl {
             cmdList->Close();
             ID3D12CommandList* lists[] = { cmdList.Get() };
             if (doZeroCopyNow) {
-                if (pendingGlInteropFenceVal > 0) {
-                    queue->Wait(interopFence.Get(), pendingGlInteropFenceVal);
+                const uint64_t glWaitVal = pendingGlInteropFenceVal.load(std::memory_order_acquire);
+                if (glWaitVal > 0) {
+                    queue->Wait(interopFence.Get(), glWaitVal);
                 }
                 queue->ExecuteCommandLists(1, lists);
                 uint64_t dxDone = 0ull;
                 if (!wantZeroCopyFg) {
-                    dxDone = ++interopFenceVal;
+                    dxDone = interopFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
                     queue->Signal(interopFence.Get(), dxDone);
                 }
                 dx12InFlight = true;
@@ -8475,7 +8495,7 @@ struct RtxEngine::Impl {
                 for (uint32_t gi = 0u; gi < zcFgSlotCount; ++gi) {
                     genPtrs[gi] = interopFgGenOut[gi].tex.Get();
                 }
-                const uint64_t dxDone = ++interopFenceVal;
+                const uint64_t dxDone = interopFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
                 uint32_t zcGenCount = 0u;
                 bool zcOk = dlssFg.evaluateMultiFrameZeroCopy(
                     device.Get(), fgCmdAlloc.Get(), fgCmdList.Get(), queue.Get(),
@@ -9258,8 +9278,8 @@ bool RtxEngine::evaluateExternalFrameGenZeroCopy(
         }
     }
 
-    const uint64_t waitVal = std::max(glReadyFenceVal, m_impl->pendingGlInteropFenceVal);
-    const uint64_t dxDone = ++m_impl->interopFenceVal;
+    const uint64_t waitVal = std::max(glReadyFenceVal, m_impl->pendingGlInteropFenceVal.load(std::memory_order_acquire));
+    const uint64_t dxDone = m_impl->interopFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
     RtxFrameParams extParams = params;
     extParams.fgFillBgOnMiss = false;
     bool ok = m_impl->dlssFg.evaluateMultiFrameZeroCopy(
@@ -9306,14 +9326,13 @@ bool RtxEngine::isZeroCopyInteropSupported() const {
 
 uint64_t RtxEngine::reserveInteropFenceValue() {
     if (!m_impl || !m_impl->available) return 0ull;
-    return ++m_impl->interopFenceVal;
+    return m_impl->interopFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
 void RtxEngine::markInteropGlSignaled(uint64_t val) {
     if (!m_impl || val == 0ull) return;
-    if (val > m_impl->pendingGlInteropFenceVal) {
-        m_impl->pendingGlInteropFenceVal = val;
-    }
+    uint64_t prev = m_impl->pendingGlInteropFenceVal.load(std::memory_order_acquire);
+    while (val > prev && !m_impl->pendingGlInteropFenceVal.compare_exchange_weak(prev, val, std::memory_order_acq_rel, std::memory_order_acquire)) {}
 }
 
 void RtxEngine::waitInteropDx12Done() {
