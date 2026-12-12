@@ -11,7 +11,53 @@ from maya import cmds
 from reatoon import post_process as pp, post_animation as anim
 
 
+def check_playback_options():
+    from unittest.mock import Mock, patch
+    from reatoon import toon_viewport as vp
+
+    # Use an isolated optionVar so tests never overwrite artist preferences.
+    option = 'reaPencilTestPlaybackMode'
+    overlap = 'reaPencilTestPlaybackOverlap'
+    wave = 'reaPencilTestWavePlayback'
+    with patch.object(vp, 'PLAYBACK_MODE_OPTION', option), patch.object(
+            vp, 'PLAYBACK_OVERLAP_OPTION', overlap), patch.object(
+            vp, 'WAVE_OPTION', wave), patch.object(vp, '_library', Mock()) as lib:
+        cmds.optionVar(remove=wave)
+        cmds.optionVar(remove=overlap)
+        cmds.optionVar(remove=option)
+        original_dlss = vp.rtx_dlss_mode()
+        try:
+            assert vp.playback_mode() == 0
+            assert vp.wave_playback() == 0
+            for mode in (1, 2, 3, 4, -1, 5, 0):
+                vp.set_wave_playback(mode)
+                expected = mode if 1 <= mode <= 4 else 0
+                assert vp.wave_playback() == expected
+                lib.rp_toon_wave_mode.assert_called_with(expected)
+            assert vp.playback_overlap()
+            vp.set_playback_overlap(False)
+            lib.rp_toon_set_playback_overlap.assert_called_with(0)
+            for requested, expected in ((1, 1), (2, 2), (3, 2), (-1, 0)):
+                vp.set_playback_mode(requested)
+                assert vp.playback_mode() == expected
+                lib.rp_toon_set_playback_mode.assert_called_with(expected)
+            vp.set_playback_performance(True)
+            assert vp.playback_mode() == 2
+            vp.set_playback_performance(False)
+            assert vp.playback_mode() == 0
+            assert vp.rtx_dlss_mode() == original_dlss
+            assert not vp.playback_overlap()
+            vp.set_playback_overlap(True)
+            lib.rp_toon_set_playback_overlap.assert_called_with(1)
+        finally:
+            cmds.optionVar(remove=option)
+            cmds.optionVar(remove=overlap)
+            cmds.optionVar(remove=wave)
+    print('PASS playback quality default, preset selection and saved DLSS mode')
+
+
 def check():
+    check_playback_options()
     cmds.file(new=True, force=True)
     cmds.currentTime(1)
     pp.sync_from_scene()

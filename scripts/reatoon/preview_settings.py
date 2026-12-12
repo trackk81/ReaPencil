@@ -423,7 +423,8 @@ def show():
         fg_items = dlss_fg.mode_menu_items(fg_max_mult, lang=i18n.language())
     rtx_fg = cmds.optionMenuGrp(
         'reaPencilPreviewRtxDlssFgModeControl',
-        label=label('Frame generation (playback)', '프레임 생성 (재생)'),
+        label=(label('DLSS Frame Generation (Playback)', 'DLSS 프레임 생성 (재생)') if provider == 0
+               else label('Frame generation (playback)', '프레임 생성 (재생)')),
         enable=(fg_max_mult >= 2),
     )
     for _, item_label in fg_items:
@@ -452,6 +453,37 @@ def show():
     elif provider == 2:
         fg_msg = label('XeSS Super Resolution', 'XeSS 초해상도')
     cmds.text('reaPencilPreviewRtxDlssFgStatusText', label=fg_msg, align='left', wordWrap=True, height=32)
+    playback = cmds.optionMenuGrp('reaPencilPlaybackModeControl',
+                                  label=label('Playback quality', '재생 품질'))
+    for item in ('Quality', 'Balanced', 'Performance'):
+        cmds.menuItem(label=item)
+    cmds.optionMenuGrp(playback, edit=True, select=toon_viewport.playback_mode() + 1,
+                       changeCommand=lambda *_: toon_viewport.set_playback_mode(
+                           cmds.optionMenuGrp(playback, query=True, select=True) - 1))
+    cmds.text(label=label(
+        'Quality keeps ray settings. Balanced limits ray depth and fog samples. Both use DLSS Quality or better when enabled. Performance uses lighter rays and DLSS Performance. Loop caching adapts to VRAM.',
+        'Quality는 광선 설정을 유지하고 Balanced는 광선 깊이와 안개 샘플을 줄입니다. 두 모드 모두 DLSS 사용 시 Quality 이상을 적용합니다. Performance는 경량 광선과 DLSS 성능 모드를 사용합니다. 반복 재생 캐시는 VRAM에 따라 자동 조절됩니다.'),
+        align='left', wordWrap=True, height=64)
+    wave = cmds.optionMenuGrp('reaPencilWaveControl',
+                              label=label('Playback engine', '재생 엔진'))
+    for item in (label('Classic', '기존 방식'), 'Wavefront', 'Wavefront + ReSTIR DI',
+                 'Wavefront + ReSTIR GI', 'Wavefront + ReSTIR DI + GI'):
+        cmds.menuItem(label=item)
+    cmds.optionMenuGrp(wave, edit=True, select=toon_viewport.wave_playback() + 1,
+                       changeCommand=lambda *_: toon_viewport.set_wave_playback(
+                           cmds.optionMenuGrp(wave, query=True, select=True) - 1))
+    cmds.text(label=label(
+        'Experimental, 1 sample per frame. First playback may pause for several minutes to compile. Extra VRAM required. ReSTIR may introduce ghosting or brightness shifts.',
+        'Wavefront는 프레임당 1샘플 재생용 실험 기능입니다. 첫 재생 시 컴파일로 수분간 멈출 수 있고 VRAM을 추가 사용합니다. ReSTIR에서 잔상이나 밝기 차이가 생길 수 있습니다.'),
+        align='left', wordWrap=True, height=58)
+    cmds.checkBox('reaPencilPlaybackOverlapControl',
+                  label=label('Overlap RTX playback (1 frame delay)', 'RTX 병렬 재생 (화면 1프레임 지연)'),
+                  value=toon_viewport.playback_overlap(),
+                  changeCommand=toon_viewport.set_playback_overlap)
+    cmds.text(label=label(
+        'For DLSS Ray Reconstruction without Frame Generation. Turn off for frame-accurate timing.',
+        'DLSS 광선 재구성 사용 시 프레임 생성을 끄면 적용됩니다. 타이밍을 정확히 볼 때는 병렬 재생을 끄세요.'),
+        align='left', wordWrap=True, height=40)
     orbit_items = (
         (0, label('Off (Keep full quality while orbiting)', '끄기 (회전 중 원본 품질 유지)')),
         (1, label('Fast Orbit (Light rays while orbiting · 0 extra VRAM, Recommended)', '빠른 회전 (회전 중 경량 광선 · 추가 VRAM 없음, 권장)')),

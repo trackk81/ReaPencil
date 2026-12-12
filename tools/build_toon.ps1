@@ -33,6 +33,8 @@ if (!$SkipShaderCompile -and $dxc -and (Test-Path (Join-Path $shaderDir 'rtx_pat
         if ($LASTEXITCODE -ne 0) { throw 'DXC failed on rtx_pathtracer.hlsl' }
         & $dxc -T cs_6_5 -E main -O3 -Fo rtx_denoise.dxil rtx_denoise.hlsl
         if ($LASTEXITCODE -ne 0) { throw 'DXC failed on rtx_denoise.hlsl' }
+        & (Join-Path $MayaRoot 'bin/mayapy.exe') -s ../../../tools/build_wavefront.py $dxc .
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to build wavefront playback shaders' }
         Write-Output "Compiled DXR 1.1 shaders (rtx_pathtracer.dxil, rtx_denoise.dxil)"
     } finally {
         Pop-Location

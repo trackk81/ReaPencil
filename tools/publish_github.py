@@ -23,7 +23,7 @@ def prepare():
         (stage/name).unlink(missing_ok=True)
     entries=[]
     for folder in ('scripts','plug-ins','rendererDesc'):
-        entries.extend(p for p in (ROOT/folder).rglob('*') if p.is_file() and p.suffix in ('.py','.mel','.mll','.dll','.ogsfx','.ogsfh','.dxil','.hlsl','.xml') and p.name not in ASSET_ONLY_DLLS and '__pycache__' not in p.parts)
+        entries.extend(p for p in (ROOT/folder).rglob('*') if p.is_file() and p.suffix in ('.py','.mel','.mll','.dll','.ogsfx','.ogsfh','.dxil','.hlsl','.hlsli','.xml') and p.name not in ASSET_ONLY_DLLS and '__pycache__' not in p.parts)
     entries.extend(ROOT/p for p in ['native/viewport_retained.cpp','native/viewport_retained227.cpp','native/viewport_fast.cpp','native/viewport_draw.cpp','native/viewport_preview_toon.cpp','native/rtx_engine.h','native/rtx_engine.cpp','native/render_view.cpp','native/mesh_export.cpp','native/cpu_profile_segments.h','native/cpu_brush.cpp','native/cpu_geometry.cpp','native/cpu_intersections.h','native/cpu_visibility.h',
         'tools/install.py','tools/package_portable.py','tools/publish_github.py','tools/build_native.ps1','tools/build_mesh_native.ps1','tools/build_brush_native.ps1','tools/build_cpu_native.ps1','tools/build_image_native.ps1','tools/build_toon.ps1',
         'distribution/README_PUBLIC.md','distribution/INSTALL_KO.md','distribution/INSTALL.cmd','distribution/CHECK.cmd','distribution/SETUP.py','distribution/CHECK.py',
@@ -35,6 +35,7 @@ def prepare():
         'docs/release_1116.md', 'tests/test_texture_budget.py', 'tests/test_texture_cache.py',
         'tests/test_retained_rigid_worker.py', 'tests/test_sheet_occlusion.py', 'tests/test_viewport_world_points.py',
         'docs/release_1117.md', 'docs/release_1118.md', 'docs/release_1119.md',
+        'docs/release_1121.md', 'docs/wavefront-playback.md', 'tools/build_wavefront.py', 'tests/test_wavefront.py',
         'docs/release_1120.md', 'docs/arnold_preview.md', 'tests/maya_post_animation.py',
         'tests/maya_arnold_materials.py', 'tests/test_brush_map_geometry.py', 'tests/test_brush_maps.py',
         'tests/maya_arnold_ramp_parity.py', 'tests/maya_live_graph.py', 'tests/test_decoupled_async_editing.py',

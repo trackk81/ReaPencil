@@ -61,6 +61,7 @@ _sg_to_bucket_idx = {} # sg_name -> stable C++ bucket index
 _last_sg_uv1_nodes = {}
 _last_include_maya_std = False
 _mesh_uv1_cache = {}   # (fp_name, uv_names_tuple) -> tuple of uv1 linked texture node names
+_animated_sg_inputs = {}
 _sg_upstream = {}  # Last complete shader traversal, separate from mesh displacement watchers.
 _node_to_sgs = {}      # upstream node name -> set of dependent SG names
 _light_tex_nodes = set()  # upstream file/aiImage/color nodes feeding aiSkyDomeLight / light gobos
@@ -177,6 +178,9 @@ RTX_XESS_QUALITY_OPTION = 'reaPencilPreviewRtxXessQuality'
 RTX_FSR_FG_OPTION = 'reaPencilPreviewRtxFsrFrameGeneration'
 RTX_DLSS_MODE_OPTION = 'reaPencilPreviewRtxDlssMode'        # 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)
 RTX_DLSS_FG_MODE_OPTION = 'reaPencilPreviewRtxDlssFgMode'   # 0=Off, 1=Auto(Match Display Hz), 2=2x, 3=3x, 4=4x, 5=5x, 6=6x (Playback only)
+PLAYBACK_MODE_OPTION = 'reaPencilPlaybackMode'
+PLAYBACK_OVERLAP_OPTION = 'reaPencilPlaybackOverlap'
+WAVE_OPTION = 'reaPencilWavePlayback'
 RTX_ORBIT_BOOST_OPTION = 'reaPencilPreviewRtxOrbitBoost'    # 0=Off, 1=Fast Orbit (Auto DLSS Ultra Perf + Fast Rays), 2=Hybrid 120fps (+ Async 3D Reprojection)
 RTX_LIGHTS_OFF_MODE_OPTION = 'reaPencilPreviewLightsOffMode'  # 0=Full VP2 Speed (switch to VP2 + free VRAM), 1=Instant Resume (switch to VP2 + keep VRAM)
 LINES_BEFORE_EFFECTS_OPTION = 'reaPencilPreviewLinesBeforeEffects'  # True = composite ReaPencil outlines before Fog/DOF/Post-Process/DLSS FG (default)
@@ -468,6 +472,68 @@ def set_rtx_smooth_mesh_enabled(value):
         _apply_rtx_options()
 
 
+def playback_overlap():
+    return (not cmds.optionVar(exists=PLAYBACK_OVERLAP_OPTION)
+            or bool(cmds.optionVar(q=PLAYBACK_OVERLAP_OPTION)))
+
+
+def set_playback_overlap(enabled):
+    cmds.optionVar(intValue=(PLAYBACK_OVERLAP_OPTION, int(bool(enabled))))
+    if hasattr(_library, 'rp_toon_set_playback_overlap'):
+        _library.rp_toon_set_playback_overlap(int(bool(enabled)))
+
+
+def playback_mode():
+    if cmds.optionVar(exists=PLAYBACK_MODE_OPTION):
+        return max(0, min(2, int(cmds.optionVar(q=PLAYBACK_MODE_OPTION))))
+    return 0
+
+
+def wave_playback():
+    if not cmds.optionVar(exists=WAVE_OPTION):
+        return 0
+    mode = int(cmds.optionVar(q=WAVE_OPTION))
+    return mode if 0 <= mode <= 4 else 0
+
+
+def set_wave_playback(mode):
+    mode = int(mode)
+    cmds.optionVar(intValue=(WAVE_OPTION, mode if 0 <= mode <= 4 else 0))
+    if hasattr(_library, 'rp_toon_wave_mode'):
+        _library.rp_toon_wave_mode(wave_playback())
+
+
+def _apply_playback_mode():
+    if hasattr(_library, 'rp_toon_wave_mode'):
+        _library.rp_toon_wave_mode(wave_playback())
+    mode = playback_mode()
+    if hasattr(_library, 'rp_toon_set_playback_overlap'):
+        _library.rp_toon_set_playback_overlap(int(playback_overlap()))
+    if hasattr(_library, 'rp_toon_set_playback_mode'):
+        _library.rp_toon_set_playback_mode(mode)
+    elif hasattr(_library, 'rp_toon_set_playback_performance'):
+        _library.rp_toon_set_playback_performance(int(mode == 2))
+
+
+def set_playback_mode(mode):
+    cmds.optionVar(intValue=(PLAYBACK_MODE_OPTION, max(0, min(2, int(mode)))))
+    _apply_playback_mode()
+
+
+def playback_performance():
+    return playback_mode() == 2
+
+
+def set_playback_performance(enabled):
+    set_playback_mode(2 if enabled else 0)
+
+
+def playback_cache_info():
+    if hasattr(_library, 'rp_toon_playback_cache_info'):
+        return (_library.rp_toon_playback_cache_info() or b'').decode('utf8', 'replace')
+    return ''
+
+
 def rtx_orbit_boost_mode():
     """Return Camera Orbit Boost mode: 0=Off, 1=Fast Orbit (default), 2=Hybrid 120fps."""
     if cmds.optionVar(exists=RTX_ORBIT_BOOST_OPTION):
@@ -690,6 +756,7 @@ def set_lines_before_effects(enabled):
 def _apply_rtx_options():
     if _library is None:
         return
+    _apply_playback_mode()
     if hasattr(_library, 'rp_toon_set_rtx_upscaler'):
         _library.rp_toon_set_rtx_upscaler(rtx_upscaler())
     if hasattr(_library, 'rp_toon_set_lights_off_mode'):
@@ -1313,7 +1380,11 @@ def _on_playback_mode_changed(state=None, *_):
             is_playing = bool(cmds.play(q=True, state=True))
         except Exception:
             is_playing = False
+    global _playback_only
+    _playback_only = is_playing
     if is_playing:
+        if _drag_filter and _drag_filter.timer.isActive():
+            _drag_filter.stop()
         for tmr in (_rtx_refine_timer, _rtx_async_poll_timer):
             if tmr is not None:
                 try:
@@ -1356,6 +1427,16 @@ def _on_time_changed(*_):
     except Exception:
         is_playing = False
     try:
+        # Maya does not send kAttributeSet for every evaluated animation key.
+        # Reuse the graph traversal so static materials cost nothing per frame.
+        if _animated_sg_inputs:
+            for sg, inputs in _animated_sg_inputs.items():
+                if sg in _active_sgs:
+                    _edited_plugs.setdefault(sg, set()).update(inputs)
+                    _channel_edits.setdefault(sg, set()).update(n for n, _ in inputs)
+                    _dirty_sgs.add(sg)
+                    _dirty_sgs_full.add(sg)
+                    mark_dirty()
         # Skip expensive cmds.allNodeTypes() / cmds.ls() every playback frame when scene has no proxy nodes!
         if _last_proxy_sig:
             cur_t = cmds.currentTime(q=True)
@@ -1398,6 +1479,7 @@ def _invalidate_shadows(*_):
 
 
 _drag_filter = None
+_playback_only = False
 _drag_nodes = set()
 _drag_sgs = set()
 _drag_light = False
@@ -1530,6 +1612,8 @@ def _install_live_drag():
 
         def eventFilter(self, obj, event):
             kind = event.type()
+            if _playback_only:
+                return False
             if kind == QtCore.QEvent.MouseButtonPress and not self.timer.isActive():
                 if _library and (_active_sgs or _light_tex_nodes):
                     self.snapshots.clear()
@@ -1645,6 +1729,7 @@ def release_gpu(*_, keep_cpu_cache=False):
     _sg_spec_cache.clear()
     _node_to_sgs.clear()
     _sg_upstream.clear()
+    _animated_sg_inputs.clear()
     _light_tex_nodes.clear()
     _live_hashes.clear()
     if _drag_filter:
@@ -2537,6 +2622,20 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_get_rtx_dynamic_res'):
         lib.rp_toon_get_rtx_dynamic_res.argtypes = []
         lib.rp_toon_get_rtx_dynamic_res.restype = c.c_int
+    if hasattr(lib, 'rp_toon_wave_mode'):
+        lib.rp_toon_wave_mode.argtypes = [c.c_uint]
+        lib.rp_toon_wave_mode.restype = None
+    if hasattr(lib, 'rp_toon_set_playback_overlap'):
+        lib.rp_toon_set_playback_overlap.argtypes = [c.c_int]
+        lib.rp_toon_set_playback_overlap.restype = None
+    if hasattr(lib, 'rp_toon_set_playback_mode'):
+        lib.rp_toon_set_playback_mode.argtypes = [c.c_int]
+        lib.rp_toon_set_playback_mode.restype = None
+    if hasattr(lib, 'rp_toon_set_playback_performance'):
+        lib.rp_toon_set_playback_performance.argtypes = [c.c_int]
+        lib.rp_toon_set_playback_performance.restype = None
+        lib.rp_toon_playback_cache_info.argtypes = []
+        lib.rp_toon_playback_cache_info.restype = c.c_char_p
     if hasattr(lib, 'rp_toon_set_rtx_orbit_boost'):
         lib.rp_toon_set_rtx_orbit_boost.argtypes = [c.c_int]
         lib.rp_toon_set_rtx_orbit_boost.restype = None
@@ -2643,7 +2742,8 @@ def unregister():
     from . import post_animation
     post_animation.uninstall()
     global _library, _plugin, _dirty, _watchers_stale, _next_tex_id, _next_udim_id, _active_udim_tile
-    global _drag_filter
+    global _drag_filter, _playback_only
+    _playback_only = False
     if _drag_filter:
         _drag_filter.stop()
         _drag_filter.deleteLater()
@@ -10552,6 +10652,8 @@ def _extract_standard_volume(shader):
 
     return dict(
         toon_mode=2,
+        # The mesh volume integrator reads its density field via transProjLayer.
+        pbr_trans_proj_local_idx=0 if rtx_proj_layers else -1,
         base_weight=density,
         base_color=scatter_col,
         indirect_diffuse=0.0,
@@ -11396,6 +11498,7 @@ _UNWATCHABLE_NODE_TYPES = frozenset((
 def _register_sg_upstream(sg):
     """Replace this SG's dependencies only after a complete traversal."""
     upstream = set()
+    animated = set()
     dep = _om_dep(sg)
     if dep is None:
         return
@@ -11415,6 +11518,11 @@ def _register_sg_upstream(sg):
             fn = om.MFnDependencyNode(obj)
             un = fn.name()
             upstream.add(un)
+            if fn.typeName.startswith('animCurveT'):
+                for plug in fn.findPlug('output', False).destinations():
+                    dest = om.MFnDependencyNode(plug.node()).name()
+                    attr = plug.partialName(useLongNames=True).split('[')[0]
+                    animated.add((dest, attr))
             if fn.typeName in _TOON_NODE_TYPES or fn.typeName not in _UNWATCHABLE_NODE_TYPES:
                 _watch_single_obj(obj)
             it_dg.next()
@@ -11429,6 +11537,11 @@ def _register_sg_upstream(sg):
     for name in upstream:
         _node_to_sgs.setdefault(name, set()).add(sg)
     _sg_upstream[sg] = upstream
+    inputs = {(node, attr) for node, attr in animated if node in upstream}
+    if inputs:
+        _animated_sg_inputs[sg] = inputs
+    else:
+        _animated_sg_inputs.pop(sg, None)
 
 
 def _push_bucket_to_cpp(sg, spec, targets_str):

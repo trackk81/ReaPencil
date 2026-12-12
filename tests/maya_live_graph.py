@@ -244,6 +244,15 @@ def check():
     vp._drag_filter.eventFilter(app, QtCore.QEvent(QtCore.QEvent.MouseButtonRelease))
     assert not vp._drag_nodes and not vp._drag_filter.timer.isActive()
     app.removeEventFilter(vp._drag_filter)
+    vol = cmds.createNode('aiStandardVolume')
+    field = cmds.createNode('aiNoise')
+    assert vp._extract_standard_volume(vol)['pbr_trans_proj_local_idx'] == -1
+    cmds.connectAttr(field+'.outColorR', vol+'.density')
+    mapped = vp._extract_standard_volume(vol)
+    assert len(mapped['rtx_proj_layers']) == 1 and mapped['pbr_trans_proj_local_idx'] == 0
+    cmds.disconnectAttr(field+'.outColorR', vol+'.density')
+    assert vp._extract_standard_volume(vol)['pbr_trans_proj_local_idx'] == -1
+    print('PASS volume density mapping')
     print('PASS live graphs, stable slots, light map edits and Qt mouse press/release')
 
 try:

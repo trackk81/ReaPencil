@@ -38,6 +38,38 @@
 using Microsoft::WRL::ComPtr;
 
 namespace reatoon_rtx {
+// Opt-in GPU measurements. Rows are dispatch iterations (not BSDF depth).
+static std::atomic<bool> waveTiming{true};
+static std::atomic<unsigned> groupMask{3};
+static std::atomic<bool> uniformVolumeEnabled{true};
+static std::atomic<bool> uniformVolumeActive{false};
+extern "C" __declspec(dllexport) void rp_toon_uniform_volume(unsigned enabled) {
+    uniformVolumeEnabled.store(enabled!=0);
+}
+extern "C" __declspec(dllexport) unsigned rp_toon_uniform_volume_active() {
+    return uniformVolumeActive.load() ? 1u : 0u;
+}
+extern "C" __declspec(dllexport) void rp_toon_wave_grouping(unsigned flags) {
+    groupMask.store(flags & 7u);
+}
+static std::atomic<unsigned> waveGpuNs[25][10]{};
+extern "C" __declspec(dllexport) void rp_toon_wave_timing(unsigned enabled) {
+    waveTiming.store(enabled!=0);
+}
+extern "C" __declspec(dllexport) unsigned rp_toon_wave_ns(unsigned stage,unsigned row) {
+    return stage<10 && row<25 ? waveGpuNs[row][stage].load() : 0;
+}
+static std::atomic<unsigned> waveQueueCounts[3]{};
+extern "C" __declspec(dllexport) unsigned rp_toon_wave_queue_count(unsigned q) {
+    return q<3 ? waveQueueCounts[q].load():0;
+}
+static std::atomic<unsigned> waveStats{0}, waveReuse{0}, waveSamples{0}, wavePasses{0};
+extern "C" __declspec(dllexport) unsigned rp_toon_wave_samples() {return waveSamples.load();}
+extern "C" __declspec(dllexport) unsigned rp_toon_wave_passes() {return wavePasses.load();}
+// Diagnostic only: counts of reused direct/indirect samples in a short
+// strip of the previous frame. Requires REATOON_WAVE_PROBE at startup.
+extern "C" __declspec(dllexport) unsigned rp_toon_wave_reuse() {return waveReuse.load();}
+extern "C" __declspec(dllexport) unsigned rp_toon_wave_status() {return waveStats.load();}
 
 namespace {
 
@@ -3109,6 +3141,220 @@ struct RtxEngine::Impl {
 
     ComPtr<ID3D12RootSignature> ptRootSig;
     ComPtr<ID3D12PipelineState> ptPso;
+    // Optional single-sample GPU wavefront path. The normal PT root
+    // signature and progressive editor pipeline remain independent.
+    struct Wavefront {
+        ComPtr<ID3D12RootSignature> root;
+        ComPtr<ID3D12PipelineState> pso[12];
+        ComPtr<ID3D12CommandSignature> dispatch;
+        ComPtr<ID3D12Resource> args, probe;
+        // 14 bounces + 10 crossings, 7 work and 7 scheduler intervals per iteration.
+        static constexpr unsigned maxStamps=3+24*14;
+        ComPtr<ID3D12QueryHeap> queries;
+        ComPtr<ID3D12Resource> ticks;
+        UINT64 frequency=0;
+        unsigned stamps=0;
+        uint8_t stage[maxStamps]{}, iteration[maxStamps]{};
+        ComPtr<ID3D12Resource> buffers[6];
+        uint32_t capacity=0, bank=0, mode=0, width=0, height=0, lights=0;
+        uint64_t view=0, lighting=0;
+        double time=0;
+        bool valid=false, failed=false;
+    } wave;
+
+    bool prepareWave(uint32_t pixels) {
+        if (!wave.root || wave.failed || !pixels || pixels>65535u*64u) return false;
+        if (!wave.pso[0]) {
+            std::vector<uint8_t> ptDxil;
+            D3D12_COMPUTE_PIPELINE_STATE_DESC ptPsoDesc{};
+            const char* stages[]={"Generate","Intersect","Shade","Light","Resolve","Schedule",
+                                  "Volume","Shadow","Scatter","Subsurface","GroupPaths","VolumeUniform"};
+            for(unsigned i=0;i<12 && !wave.failed;++i){
+                const bool optional=i==11;
+                if(!readBinaryFile(cachedShaderDir+"/wave"+stages[i]+".dxil",ptDxil)){
+                    if(optional) continue;
+                    wave.failed=true;break;
+                }
+                ptPsoDesc.pRootSignature=wave.root.Get();
+                ptPsoDesc.CS={ptDxil.data(),ptDxil.size()};
+                wave.failed=FAILED(device->CreateComputePipelineState(&ptPsoDesc,IID_PPV_ARGS(&wave.pso[i]))) && !optional;
+            }
+            if (wave.failed) return false;
+        }
+        if (wave.capacity>=pixels) return true;
+        wave.valid=false;
+        for(auto& buf : wave.buffers) buf.Reset();
+        wave.capacity=0;
+        DXGI_QUERY_VIDEO_MEMORY_INFO mem{};
+        if (!budgetAdapter || FAILED(budgetAdapter->QueryVideoMemoryInfo(
+            0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&mem)) ||
+            mem.CurrentUsage + uint64_t(pixels)*1536 + (2048ull<<20) > mem.Budget) return false;
+        // Six single-entry queues + up to nine direct-light rays per
+        // pixel. ShadowWork is 44 bytes. Keep the ten-word header separate.
+        constexpr uint64_t bytes[] = {496,112,208,15*4,256,9*44};
+        auto heap=makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        for (unsigned i=0;i<6;++i) {
+            auto desc=makeBufferDesc(bytes[i]*pixels+64,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&wave.buffers[i])))){
+                for(auto& buf : wave.buffers) buf.Reset();
+                return false;
+            }
+        }
+        wave.capacity=pixels;
+        return true;
+    }
+    void dispatchWave(const RtxFrameParams& params,const FrameCBData& cb,const std::vector<RtxLight>& lights,uint32_t gx,uint32_t gy) {
+        const uint32_t mode=params.waveMode;
+        const bool valid=wave.valid && wave.mode==mode && wave.width==cb.width &&
+            wave.height==cb.height && wave.view==params.cameraViewId && wave.lights==cb.lightCount &&
+            std::abs(params.waveTime-wave.time-1.0)<1e-5 && hasPrevFrame && !dlssResetPending;
+        constexpr size_t probeSize=8192*120;
+        if(wave.probe && valid && cb.width*cb.height>=8192){
+            D3D12_RANGE range={0,probeSize+12};
+            void* raw=nullptr;
+            if(SUCCEEDED(wave.probe->Map(0,&range,&raw))){
+                auto f=static_cast<const float*>(raw);
+                unsigned direct=0, indirect=0, d=0, g=0;
+                for(int i=0;mode>1 && i<8192;++i){
+                    d+=f[i*30+9]>0.f;
+                    g+=f[i*30+17]>0.f;
+                    direct+=f[i*30+9]>1.f;
+                    indirect+=f[i*30+17]>1.f;
+                }
+                auto counts=static_cast<const uint32_t*>(raw)+probeSize/4;
+                for(unsigned q=0;q<3;++q) waveQueueCounts[q].store(counts[q]);
+                waveSamples.store(d | (g<<16));
+                waveReuse.store(direct | (indirect<<16));
+                D3D12_RANGE empty={0,0};
+                wave.probe->Unmap(0,&empty);
+            }
+        }else {
+            waveReuse.store(0);
+            waveSamples.store(0);
+            for(auto& count:waveQueueCounts) count.store(0);
+        }
+        // renderFrame has already waited for the previous command allocator.
+        // No per-stage fence, flushing or CPU/GPU synchronization here.
+        const bool timed=wave.queries && waveTiming.load() && cb.maxBounces<=14;
+        if(wave.stamps>1 && timed){
+            D3D12_RANGE range{0,wave.stamps*sizeof(UINT64)};
+            void* raw=nullptr;
+            if(SUCCEEDED(wave.ticks->Map(0,&range,&raw))){
+                const auto ts=static_cast<const UINT64*>(raw);
+                UINT64 sums[25][10]{};
+                for(unsigned j=1;j<wave.stamps;++j){
+                    const auto delta=ts[j]-ts[j-1];
+                    sums[wave.iteration[j]][wave.stage[j]]+=delta;
+                    sums[24][wave.stage[j]]+=delta;
+                }
+                D3D12_RANGE empty{0,0};
+                wave.ticks->Unmap(0,&empty);
+                for(unsigned i=0;i<25;++i) for(unsigned s=0;s<10;++s)
+                    waveGpuNs[i][s].store(static_cast<unsigned>(std::min(4294967295.0,
+                        double(sums[i][s])*1e9/double(wave.frequency)+0.5)));
+            }
+        }
+        wave.stamps=0;
+        auto stamp=[&](unsigned stage,unsigned iteration){
+            if(!timed)return;
+            const auto j=wave.stamps++;
+            wave.stage[j]=static_cast<uint8_t>(stage);
+            wave.iteration[j]=static_cast<uint8_t>(iteration);
+            cmdList->EndQuery(wave.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,j);
+        };
+        wave.bank^=1;
+        constexpr auto uavState=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        constexpr auto indirectState=D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        cmdList->SetComputeRootUnorderedAccessView(11,wave.args->GetGPUVirtualAddress());
+        cmdList->SetComputeRootUnorderedAccessView(12,wave.buffers[5]->GetGPUVirtualAddress());
+        for(unsigned i=0;i<5;++i)
+            cmdList->SetComputeRootUnorderedAccessView(5+i,wave.buffers[i]->GetGPUVirtualAddress());
+        const bool useUniform = cb.volFogMode==0 && !hasMappedVolume &&
+            wave.pso[11] && uniformVolumeEnabled.load();
+        uniformVolumeActive.store(useUniform);
+        uint32_t quadMask=0;
+        if(cb.lightCount<=32u){
+            for(uint32_t i=0;i<cb.lightCount;++i)
+                if(lights[i].type==3u)quadMask|=1u<<i;
+        }
+        auto run=[&](unsigned stage,unsigned iteration,bool screen){
+            // DI samples are re-evaluated against current lights. GI carries
+            // radiance, so only reuse it with unchanged lighting.
+            const uint32_t reuse=valid ? (wave.lighting==params.waveLighting ? 3u:1u):0u;
+            // Stage 2 (Shade) never samples reservoirs. Pass the area-light
+            // candidate mask in its fourth root constant.
+            uint32_t data[]={iteration,mode-1,wave.bank,stage==2 ? quadMask:reuse};
+            cmdList->SetComputeRoot32BitConstants(10,4,data,0);
+            cmdList->SetPipelineState(wave.pso[stage==6 && useUniform ? 11 : stage].Get());
+            if(screen) cmdList->Dispatch(gx,gy,1);
+            else cmdList->ExecuteIndirect(wave.dispatch.Get(),1,wave.args.Get(),0,nullptr,0);
+            auto uav=makeUavBarrier(nullptr);
+            cmdList->ResourceBarrier(1,&uav);
+        };
+        auto transitionArgs=[&](bool ready){
+            auto barrier=makeTransition(wave.args.Get(),ready ? uavState:indirectState,ready ? indirectState:uavState);
+            cmdList->ResourceBarrier(1,&barrier);
+        };
+        auto schedule=[&](uint32_t q){
+            cmdList->SetComputeRoot32BitConstant(10,q,0);
+            cmdList->SetPipelineState(wave.pso[5].Get());
+            cmdList->Dispatch(1,1,1);
+            auto barrier=makeUavBarrier(wave.buffers[3].Get());
+            cmdList->ResourceBarrier(1,&barrier);
+            transitionArgs(true);
+        };
+        const unsigned grouping=groupMask.load();
+        auto consume=[&](unsigned queueId,unsigned stage,unsigned iteration){
+            schedule(queueId);
+            stamp(5,iteration);
+            // Include the cost of grouping in the consuming stage's timing.
+            if((iteration || (grouping&4u)) &&
+               ((queueId==4 && (grouping&1u)) || (queueId==3 && (grouping&2u))))
+                run(10,queueId,false);
+            run(stage,iteration,false);
+            transitionArgs(false);
+            stamp(stage,iteration);
+        };
+        stamp(0,0);
+        run(0,0,true);
+        stamp(0,0);
+        for(uint32_t i=0;i<cb.maxBounces+10;++i){
+            consume(i&1u,1,i); // Intersect, partition by medium membership
+            consume(3,6,i);   // Volume -> surface or continuation
+            consume(4,2,i);   // Shade -> material records
+            consume(2,3,i);   // Light -> independent shadow rays
+            consume(6,7,i);   // Shadow -> visibility-weighted slots
+            consume(2,8,i);   // Scatter gathers the same material records
+            consume(5,9,i);   // Subsurface -> continuation
+        }
+        run(4,0,true);
+        stamp(4,0);
+        if(timed)cmdList->ResolveQueryData(wave.queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,
+            0,wave.stamps,wave.ticks.Get(),0);
+        if(wave.probe && cb.width*cb.height>=8192){
+            auto counters=wave.buffers[3].Get();
+            auto before=makeTransition(counters,uavState,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            cmdList->ResourceBarrier(1,&before);
+            cmdList->CopyBufferRegion(wave.probe.Get(),probeSize,counters,7*4,12);
+            auto after=makeTransition(counters,D3D12_RESOURCE_STATE_COPY_SOURCE,uavState);
+            cmdList->ResourceBarrier(1,&after);
+        }
+        if(wave.probe && mode>1 && cb.width*cb.height>=8192){
+            auto history=wave.buffers[4].Get();
+            auto toCopy=makeTransition(history,uavState,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            cmdList->ResourceBarrier(1,&toCopy);
+            auto offset=(uint64_t(wave.bank)*cb.width*cb.height+cb.width*cb.height/2-4096)*120;
+            cmdList->CopyBufferRegion(wave.probe.Get(),0,history,offset,probeSize);
+            auto restore=makeTransition(history,D3D12_RESOURCE_STATE_COPY_SOURCE,uavState);
+            cmdList->ResourceBarrier(1,&restore);
+        }
+        wave.valid=true; wave.mode=mode; wave.width=cb.width; wave.height=cb.height;
+        wave.lighting=params.waveLighting;
+        wave.lights=cb.lightCount;wave.view=params.cameraViewId;wave.time=params.waveTime;
+        ++wavePasses;
+        waveStats.store(mode | (valid ? 256u:0u));
+    }
     ComPtr<ID3D12RootSignature> denoiseRootSig;
     ComPtr<ID3D12PipelineState> denoisePso;
 
@@ -3209,6 +3455,19 @@ struct RtxEngine::Impl {
     uint32_t matStagingCap = 0;
     bool pendingMatUpload = false;
     uint32_t pendingMatCount = 0;
+    // Cache only the evaluated dynamic stream. BLAS refit and previous-frame
+    // motion vectors still run on hits, exactly as for ordinary deformation.
+    struct PlaybackSlot {
+        uint64_t key;
+        ComPtr<ID3D12Resource> vertices;
+    };
+    ComPtr<IDXGIAdapter3> budgetAdapter;
+    std::vector<PlaybackSlot> playbackSlots;
+    int pendingPlaybackSlot = -1;
+    bool pendingPlaybackFill = false;
+    uint64_t playbackFrameBytes = 0, playbackLimit = 0, playbackHeadroom = 0;
+    uint32_t playbackHits = 0, playbackMisses = 0;
+    bool playbackAllocationFailed = false;
     bool pendingDynRefit = false;
     bool pendingInstTlas = false;
     bool pendingDynUvOnly = false;
@@ -3227,6 +3486,7 @@ struct RtxEngine::Impl {
     uint8_t* staticUvStagingPtr = nullptr;
     uint32_t staticUvStagingCap = 0;
     bool hasAnyNonOpaqueOrTrans = true;
+    bool hasMappedVolume = true;
     bool hasAnyVolumeMesh = false;
     struct InstMeshPart {
         uint64_t blasGpuVA = 0;
@@ -3966,6 +4226,7 @@ struct RtxEngine::Impl {
             return false;
         }
         if (chosen) {
+            chosen.As(&budgetAdapter);
             DXGI_ADAPTER_DESC1 chosenDesc = {};
             if (SUCCEEDED(chosen->GetDesc1(&chosenDesc))) {
                 gpuInfo = RtxEngine::classifyNvidiaGpu(
@@ -4044,7 +4305,7 @@ struct RtxEngine::Impl {
         rLightLink.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
         rLightLink.OffsetInDescriptorsFromTableStart = 0;
 
-        D3D12_ROOT_PARAMETER1 ptParams[5] = {};
+        D3D12_ROOT_PARAMETER1 ptParams[13] = {};
         ptParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         ptParams[0].Descriptor.ShaderRegister = 0;
         ptParams[0].Descriptor.RegisterSpace = 0;
@@ -4115,6 +4376,54 @@ struct RtxEngine::Impl {
             return false;
         }
 
+        // Create the layout here. Delay the expensive driver compilation
+        // until the artist actually requests wavefront playback.
+        {
+            for(unsigned i=0;i<5;++i){
+                ptParams[5+i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;
+                ptParams[5+i].Descriptor.ShaderRegister=12+i;
+                ptParams[5+i].Descriptor.Flags=D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+            }
+            ptParams[10].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            ptParams[10].Constants={1,0,4};
+            ptParams[11]=ptParams[5];
+            ptParams[11].Descriptor.ShaderRegister=17;
+            ptParams[12]=ptParams[5];
+            ptParams[12].Descriptor.ShaderRegister=18;
+            ptRsDesc.Desc_1_1.NumParameters=13;
+            rsBlob.Reset();errBlob.Reset();
+            wave.failed=FAILED(fnSerializeRS(&ptRsDesc,&rsBlob,&errBlob)) ||
+                FAILED(device->CreateRootSignature(0,rsBlob->GetBufferPointer(),rsBlob->GetBufferSize(),
+                    IID_PPV_ARGS(&wave.root)));
+            D3D12_INDIRECT_ARGUMENT_DESC indirect{};
+            indirect.Type=D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+            D3D12_COMMAND_SIGNATURE_DESC signature{};
+            signature.ByteStride=sizeof(D3D12_DISPATCH_ARGUMENTS);
+            signature.NumArgumentDescs=1;
+            signature.pArgumentDescs=&indirect;
+            auto heap=makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+            auto desc=makeBufferDesc(16,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            wave.failed=wave.failed || FAILED(device->CreateCommandSignature(&signature,nullptr,IID_PPV_ARGS(&wave.dispatch))) ||
+                FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&wave.args)));
+            if(GetEnvironmentVariableW(L"REATOON_WAVE_TIMING",nullptr,0)){
+                auto heapRead=makeHeapProps(D3D12_HEAP_TYPE_READBACK);
+                auto descRead=makeBufferDesc(Wavefront::maxStamps*sizeof(UINT64));
+                D3D12_QUERY_HEAP_DESC q{};
+                q.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+                q.Count=Wavefront::maxStamps;
+                if(SUCCEEDED(queue->GetTimestampFrequency(&wave.frequency)) && wave.frequency &&
+                   SUCCEEDED(device->CreateCommittedResource(&heapRead,D3D12_HEAP_FLAG_NONE,&descRead,
+                       D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&wave.ticks))))
+                    device->CreateQueryHeap(&q,IID_PPV_ARGS(&wave.queries));
+            }
+            if(GetEnvironmentVariableW(L"REATOON_WAVE_PROBE",nullptr,0)){
+                auto readHeap=makeHeapProps(D3D12_HEAP_TYPE_READBACK);
+                auto probeDesc=makeBufferDesc(8192*120+12);
+                device->CreateCommittedResource(&readHeap,D3D12_HEAP_FLAG_NONE,&probeDesc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&wave.probe));
+            }
+        }
         // Denoise Root Signature:
         //   param 0: CBV b0
         //   param 1: SRV t0 (input)
@@ -4299,6 +4608,8 @@ struct RtxEngine::Impl {
             return;
         }
         waitGpu();
+        clearPlaybackCache();
+        budgetAdapter.Reset();
         releaseInteropResources();
         fsr.shutdown();
         xess.shutdown();
@@ -4360,6 +4671,7 @@ struct RtxEngine::Impl {
         frameCbBuf.Reset(); denoiseCbBuf.Reset(); lightBuf.Reset(); lightLinkBuf.Reset(); lightBlockerBuf.Reset(); projLayerBuf.Reset(); toonDataBuf.Reset();
         meshLightTriBuf.Reset(); meshLightTriCap = 0; lastMeshLightTriHash = 0;
         udimSetBuf.Reset(); udimTileMapBuf.Reset(); lastUdimTableHash = 0;
+        wave=Wavefront{};
         ptPso.Reset(); ptRootSig.Reset(); denoisePso.Reset(); denoiseRootSig.Reset();
         descHeap.Reset();
         if (fenceEvent) { CloseHandle(fenceEvent); fenceEvent = nullptr; }
@@ -4372,6 +4684,11 @@ struct RtxEngine::Impl {
     }
 
     bool uploadSkyEnv(int w, int h, const float* rgba32f) {
+        if (!playbackImages.empty()) {
+            waitGpu();
+            playbackImages.clear();
+            playbackImageBytes = 0;
+        }
         if (!available || w <= 0 || h <= 0 || !rgba32f) return false;
         waitGpu();
 
@@ -4667,6 +4984,15 @@ struct RtxEngine::Impl {
             writeBufferSrv(kDescInstanceFirstTri, instanceFirstTriBuf.Get(), tlasInstCapacity, sizeof(uint32_t));
             writeBufferSrv(kDescPrevInstanceWorld, prevInstanceWorldBuf.Get(), tlasInstCapacity, sizeof(float) * 12u);
         }
+        // Hash the CPU descriptors, never read write-combined upload memory.
+        playbackInstances = 1469598103934665603ULL;
+        const auto* raw = reinterpret_cast<const unsigned char*>(descs.data());
+        for (size_t i=0; i<size_t(newCount)*sizeof(D3D12_RAYTRACING_INSTANCE_DESC); i+=8) {
+            uint64_t word;
+            std::memcpy(&word, raw+i, 8);
+            playbackInstances = (playbackInstances ^ word)*1099511628211ULL;
+        }
+        for (auto first : firstTris) playbackInstances = (playbackInstances ^ first)*1099511628211ULL;
         std::memcpy(tlasInstUploadPtr, descs.data(), static_cast<size_t>(newCount) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
         std::memcpy(instanceFirstTriPtr, firstTris.data(), static_cast<size_t>(newCount) * sizeof(uint32_t));
         curInstWorlds.resize(newCount);
@@ -4681,6 +5007,7 @@ struct RtxEngine::Impl {
     bool uploadScene(const RtxSceneUpload& scene) {
         if (!available) return false;
         waitGpu();
+        clearPlaybackCache();
         hasScene = false;
         if (dynVbStaging && dynVbStagingPtr) { dynVbStaging->Unmap(0, nullptr); dynVbStagingPtr = nullptr; }
         if (tlasInstUpload && tlasInstUploadPtr) { tlasInstUpload->Unmap(0, nullptr); tlasInstUploadPtr = nullptr; }
@@ -4778,7 +5105,7 @@ struct RtxEngine::Impl {
                     const size_t tCnt = std::min(stepTris, totalTris - tOff);
                     uint32_t minV = UINT32_MAX;
                     uint32_t maxV = 0u;
-                    if (!isDynamic && instMeshIdx < 0) {
+                    if (instMeshIdx < 0) {
                         const uint32_t* pIdx = idxList.data() + tOff * 3u;
                         const size_t nIdx = tCnt * 3u;
                         for (size_t k = 0; k < nIdx; ++k) {
@@ -5288,6 +5615,8 @@ struct RtxEngine::Impl {
                     rec.firstIndex = sg.firstIndex;
                     rec.indexCount = sg.indexCount;
                     rec.blasVertexCount = std::max(overlayVertStart, 1u);
+                    rec.minVert = sg.minVert;
+                    rec.maxVert = sg.maxVert;
                     rec.opaque = sg.opaque;
                     dynBlasRecords.push_back(rec);
                 } else {
@@ -5465,9 +5794,11 @@ struct RtxEngine::Impl {
         overlayBlasRecords.clear();
         hasAnyNonOpaqueOrTrans = false;
         hasAnyVolumeMesh = false;
+        hasMappedVolume = false;
         for (const auto& m : mats) {
             if ((m.flags & 128u) != 0u) {
                 hasAnyVolumeMesh = true;
+                hasMappedVolume |= m.transProjLayer >= 0;
                 hasAnyNonOpaqueOrTrans = true;
             } else if (m.opacity < 0.995f || m.opacityTexIdx >= 0 || m.transmission > 0.02f) {
                 hasAnyNonOpaqueOrTrans = true;
@@ -5505,9 +5836,11 @@ struct RtxEngine::Impl {
 
         hasAnyNonOpaqueOrTrans = false;
         hasAnyVolumeMesh = false;
+        hasMappedVolume = false;
         for (const auto& m : materials) {
             if ((m.flags & 128u) != 0u) {
                 hasAnyVolumeMesh = true;
+                hasMappedVolume |= m.transProjLayer >= 0;
                 hasAnyNonOpaqueOrTrans = true;
             } else if (m.opacity < 0.995f || m.opacityTexIdx >= 0 || m.transmission > 0.02f) {
                 hasAnyNonOpaqueOrTrans = true;
@@ -6091,9 +6424,11 @@ struct RtxEngine::Impl {
 
         hasAnyNonOpaqueOrTrans = false;
         hasAnyVolumeMesh = false;
+        hasMappedVolume = false;
         for (const auto& m : materials) {
             if ((m.flags & 128u) != 0u) {
                 hasAnyVolumeMesh = true;
+                hasMappedVolume |= m.transProjLayer >= 0;
                 hasAnyNonOpaqueOrTrans = true;
             } else if (m.opacity < 0.995f || m.opacityTexIdx >= 0 || m.transmission > 0.001f || m.transTexIdx >= 0) {
                 hasAnyNonOpaqueOrTrans = true;
@@ -6223,7 +6558,12 @@ struct RtxEngine::Impl {
         }
 
         waitGpu();
+        // Even with identical dynamic bindings, static visibility or overlay
+        // membership can change here.
+        playbackImages.clear();
+        playbackImageBytes = 0;
         if (!reuseExistingDyn) {
+            clearPlaybackCache();
             pendingDynRefit = false;
             pendingDynUvOnly = false;
             pendingDynStart = pendingDynCount = 0;
@@ -6539,6 +6879,10 @@ struct RtxEngine::Impl {
                 rec.firstIndex = sg.firstIndex;
                 rec.indexCount = sg.indexCount;
                 rec.blasVertexCount = dynBlasVerts;
+                auto first = dIndices.begin() + (sg.firstIndex - dynIdxStart);
+                auto range = std::minmax_element(first,first + sg.indexCount);
+                rec.minVert = *range.first;
+                rec.maxVert = *range.second;
                 rec.opaque = sg.opaque;
                 dynBlasRecords.push_back(rec);
 
@@ -6715,9 +7059,11 @@ struct RtxEngine::Impl {
 
         hasAnyNonOpaqueOrTrans = false;
         hasAnyVolumeMesh = false;
+        hasMappedVolume = false;
         for (const auto& m : materials) {
             if ((m.flags & 128u) != 0u) {
                 hasAnyVolumeMesh = true;
+                hasMappedVolume |= m.transProjLayer >= 0;
                 hasAnyNonOpaqueOrTrans = true;
             } else if (m.opacity < 0.995f || m.opacityTexIdx >= 0 || m.transmission > 0.001f || m.transTexIdx >= 0) {
                 hasAnyNonOpaqueOrTrans = true;
@@ -6736,11 +7082,162 @@ struct RtxEngine::Impl {
         return true;
     }
 
+    // The image cache shares the mesh cache's DXGI budget. A hit still
+    // submits geometry refits so a later miss sees the actual preceding pose.
+    struct PlaybackImage {
+        uint64_t state, pose, instances;
+        ComPtr<ID3D12Resource> tex[3];
+        float jitterX, jitterY;
+    };
+    std::vector<PlaybackImage> playbackImages;
+    uint64_t playbackImageBytes = 0, playbackPose = 0, playbackInstances = 0;
+    uint32_t playbackReplays = 0;
+    bool imageAllocationFailed = false;
+
+    void savePlaybackImage(uint64_t state, float x, float y,
+                           ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* fog) {
+        if (!state || imageAllocationFailed || playbackImages.size() >= 512) return;
+        ID3D12Resource* src[] = {color, depth, fog};
+        const UINT n = fog ? 3 : 2;
+        D3D12_RESOURCE_DESC desc[3] = {};
+        uint64_t bytes = 0;
+        for (UINT i=0; i<n; ++i) {
+            desc[i] = src[i]->GetDesc();
+            desc[i].Flags = D3D12_RESOURCE_FLAG_NONE;
+            const auto size = device->GetResourceAllocationInfo(0, 1, &desc[i]).SizeInBytes;
+            if (!size || size > playbackFrameBytes*playbackLimit) return;
+            bytes += size;
+        }
+        if (bytes + playbackFrameBytes > playbackHeadroom ||
+            bytes + playbackImageBytes + playbackFrameBytes*playbackSlots.size() >
+            playbackFrameBytes*playbackLimit) return;
+        PlaybackImage entry = {};
+        entry.state = state;
+        entry.pose = playbackPose;
+        entry.instances = playbackInstances;
+        entry.jitterX = x;
+        entry.jitterY = y;
+        auto heap = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        for (UINT i=0; i<n; ++i) {
+            if (FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc[i],
+                    D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&entry.tex[i])))) {
+                imageAllocationFailed = true;
+                return;
+            }
+        }
+        for (UINT i=0; i<n; ++i) {
+            cmdList->CopyResource(entry.tex[i].Get(), src[i]);
+            auto ready = makeTransition(entry.tex[i].Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            cmdList->ResourceBarrier(1,&ready);
+        }
+        playbackImages.push_back(std::move(entry));
+        playbackImageBytes += bytes;
+    }
+
+    void clearPlaybackCache() {
+        playbackImages.clear();
+        playbackImageBytes = playbackPose = playbackReplays = 0;
+        imageAllocationFailed = false;
+        pendingPlaybackSlot = -1;
+        pendingPlaybackFill = false;
+        playbackSlots.clear();
+        playbackFrameBytes = playbackLimit = playbackHeadroom = 0;
+        playbackHits = playbackMisses = 0;
+        playbackAllocationFailed = false;
+    }
+
+    void releasePlaybackCache() {
+        // A pending hit is the only source of the next refit. Keep it alive
+        // through submission, then retire it on the following idle tick.
+        if (pendingPlaybackSlot >= 0 && pendingDynRefit) return;
+        if (!playbackSlots.empty() || !playbackImages.empty()) waitGpu();
+        clearPlaybackCache();
+    }
+
+    bool preparePlaybackCache(uint32_t count) {
+        if (!available || !hasScene || !count || count != dynVertCount || pendingDynRefit) return false;
+        const uint64_t bytes = uint64_t(count)*sizeof(RtxVertex);
+        const uint64_t allocation = (bytes + 65535ull) & ~65535ull;
+        DXGI_QUERY_VIDEO_MEMORY_INFO mem = {};
+        const bool known = budgetAdapter && SUCCEEDED(budgetAdapter->QueryVideoMemoryInfo(
+            0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mem)) && mem.Budget > 0;
+        const uint64_t freeBytes = mem.Budget > mem.CurrentUsage ? mem.Budget - mem.CurrentUsage : 0;
+        const uint64_t reserve = std::max<uint64_t>(2048ull << 20, mem.Budget / 4);
+        if (!known || freeBytes < reserve || playbackFrameBytes != allocation) {
+            releasePlaybackCache();
+        }
+        playbackHeadroom = freeBytes > reserve ? freeBytes-reserve : 0;
+        playbackFrameBytes = allocation;
+        // Half of the surplus is available for this scene. Keep a stable
+        // ceiling while filling, and react to pressure before each allocation.
+        if (known && !playbackLimit && freeBytes > reserve && !playbackAllocationFailed) {
+            uint64_t slots = std::min<uint64_t>((freeBytes-reserve)/2/allocation, 512u);
+            if (slots >= 4) playbackLimit = slots;
+        }
+        if (freeBytes < reserve + allocation && playbackLimit) {
+            releasePlaybackCache();
+            return false;
+        }
+        return playbackLimit != 0;
+    }
+
+    bool updatePlaybackVertices(const RtxVertex* verts, uint32_t count, uint64_t key, uint32_t start, uint32_t length) {
+        const uint64_t bytes = uint64_t(count)*sizeof(RtxVertex);
+        if (!playbackLimit || !key || pendingDynRefit)
+            return updateDynamicVertices(verts,count,0,count,false);
+        for (size_t i=0; i<playbackSlots.size(); ++i) {
+            if (playbackSlots[i].key != key) continue;
+            if (!commitDynamicStaging(count,start,length,false)) return false;
+            pendingPlaybackSlot = static_cast<int>(i);
+            dynStagingSeeded = false;
+            ++playbackHits;
+            return true;
+        }
+        ++playbackMisses;
+        if (!updateDynamicVertices(verts,count,0,count,false)) return false;
+        // Cold cache entries need the full snapshot, but the live VB and
+        // its BLASes only need the region changed from the preceding frame.
+        if (length && length <= count && start <= count-length) {
+            pendingDynStart = start;
+            pendingDynCount = length;
+        }
+        dynStagingSeeded = true;
+        if ((playbackSlots.size()+1)*playbackFrameBytes + playbackImageBytes >
+            playbackLimit*playbackFrameBytes) return true;
+        auto heap = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        auto desc = makeBufferDesc(bytes);
+        PlaybackSlot slot = {};
+        if (FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&slot.vertices)))) {
+            releasePlaybackCache();
+            playbackFrameBytes = (bytes + 65535ull) & ~65535ull;
+            playbackAllocationFailed = true;
+            return true;
+        }
+        slot.key = key;
+        pendingPlaybackSlot = static_cast<int>(playbackSlots.size());
+        pendingPlaybackFill = true;
+        playbackSlots.push_back(std::move(slot));
+        return true;
+    }
+
+    void supersedePlaybackUpload(const RtxVertex* verts, uint32_t count) {
+        if (pendingPlaybackSlot < 0 || !verts) return;
+        // A second update arrived before the first was submitted. Merge
+        // from the CPU mirror, never from an uninitialized cache allocation.
+        if (pendingPlaybackFill) playbackSlots.pop_back();
+        pendingPlaybackSlot = -1;
+        pendingPlaybackFill = false;
+        std::memcpy(dynVbStagingPtr, verts, size_t(count)*sizeof(RtxVertex));
+        dynStagingSeeded = true;
+    }
+
     RtxVertex* beginDynamicStaging(const RtxVertex* seedVerts, uint32_t expectedCount) {
         if (!available || !hasScene || expectedCount == 0 || expectedCount != dynVertCount) return nullptr;
         if (!dynVbStaging || !dynVbStagingPtr || expectedCount > dynVbStagingCap || !dynBlasScratch || dynBlasRecords.empty() || !tlasBuf || !tlasScratch || !tlasInstUpload) {
             return nullptr;
         }
+        supersedePlaybackUpload(seedVerts, expectedCount);
         if (!dynStagingSeeded && seedVerts) {
             std::memcpy(dynVbStagingPtr, seedVerts, static_cast<size_t>(expectedCount) * sizeof(RtxVertex));
             dynStagingSeeded = true;
@@ -6785,6 +7282,7 @@ struct RtxEngine::Impl {
             return false;
         }
 
+        supersedePlaybackUpload(dynVerts, count);
         uint32_t sStart = 0u;
         uint32_t sCount = count;
         if (dirtyCount > 0u && dirtyStart + dirtyCount <= count) {
@@ -7005,13 +7503,29 @@ struct RtxEngine::Impl {
 
         auto bToCopy = makeTransition(vbBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         cl->ResourceBarrier(1, &bToCopy);
-        cl->CopyBufferRegion(vbBuf.Get(), dstOff, dynVbStaging.Get(), srcOff, dynBytes);
+        ID3D12Resource* source = dynVbStaging.Get();
+        if (pendingPlaybackSlot >= 0) {
+            source = playbackSlots[pendingPlaybackSlot].vertices.Get();
+            if (pendingPlaybackFill) {
+                cl->CopyBufferRegion(source,0,dynVbStaging.Get(),0,uint64_t(dynVertCount)*sizeof(RtxVertex));
+                auto ready = makeTransition(source,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                cl->ResourceBarrier(1,&ready);
+            }
+            pendingPlaybackSlot = -1;
+            pendingPlaybackFill = false;
+        }
+        cl->CopyBufferRegion(vbBuf.Get(), dstOff, source, srcOff, dynBytes);
         auto bToSrv = makeTransition(vbBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         cl->ResourceBarrier(1, &bToSrv);
 
         bool didBlasRefit = false;
         if (!pendingDynUvOnly) {
+            // Bounds are inclusive, global vertex indices. The staging range
+            // is local to the dynamic stream and has an exclusive end.
+            const uint32_t firstDirty = dynVertStart + pendingDynStart;
             for (const auto& dr : dynBlasRecords) {
+                if (dr.maxVert < firstDirty || dr.minVert >= firstDirty + pendingDynCount) continue;
+                didBlasRefit = true;
                 D3D12_RAYTRACING_GEOMETRY_DESC gd = {};
                 gd.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
                 gd.Flags = dr.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
@@ -7045,8 +7559,7 @@ struct RtxEngine::Impl {
                 };
                 cl->ResourceBarrier(2, uavBars);
             }
-            didBlasRefit = true;
-            if (rebuildTlas) {
+            if (didBlasRefit && rebuildTlas) {
                 recordTlasRebuildInline(cl);
             }
         }
@@ -7201,6 +7714,20 @@ struct RtxEngine::Impl {
         return true;
     }
 
+    // With two textures the previous submission can be displayed while
+    // this one runs. Put the shared fence signal BEFORE current work only
+    // when presenting the previous texture. This keeps GL and DX signals
+    // monotonic even when the old texture is consumed immediately.
+    uint64_t submitPlayback(ID3D12CommandList* list, bool previous) {
+        const auto wait = pendingGlInteropFenceVal.load(std::memory_order_acquire);
+        if (wait) queue->Wait(interopFence.Get(), wait);
+        const auto done = interopFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (previous) queue->Signal(interopFence.Get(), done);
+        queue->ExecuteCommandLists(1, &list);
+        if (!previous) queue->Signal(interopFence.Get(), done);
+        return done;
+    }
+
     bool renderFrame(
         const RtxFrameParams& params,
         const std::vector<RtxLight>& lights,
@@ -7229,6 +7756,10 @@ struct RtxEngine::Impl {
             waitGpu();
         }
 
+        if(!params.waveMode && wave.capacity && !params.inPlayback){
+            for(auto& buf : wave.buffers) buf.Reset();
+            wave.capacity=0; wave.valid=false;
+        }
         // Decide whether NVIDIA DLSS 4.5+ Ray Reconstruction (RR2), Super Resolution (SR), or Frame Generation (DLSS-G) is active.
         // Keep the single cached DLSS handle intact across orbit start/stop (zero extra VRAM, zero NGX stalls!).
         const bool fastOrbit = params.inInteraction && (params.orbitBoostMode >= 1u);
@@ -7519,9 +8050,10 @@ struct RtxEngine::Impl {
         cb.height = height;
         cb.sampleIndex = sampleIdx;
         cb.sppThisFrame = spp;
+        const bool reducedRays = params.inInteraction && !params.fullPlaybackQuality;
         cb.maxBounces = fastOrbit
             ? std::clamp(params.maxBounces, 1u, 3u)
-            : (params.inInteraction
+            : (reducedRays
                 ? std::clamp(params.maxBounces, 1u, 3u)
                 : std::clamp(params.maxBounces, 1u, 14u));
         cb.lightCount = lCount;
@@ -7534,8 +8066,8 @@ struct RtxEngine::Impl {
         cb.skyCameraVis = params.skyCameraVis;
         cb.onlyArnoldPrimary = params.onlyArnoldPrimary;
         cb.indirectClamp = params.indirectClamp;
-        cb.maxDiffDepth = params.inInteraction ? std::min(params.maxDiffDepth, 1u) : params.maxDiffDepth;
-        cb.maxSpecDepth = params.inInteraction ? std::min(params.maxSpecDepth, 1u) : params.maxSpecDepth;
+        cb.maxDiffDepth = reducedRays ? std::min(params.maxDiffDepth, 1u) : params.maxDiffDepth;
+        cb.maxSpecDepth = reducedRays ? std::min(params.maxSpecDepth, 1u) : params.maxSpecDepth;
         const bool volActive = (params.volFogMode != 0u) || hasAnyVolumeMesh;
         cb.useDlss = (useTemporalUpscale || wantDlssFg || params.fgUseSceneMotion || volActive) ? 1u : 0u;
         std::memcpy(cb.prevViewProj, hasPrevFrame ? prevFrameViewProj : params.viewProj, sizeof(cb.prevViewProj));
@@ -7543,7 +8075,7 @@ struct RtxEngine::Impl {
         cb.jitterOffset[1] = jitterY;
         cb.maxTransDepth = fastOrbit
             ? std::clamp(params.maxTransDepth, 0u, 3u)
-            : (params.inInteraction
+            : (reducedRays
                 ? std::clamp(params.maxTransDepth, 0u, 4u)
                 : std::clamp(params.maxTransDepth, 0u, 12u));
         cb.maxVolumeDepth = std::clamp(params.maxVolumeDepth, 0u, 8u);
@@ -7560,14 +8092,14 @@ struct RtxEngine::Impl {
         std::memcpy(cb.volFogGroundN, params.volFogGroundN, sizeof(cb.volFogGroundN));
         cb.volFogSamples = fastOrbit
             ? 1u
-            : (params.inInteraction
+            : (reducedRays
                 ? std::clamp(params.volFogSamples, 1u, 2u)
                 : std::clamp(params.volFogSamples, 1u, 12u));
         cb.skyVolumeScale = std::max(params.skyVolumeScale, 0.0f);
         cb.lightLinkObjCount = std::min(params.lightLinkObjCount, kMaxLightLinkObjs);
         cb.lightBlockerCount = std::min(params.lightBlockerCount, kMaxLightBlockers);
         cb.sceneFlags = (hasAnyNonOpaqueOrTrans ? 1u : 0u)
-                      | (params.inInteraction ? 2u : 0u)
+                      | (reducedRays ? 2u : 0u)
                       | (fastOrbit ? 4u : 0u)
                       | (hasAnyVolumeMesh ? 8u : 0u)
                       | (frameHasPrevDyn ? 16u : 0u)
@@ -7658,7 +8190,7 @@ struct RtxEngine::Impl {
         if (wantZeroCopy) {
             const uint32_t zcColW = useTemporalUpscale ? displayWidth : width;
             const uint32_t zcColH = useTemporalUpscale ? displayHeight : height;
-            const bool zcPingPong = params.asyncZeroCopyPingPong;
+            const bool zcPingPong = params.asyncZeroCopyPingPong || params.playbackPingPong;
             zcColorSlot = ensureSharedTex(interopColorSlots, interopColorNext, zcColW, zcColH, DXGI_FORMAT_R16G16B16A16_FLOAT, zcPingPong, params.asyncHoldColorGen);
             zcDepthSlot = ensureSharedTex(interopDepthSlots, interopDepthNext, width, height, DXGI_FORMAT_R32_FLOAT, zcPingPong, params.asyncHoldDepthGen);
             if (volActive) {
@@ -7694,6 +8226,18 @@ struct RtxEngine::Impl {
             }
         }
 
+        // A resize or resource rebuild can invalidate both old handles.
+        const auto resident = [](const SharedTexSlot (&slots)[2], uint64_t gen) {
+            return gen && (slots[0].generation == gen || slots[1].generation == gen);
+        };
+        const bool presentPrevious = params.playbackPingPong && params.asyncHoldColorGen &&
+            wantZeroCopy && !wantZeroCopyFg && useDlssRr && zcColorSlot && zcDepthSlot &&
+            zcColorSlot->generation != params.asyncHoldColorGen &&
+            zcDepthSlot->generation != params.asyncHoldDepthGen &&
+            resident(interopColorSlots, params.asyncHoldColorGen) &&
+            resident(interopDepthSlots, params.asyncHoldDepthGen) &&
+            (!params.asyncHoldVolGen || (resident(interopVolSlots, params.asyncHoldVolGen) &&
+                (!zcVolSlot || zcVolSlot->generation != params.asyncHoldVolGen)));
         cmdAlloc->Reset();
         cmdList->Reset(cmdAlloc.Get(), nullptr);
 
@@ -7727,6 +8271,12 @@ struct RtxEngine::Impl {
         }
 
         // Fuse all pending material, static UV, dynamic refit, and overlay refit GPU work into THIS single GPU submit!
+        if (pendingMatUpload || !pendingStaticUvPatches.empty()) {
+            playbackImages.clear();
+            playbackImageBytes = 0;
+        }
+        if (pendingDynRefit)
+            playbackPose = pendingPlaybackSlot >= 0 ? playbackSlots[pendingPlaybackSlot].key : 0;
         if (pendingMatUpload) {
             recordPendingMatUpload(cmdList.Get());
         }
@@ -7751,9 +8301,71 @@ struct RtxEngine::Impl {
         ID3D12DescriptorHeap* heaps[] = { descHeap.Get() };
         cmdList->SetDescriptorHeaps(1, heaps);
 
+        const uint64_t imageKey = wantZeroCopy && !wantZeroCopyFg && useDlssRr &&
+            params.inPlayback && playbackPose && playbackLimit && !overlayVertCount &&
+            !params.asyncZeroCopyPingPong && params.dlssFgMultiplier == 1 &&
+            zcColorSlot && zcDepthSlot && (!volActive || zcVolSlot)
+            ? params.playbackImageKey : 0;
+        if (!params.inPlayback) wave.valid=false;
+        if (imageKey) {
+            for (const auto& image : playbackImages) {
+                if (image.state != imageKey || image.pose != playbackPose ||
+                    image.instances != playbackInstances || bool(image.tex[2]) != volActive) continue;
+                ID3D12Resource* dst[] = {zcColorSlot->tex.Get(), zcDepthSlot->tex.Get(),
+                                        volActive ? zcVolSlot->tex.Get() : nullptr};
+                const UINT n = volActive ? 3 : 2;
+                bool compatible = true;
+                for (UINT i=0; i<n; ++i) {
+                    auto a = image.tex[i]->GetDesc(), b = dst[i]->GetDesc();
+                    if (a.Width != b.Width || a.Height != b.Height || a.Format != b.Format)
+                        compatible = false;
+                }
+                if (!compatible) continue;
+                for (UINT i=0; i<n; ++i) {
+                    auto begin = makeTransition(dst[i],D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
+                    cmdList->ResourceBarrier(1,&begin);
+                    cmdList->CopyResource(dst[i],image.tex[i].Get());
+                    auto end = makeTransition(dst[i],D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON);
+                    cmdList->ResourceBarrier(1,&end);
+                }
+                if (FAILED(cmdList->Close())) return false;
+                const auto done = submitPlayback(cmdList.Get(),presentPrevious);
+                outInterop->presentPrevious = presentPrevious;
+                dx12InFlight = true;
+                outInterop->valid = true;
+                outInterop->color = zcColorSlot->toExport();
+                outInterop->depth = zcDepthSlot->toExport();
+                outInterop->hasVolFog = volActive;
+                if (volActive) outInterop->volFog = zcVolSlot->toExport();
+                outInterop->fenceNtHandle = interopFenceHandle;
+                outInterop->fenceGen = interopFenceGen;
+                outInterop->dx12DoneFenceVal = done;
+                outInterop->depthJitterX = image.jitterX;
+                outInterop->depthJitterY = image.jitterY;
+                outRgba16f = nullptr;
+                outColorW = displayWidth;
+                outColorH = displayHeight;
+                outDepth32f = nullptr;
+                outDepthW = width;
+                outDepthH = height;
+                if (outVolFogRgba16f) *outVolFogRgba16f = nullptr;
+                if (outVolW) *outVolW = volActive ? width : 0;
+                if (outVolH) *outVolH = volActive ? height : 0;
+                // Cached images have no live motion/history buffers. Reset
+                // temporal filters before returning to real rendering.
+                hasPrevFrame = lastRtxMvecValid = rtSlots[activeRtSlot].hasVolHistory = false;
+                dlssResetPending = true;
+                sampleIdx = 0;
+                ++playbackReplays;
+                return true;
+            }
+        }
+
         // 1. Dispatch DXR 1.1 Path Tracer
         cmdList->SetPipelineState(ptPso.Get());
-        cmdList->SetComputeRootSignature(ptRootSig.Get());
+        const bool useWave=params.waveMode && params.inPlayback && spp==1 && cb.sampleIndex==0 &&
+            prepareWave(width*height);
+        cmdList->SetComputeRootSignature(useWave ? wave.root.Get():ptRootSig.Get());
         cmdList->SetComputeRootConstantBufferView(0, frameCbBuf->GetGPUVirtualAddress());
         cmdList->SetComputeRootDescriptorTable(1, gpuHandle(kDescTlas));
         cmdList->SetComputeRootDescriptorTable(2, gpuHandle(kDescUavAccum));
@@ -7762,7 +8374,15 @@ struct RtxEngine::Impl {
 
         uint32_t gx = (width + 7u) / 8u;
         uint32_t gy = (height + 7u) / 8u;
-        cmdList->Dispatch(gx, gy, 1);
+        if(useWave) dispatchWave(params,cb,lights,gx,gy);
+        else {
+            wave.valid=false;
+            waveReuse.store(0); waveSamples.store(0);
+            for(auto& count:waveQueueCounts) count.store(0);
+            wave.stamps=0;
+            waveStats.store(params.waveMode ? 512u:0u);
+            cmdList->Dispatch(gx, gy, 1);
+        }
 
         // Transition PT outputs to SRV for split diffuse/specular denoise (plus motionVecTex when volActive!)
         RtSlot& rt = rtSlots[activeRtSlot];
@@ -8142,6 +8762,8 @@ struct RtxEngine::Impl {
             cmdList->ResourceBarrier(static_cast<UINT>(bCopyIn.size()), bCopyIn.data());
 
             if (doZeroCopyNow) {
+                savePlaybackImage(imageKey,compDepthJitterX,compDepthJitterY,targets.outTex.Get(),
+                                  rt.compDepthTex.Get(),volActive ? finalVolTex : nullptr);
                 cmdList->CopyResource(zcColorSlot->tex.Get(), targets.outTex.Get());
                 cmdList->CopyResource(zcDepthSlot->tex.Get(), rt.compDepthTex.Get());
                 if (volActive && finalVolTex && zcVolSlot) {
@@ -8213,15 +8835,14 @@ struct RtxEngine::Impl {
             cmdList->Close();
             ID3D12CommandList* lists[] = { cmdList.Get() };
             if (doZeroCopyNow) {
-                const uint64_t glWaitVal = pendingGlInteropFenceVal.load(std::memory_order_acquire);
-                if (glWaitVal > 0) {
-                    queue->Wait(interopFence.Get(), glWaitVal);
-                }
-                queue->ExecuteCommandLists(1, lists);
-                uint64_t dxDone = 0ull;
-                if (!wantZeroCopyFg) {
-                    dxDone = interopFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
-                    queue->Signal(interopFence.Get(), dxDone);
+                uint64_t dxDone = 0;
+                if (wantZeroCopyFg) {
+                    const auto wait = pendingGlInteropFenceVal.load(std::memory_order_acquire);
+                    if (wait) queue->Wait(interopFence.Get(),wait);
+                    queue->ExecuteCommandLists(1,lists);
+                } else {
+                    dxDone = submitPlayback(cmdList.Get(),presentPrevious);
+                    outInterop->presentPrevious = presentPrevious;
                 }
                 dx12InFlight = true;
                 dlssOutputReady = true;
@@ -8866,6 +9487,26 @@ bool RtxEngine::updateDynamicAndOverlay(
 bool RtxEngine::updateDynamicVertices(const RtxVertex* dynVerts, uint32_t dynVertCount, uint32_t dirtyStart, uint32_t dirtyCount, bool uvOnly) {
     if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();
     return m_impl->updateDynamicVertices(dynVerts, dynVertCount, dirtyStart, dirtyCount, uvOnly);
+}
+bool RtxEngine::preparePlaybackCache(uint32_t count) {
+    return m_impl && m_impl->preparePlaybackCache(count);
+}
+bool RtxEngine::updatePlaybackVertices(const RtxVertex* v,uint32_t n,uint64_t key,uint32_t start,uint32_t length) {
+    return m_impl && m_impl->updatePlaybackVertices(v,n,key,start,length);
+}
+void RtxEngine::releasePlaybackCache() {
+    if (m_impl) m_impl->releasePlaybackCache();
+}
+std::string RtxEngine::playbackCacheStats() const {
+    if (!m_impl) return "cache=off";
+    const auto& m = *m_impl;
+    std::ostringstream out;
+    out << "cache=" << (m.playbackLimit ? "on" : "off") << " frames=" << m.playbackSlots.size()
+        << "/" << m.playbackLimit << " surplusMiB=" << (m.playbackHeadroom >> 20)
+        << " usedMiB=" << ((m.playbackFrameBytes*m.playbackSlots.size()+m.playbackImageBytes) >> 20)
+        << " images=" << m.playbackImages.size() << " replay=" << m.playbackReplays
+        << " hits=" << m.playbackHits << " misses=" << m.playbackMisses;
+    return out.str();
 }
 RtxVertex* RtxEngine::beginDynamicStaging(const RtxVertex* seedVerts, uint32_t expectedCount) {
     if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();

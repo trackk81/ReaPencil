@@ -2409,6 +2409,8 @@ def _build_post_process_widget(parent=None):
                 return
             try:
                 cmds = _maya_cmds()
+                if cmds.play(q=True, state=True):
+                    return  # GPU values still follow the Maya time callback.
                 info = read_camera_dof()
                 stamp = (cmds.currentTime(q=True), info, get_settings())
                 if stamp != self._last_ui:

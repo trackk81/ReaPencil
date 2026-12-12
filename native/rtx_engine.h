@@ -341,6 +341,11 @@ struct RtxFrameParams {
     uint32_t lightLinkObjCount = 0;   // 0=off (all lights illuminate all objects); >0=per-obj 256-bit mask in gLightLinkMasks
     uint32_t lightBlockerCount = 0;   // number of active aiLightBlocker entries in gLightBlockers (0..64)
     // NVIDIA DLSS Frame Generation (Playback-only Multi Frame Generation)
+    uint32_t waveMode = 0;
+    double waveTime = 0;
+    uint64_t waveLighting = 0;
+    uint64_t playbackImageKey = 0; // Validated camera, timeline, lights and scene revisions
+    bool fullPlaybackQuality = false; // Preserve ray budgets while keeping temporal motion handling.
     bool inPlayback = false;          // true during Maya timeline playback
     uint32_t dlssFgMultiplier = 1;    // 1=Off, 2..6=total frame multiplier (generates M-1 intermediate frames)
     bool dlssFgReset = false;         // true on playback start / loop wrap / scrub jump / discontinuity
@@ -373,6 +378,7 @@ struct RtxFrameParams {
     float toonLightDirFlags[4][4] = {};
     float toonLightColorLum[4][4] = {};
     // Double-buffered ping-pong DX12 <-> OpenGL Zero-Copy slot selection for decoupled background async worker
+    bool playbackPingPong = false; // Protect the last submitted color/depth/fog set.
     bool asyncZeroCopyPingPong = false;
     uint64_t asyncHoldColorGen = 0ull;
     uint64_t asyncHoldDepthGen = 0ull;
@@ -398,6 +404,7 @@ struct RtxSharedTexExport {
 static constexpr uint32_t kRtxFgMaxGenFrames = 5u; // up to 6x (5 AI frames + 1 real frame)
 
 struct RtxInteropFrame {
+    bool presentPrevious = false;
     bool valid = false;
     bool hasVolFog = false;
     RtxSharedTexExport color;         // DXGI_FORMAT_R16G16B16A16_FLOAT
@@ -501,6 +508,10 @@ public:
     bool updateDynamicVertices(const RtxVertex* dynVerts, uint32_t dynVertCount, uint32_t dirtyStart = 0u, uint32_t dirtyCount = 0u, bool uvOnly = false);
     // Direct L1-hot parallel worker staging: returns mapped GPU UPLOAD staging pointer (seeded on first use)
     // so worker threads can scatter dirty 4K-vert chunks straight into staging with zero extra main-thread memcpy!
+    bool preparePlaybackCache(uint32_t count);
+    bool updatePlaybackVertices(const RtxVertex* vertices, uint32_t count, uint64_t signature, uint32_t dirtyStart, uint32_t dirtyCount);
+    void releasePlaybackCache();
+    std::string playbackCacheStats() const;
     RtxVertex* beginDynamicStaging(const RtxVertex* seedVerts, uint32_t expectedCount);
     bool commitDynamicStaging(uint32_t expectedCount, uint32_t dirtyStart, uint32_t dirtyCount, bool uvOnly = false);
     RtxVertex* beginOverlayStaging(const RtxVertex* seedVerts, uint32_t expectedCount);

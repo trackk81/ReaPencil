@@ -70,6 +70,10 @@
 #include <maya/MMatrixArray.h>
 #include <maya/MObjectHandle.h>
 #include <maya/MNodeMessage.h>
+#include <maya/MFnArrayAttrsData.h>
+#include <maya/MFnMatrixData.h>
+#include <maya/MVectorArray.h>
+#include <maya/MDoubleArray.h>
 #include <maya/MPlug.h>
 #include <maya/MPlugArray.h>
 #include <maya/MPoint.h>
@@ -937,6 +941,10 @@ static bool gRtxActiveThisFrame = false;
 // change VP2 must rebuild its selection buffers before the next pick.
 static bool gRtxRefreshPickGeometry = false;
 static reatoon_rtx::RtxEngine gRtxEngine;
+static unsigned gWaveMode = 0;
+extern "C" __declspec(dllexport) void rp_toon_wave_mode(unsigned mode) {
+    gWaveMode = mode<=4 ? mode:0;
+}
 static unsigned gRtxUploadedRev = ~0u;
 static unsigned gRtxUploadedGeomGen = ~0u;
 static uint64_t gRtxUploadedVisHash = 0ull;
@@ -1258,6 +1266,7 @@ struct RtxLiveInstancerBinding {
     unsigned lastBucketRev = ~0u;
     MCallbackId dirtyCallback = 0;
     uint64_t inputRevision = 0;
+    uint64_t playbackSignature = 0;
     unsigned geomGeneration = ~0u;
 };
 static std::unordered_map<std::string, RtxProxyAssetData> gRtxPendingProxyAssets;
@@ -1300,6 +1309,7 @@ static uint32_t gRtxUpscaler = 0; // 0 = DLSS, 1 = FSR, 2 = XeSS.
 static uint64_t gFsrFgPresented = 0;
 static uint32_t gRtxDlssMode = 4;    // 0=Off, 1=DLAA(100%), 2=Quality(67%), 3=Balanced(58%), 4=Performance(50%), 5=UltraPerf(33%)
 static uint32_t gRtxDlssFgMode = 0;  // 0=Off, 1=Auto (Match Display Hz), 2=2x, 3=3x, 4=4x, 5=5x, 6=6x (Playback only)
+static int gPlaybackMode = 0; // 0 Quality, 1 Balanced, 2 Performance
 static uint32_t gRtxOrbitBoostMode = 1; // 0=Off (full quality), 1=Fast Orbit (fast rays, 0 extra VRAM), 2=Hybrid 120fps (Fast Orbit + Async 3D Reprojection)
 static int gRtxForceInteractionMode = -1; // -1=auto, 0=force off, 1=force interactive+fastMotion (test hook)
 static int gRtxForcePlaybackMode = -1;    // -1=auto (MAnimControl::isPlaying), 0=force off, 1=force on (test hook)
@@ -1507,6 +1517,20 @@ struct PostProcessParams {
     float fogAffectBackground = 0.0f;
 };
 static PostProcessParams gPostProcess;
+static bool gPlaybackOverlap = true;
+struct PlaybackSubmission {
+    reatoon_rtx::RtxInteropFrame textures;
+    reatoon_rtx::RtxFrameParams params;
+    PostProcessParams post;
+    CameraDofState lens;
+    double time = 0;
+    uint64_t state = 0;
+};
+static PlaybackSubmission gSubmittedPlayback;
+static bool gShowingPrevious = false;
+static PostProcessParams gDisplayedPost;
+static CameraDofState gDisplayedLens;
+static float gDisplayedFov = 0.f;
 static std::string gPostDiagStr;
 
 static constexpr int kPostBloomMips = 5;
@@ -2742,6 +2766,8 @@ struct FrameProfileStats {
     double visHashMs = 0.0;
     double staticHashMs = 0.0;
     double dynCpuMs = 0.0;
+    uint32_t playbackDlss = 0;
+    bool playbackFullRays = false;
     double rtxSyncMs = 0.0;
     double basePassMs = 0.0;
     double toonPassMs = 0.0;
@@ -9667,9 +9693,8 @@ static uint64_t computeMeshQuickHash(const MDagPath& path) {
 }
 
 // Fast deterministic 4-way unrolled + parallel raw-point hasher (~0.08ms for 450K verts vs ~3ms sequential!)
-static uint64_t hashRawPointsFast(const float* rawPts, uint32_t nPts, uint64_t seed) {
-    if (!rawPts || nPts == 0u) return seed;
-    const size_t nFloats = static_cast<size_t>(nPts) * 3u;
+static uint64_t hashStreamWords(const float* rawPts, size_t nFloats, uint64_t seed) {
+    if (!rawPts || !nFloats) return seed;
     const size_t n64 = nFloats / 2u;
     const uint64_t* p64 = reinterpret_cast<const uint64_t*>(rawPts);
     auto hashSlice = [&](size_t s, size_t e, uint64_t init) -> uint64_t {
@@ -9718,6 +9743,10 @@ static uint64_t hashRawPointsFast(const float* rawPts, uint32_t nPts, uint64_t s
 }
 
 // Exact full-mesh pose + deformation fingerprint: worldMatrix + ALL raw vertex positions + counts (~0.003ms / 10K verts)
+static uint64_t hashRawPointsFast(const float* rawPts, uint32_t nPts, uint64_t seed) {
+    return hashStreamWords(rawPts, size_t(nPts)*3u, seed);
+}
+
 static uint64_t computeMeshPoseHash(const MDagPath& path, uint32_t& outNPts, uint32_t& outNPolys, MMatrix* outWorldMat = nullptr) {
     outNPts = 0;
     outNPolys = 0;
@@ -10709,8 +10738,79 @@ static bool isInstancerWorldMatSame(const RtxLiveInstancerBinding& li, double ou
     return same;
 }
 
+// Particle time evaluation dirties inputPoints even when all transforms are constant.
+// Compare the evaluated arrays and prototype matrices, not the timeline dirty flag.
+static uint64_t playbackInstanceSignature(const MDagPath& path) {
+    MStatus st;
+    MFnDependencyNode node(path.node(), &st);
+    if (!st || readBoolPlug(node, "cycle", true)) return 0;
+    auto points = node.findPlug("inputPoints", true, &st);
+    if (!st) return 0;
+    MObject data = points.asMObject(&st);
+    if (!st || data.isNull()) return 0;
+    MFnArrayAttrsData arrays(data, &st);
+    if (!st) return 0;
+    auto names = arrays.list(&st);
+    if (!st || !names.length()) return 0;
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](double value) {
+        uint64_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        h = (h ^ bits) * 1099511628211ull;
+    };
+    for (unsigned i=0; i<names.length(); ++i) {
+        const auto& name = names[i];
+        // In non-cycling mode age does not drive object selection.
+        if (name == "age") continue;
+        for (const char* p=name.asChar(); *p; ++p) h = (h ^ static_cast<unsigned char>(*p)) * 1099511628211ull;
+        MFnArrayAttrsData::Type type;
+        if (!arrays.checkArrayExist(name,type,&st) || !st) return 0;
+        mix(type);
+        if (type == MFnArrayAttrsData::kVectorArray) {
+            const auto values = arrays.vectorArray(name,&st);
+            if (!st) return 0;
+            mix(values.length());
+            for (unsigned j=0;j<values.length();++j) {
+                const auto& v=values[j];
+                mix(v.x); mix(v.y); mix(v.z);
+            }
+        } else if (type == MFnArrayAttrsData::kDoubleArray) {
+            const auto values = arrays.doubleArray(name,&st);
+            if (!st) return 0;
+            mix(values.length());
+            for (unsigned j=0;j<values.length();++j) mix(values[j]);
+        } else if (type == MFnArrayAttrsData::kIntArray) {
+            const auto values = arrays.intArray(name,&st);
+            if (!st) return 0;
+            mix(values.length());
+            for (unsigned j=0;j<values.length();++j) mix(values[j]);
+        } else return 0;
+    }
+    auto hierarchy = node.findPlug("inputHierarchy",true,&st);
+    if (!st) return 0;
+    unsigned count = hierarchy.numElements(&st);
+    if (!st || !count) return 0;
+    for (unsigned j=0;j<count;++j) {
+        auto plug = hierarchy.elementByPhysicalIndex(j,&st);
+        if (!st) return 0;
+        mix(plug.logicalIndex());
+        auto matrix = plug.asMObject(&st);
+        if (!st) return 0;
+        MFnMatrixData md(matrix,&st);
+        if (!st) return 0;
+        MMatrix m = md.matrix(&st);
+        if (!st) return 0;
+        for (int r=0;r<4;++r) for(int k=0;k<4;++k) mix(m(r,k));
+    }
+    for (const char* a : {"rotationOrder","rotationAngleUnits","levelOfDetail"}) {
+        auto control = node.findPlug(a,true,&st);
+        if (st) mix(control.asInt());
+    }
+    return h;
+}
+
 static bool allLiveInstancersConfirmedStatic() {
-    if (gRtxLiveInstancers.empty()) return false;
+    if (gRtxLiveInstancers.empty() || isPlaybackActive()) return false;
     for (const auto& li : gRtxLiveInstancers) {
         if (!li.instancerPath.isValid() || !li.hasCache || !li.confirmedStatic || li.lastBucketRev != gBucketRevision ||
             li.inputRevision != gInstanceInputRevision.load() || li.geomGeneration != gSceneGeomGeneration) {
@@ -10848,8 +10948,12 @@ static void collectLiveInstances(
         const bool unchanged = li.inputRevision == revision && li.geomGeneration == gSceneGeomGeneration;
         // A new opacity or displacement bucket alone doesn't move particles.
         const bool sameFrame = li.dirtyCallback && li.lastEvalTime == curTimeVal;
-        if (li.hasCache && wmSame && unchanged &&
-            (sameFrame || (li.confirmedStatic && li.lastBucketRev == gBucketRevision))) {
+        const bool playback = isPlaybackActive();
+        const uint64_t signature = playback ? playbackInstanceSignature(li.instancerPath) : 0;
+        const bool reusePlayback = signature && signature == li.playbackSignature &&
+                                   li.lastBucketRev == gBucketRevision;
+        if (li.hasCache && wmSame && (reusePlayback ||
+            (!playback && unchanged && (sameFrame || (li.confirmedStatic && li.lastBucketRev == gBucketRevision))))) {
             outHash ^= li.cachedHash;
             outInsts.insert(outInsts.end(), li.cachedDescs.begin(), li.cachedDescs.end());
             continue;
@@ -10922,6 +11026,7 @@ static void collectLiveInstances(
             li.confirmedStatic = false;
         }
         std::memcpy(li.lastWorldMat, curWm, sizeof(li.lastWorldMat));
+        li.playbackSignature = signature;
         li.inputRevision = revision;
         li.geomGeneration = gSceneGeomGeneration;
         li.lastEvalTime = curTimeVal;
@@ -11300,6 +11405,7 @@ static bool syncRtxSceneFromMaya(
     auto tVisStart = std::chrono::steady_clock::now();
     const double curTimeNow = MAnimControl::currentTime().value();
     const bool playingNow = isPlaybackActive();
+    if (!playingNow && !gRtxAsync.isBusy()) gRtxEngine.releasePlaybackCache();
     const bool timeChangedNow = (curTimeNow != gLastRtxSyncTime);
     const bool cleanThrottleEligible =
         gRtxUploadedHasAnyMesh &&
@@ -11846,7 +11952,10 @@ static bool syncRtxSceneFromMaya(
         bool ovPosChanged = false, ovUvChanged = false;
         uint32_t ovStart = 0u, ovCount = 0u;
         auto tRefitStart = std::chrono::steady_clock::now();
-        reatoon_rtx::RtxVertex* directDynStage = (!gRtxAsync.isBusy() && !gRtxDynVerts.empty())
+        const bool cachePlayback = playingNow && MAnimControl::playbackMode() != MAnimControl::kPlaybackOnce &&
+            !gRtxAsync.isBusy() &&
+            gRtxEngine.preparePlaybackCache(uint32_t(gRtxDynVerts.size()));
+        reatoon_rtx::RtxVertex* directDynStage = (!cachePlayback && !gRtxAsync.isBusy() && !gRtxDynVerts.empty())
             ? gRtxEngine.beginDynamicStaging(gRtxDynVerts.data(), static_cast<uint32_t>(gRtxDynVerts.size()))
             : nullptr;
         int dynRes = updateMeshBindingsCpu(gRtxDynBindings, gRtxDynVerts, selectedStaticKeys, false, dynPosChanged, dynUvChanged, dirtyStart, dirtyCount, hasIsoFilter, &isoKeys, directDynStage);
@@ -11863,7 +11972,13 @@ static bool syncRtxSceneFromMaya(
         } else {
             if (dynRes == 1 && (dynPosChanged || dynUvChanged)) {
                 gRtxAsync.waitIdle();
-                bool okDyn = directDynStage
+                // Cache the fully evaluated stream, including UV, normals and
+                // displacement. A changed pose at the same time cannot reuse stale data.
+                bool okDyn = cachePlayback && dynPosChanged
+                    ? gRtxEngine.updatePlaybackVertices(gRtxDynVerts.data(), uint32_t(gRtxDynVerts.size()),
+                        hashStreamWords(reinterpret_cast<const float*>(gRtxDynVerts.data()),
+                            gRtxDynVerts.size()*sizeof(reatoon_rtx::RtxVertex)/4u, 0x3245ad7a166451ffull), dirtyStart, dirtyCount)
+                    : directDynStage
                     ? gRtxEngine.commitDynamicStaging(static_cast<uint32_t>(gRtxDynVerts.size()), dirtyStart, dirtyCount, !dynPosChanged)
                     : gRtxEngine.updateDynamicVertices(gRtxDynVerts.data(), static_cast<uint32_t>(gRtxDynVerts.size()), dirtyStart, dirtyCount, !dynPosChanged);
                 if (okDyn) {
@@ -11930,6 +12045,7 @@ static bool syncRtxSceneFromMaya(
                         << " rigid=" << gRtxLiveRigidMeshes.size()
                         << " proxies=" << gRtxLiveProxies.size()
                         << " instancers=" << gRtxLiveInstancers.size();
+                    if (playingNow) oss << " " << gRtxEngine.playbackCacheStats();
                     gRtxPerfLog = oss.str();
                 } else {
                     gRtxConsecDeformFrames = 0u;
@@ -13870,6 +13986,24 @@ public:
             fp.cameraViewId = gCameraViewId;
             fp.dlssMode = gRtxDlssMode;
             fp.orbitBoostMode = gRtxOrbitBoostMode;
+            // Only interactive timeline playback may override the per-frame
+            // parameters. Keep the saved upscaler and render settings untouched.
+            if (isPlaying && isInteractive) {
+                fp.orbitBoostMode = 0u; // Camera orbit settings are independent of playback.
+                fp.fullPlaybackQuality = (gPlaybackMode == 0);
+                // Preserve Off and DLAA. A saved Performance setting is for
+                // editing and must not cap the two higher quality presets.
+                if (gPlaybackMode != 2 && fp.upscaler == 0u && fp.dlssMode > 2u)
+                    fp.dlssMode = 2u;
+            }
+            if (isPlaying && isInteractive && gPlaybackMode == 2) {
+                fp.orbitBoostMode = 1u;
+                if (gRtxUpscaler == 0u && fp.dlssMode > 0u && fp.dlssMode < 4u)
+                    fp.dlssMode = 4u;
+            }
+
+            gFrameProf.playbackDlss = fp.dlssMode;
+            gFrameProf.playbackFullRays = fp.fullPlaybackQuality;
 
             // Track Maya timeline playback cadence & discontinuities for DLSS Frame Generation
             // (Skip when FullViewportFgPass owns FG on this frame so playback cadence is never double-counted!)
@@ -13923,6 +14057,8 @@ public:
             gRtxPrevFrameFastMotion = inFastMotion;
             fp.inInteraction = inFastMotion;
             fp.inPlayback = isPlaying;
+            fp.waveMode = isPlaying ? gWaveMode : 0;
+            fp.waveTime = curTimelineVal;
             fp.targetSamples = gRtxTargetSamples;
             fp.indirectClamp = 30.0f;
 
@@ -13948,7 +14084,7 @@ public:
 
             // Dynamic Resolution (50% during drag when DLSS & DLSS-FG are off; 40% when Orbit Boost is active & DLSS is off)
             bool dlssActive = (!gUseRaytracedDofThisFrame) &&
-                              (((gRtxDlssMode >= 1u && gRtxDlssMode <= 5u &&
+                              (((fp.dlssMode >= 1u && fp.dlssMode <= 5u &&
                                  (gRtxUpscaler ? ((gRtxUpscaler != 1u || !gRtxCamIsOrtho) && gRtxEngine.upscalerStatus(gRtxUpscaler) >= 0)
                                                : gRtxEngine.isDlssAvailable())) ||
                                 (gRtxUpscaler == 0u && gRtxDenoise && gRtxDenoiseMode == 3u && gRtxEngine.isDlssRrAvailable())) &&
@@ -13968,7 +14104,7 @@ public:
             } else {
                 fp.sppThisFrame = gRtxSppIdle;
             }
-            useHalfRes = (!dlssActive) && (!dlssFgActive) && isInteractive && (gRtxDynamicResEnabled || gRtxOrbitBoostMode >= 1u) && inFastMotion && vw >= 256 && vh >= 256;
+            useHalfRes = !fp.fullPlaybackQuality && (!dlssActive) && (!dlssFgActive) && isInteractive && (gRtxDynamicResEnabled || gRtxOrbitBoostMode >= 1u) && inFastMotion && vw >= 256 && vh >= 256;
             float dynScale = (gRtxOrbitBoostMode >= 1u) ? 0.40f : 0.50f;
             uint32_t rw = useHalfRes ? static_cast<uint32_t>(std::max(static_cast<int>(vw * dynScale), 64)) : static_cast<uint32_t>(vw);
             uint32_t rh = useHalfRes ? static_cast<uint32_t>(std::max(static_cast<int>(vh * dynScale), 64)) : static_cast<uint32_t>(vh);
@@ -14093,6 +14229,7 @@ public:
                 }
             }
             if (!rtxLights.empty()) {
+                if (fp.waveMode) fp.waveLighting=hashBytes64(0,rtxLights.data(),rtxLights.size()*sizeof(reatoon_rtx::RtxLight));
                 curRtxStateHash = hashBytes64(curRtxStateHash, rtxLights.data(), rtxLights.size() * sizeof(reatoon_rtx::RtxLight));
             }
             if (fp.lightBlockerCount > 0u) {
@@ -14119,11 +14256,59 @@ public:
                 !gRtxLastFrameHalfRes && !gRtxLastFrameReprojected &&
                 (gRtxEngine.sampleCount() >= effTargetSamples);
 
+            // Cache pre-composite output only. Post effects, selection and UI still
+            // run live. No reuse when FG needs fresh motion or mesh lights animate.
+            if (isPlaying && isInteractive && !gUseFullViewportFgThisFrame &&
+                !dlssFgActive && gRtxMeshLightTris.empty() && !gRtxPendingMatUpload &&
+                fp.upscaler == 0 && fp.fullPlaybackQuality &&
+                MAnimControl::playbackMode() != MAnimControl::kPlaybackOnce) {
+                // gSceneGeomGeneration also advances on shadow invalidation at
+                // every time change. The engine checks the actual vertex stream
+                // and instance descriptors, and clears images on scene uploads.
+                uint64_t key = 1469598103934665603ULL;
+                auto append = [&key](const void* data, size_t length) {
+                    const auto* p = static_cast<const unsigned char*>(data);
+                    for (size_t i=0;i<length;++i) key = (key ^ p[i])*1099511628211ULL;
+                };
+                append(&curTimelineVal,sizeof(curTimelineVal));
+                append(&fp.waveMode,sizeof(fp.waveMode));
+                append(&gBucketRevision,sizeof(gBucketRevision));
+                append(&gMaterialRevision,sizeof(gMaterialRevision));
+                append(&gRtxProxyRevision,sizeof(gRtxProxyRevision));
+                append(&gRtxLightLinkHash,sizeof(gRtxLightLinkHash));
+                append(&vw,sizeof(vw));
+                append(&vh,sizeof(vh));
+                // Only defined shading inputs, never object padding or FG timing.
+                auto field = [&append](const auto& value) { append(&value,sizeof(value)); };
+                field(fp.viewProj); field(fp.camPos); field(fp.cameraViewId);
+                field(fp.skyInvRot); field(fp.skyColorTint); field(fp.skyIntensity);
+                field(fp.skyDiffScale); field(fp.skySpecScale); field(fp.skyCameraVis);
+                field(fp.onlyArnoldPrimary); field(fp.maxBounces); field(fp.maxDiffDepth);
+                field(fp.maxSpecDepth); field(fp.maxTransDepth); field(fp.maxVolumeDepth);
+                field(fp.sppThisFrame); field(fp.indirectClamp); field(fp.dlssMode);
+                field(fp.volFogMode); field(fp.volFogDensity); field(fp.volFogAniso);
+                field(fp.volFogAtten); field(fp.volFogColor); field(fp.volFogMaxDist);
+                field(fp.volFogAttenColor); field(fp.volFogHeight); field(fp.volFogGroundPt);
+                field(fp.volFogAffectCam); field(fp.volFogGroundN); field(fp.volFogSamples);
+                field(fp.skyVolumeScale); field(fp.lightLinkObjCount); field(fp.lightBlockerCount);
+                field(fp.dofFocusDist); field(fp.dofApertureRadius); field(fp.dofBlades);
+                field(fp.dofRotationRad); field(fp.dofCurvature); field(fp.dofAspectRatio);
+                field(fp.toonLightCount); field(fp.toonEnergyConserving);
+                field(fp.toonShadowDensity); field(fp.toonCastShadows);
+                field(fp.toonLightDirFlags); field(fp.toonLightColorLum);
+                append(rtxLights.data(),rtxLights.size()*sizeof(reatoon_rtx::RtxLight));
+                append(gRtxLightBlockers.data(),fp.lightBlockerCount*sizeof(reatoon_rtx::RtxLightBlocker));
+                fp.playbackImageKey = key;
+            }
             // Fast Path A (0.00ms DXR!): Pure 2D Post-Process slider drag, pure mesh selection click, or converged idle repaint
             purePostOrSelReuse = isInteractive && !isPlaying && cachedMatchesScene && !hasAsyncReady &&
                 (convergedNow || inPostEditNow || inSelClickNow);
 
             // Tier-2 Hybrid 120fps Async 3D Depth Reprojection (during active camera orbit when Orbit Boost == 2)
+            // Stationary physical DOF and animated post DOF use different
+            // depth/color layouts. Avoid GL imported textures on idle lens
+            // updates, including background refinements after a camera switch.
+            const bool allowInterop = gGlInterop.isAvailable() && (isPlaying || !gFrameDof.enabled);
             const bool wantHybridAsync = !purePostOrSelReuse
                                       && (gRtxOrbitBoostMode == 2u)
                                       && isInteractive
@@ -14323,7 +14508,7 @@ public:
                     } else {
                         job.fp.sppThisFrame = std::clamp(gRtxSppIdle, 1u, 4u);
                     }
-                    job.tryZeroCopy = gGlInterop.isAvailable();
+                    job.tryZeroCopy = allowInterop;
                     job.fp.asyncZeroCopyPingPong = job.tryZeroCopy;
                     job.fp.asyncHoldColorGen = usedZeroCopy ? interopFrame.color.generation : gRtxActiveColorGen;
                     job.fp.asyncHoldDepthGen = usedZeroCopy ? interopFrame.depth.generation : gRtxActiveDepthGen;
@@ -14369,7 +14554,28 @@ public:
                 gRtxVolFogW = 0;
                 gRtxVolFogH = 0;
 
-                const bool tryZeroCopy = gGlInterop.isAvailable();
+                const bool tryZeroCopy = allowInterop;
+                auto& prev = gSubmittedPlayback;
+                const bool overlap = gPlaybackOverlap && isPlaying && isInteractive && allowInterop &&
+                    rtxOwnsAllShaded && !gUseFullViewportFgThisFrame && gRtxDlssFgMode == 0 &&
+                    !gWireOnShadedThisFrame && !gHasSelectedMeshComponents && !fp.upscaler &&
+                    fp.denoiseMode == 3 && gRtxEngine.isDlssRrAvailable() &&
+                    !gRtxCamIsOrtho && !gPostProcess.fogEnabled;
+                fp.playbackPingPong = overlap;
+                if (overlap && prev.textures.valid && gRtxGlValid && panelMatchesCached &&
+                    prev.params.cameraViewId == fp.cameraViewId && prev.params.dlssMode == fp.dlssMode &&
+                    prev.textures.color.width == uint32_t(vw) && prev.textures.color.height == uint32_t(vh) &&
+                    prev.lens.enabled == gFrameDof.enabled && prev.post.enabled == gPostProcess.enabled &&
+                    (std::abs(std::abs(curTimelineVal - prev.time) - 1.0) < 1e-5 ||
+                     (MAnimControl::playbackMode() == MAnimControl::kPlaybackLoop &&
+                      ((prev.time == MAnimControl::maxTime().value() && curTimelineVal == MAnimControl::minTime().value()) ||
+                       (prev.time == MAnimControl::minTime().value() && curTimelineVal == MAnimControl::maxTime().value()))))) {
+                    fp.asyncHoldColorGen = prev.textures.color.generation;
+                    fp.asyncHoldDepthGen = prev.textures.depth.generation;
+                    fp.asyncHoldVolGen = prev.textures.volFog.generation;
+                } else {
+                    prev.textures.valid = false;
+                }
                 if (!gRtxEngine.renderFrame(
                         fp, rtxLights,
                         static_cast<uint32_t>(vw), static_cast<uint32_t>(vh),
@@ -14378,9 +14584,25 @@ public:
                         depth32f, outDepthW, outDepthH,
                         &gRtxVolFogPtr, &gRtxVolFogW, &gRtxVolFogH,
                         tryZeroCopy ? &interopFrame : nullptr)) {
+                    prev.textures.valid = false;
                     return MS::kSuccess;
                 }
 
+                if (overlap && interopFrame.valid) {
+                    PlaybackSubmission next{interopFrame,fp,gPostProcess,gFrameDof,curTimelineVal,curRtxStateHash};
+                    if (interopFrame.presentPrevious) {
+                        const auto signal = interopFrame.dx12DoneFenceVal;
+                        interopFrame = prev.textures;
+                        interopFrame.dx12DoneFenceVal = signal;
+                        fp = prev.params;
+                        curRtxStateHash = prev.state;
+                        gDisplayedPost = prev.post;
+                        gDisplayedLens = prev.lens;
+                        gDisplayedFov = fp.camFovY;
+                        gShowingPrevious = true;
+                    }
+                    prev = next;
+                } else prev.textures.valid = false;
                 GLuint zcFgGenTexs[reatoon_rtx::kRtxFgMaxGenFrames] = {};
                 uint32_t zcFgGenReady = 0u;
                 if (interopFrame.valid) {
@@ -14953,8 +15175,9 @@ public:
 
     MStatus execute(const MDrawContext& context) override {
         if (context.getSelectionInfo() != nullptr) return MS::kSuccess;
-        if (!gUsePostDofThisFrame || !gFrameDof.enabled || gRtxCamIsOrtho) return MS::kSuccess;
-        if (gFrameDof.apertureRadius <= 1e-5f || gFrameDof.focusDist <= 1e-4f) return MS::kSuccess;
+        const auto& lens = gShowingPrevious ? gDisplayedLens : gFrameDof;
+        if (!gUsePostDofThisFrame || !lens.enabled || gRtxCamIsOrtho) return MS::kSuccess;
+        if (lens.apertureRadius <= 1e-5f || lens.focusDist <= 1e-4f) return MS::kSuccess;
         if (!ensureCameraDofGlPipeline()) {
             gDofDiagStr = "pipeFail:" + gLastError;
             return MS::kSuccess;
@@ -14975,12 +15198,12 @@ public:
         if (!stProj) return MS::kSuccess;
         const float proj22 = static_cast<float>(projMtx(2, 2));
         const float proj32 = static_cast<float>(projMtx(3, 2));
-        const float tanHalfFovY = std::tan(std::clamp(gRtxCamFovY, 0.02f, 3.0f) * 0.5f);
+        const float tanHalfFovY = std::tan(std::clamp(gShowingPrevious ? gDisplayedFov : gRtxCamFovY, 0.02f, 3.0f) * 0.5f);
         if (tanHalfFovY <= 1e-5f) return MS::kSuccess;
 
         // Exact physical thin-lens CoC scale in pixels (matches rtx_pathtracer.hlsl thin-lens ray jitter!):
         //   cocPx = (vh / (2 * tan(fovY / 2))) * apertureRadius * (1/focusDist - 1/z)
-        const float cocScalePx = (static_cast<float>(vh) / (2.0f * tanHalfFovY)) * gFrameDof.apertureRadius;
+        const float cocScalePx = (static_cast<float>(vh) / (2.0f * tanHalfFovY)) * lens.apertureRadius;
         const float maxCocPx = std::clamp(static_cast<float>(vh) * 0.045f, 16.0f, 44.0f);
 
         // Save OpenGL state cleanly
@@ -15172,7 +15395,7 @@ public:
         gGl.useProgram(gDofCocProg);
         gGl.uniform1i(gDofCocLocDepth, 0);
         gGl.uniform2f(gDofCocLocProjZ, proj22, proj32);
-        gGl.uniform4f(gDofCocLocDofParams, gFrameDof.focusDist, cocScalePx, maxCocPx, gFrameDof.aspectRatio);
+        gGl.uniform4f(gDofCocLocDofParams, lens.focusDist, cocScalePx, maxCocPx, lens.aspectRatio);
         gGl.uniform2f(gDofCocLocTexelSize, texelX, texelY);
         gGl.bindVertexArray(gRtxGlVao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -15192,8 +15415,8 @@ public:
         gGl.uniform1i(gDofLocDepth, 1);
         gGl.uniform1i(gDofLocCoc, 2);
         gGl.uniform2f(gDofLocProjZ, proj22, proj32);
-        gGl.uniform4f(gDofLocDofParams, gFrameDof.focusDist, cocScalePx, maxCocPx, gFrameDof.aspectRatio);
-        gGl.uniform4f(gDofLocBokehShape, static_cast<float>(gFrameDof.blades), gFrameDof.rotationRad, gFrameDof.curvature, 0.0f);
+        gGl.uniform4f(gDofLocDofParams, lens.focusDist, cocScalePx, maxCocPx, lens.aspectRatio);
+        gGl.uniform4f(gDofLocBokehShape, static_cast<float>(lens.blades), lens.rotationRad, lens.curvature, 0.0f);
         gGl.uniform2f(gDofLocTexelSize, texelX, texelY);
         gGl.bindVertexArray(gRtxGlVao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -15222,7 +15445,8 @@ public:
 
     MStatus execute(const MDrawContext& context) override {
         if (context.getSelectionInfo() != nullptr) return MS::kSuccess;
-        if (!gPostProcess.enabled) return MS::kSuccess;
+        const auto& post = gShowingPrevious ? gDisplayedPost : gPostProcess;
+        if (!post.enabled) return MS::kSuccess;
         if (!ensurePostProcessGlPipeline()) {
             gPostDiagStr = "pipeFail:" + gLastError;
             return MS::kSuccess;
@@ -15291,8 +15515,8 @@ public:
             glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
         };
 
-        bool fogActive = (gPostProcess.fogEnabled != 0) &&
-                         (gPostProcess.fogDensity > 1e-5f || gPostProcess.fogAffectBackground > 1e-4f);
+        bool fogActive = (post.fogEnabled != 0) &&
+                         (post.fogDensity > 1e-5f || post.fogAffectBackground > 1e-4f);
 
         // Query exact source depth internal format when depth fog is enabled (supports both non-MSAA & MSAA 8x!)
         GLint srcDepthFmt = GL_DEPTH24_STENCIL8;
@@ -15448,7 +15672,7 @@ public:
         glDepthMask(GL_FALSE);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
-        const bool bloomActive = (gPostProcess.bloomEnabled != 0) && (gPostProcess.bloomIntensity > 1e-4f);
+        const bool bloomActive = (post.bloomEnabled != 0) && (post.bloomIntensity > 1e-4f);
         if (bloomActive) {
             // Allocate/resize 5-level HDR Bloom pyramid (w/2 .. w/32)
             uint32_t mw = std::max(uw / 2u, 4u);
@@ -15482,8 +15706,8 @@ public:
             gGl.useProgram(gPostPrefilterProg);
             gGl.uniform1i(gPostPreLocTex, 0);
             gGl.uniform2f(gPostPreLocTexel, 1.0f / static_cast<float>(vw), 1.0f / static_cast<float>(vh));
-            const float thresh = std::max(gPostProcess.bloomThreshold, 0.0f);
-            const float knee = std::max(thresh * std::clamp(gPostProcess.bloomSoftKnee, 0.0f, 1.0f), 1e-4f);
+            const float thresh = std::max(post.bloomThreshold, 0.0f);
+            const float knee = std::max(thresh * std::clamp(post.bloomSoftKnee, 0.0f, 1.0f), 1e-4f);
             gGl.uniform4f(gPostPreLocThresh, thresh, knee, 32.0f, 0.0f);
             gGl.bindVertexArray(gRtxGlVao);
             glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -15504,7 +15728,7 @@ public:
             glBlendFunc(GL_ONE, GL_ONE);
             gGl.useProgram(gPostUpProg);
             gGl.uniform1i(gPostUpLocTex, 0);
-            gGl.uniform1f(gPostUpLocRadius, std::clamp(gPostProcess.bloomRadius, 0.1f, 3.5f));
+            gGl.uniform1f(gPostUpLocRadius, std::clamp(post.bloomRadius, 0.1f, 3.5f));
             for (int mi = kPostBloomMips - 1; mi > 0; --mi) {
                 gGl.bindFramebuffer(GL_FRAMEBUFFER, gPostBloomFbo[mi - 1]);
                 glViewport(0, 0, static_cast<GLsizei>(gPostBloomW[mi - 1]), static_cast<GLsizei>(gPostBloomH[mi - 1]));
@@ -15533,69 +15757,69 @@ public:
         gGl.uniform1i(gPostFinLocDepth, 2);
         gGl.uniform2f(gPostFinLocTexel, 1.0f / static_cast<float>(vw), 1.0f / static_cast<float>(vh));
         // Normalize 5-mip additive energy by 0.25 so bloomIntensity=0.35..1.0 feels natural like Unreal!
-        const float bloomScale = bloomActive ? (std::max(gPostProcess.bloomIntensity, 0.0f) * 0.25f) : 0.0f;
+        const float bloomScale = bloomActive ? (std::max(post.bloomIntensity, 0.0f) * 0.25f) : 0.0f;
         gGl.uniform4f(
             gPostFinLocBloomParams,
-            gPostProcess.bloomTint[0] * bloomScale,
-            gPostProcess.bloomTint[1] * bloomScale,
-            gPostProcess.bloomTint[2] * bloomScale,
+            post.bloomTint[0] * bloomScale,
+            post.bloomTint[1] * bloomScale,
+            post.bloomTint[2] * bloomScale,
             bloomActive ? 1.0f : 0.0f
         );
-        const float expMul = std::pow(2.0f, std::clamp(gPostProcess.exposure, -6.0f, 6.0f));
+        const float expMul = std::pow(2.0f, std::clamp(post.exposure, -6.0f, 6.0f));
         gGl.uniform4f(
             gPostFinLocColorParams,
-            gPostProcess.colorEnabled ? 1.0f : 0.0f,
-            static_cast<float>(std::clamp(gPostProcess.toneMapMode, 0, 3)),
+            post.colorEnabled ? 1.0f : 0.0f,
+            static_cast<float>(std::clamp(post.toneMapMode, 0, 3)),
             expMul,
-            std::clamp(gPostProcess.contrast, 0.1f, 3.0f)
+            std::clamp(post.contrast, 0.1f, 3.0f)
         );
         gGl.uniform4f(
             gPostFinLocSatTemp,
-            std::clamp(gPostProcess.saturation, 0.0f, 3.0f),
-            std::clamp(gPostProcess.temperature, -1.0f, 1.0f),
-            std::clamp(gPostProcess.tint, -1.0f, 1.0f),
+            std::clamp(post.saturation, 0.0f, 3.0f),
+            std::clamp(post.temperature, -1.0f, 1.0f),
+            std::clamp(post.tint, -1.0f, 1.0f),
             0.0f
         );
-        gGl.uniform4f(gPostFinLocLift, gPostProcess.lift[0], gPostProcess.lift[1], gPostProcess.lift[2], 0.0f);
-        gGl.uniform4f(gPostFinLocGamma, gPostProcess.gamma[0], gPostProcess.gamma[1], gPostProcess.gamma[2], 0.0f);
-        gGl.uniform4f(gPostFinLocGain, gPostProcess.gain[0], gPostProcess.gain[1], gPostProcess.gain[2], 0.0f);
+        gGl.uniform4f(gPostFinLocLift, post.lift[0], post.lift[1], post.lift[2], 0.0f);
+        gGl.uniform4f(gPostFinLocGamma, post.gamma[0], post.gamma[1], post.gamma[2], 0.0f);
+        gGl.uniform4f(gPostFinLocGain, post.gain[0], post.gain[1], post.gain[2], 0.0f);
         gGl.uniform4f(
             gPostFinLocVigParams,
-            gPostProcess.vignetteEnabled ? 1.0f : 0.0f,
-            std::clamp(gPostProcess.vignetteIntensity, 0.0f, 1.0f),
-            std::clamp(gPostProcess.vignetteSmoothness, 0.05f, 1.0f),
-            std::clamp(gPostProcess.vignetteRoundness, 0.1f, 1.0f)
+            post.vignetteEnabled ? 1.0f : 0.0f,
+            std::clamp(post.vignetteIntensity, 0.0f, 1.0f),
+            std::clamp(post.vignetteSmoothness, 0.05f, 1.0f),
+            std::clamp(post.vignetteRoundness, 0.1f, 1.0f)
         );
-        gGl.uniform4f(gPostFinLocVigColor, gPostProcess.vignetteColor[0], gPostProcess.vignetteColor[1], gPostProcess.vignetteColor[2], 0.0f);
+        gGl.uniform4f(gPostFinLocVigColor, post.vignetteColor[0], post.vignetteColor[1], post.vignetteColor[2], 0.0f);
         gGl.uniform4f(
             gPostFinLocLensParams,
-            std::clamp(gPostProcess.chromaticAberration, 0.0f, 2.0f),
-            std::clamp(gPostProcess.sharpen, 0.0f, 2.0f),
-            std::clamp(gPostProcess.grainIntensity, 0.0f, 1.0f),
-            std::clamp(gPostProcess.grainSize, 0.5f, 4.0f)
+            std::clamp(post.chromaticAberration, 0.0f, 2.0f),
+            std::clamp(post.sharpen, 0.0f, 2.0f),
+            std::clamp(post.grainIntensity, 0.0f, 1.0f),
+            std::clamp(post.grainSize, 0.5f, 4.0f)
         );
         const float tSeed = static_cast<float>(isPlaybackActive() ? (gFrameCounter % 1024u) : 1u);
         gGl.uniform1f(gPostFinLocTimeSeed, tSeed);
         gGl.uniform4f(
             gPostFinLocFogParams0,
             fogActive ? 1.0f : 0.0f,
-            std::clamp(gPostProcess.fogDensity, 0.0f, 5.0f),
-            std::max(gPostProcess.fogStart, 0.0f),
-            std::clamp(gPostProcess.fogMaxOpacity, 0.0f, 1.0f)
+            std::clamp(post.fogDensity, 0.0f, 5.0f),
+            std::max(post.fogStart, 0.0f),
+            std::clamp(post.fogMaxOpacity, 0.0f, 1.0f)
         );
         gGl.uniform4f(
             gPostFinLocFogParams1,
-            gPostProcess.fogHeight,
-            std::clamp(gPostProcess.fogHeightFalloff, 0.0f, 5.0f),
+            post.fogHeight,
+            std::clamp(post.fogHeightFalloff, 0.0f, 5.0f),
             0.0f,
             0.0f
         );
         gGl.uniform4f(
             gPostFinLocFogColor,
-            std::clamp(gPostProcess.fogColor[0], 0.0f, 4.0f),
-            std::clamp(gPostProcess.fogColor[1], 0.0f, 4.0f),
-            std::clamp(gPostProcess.fogColor[2], 0.0f, 4.0f),
-            std::clamp(gPostProcess.fogAffectBackground, 0.0f, 1.0f)
+            std::clamp(post.fogColor[0], 0.0f, 4.0f),
+            std::clamp(post.fogColor[1], 0.0f, 4.0f),
+            std::clamp(post.fogColor[2], 0.0f, 4.0f),
+            std::clamp(post.fogAffectBackground, 0.0f, 1.0f)
         );
         if (gPostFinLocInvViewProj >= 0 && gGl.uniformMatrix4fv) {
             gGl.uniformMatrix4fv(gPostFinLocInvViewProj, 1, GL_FALSE, invVpMat);
@@ -15608,10 +15832,10 @@ public:
         {
             char db[200] = {};
             snprintf(db, sizeof(db), "ok %dx%d bloom=%d(%.2f) color=%d(tm=%d) fog=%d(%.2f) vig=%d(%.2f)",
-                     vw, vh, bloomActive ? 1 : 0, gPostProcess.bloomIntensity,
-                     gPostProcess.colorEnabled, gPostProcess.toneMapMode,
-                     fogActive ? 1 : 0, gPostProcess.fogDensity,
-                     gPostProcess.vignetteEnabled, gPostProcess.vignetteIntensity);
+                     vw, vh, bloomActive ? 1 : 0, post.bloomIntensity,
+                     post.colorEnabled, post.toneMapMode,
+                     fogActive ? 1 : 0, post.fogDensity,
+                     post.vignetteEnabled, post.vignetteIntensity);
             gPostDiagStr = db;
         }
 
@@ -17564,6 +17788,7 @@ public:
     MStatus setup(const MString& destination) override {
         auto tSetupStart = std::chrono::steady_clock::now();
         gFrameProf = FrameProfileStats{};
+        gShowingPrevious = false;
         gFrameProf.frameStart = tSetupStart;
         ++gFrameCounter;
 
@@ -18125,6 +18350,7 @@ public:
         }
 
         gRtxActiveThisFrame = false;
+        if (!isPlayingNow) gSubmittedPlayback.textures.valid = false;
         gUseRaytracedDofThisFrame = false;
         gUsePostDofThisFrame = false;
         if (useToon) {
@@ -18783,12 +19009,13 @@ extern "C" __declspec(dllexport) const char* rp_toon_last_frame_profile() {
     char buf[768];
     std::snprintf(
         buf, sizeof(buf),
-        "tot=%.2f setup=%.2f vis=%.2f staticH=%.2f dynCpu=%.2f rtxSync=%.2f base=%.2f rtxRender=%.2f rtxGl=%.2f fg=%.2f toon=%.2f multi=%.2f trans=%.2f imgP=%.2f ov=%.2f zc=%d",
+        "tot=%.2f setup=%.2f vis=%.2f staticH=%.2f dynCpu=%.2f rtxSync=%.2f base=%.2f rtxRender=%.2f rtxGl=%.2f fg=%.2f toon=%.2f multi=%.2f trans=%.2f imgP=%.2f ov=%.2f zc=%d dlssMode=%u fullPlaybackRays=%d overlap=%d",
         gFrameProf.overrideTotalMs, gFrameProf.setupTotalMs, gFrameProf.visHashMs,
         gFrameProf.staticHashMs, gFrameProf.dynCpuMs, gFrameProf.rtxSyncMs,
         gFrameProf.basePassMs, gFrameProf.rtxRenderMs, gFrameProf.rtxGlMs, gFrameProf.fullFgMs,
         gFrameProf.toonPassMs, gFrameProf.multiPassMs, gFrameProf.transPassMs, gFrameProf.imgPlaneMs,
-        gFrameProf.ovPassMs, gRtxLastFrameZeroCopy ? 1 : 0
+        gFrameProf.ovPassMs, gRtxLastFrameZeroCopy ? 1 : 0,
+        gFrameProf.playbackDlss, gFrameProf.playbackFullRays ? 1 : 0, gShowingPrevious ? 1 : 0
     );
     gFrameProfStr = buf;
     return gFrameProfStr.c_str();
@@ -19875,6 +20102,12 @@ extern "C" __declspec(dllexport) void rp_toon_rtx_reset_samples() {
 
 extern "C" __declspec(dllexport) void rp_toon_rtx_fg_on_playback_stop() {
     clearFgPlaybackState();
+    gSubmittedPlayback.textures.valid = false;
+    if (gShowingPrevious) {
+        gRtxGlValid = false;
+        gShowingPrevious = false;
+    }
+    if (!gRtxAsync.isBusy()) gRtxEngine.releasePlaybackCache();
 }
 
 extern "C" __declspec(dllexport) int rp_toon_rtx_fg_has_pending() {
@@ -19936,6 +20169,25 @@ extern "C" __declspec(dllexport) void rp_toon_set_rtx_smooth_mesh(int enabled) {
 
 extern "C" __declspec(dllexport) int rp_toon_get_rtx_smooth_mesh() {
     return gRtxSmoothMeshEnabled ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_playback_performance(int enabled) {
+    gPlaybackMode = enabled ? 2 : 0;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_playback_overlap(int enabled) {
+    gPlaybackOverlap = enabled != 0;
+    gSubmittedPlayback.textures.valid = false;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_playback_mode(int mode) {
+    gPlaybackMode = std::clamp(mode, 0, 2);
+}
+
+extern "C" __declspec(dllexport) const char* rp_toon_playback_cache_info() {
+    static std::string description;
+    description = gRtxEngine.playbackCacheStats();
+    return description.c_str();
 }
 
 extern "C" __declspec(dllexport) void rp_toon_set_rtx_orbit_boost(int mode) {

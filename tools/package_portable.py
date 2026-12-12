@@ -43,6 +43,7 @@ for name in vendor_notices:
 copy(ROOT/'tools/install.py',Path('tools/install.py'))
 copy(ROOT/'distribution/README_PUBLIC.md',Path('README.md'))
 copy(ROOT/'docs/updates.md',Path('docs/updates.md'))
+copy(ROOT/'docs/wavefront-playback.md',Path('docs/wavefront-playback.md'))
 for path in sorted((ROOT/'docs').glob('release_*.md')):copy(path,Path('docs')/path.name)
 for name in ('INSTALL.cmd','CHECK.cmd','SETUP.py','CHECK.py','INSTALL_KO.md'):
     copy(ROOT/'distribution'/name,Path(name))
