@@ -8330,7 +8330,7 @@ struct RtxEngine::Impl {
 
         const uint64_t imageKey = wantZeroCopy && !wantZeroCopyFg && useDlssRr &&
             params.inPlayback && playbackPose && playbackLimit && !overlayVertCount &&
-            !params.asyncZeroCopyPingPong && params.dlssFgMultiplier == 1 &&
+            !params.asyncZeroCopyPingPong && params.dlssFgMultiplier == 1 && !params.fgUseSceneMotion &&
             zcColorSlot && zcDepthSlot && (!volActive || zcVolSlot)
             ? params.playbackImageKey : 0;
         if (!params.inPlayback) wave.valid=false;
@@ -9984,6 +9984,99 @@ bool RtxEngine::evaluateExternalFrameGenZeroCopy(
     m_impl->fgInFlightFenceVal = fv;
     m_impl->dx12InFlight = true;
     outDxDoneFenceVal = dxDone;
+    return true;
+}
+bool RtxEngine::evaluateViewerCompositedFrameGen(
+    void* compositedHdrTexD3d12,
+    uint32_t width,
+    uint32_t height,
+    const RtxFrameParams& params,
+    uint32_t requestedMult,
+    bool forceReset,
+    RtxInteropFrame& outFrame
+) {
+    outFrame.fgGenCount = 0u;
+    if (!m_impl || !m_impl->available || !m_impl->dlssFg.available ||
+        !compositedHdrTexD3d12 || width < 64u || height < 64u || requestedMult < 2u ||
+        m_impl->interopFailed || m_impl->fgInteropFailed ||
+        !m_impl->fgCmdAlloc || !m_impl->fgCmdList) {
+        return false;
+    }
+    const auto& rt = m_impl->rtSlots[m_impl->activeRtSlot];
+    if (!rt.compDepthTex || !rt.ndcDepthTex || !rt.motionVecTex || rt.w == 0u || rt.h == 0u) {
+        return false;
+    }
+    if (!m_impl->ensureInteropFence()) return false;
+
+    const uint32_t clampedMult = static_cast<uint32_t>(std::clamp<int>(
+        static_cast<int>(requestedMult), 2, std::max(m_impl->dlssFg.maxMultiplier, 2)));
+    const uint32_t neededGen = std::min(clampedMult - 1u, kRtxFgMaxGenFrames);
+
+    // Only drain GPU if DLSS-G feature needs initial creation or resolution change.
+    if (!m_impl->dlssFg.fgHandle ||
+        m_impl->dlssFg.curDisplayW != width || m_impl->dlssFg.curDisplayH != height ||
+        m_impl->dlssFg.curRenderW != rt.w || m_impl->dlssFg.curRenderH != rt.h) {
+        if (m_impl->dx12InFlight) m_impl->waitGpu();
+    }
+    if (!m_impl->dlssFg.ensureFeature(
+            m_impl->device.Get(), m_impl->hD3d12,
+            m_impl->cmdAlloc.Get(), m_impl->cmdList.Get(), m_impl->queue.Get(),
+            [&]() { m_impl->waitGpu(); },
+            rt.w, rt.h, width, height)) {
+        return false;
+    }
+
+    ID3D12Resource* genPtrs[kRtxFgMaxGenFrames] = {};
+    for (uint32_t gi = 0u; gi < neededGen; ++gi) {
+        auto* slot = m_impl->ensureSharedTexSingle(
+            m_impl->interopFgGenOut[gi], width, height,
+            DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, m_impl->fgInteropFailed);
+        if (!slot || !slot->tex) return false;
+        genPtrs[gi] = slot->tex.Get();
+    }
+
+    m_impl->waitFgCmdDone();
+    RtxFrameParams fgParams = params;
+    fgParams.fgFillBgOnMiss = false;
+    const uint64_t dxDone = m_impl->interopFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
+    uint32_t zcGenCount = 0u;
+    bool ok = m_impl->dlssFg.evaluateMultiFrameZeroCopy(
+        m_impl->device.Get(),
+        m_impl->fgCmdAlloc.Get(),
+        m_impl->fgCmdList.Get(),
+        m_impl->queue.Get(),
+        m_impl->interopFence.Get(),
+        0ull,
+        dxDone,
+        static_cast<ID3D12Resource*>(compositedHdrTexD3d12),
+        D3D12_RESOURCE_STATE_COMMON,
+        width, height,
+        rt.compDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        rt.ndcDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        rt.motionVecTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        genPtrs, neededGen,
+        rt.w, rt.h,
+        width, height,
+        fgParams,
+        -m_impl->compDepthJitterX, -m_impl->compDepthJitterY,
+        clampedMult,
+        forceReset,
+        false,
+        zcGenCount
+    );
+    if (!ok) {
+        m_impl->queue->Signal(m_impl->interopFence.Get(), dxDone);
+        return false;
+    }
+    const uint64_t fv = ++m_impl->fenceVal;
+    m_impl->queue->Signal(m_impl->fence.Get(), fv);
+    m_impl->fgInFlightFenceVal = fv;
+    m_impl->dx12InFlight = true;
+    outFrame.dx12DoneFenceVal = dxDone;
+    outFrame.fgGenCount = zcGenCount;
+    for (uint32_t gi = 0u; gi < zcGenCount; ++gi) {
+        outFrame.fgGen[gi] = m_impl->interopFgGenOut[gi].toExport();
+    }
     return true;
 }
 uint32_t RtxEngine::sampleCount() const { return m_impl ? m_impl->sampleIdx : 0u; }

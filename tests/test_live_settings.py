@@ -39,7 +39,7 @@ class LiveViewerSettingsContractTests(unittest.TestCase):
         self.assertIn('fp.denoiseMode=renderSettings.denoiseMode;', viewer)
         self.assertIn('fp.sppThisFrame=stepSpp;', viewer)
         self.assertIn('fp.targetSamples=renderSettings.pausedTargetSamples;', viewer)
-        self.assertIn('fp.dlssFgMultiplier=wantDlssFgNow?fgMult:1u;', viewer)
+        self.assertIn('fp.dlssFgMultiplier=(wantDlssFgNow&&!usePostCompositeDlssFg)?fgMult:1u;', viewer)
         self.assertIn('evaluateExternalFrameGen(', viewer)
         self.assertIn('MAKEINTRESOURCEW(1)', viewer)
         self.assertIn('Display::CpuFrame cpuFrame', viewer)
@@ -161,6 +161,48 @@ class LiveViewerSettingsContractTests(unittest.TestCase):
         self.assertIn('fgMaxStep', viewer)
         self.assertIn('playStepTime', viewer)
         self.assertIn('frameWallSec*sceneRate', viewer)
+
+    def test_game_grade_fg_post_composite_subframe_and_tearing(self):
+        rtx_h = (ROOT / 'native' / 'rtx_engine.h').read_text(encoding='utf8')
+        rtx_cpp = (ROOT / 'native' / 'rtx_engine.cpp').read_text(encoding='utf8')
+        display = (ROOT / 'native' / 'live_display.h').read_text(encoding='utf8')
+        viewer = (ROOT / 'native' / 'live_viewer.cpp').read_text(encoding='utf8')
+
+        # Pillar 1: Preserve DLSS-RR/SR & VolFog temporal history during continuous playback
+        self.assertIn('continuousPlayback', viewer)
+        self.assertIn('engine.resetSamplesOnly();', viewer)
+        self.assertIn('fp.forceResetAccum=false;', viewer)
+
+        # Pillar 2: Post-Composite DLSS-G (fog + pencil lines + DOF + post-FX interpolated together)
+        self.assertIn('evaluateViewerCompositedFrameGen(', rtx_h)
+        self.assertIn('RtxEngine::evaluateViewerCompositedFrameGen(', rtx_cpp)
+        self.assertIn('!params.fgUseSceneMotion', rtx_cpp)
+        self.assertIn('postCompositeFgHdr', display)
+        self.assertIn('fgCompTex', display)
+        self.assertIn('0xC0000000u', display)
+        self.assertIn('void finalizeFrameGenBurst(', display)
+        self.assertIn('usePostCompositeDlssFg', viewer)
+        self.assertIn('engine.evaluateViewerCompositedFrameGen(', viewer)
+        self.assertIn('display.finalizeFrameGenBurst(', viewer)
+
+        # Pillar 3: True game-engine continuous sub-frame interpolation + high-base-FPS 144 Hz alignment
+        for token in (
+            'interpolateCameraParams(',
+            'interpolateVertices(',
+            'interpolateInstances(',
+            'smoothSubFrame',
+            'playScenePos',
+            'readFrameSnapshot(',
+            'subLoopSpan',
+            'const double camWorld[16]',
+        ):
+            self.assertIn(token, viewer)
+
+        # Pillar 4: DXGI ALLOW_TEARING & high-priority burst present worker
+        self.assertIn('DXGI_FEATURE_PRESENT_ALLOW_TEARING', display)
+        self.assertIn('DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING', display)
+        self.assertIn('DXGI_PRESENT_ALLOW_TEARING', display)
+        self.assertIn('THREAD_PRIORITY_HIGHEST', display)
 
 
 if __name__ == '__main__':

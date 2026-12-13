@@ -131,6 +131,177 @@ static double queryDisplayHz(HWND hwnd){
     }
     return 60.0;
 }
+static void mul4x4d(const double a[16],const double b[16],double out[16]){
+    for(int r=0;r<4;++r){
+        for(int c=0;c<4;++c){
+            double s=0.0;
+            for(int k=0;k<4;++k)s+=a[r*4+k]*b[k*4+c];
+            out[r*4+c]=s;
+        }
+    }
+}
+static bool invert4x4d(const double m[16],double inv[16]){
+    double a[4][8]={};
+    for(int r=0;r<4;++r){
+        for(int c=0;c<4;++c)a[r][c]=m[r*4+c];
+        a[r][4+r]=1.0;
+    }
+    for(int col=0;col<4;++col){
+        int piv=col;
+        for(int r=col+1;r<4;++r)
+            if(std::fabs(a[r][col])>std::fabs(a[piv][col]))piv=r;
+        if(std::fabs(a[piv][col])<1e-12)return false;
+        if(piv!=col)for(int c=0;c<8;++c)std::swap(a[col][c],a[piv][c]);
+        const double d=a[col][col];
+        for(int c=0;c<8;++c)a[col][c]/=d;
+        for(int r=0;r<4;++r){
+            if(r==col)continue;
+            const double f=a[r][col];
+            for(int c=0;c<8;++c)a[r][c]-=f*a[col][c];
+        }
+    }
+    for(int r=0;r<4;++r)for(int c=0;c<4;++c)inv[r*4+c]=a[r][4+c];
+    return true;
+}
+static RtxFrameParams interpolateCameraParams(const RtxFrameParams& a,const RtxFrameParams& b,float alpha){
+    if(alpha<=1e-4f)return a;
+    if(alpha>=1.0f-1e-4f)return b;
+    if(a.camIsOrtho!=b.camIsOrtho||!a.hasViewProjMatrices||!b.hasViewProjMatrices)
+        return (alpha<0.5f)?a:b;
+    auto len3=[](const float v[3]){return std::sqrt(double(v[0])*v[0]+double(v[1])*v[1]+double(v[2])*v[2]);};
+    const double sr0=len3(a.camRight),sr1=len3(b.camRight);
+    const double su0=len3(a.camUp),su1=len3(b.camUp);
+    const double sf0=len3(a.camFwd),sf1=len3(b.camFwd);
+    if(sf0<1e-8||sf1<1e-8||su0<1e-8||su1<1e-8||sr0<1e-8||sr1<1e-8)return (alpha<0.5f)?a:b;
+    const double fwdDot=(double(a.camFwd[0])*b.camFwd[0]+double(a.camFwd[1])*b.camFwd[1]+double(a.camFwd[2])*b.camFwd[2])/(sf0*sf1);
+    const double dx=double(b.camPos[0])-a.camPos[0],dy=double(b.camPos[1])-a.camPos[1],dz=double(b.camPos[2])-a.camPos[2];
+    if(fwdDot<0.85||(dx*dx+dy*dy+dz*dz)>250000.0||std::fabs(double(b.camFovY)-a.camFovY)>0.35)
+        return (alpha<0.5f)?a:b;
+
+    const double w1=double(alpha),w0=1.0-w1;
+    auto norm3=[](double v[3])->bool{
+        double l=std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
+        if(l<1e-10)return false;
+        v[0]/=l;v[1]/=l;v[2]/=l;return true;
+    };
+    auto cross3=[](const double u[3],const double v[3],double o[3]){
+        o[0]=u[1]*v[2]-u[2]*v[1];o[1]=u[2]*v[0]-u[0]*v[2];o[2]=u[0]*v[1]-u[1]*v[0];
+    };
+
+    double fwd[3],up[3],right[3],eye[3],orig[3];
+    for(int i=0;i<3;++i){
+        fwd[i]=(a.camFwd[i]/sf0)*w0+(b.camFwd[i]/sf1)*w1;
+        up[i]=(a.camUp[i]/su0)*w0+(b.camUp[i]/su1)*w1;
+        eye[i]=a.camPos[i]*w0+b.camPos[i]*w1;
+        orig[i]=(a.hasInvViewProjRel?a.camWorldOrigin[i]:a.camPos[i])*w0+(b.hasInvViewProjRel?b.camWorldOrigin[i]:b.camPos[i])*w1;
+    }
+    if(!norm3(fwd)||!norm3(up))return (alpha<0.5f)?a:b;
+    cross3(fwd,up,right);
+    if(!norm3(right))return (alpha<0.5f)?a:b;
+    if(right[0]*a.camRight[0]+right[1]*a.camRight[1]+right[2]*a.camRight[2]<0.0){
+        right[0]=-right[0];right[1]=-right[1];right[2]=-right[2];
+    }
+    cross3(right,fwd,up);
+    if(!norm3(up))return (alpha<0.5f)?a:b;
+
+    const double sr=sr0*w0+sr1*w1,su=su0*w0+su1*w1,sf=sf0*w0+sf1*w1;
+    const double camWorld[16]={
+        right[0]*sr, right[1]*sr, right[2]*sr, 0.0,
+        up[0]*su,    up[1]*su,    up[2]*su,    0.0,
+        -fwd[0]*sf,  -fwd[1]*sf,  -fwd[2]*sf,  0.0,
+        orig[0],     orig[1],     orig[2],     1.0
+    };
+    double V[16];
+    if(!invert4x4d(camWorld,V))return (alpha<0.5f)?a:b;
+    double pD3d[16],pGl[16];
+    for(int i=0;i<16;++i)pD3d[i]=double(a.projMatrix[i])*w0+double(b.projMatrix[i])*w1;
+    for(int r=0;r<4;++r){
+        pGl[r*4+0]=pD3d[r*4+0];
+        pGl[r*4+1]=-pD3d[r*4+1];
+        pGl[r*4+2]=pD3d[r*4+3]-2.0*pD3d[r*4+2];
+        pGl[r*4+3]=pD3d[r*4+3];
+    }
+    double vp[16],invVp[16],camRotScale[16],invP[16],invVpRel[16];
+    mul4x4d(V,pGl,vp);
+    if(!invert4x4d(vp,invVp)||!invert4x4d(pGl,invP))
+        return (alpha<0.5f)?a:b;
+    std::memcpy(camRotScale,camWorld,sizeof(camRotScale));
+    camRotScale[12]=camRotScale[13]=camRotScale[14]=0.0;camRotScale[15]=1.0;
+    mul4x4d(invP,camRotScale,invVpRel);
+
+    RtxFrameParams out=a;
+    for(int i=0;i<16;++i){
+        out.viewMatrix[i]=float(V[i]);
+        out.projMatrix[i]=float(pD3d[i]);
+        out.viewProj[i]=float(vp[i]);
+        out.invViewProj[i]=float(invVp[i]);
+        out.invViewProjRel[i]=float(invVpRel[i]);
+    }
+    for(int i=0;i<3;++i){
+        out.camPos[i]=float(eye[i]);
+        out.camWorldOrigin[i]=float(orig[i]);
+        out.camRight[i]=float(right[i]*sr);
+        out.camUp[i]=float(up[i]*su);
+        out.camFwd[i]=float(fwd[i]*sf);
+    }
+    out.camFovY=float(a.camFovY*w0+b.camFovY*w1);
+    out.camNear=float(a.camNear*w0+b.camNear*w1);
+    out.camFar=float(a.camFar*w0+b.camFar*w1);
+    out.dofFocusDist=float(a.dofFocusDist*w0+b.dofFocusDist*w1);
+    out.dofApertureRadius=float(a.dofApertureRadius*w0+b.dofApertureRadius*w1);
+    out.dofRotationRad=float(a.dofRotationRad*w0+b.dofRotationRad*w1);
+    out.dofCurvature=float(a.dofCurvature*w0+b.dofCurvature*w1);
+    out.dofAspectRatio=float(a.dofAspectRatio*w0+b.dofAspectRatio*w1);
+    out.hasInvViewProjRel=true;
+    out.hasViewProjMatrices=true;
+    return out;
+}
+static void interpolateVertices(const std::vector<RtxVertex>& a,const std::vector<RtxVertex>& b,float alpha,std::vector<RtxVertex>& out){
+    const size_t n=a.size();
+    out.resize(n);
+    const float w1=alpha,w0=1.0f-alpha;
+    for(size_t i=0;i<n;++i){
+        RtxVertex r=a[i];
+        r.pos[0]=a[i].pos[0]*w0+b[i].pos[0]*w1;
+        r.pos[1]=a[i].pos[1]*w0+b[i].pos[1]*w1;
+        r.pos[2]=a[i].pos[2]*w0+b[i].pos[2]*w1;
+        if(a[i].octNormal!=b[i].octNormal){
+            float x0,y0,z0,x1,y1,z1;
+            ObjectEdits::unpackOctNormalVp(a[i].octNormal,x0,y0,z0);
+            ObjectEdits::unpackOctNormalVp(b[i].octNormal,x1,y1,z1);
+            float nx=x0*w0+x1*w1,ny=y0*w0+y1*w1,nz=z0*w0+z1*w1;
+            float len=std::sqrt(nx*nx+ny*ny+nz*nz);
+            if(len>1e-6f)r.octNormal=packOctNormal(nx/len,ny/len,nz/len);
+        }
+        out[i]=r;
+    }
+}
+static void interpolateInstances(const std::vector<RtxInstanceDesc>& a,const std::vector<RtxInstanceDesc>& b,float alpha,std::vector<RtxInstanceDesc>& out){
+    if(a.size()!=b.size()){out=(alpha<0.5f)?a:b;return;}
+    const size_t n=a.size();
+    out.resize(n);
+    const float w1=alpha,w0=1.0f-alpha;
+    for(size_t i=0;i<n;++i){
+        if(a[i].meshIdx!=b[i].meshIdx||a[i].instanceMask!=b[i].instanceMask){
+            out[i]=(alpha<0.5f)?a[i]:b[i];
+            continue;
+        }
+        RtxInstanceDesc d=a[i];
+        for(int m=0;m<12;++m)d.transform[m]=a[i].transform[m]*w0+b[i].transform[m]*w1;
+        // Preserve column scale during 3x3 rotational interpolation so rigid meshes never shrink mid-frame.
+        for(int c=0;c<3;++c){
+            float la=std::sqrt(a[i].transform[c]*a[i].transform[c]+a[i].transform[4+c]*a[i].transform[4+c]+a[i].transform[8+c]*a[i].transform[8+c]);
+            float lb=std::sqrt(b[i].transform[c]*b[i].transform[c]+b[i].transform[4+c]*b[i].transform[4+c]+b[i].transform[8+c]*b[i].transform[8+c]);
+            float ld=std::sqrt(d.transform[c]*d.transform[c]+d.transform[4+c]*d.transform[4+c]+d.transform[8+c]*d.transform[8+c]);
+            float lt=la*w0+lb*w1;
+            if(ld>1e-6f&&lt>1e-6f){
+                float s=lt/ld;
+                d.transform[c]*=s;d.transform[4+c]*=s;d.transform[8+c]*=s;
+            }
+        }
+        out[i]=d;
+    }
+}
 static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::ofstream& log){
     sessionDir=dir;shown=current;renderAspect=double(w)/h;
     renderSettings=test?RenderSettings{}:loadRenderSettings();
@@ -390,6 +561,10 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
     auto poseUntil=repaint;
     bool fgWasActive=false;
     int fgPrevFrame=first-1,fgPrevCamera=-1;
+    int prevRenderFrame=first-1,prevRenderCamera=-1;
+    double fgPrevScenePos=-1.0,prevRenderScenePos=-1.0;
+    double playScenePos=0.0;
+    bool playSubActive=false;
     uint32_t fgPrevMult=1,fgPrevUpscaler=renderSettings.upscaler;
     uint32_t fgAutoCur=1,fgAutoCand=1,fgAutoFrames=0,fgRealFrames=0;
     double emaWorkMs=(sceneRate>0.0)?(1000.0/sceneRate):16.67;
@@ -405,6 +580,24 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
     int64_t playStepTotal=0;
     double playClockRate=limit;
     std::vector<float> fsrFgDepth;
+    struct FrameSnap {
+        int frameNum=-1;
+        uint64_t stamp=0;
+        std::vector<RtxFrameParams> cameras;
+        std::vector<RtxVertex> stream;
+        std::vector<RtxInstanceDesc> inst;
+        std::vector<HardEdge> hard;
+        bool valid=false;
+    };
+    FrameSnap frameCache[2];
+    uint64_t frameCacheTick=0;
+    int hardUploadedFrame=-1;
+    std::vector<RtxVertex> interpVerts;
+    std::vector<RtxInstanceDesc> interpInst;
+    auto invalidateFrameCache=[&](){
+        frameCache[0].valid=frameCache[1].valid=false;
+        hardUploadedFrame=-1;
+    };
     auto waitUntilInterruptible=[&](auto targetTime)->bool{
         const auto target=std::chrono::time_point_cast<Clock::duration>(targetTime);
         for(;;){
@@ -446,6 +639,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                 generation=committed;
                 still=std::filesystem::exists(sceneDir/"still");
                 previous=first-1;
+                invalidateFrameCache();
                 engine.resetAccumulation();
                 dirty=true;
                 log<<"scene revision "<<sceneVersion<<std::endl;
@@ -548,7 +742,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             }
             if(changedShape){
                 objects.index(base);require(engine.uploadScene(base));engine.resetAccumulation();
-                previous=first-1;dirty=true;
+                previous=first-1;invalidateFrameCache();dirty=true;
                 if(test)log<<"mesh revision "<<shapeRevision<<std::endl;
             }
             int latestCamera=cameraRevision;
@@ -602,6 +796,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                     }
                     if(frame==previous){previous=first-1;dirty=true;}
                 }
+                invalidateFrameCache();
                 manifest.close();
                 std::filesystem::remove(batch/"frames");std::filesystem::remove(batch);
                 ++generation;
@@ -679,19 +874,22 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         }
         if(latest!=revision){
             revision=latest;edited=false;update();
-            if(edited)previous=first-1;
+            if(edited){previous=first-1;invalidateFrameCache();}
             for(auto i=latest-1;i>=0&&std::filesystem::exists(sceneDir/("look"+std::to_string(i)));--i)
                 std::filesystem::remove(sceneDir/("look"+std::to_string(i)));
         }
         if(objects.sample(sceneDir,current,first)){
             if(test)log<<"object sample "<<current<<" revision "<<revision<<std::endl;
-            previous=first-1;dirty=true;
+            previous=first-1;invalidateFrameCache();dirty=true;
         }
-        if(dirty){pausedSamples=0;begin=start;rendered=0;display.takePresentedFrames();playClockValid=false;lastSubmitValid=false;fgFracStep=0.0;}
+        if(dirty){pausedSamples=0;begin=start;rendered=0;display.takePresentedFrames();playClockValid=false;lastSubmitValid=false;fgFracStep=0.0;fgPrevScenePos=-1.0;prevRenderScenePos=-1.0;prevRenderFrame=first-1;}
         if(lineWaiting)layer.clear();
         if(!running){
             playClockValid=false;
             lastSubmitValid=false;
+            fgPrevScenePos=-1.0;
+            prevRenderScenePos=-1.0;
+            prevRenderFrame=first-1;
             if(fgWasActive){
                 display.flushBurst();
                 engine.resetFrameGen();
@@ -727,33 +925,59 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             playOriginTime=start;
             playStepTime=start;
             playOriginFrame=current;
+            playScenePos=double(current-first);
             playStepTotal=0;
             playClockRate=limit;
             lastSubmitValid=false;
         }
-        auto loadFrameGeometry=[&](int frameNum,LiveInk* extraInk){
+        auto readFrameSnapshot=[&](int frameNum)->const FrameSnap&{
+            for(int i=0;i<2;++i){
+                if(frameCache[i].valid&&frameCache[i].frameNum==frameNum){
+                    frameCache[i].stamp=++frameCacheTick;
+                    return frameCache[i];
+                }
+            }
+            int slot=(!frameCache[0].valid)?0:((!frameCache[1].valid)?1:((frameCache[0].stamp<frameCache[1].stamp)?0:1));
+            FrameSnap& s=frameCache[slot];
+            s.valid=false;
             objects.sample(sceneDir,frameNum,first);
             auto source=framePath(sceneDir,frameNum);
             if(still && !std::filesystem::exists(source))source=framePath(sceneDir,first);
             Stream file(source,true);
-            file.vec(cameras);file.vec(verts);file.vec(inst);
-            hard.clear();
-            if(file.version>=0x52505604)file.vec(hard);
-            objects.lines(hard,inst,frameNum-first,true);
-            routeEdges();
-            display.gpuInk.uploadHard(display.dev.Get(),hard,1);
-            if(extraInk)extraInk->uploadHard(display.dev.Get(),hard,1);
+            file.vec(s.cameras);
+            std::vector<RtxVertex> rawVerts;
+            file.vec(rawVerts);
+            file.vec(s.inst);
+            s.hard.clear();
+            if(file.version>=0x52505604)file.vec(s.hard);
+            objects.lines(s.hard,s.inst,frameNum-first,true);
+            if(!look.routing.empty())for(auto& e:s.hard){e.info=routed(e.info);e.second=routed(e.second);}
             const auto& layout=layouts.count(frameNum)?layouts.at(frameNum):layouts.at(first);
-            if(verts.size()!=layout.size[0]+layout.size[1]+layout.size[2])throw std::runtime_error("Unexpected frame layout");
+            if(rawVerts.size()!=layout.size[0]+layout.size[1]+layout.size[2])throw std::runtime_error("Unexpected frame layout");
             if(layouts.size()>1){
-                std::fill(combined.begin(),combined.end(),RtxVertex{});
+                s.stream.assign(counts[0]+counts[1]+counts[2],RtxVertex{});
                 for(size_t i=0,a=0,b=0;i<3;a+=layout.size[i],b+=counts[i],++i)
-                    std::copy_n(verts.begin()+a,layout.size[i],combined.begin()+b+layout.start[i]);
+                    std::copy_n(rawVerts.begin()+a,layout.size[i],s.stream.begin()+b+layout.start[i]);
+            }else{
+                s.stream=std::move(rawVerts);
             }
-            auto& stream=layouts.size()>1?combined:verts;
-            objects.vertices(base,stream,frameNum-first,inst);
-            if(!stream.empty())require(engine.updateDynamicVertices(stream.data(),UINT(stream.size())));
-            if(!inst.empty())require(engine.updateInstances(inst));
+            objects.vertices(base,s.stream,frameNum-first,s.inst);
+            s.frameNum=frameNum;
+            s.stamp=++frameCacheTick;
+            s.valid=true;
+            return s;
+        };
+        auto loadFrameGeometry=[&](int frameNum,LiveInk* extraInk){
+            const FrameSnap& s=readFrameSnapshot(frameNum);
+            cameras=s.cameras;
+            inst=s.inst;
+            if(hardUploadedFrame!=frameNum||extraInk){
+                display.gpuInk.uploadHard(display.dev.Get(),s.hard,1);
+                if(extraInk)extraInk->uploadHard(display.dev.Get(),s.hard,1);
+                hardUploadedFrame=frameNum;
+            }
+            if(!s.stream.empty())require(engine.updateDynamicVertices(s.stream.data(),UINT(s.stream.size())));
+            if(!s.inst.empty())require(engine.updateInstances(s.inst));
             previous=frameNum;
         };
         if(renderJobPending&&!test){
@@ -1034,15 +1258,117 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             paintBar(hwnd);
             continue;
         }
-        if(current!=previous){
-            loadFrameGeometry(current,nullptr);
+        const int span=std::max(1,last-first+1);
+        const int fgMax=supportedFgMaxMult(renderSettings.upscaler,&renderInfo);
+        const bool canSubFrame=running&&!test&&!still&&span>=2&&!(lines&&(exactLines||vectorLines));
+        uint32_t fgMult=1u;
+        if(running&&renderSettings.frameGenMode!=0u&&fgMax>=2&&w>=64u&&h>=64u){
+            if(renderSettings.frameGenMode>=2u){
+                fgMult=std::clamp(renderSettings.frameGenMode,2u,uint32_t(fgMax));
+            }else{
+                // When continuous sub-frame rendering is active, base Auto FG on raw GPU capability (emaWorkMs)
+                // so fast GPUs pick higher real base FPS + lower FG mult (e.g. 72x2=144Hz) for game-like smoothness!
+                const double periodMs=(limit>0.0&&!canSubFrame)?std::max(1000.0/limit,emaWorkMs):std::max(emaWorkMs,4.0);
+                const double realFps=1000.0/std::max(periodMs,1.0);
+                const double targetHz=std::clamp(renderInfo.displayHz,60.0,360.0);
+                uint32_t desired=1u;
+                const double engageThresh=(fgAutoCur>=2u)?(targetHz*1.06):(targetHz*0.92);
+                if(realFps<engageThresh){
+                    int raw=int(std::floor(targetHz/std::max(realFps,1.0)+0.25));
+                    desired=uint32_t(std::clamp(raw,2,fgMax));
+                }
+                if(fgRealFrames<=2u){fgAutoCur=fgAutoCand=desired;fgAutoFrames=0u;}
+                else if(desired==fgAutoCur){fgAutoFrames=0u;}
+                else{
+                    if(desired==fgAutoCand)++fgAutoFrames;
+                    else{fgAutoCand=desired;fgAutoFrames=1u;}
+                    if(fgAutoFrames>=8u){fgAutoCur=desired;fgAutoFrames=0u;}
+                }
+                fgMult=std::min(fgAutoCur,uint32_t(fgMax));
+            }
         }
-        auto cameraSample=[&](auto& table)->const RtxFrameParams&{
-            auto& rows=table.at(selectedCamera);
-            return rows.at(rows.size()==1?0:current-first);
-        };
-        cam=liveCameras.count(selectedCamera)?cameraSample(liveCameras):cameras.at(selectedCamera);
-        const auto& lens=liveLenses.count(selectedCamera)?cameraSample(liveLenses):cam;
+        const bool wantDlssFgNow=running&&(renderSettings.upscaler==0u)&&(fgMult>=2u)&&renderInfo.dlssFgAvailable;
+        const bool wantFsrFgNow=running&&(renderSettings.upscaler==1u)&&(fgMult>=2u)&&renderInfo.fsrFgAvailable;
+        const bool anyFgNow=wantDlssFgNow||wantFsrFgNow;
+        // Keep continuous sub-frame playback active whenever Frame Gen is enabled (including Auto at 1x native 144Hz),
+        // so fast GPUs stay locked at monitor refresh rate instead of collapsing back down to 24 FPS!
+        const bool smoothSubFrame=canSubFrame&&(renderSettings.frameGenMode!=0u);
+        if(!anyFgNow&&fgWasActive){
+            display.flushBurst();
+            engine.resetFrameGen();
+            fgWasActive=false;
+            fgRealFrames=0;
+            fgPrevScenePos=-1.0;
+            lastSubmitValid=false;
+        }
+        if(running&&playSubActive!=smoothSubFrame){
+            playSubActive=smoothSubFrame;
+            playOriginTime=start;
+            playStepTime=start;
+            playOriginFrame=current;
+            playScenePos=double(current-first);
+            playStepTotal=0;
+            lastSubmitValid=false;
+        }
+        float subAlpha=0.0f;
+        int subF0=current,subF1=current;
+        RtxFrameParams cam0{},cam1{},lens0{},lens1{};
+        if(smoothSubFrame){
+            subF0=first+std::clamp(int(std::floor(playScenePos)),0,span-1);
+            subF1=std::min(subF0+1,last);
+            subAlpha=(subF0<last)?float(std::clamp(playScenePos-double(subF0-first),0.0,1.0)):0.0f;
+            current=subF0;
+            if(subAlpha<=1e-4f){
+                if(current!=previous)loadFrameGeometry(current,nullptr);
+                auto cameraSample=[&](auto& table,int f)->const RtxFrameParams&{
+                    auto& rows=table.at(selectedCamera);
+                    return rows.at(rows.size()==1?0:std::clamp(f-first,0,int(rows.size())-1));
+                };
+                cam=liveCameras.count(selectedCamera)?cameraSample(liveCameras,subF0):cameras.at(selectedCamera);
+                lens0=liveLenses.count(selectedCamera)?cameraSample(liveLenses,subF0):cam;
+            }else{
+                const FrameSnap& s0=readFrameSnapshot(subF0);
+                const FrameSnap& s1=readFrameSnapshot(subF1);
+                if(hardUploadedFrame!=subF0){
+                    display.gpuInk.uploadHard(display.dev.Get(),s0.hard,1);
+                    hardUploadedFrame=subF0;
+                }
+                if(!s0.stream.empty()){
+                    if(s0.stream.size()==s1.stream.size()){
+                        interpolateVertices(s0.stream,s1.stream,subAlpha,interpVerts);
+                        require(engine.updateDynamicVertices(interpVerts.data(),UINT(interpVerts.size())));
+                    }else{
+                        require(engine.updateDynamicVertices(s0.stream.data(),UINT(s0.stream.size())));
+                    }
+                }
+                if(!s0.inst.empty()){
+                    interpolateInstances(s0.inst,s1.inst,subAlpha,interpInst);
+                    require(engine.updateInstances(interpInst));
+                }
+                previous=first-1; // Ensure pausing immediately loads exact integer frame geometry
+                auto cameraSample=[&](auto& table,int f)->const RtxFrameParams&{
+                    auto& rows=table.at(selectedCamera);
+                    return rows.at(rows.size()==1?0:std::clamp(f-first,0,int(rows.size())-1));
+                };
+                cam0=liveCameras.count(selectedCamera)?cameraSample(liveCameras,subF0):s0.cameras.at(selectedCamera);
+                cam1=liveCameras.count(selectedCamera)?cameraSample(liveCameras,subF1):s1.cameras.at(selectedCamera);
+                cam=interpolateCameraParams(cam0,cam1,subAlpha);
+                lens0=liveLenses.count(selectedCamera)?cameraSample(liveLenses,subF0):cam0;
+                lens1=liveLenses.count(selectedCamera)?cameraSample(liveLenses,subF1):cam1;
+                lens0=interpolateCameraParams(lens0,lens1,subAlpha);
+            }
+        }else{
+            if(current!=previous){
+                loadFrameGeometry(current,nullptr);
+            }
+            auto cameraSample=[&](auto& table)->const RtxFrameParams&{
+                auto& rows=table.at(selectedCamera);
+                return rows.at(rows.size()==1?0:current-first);
+            };
+            cam=liveCameras.count(selectedCamera)?cameraSample(liveCameras):cameras.at(selectedCamera);
+            lens0=liveLenses.count(selectedCamera)?cameraSample(liveLenses):cam;
+        }
+        const auto& lens=lens0;
         auto fp=look.params;
         #define CAMERA(field) memcpy(&fp.field,&cam.field,sizeof(fp.field))
         CAMERA(viewProj);CAMERA(invViewProj);CAMERA(viewMatrix);CAMERA(projMatrix);CAMERA(invViewProjRel);
@@ -1064,53 +1390,35 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         fp.denoiseMode=renderSettings.denoiseMode;
         fp.orbitBoostMode=0;
         fp.targetSamples=renderSettings.pausedTargetSamples;
-        fp.forceResetAccum=running||dirty;
+        const int fgMaxStep=std::max(12,int(std::ceil(std::max(sceneRate,24.0)*1.25)));
+        const double curScenePos=smoothSubFrame?playScenePos:double(current-first);
+        const double fgSceneDelta=curScenePos-fgPrevScenePos;
+        const double renderSceneDelta=curScenePos-prevRenderScenePos;
+        const bool fgContinuousForward=smoothSubFrame
+            ?(fgPrevScenePos>=0.0&&fgSceneDelta>1e-4&&fgSceneDelta<=double(fgMaxStep))
+            :((current-fgPrevFrame)>=1&&(current-fgPrevFrame)<=fgMaxStep);
+        const bool fgReset=anyFgNow&&(!fgWasActive||dirty||!fgContinuousForward||(selectedCamera!=fgPrevCamera)||(fgMult!=fgPrevMult)||(renderSettings.upscaler!=fgPrevUpscaler));
+        // Preserve DLSS-RR / DLSS-SR / Volumetric Fog temporal history across continuous playback frames!
+        // Only hard-reset temporal history on discontinuities (loop wrap, camera switch, seek, settings reset).
+        const bool continuousPlayback=running&&!dirty&&(selectedCamera==prevRenderCamera)&&
+            (smoothSubFrame?(prevRenderScenePos>=0.0&&renderSceneDelta>1e-4&&renderSceneDelta<=double(fgMaxStep))
+                           :(prevRenderFrame>=first&&(current-prevRenderFrame)>=1&&(current-prevRenderFrame)<=fgMaxStep));
+        if(continuousPlayback){
+            engine.resetSamplesOnly();
+            fp.forceResetAccum=false;
+        }else{
+            fp.forceResetAccum=running||dirty;
+        }
         fp.inPlayback=running;
         fp.inInteraction=running;
         fp.fullPlaybackQuality=running?renderSettings.fullPlaybackQuality:true;
-        const int fgMax=supportedFgMaxMult(renderSettings.upscaler,&renderInfo);
-        uint32_t fgMult=1u;
-        if(running&&renderSettings.frameGenMode!=0u&&fgMax>=2&&w>=64u&&h>=64u){
-            if(renderSettings.frameGenMode>=2u){
-                fgMult=std::clamp(renderSettings.frameGenMode,2u,uint32_t(fgMax));
-            }else{
-                const double periodMs=(limit>0.0)?std::max(1000.0/limit,emaWorkMs):std::max(emaWorkMs,4.0);
-                const double realFps=1000.0/std::max(periodMs,1.0);
-                const double targetHz=std::clamp(renderInfo.displayHz,60.0,360.0);
-                uint32_t desired=1u;
-                if(realFps<targetHz*0.92){
-                    int raw=int(std::floor(targetHz/std::max(realFps,1.0)+0.25));
-                    desired=uint32_t(std::clamp(raw,2,fgMax));
-                }
-                if(fgRealFrames<=2u){fgAutoCur=fgAutoCand=desired;fgAutoFrames=0u;}
-                else if(desired==fgAutoCur){fgAutoFrames=0u;}
-                else{
-                    if(desired==fgAutoCand)++fgAutoFrames;
-                    else{fgAutoCand=desired;fgAutoFrames=1u;}
-                    if(fgAutoFrames>=8u){fgAutoCur=desired;fgAutoFrames=0u;}
-                }
-                fgMult=std::min(fgAutoCur,uint32_t(fgMax));
-            }
-        }
-        const bool wantDlssFgNow=running&&(renderSettings.upscaler==0u)&&(fgMult>=2u)&&renderInfo.dlssFgAvailable;
-        const bool wantFsrFgNow=running&&(renderSettings.upscaler==1u)&&(fgMult>=2u)&&renderInfo.fsrFgAvailable;
-        const bool anyFgNow=wantDlssFgNow||wantFsrFgNow;
-        if(!anyFgNow&&fgWasActive){
-            display.flushBurst();
-            engine.resetFrameGen();
-            fgWasActive=false;
-            fgRealFrames=0;
-            lastSubmitValid=false;
-        }
-        const int fgFrameDelta=current-fgPrevFrame;
-        const int fgMaxStep=std::max(12,int(std::ceil(std::max(sceneRate,24.0)*1.25)));
-        const bool fgContinuousForward=(fgFrameDelta>=1&&fgFrameDelta<=fgMaxStep);
-        const bool fgReset=anyFgNow&&(!fgWasActive||dirty||!fgContinuousForward||(selectedCamera!=fgPrevCamera)||(fgMult!=fgPrevMult)||(renderSettings.upscaler!=fgPrevUpscaler));
-        fp.dlssFgMultiplier=wantDlssFgNow?fgMult:1u;
+        // Post-Composite DLSS-G runs AFTER Display composites volFog + pencil lines + DOF + post-process!
+        const bool usePostCompositeDlssFg=wantDlssFgNow&&!test&&(renderSettings.denoiseMode!=2u)&&engine.isZeroCopyInteropSupported();
+        fp.dlssFgMultiplier=(wantDlssFgNow&&!usePostCompositeDlssFg)?fgMult:1u;
         fp.dlssFgReset=fgReset;
         const double estFgMs=emaCycleInit?emaCycleMs:((limit>0.0)?std::max(1000.0/limit,emaWorkMs):emaWorkMs);
         fp.fgFrameTimeMs=float(std::clamp(estFgMs,4.0,500.0));
-        fp.fgUseSceneMotion=wantFsrFgNow;
+        fp.fgUseSceneMotion=wantFsrFgNow||usePostCompositeDlssFg;
         renderInfo.activeFgMult=anyFgNow?fgMult:1u;
         const uint16_t* color=nullptr;const float* depth=nullptr;const uint16_t* volFog=nullptr;
         UINT cw=0,ch=0,dw=0,dh=0,vw=0,vh=0;
@@ -1167,9 +1475,6 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             if(test&&!image.empty())log<<"display lens "<<fp.dofFocusDist<<" "<<fp.dofApertureRadius
                 <<" depth "<<bool(frame.depth.ntHandle)<<" pre "<<display.beforeFx<<" lines "<<lines<<std::endl;
             Display::CpuFrame cpuFrame{color,cw,ch,depth,dw,dh,volFog,vw,vh};
-            const uint32_t zcGenCount=(wantDlssFgNow&&frame.valid)?std::min(frame.fgGenCount,kRtxFgMaxGenFrames):0u;
-            const uint32_t cpuGenCount=(!frame.valid&&(wantDlssFgNow||fsrFgProduced))?std::min(engine.generatedFrameCount(),kRtxFgMaxGenFrames):0u;
-            const uint32_t totalGen=zcGenCount?zcGenCount:cpuGenCount;
             auto updateTimingEma=[&](double workMs,Clock::time_point nowTp){
                 const double cwMs=std::clamp(workMs,1.0,2000.0);
                 if(!emaWorkInit){emaWorkMs=cwMs;emaWorkInit=true;}
@@ -1185,44 +1490,78 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                         emaCycleMs=emaCycleMs*(1.0-alpha)+wallMs*alpha;
                     }
                 }else{
-                    emaCycleMs=(limit>0.0)?std::max(1000.0/limit,cwMs):cwMs;
+                    const double targetHz=std::clamp(renderInfo.displayHz,60.0,360.0);
+                    const double floorMs=(limit>0.0)?(smoothSubFrame?std::min(1000.0/limit,1000.0*double(fgMult)/targetHz):(1000.0/limit)):0.0;
+                    emaCycleMs=std::max(floorMs,cwMs);
                     emaCycleInit=true;
                 }
                 lastSubmitTime=nowTp;
                 lastSubmitValid=true;
             };
-            if(totalGen>0u&&running&&!test){
-                const uint32_t burstCount=totalGen+1u;
-                const int bank=display.acquireWriteBank(burstCount);
-                for(uint32_t gi=0u;gi<totalGen;++gi){
-                    ID3D12Resource* slotTex=display.burstBanks[bank].tex[gi].Get();
-                    if(zcGenCount){
-                        display.present(engine,frame,fp,current,layer,{},cpuFrame,int(gi),gi>0u,slotTex);
-                    }else{
-                        UINT gw=0u,gh=0u;
-                        const uint16_t* gp=engine.getGeneratedFrame(gi,gw,gh);
-                        Display::CpuFrame genCpu=(gp&&gw>0u&&gh>0u)?Display::CpuFrame{gp,gw,gh,depth,dw,dh,volFog,vw,vh}:cpuFrame;
-                        display.present(engine,frame,fp,current,layer,{},genCpu,-1,gi>0u,slotTex);
+            const double targetHzNow=std::clamp(renderInfo.displayHz,60.0,360.0);
+            const double minRealSecNow=(limit>0.0)?(smoothSubFrame?std::min(1.0/limit,double(fgMult)/targetHzNow):(1.0/limit)):0.0;
+            if(usePostCompositeDlssFg&&frame.valid&&running){
+                // 1. Composite color + volFog + pencil lines + DOF + bloom + grade ONCE into bottom-up Linear HDR fgCompTex (async).
+                display.present(engine,frame,fp,current,layer,{},cpuFrame,-1,false,nullptr,true);
+                // 2. Run DLSS-G Multi-Frame Generation directly on the FINAL composited image with exact DXR motion vectors & depth (async).
+                engine.evaluateViewerCompositedFrameGen(display.fgCompTex.Get(),w,h,fp,fgMult,fgReset,frame);
+                const uint32_t zcGenCount=std::min(frame.fgGenCount,kRtxFgMaxGenFrames);
+                if(zcGenCount>0u){
+                    const uint32_t burstCount=zcGenCount+1u;
+                    const int bank=display.acquireWriteBank(burstCount);
+                    // 3. Finalize all generated + real frames (flip + ViewLUT/sRGB + per-subframe grain) in ONE command list + ONE GPU wait!
+                    display.finalizeFrameGenBurst(engine,frame,bank,zcGenCount,current);
+                    const auto submitNow=Clock::now();
+                    updateTimingEma(std::chrono::duration<double,std::milli>(submitNow-start).count(),submitNow);
+                    const double basePeriod=std::max(minRealSecNow,emaCycleMs*0.001);
+                    const double intervalSec=(basePeriod*0.985)/double(burstCount);
+                    display.submitBurst(bank,burstCount,intervalSec);
+                }else{
+                    display.finalizeFrameGenBurst(engine,frame,-1,0u,current);
+                    const auto submitNow=Clock::now();
+                    updateTimingEma(std::chrono::duration<double,std::milli>(submitNow-start).count(),submitNow);
+                }
+            }else{
+                const uint32_t zcGenCount=(wantDlssFgNow&&frame.valid)?std::min(frame.fgGenCount,kRtxFgMaxGenFrames):0u;
+                const uint32_t cpuGenCount=(!frame.valid&&(wantDlssFgNow||fsrFgProduced))?std::min(engine.generatedFrameCount(),kRtxFgMaxGenFrames):0u;
+                const uint32_t totalGen=zcGenCount?zcGenCount:cpuGenCount;
+                if(totalGen>0u&&running&&!test){
+                    const uint32_t burstCount=totalGen+1u;
+                    const int bank=display.acquireWriteBank(burstCount);
+                    for(uint32_t gi=0u;gi<totalGen;++gi){
+                        ID3D12Resource* slotTex=display.burstBanks[bank].tex[gi].Get();
+                        if(zcGenCount){
+                            display.present(engine,frame,fp,current,layer,{},cpuFrame,int(gi),gi>0u,slotTex);
+                        }else{
+                            UINT gw=0u,gh=0u;
+                            const uint16_t* gp=engine.getGeneratedFrame(gi,gw,gh);
+                            Display::CpuFrame genCpu=(gp&&gw>0u&&gh>0u)?Display::CpuFrame{gp,gw,gh,depth,dw,dh,volFog,vw,vh}:cpuFrame;
+                            display.present(engine,frame,fp,current,layer,{},genCpu,-1,gi>0u,slotTex);
+                        }
+                    }
+                    display.present(engine,frame,fp,current,layer,image,cpuFrame,-1,true,display.burstBanks[bank].tex[totalGen].Get());
+                    const auto submitNow=Clock::now();
+                    updateTimingEma(std::chrono::duration<double,std::milli>(submitNow-start).count(),submitNow);
+                    const double basePeriod=std::max(minRealSecNow,emaCycleMs*0.001);
+                    const double intervalSec=(basePeriod*0.985)/double(burstCount);
+                    display.submitBurst(bank,burstCount,intervalSec);
+                }else{
+                    display.present(engine,frame,fp,current,layer,image,cpuFrame,-1,false,nullptr);
+                    if(running){
+                        const auto submitNow=Clock::now();
+                        updateTimingEma(std::chrono::duration<double,std::milli>(submitNow-start).count(),submitNow);
                     }
                 }
-                display.present(engine,frame,fp,current,layer,image,cpuFrame,-1,true,display.burstBanks[bank].tex[totalGen].Get());
-                const auto submitNow=Clock::now();
-                const double fullWorkMs=std::chrono::duration<double,std::milli>(submitNow-start).count();
-                updateTimingEma(fullWorkMs,submitNow);
-                const double basePeriod=(limit>0.0)?std::max(1.0/limit,emaCycleMs*0.001):(emaCycleMs*0.001);
-                const double intervalSec=(basePeriod*0.985)/double(burstCount);
-                display.submitBurst(bank,burstCount,intervalSec);
-            }else{
-                display.present(engine,frame,fp,current,layer,image,cpuFrame,-1,false,nullptr);
-                if(running){
-                    const auto submitNow=Clock::now();
-                    const double fullWorkMs=std::chrono::duration<double,std::milli>(submitNow-start).count();
-                    updateTimingEma(fullWorkMs,submitNow);
-                }
+            }
+            if(running){
+                prevRenderFrame=current;
+                prevRenderCamera=selectedCamera;
+                prevRenderScenePos=curScenePos;
             }
             if(anyFgNow){
                 fgWasActive=true;
                 fgPrevFrame=current;
+                fgPrevScenePos=curScenePos;
                 fgPrevCamera=selectedCamera;
                 fgPrevMult=fgMult;
                 fgPrevUpscaler=renderSettings.upscaler;
@@ -1265,13 +1604,33 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         dirty=false;
         if(running){
             if(compareInk&&current==last)break;
-            const int span=std::max(1,last-first+1);
-            if(limit>0.0){
+            if(smoothSubFrame){
+                const double subLoopSpan=double(std::max(1,span-1));
+                if(limit>0.0){
+                    // Pace real sub-frames up to displayHz/fgMult (exact 144Hz alignment on 144Hz monitors!)
+                    // while advancing continuous scene time at exact 1.00x Scene FPS speed (zero +1/+2 rubber-banding!).
+                    const auto nextRealAt=start+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(minRealSecNow));
+                    waitUntilInterruptible(nextRealAt);
+                    const double elapsedSec=std::chrono::duration<double>(Clock::now()-playOriginTime).count();
+                    double rawPos=double(playOriginFrame-first)+elapsedSec*limit;
+                    playScenePos=std::fmod(rawPos,subLoopSpan);
+                    if(playScenePos<0.0)playScenePos+=subLoopSpan;
+                    current=first+std::clamp(int(std::floor(playScenePos)),0,span-1);
+                }else{
+                    const auto nowStep=Clock::now();
+                    const double frameWallSec=std::clamp(std::chrono::duration<double>(nowStep-playStepTime).count(),0.001,2.0);
+                    playStepTime=nowStep;
+                    const double rawStep=std::max(1.0,frameWallSec*sceneRate);
+                    const double step=std::min(rawStep,double(fgMaxStep));
+                    playScenePos=std::fmod(playScenePos+step,subLoopSpan);
+                    if(playScenePos<0.0)playScenePos+=subLoopSpan;
+                    current=first+std::clamp(int(std::floor(playScenePos)),0,span-1);
+                }
+            }else if(limit>0.0){
                 const double elapsedSec=std::chrono::duration<double>(Clock::now()-playOriginTime).count();
                 const int64_t targetOffset=int64_t(std::floor(elapsedSec*limit));
                 const int64_t originOffset=int64_t(playOriginFrame-first);
                 if(targetOffset>playStepTotal){
-                    // Maintain true real-time Scene FPS speed when heavy SPP drops real render FPS below Scene FPS.
                     playStepTotal=targetOffset;
                     current=first+int((originOffset+playStepTotal)%span);
                 }else{
@@ -1280,21 +1639,21 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                     const auto nextFrameAt=playOriginTime+std::chrono::duration<double>(double(playStepTotal)/limit);
                     waitUntilInterruptible(nextFrameAt);
                 }
+                playScenePos=double(current-first);
             }else if(!test&&anyFgNow&&sceneRate>0.0){
-                // In Uncapped mode with FG active, maintain at least real-time Scene FPS speed
-                // when heavy SPP drops real render FPS below Scene FPS (full uncapped speed when faster).
                 const auto nowStep=Clock::now();
                 const double frameWallSec=std::clamp(std::chrono::duration<double>(nowStep-playStepTime).count(),0.001,2.0);
                 playStepTime=nowStep;
                 fgFracStep+=std::max(1.0,frameWallSec*sceneRate);
-                const int maxJump=std::max(12,int(std::ceil(sceneRate*1.25)));
-                const int step=std::clamp(int(std::floor(fgFracStep)),1,maxJump);
+                const int step=std::clamp(int(std::floor(fgFracStep)),1,fgMaxStep);
                 fgFracStep=std::max(0.0,fgFracStep-double(step));
                 current=first+((current-first+step)%span);
+                playScenePos=double(current-first);
             }else{
                 playStepTime=Clock::now();
                 fgFracStep=0.0;
                 current=current==last?first:current+1;
+                playScenePos=double(current-first);
             }
         }
     }

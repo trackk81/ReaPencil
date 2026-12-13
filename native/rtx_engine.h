@@ -555,6 +555,18 @@ public:
         uint32_t& outGenCount
     );
     uint32_t sampleCount() const;
+    // Live Viewer Post-Composite Zero-Copy DLSS-FG: runs DLSS-G on the final composited
+    // bottom-up Linear HDR texture (with volFog, pencil lines, DOF, bloom, grade already applied)
+    // using the current frame's exact DXR per-object motion vectors and Reversed-Z depth.
+    bool evaluateViewerCompositedFrameGen(
+        void* compositedHdrTexD3d12,
+        uint32_t width,
+        uint32_t height,
+        const RtxFrameParams& params,
+        uint32_t requestedMult,
+        bool forceReset,
+        RtxInteropFrame& outFrame
+    );
 
     // Zero-Copy DX12 <-> OpenGL hardware fence handshake helpers
     bool isZeroCopyInteropSupported() const;

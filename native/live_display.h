@@ -14,15 +14,16 @@ struct Display {
     ComPtr<ID3D12Device> dev;
     ComPtr<ID3D12CommandQueue> presentQueue;
     ComPtr<IDXGISwapChain3> swap;
-    ComPtr<ID3D12CommandAllocator> alloc,presentAlloc;
-    ComPtr<ID3D12GraphicsCommandList> cmd,presentCmd;
+    ComPtr<ID3D12CommandAllocator> alloc,presentAlloc,fgFinAlloc;
+    ComPtr<ID3D12GraphicsCommandList> cmd,presentCmd,fgFinCmd;
     ComPtr<ID3D12Fence> presentFence;
     HANDLE presentEvent=nullptr;
     uint64_t presentFenceVal=0;
-    ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12DescriptorHeap> heap;
-    ComPtr<ID3D12PipelineState> pso;
-    ComPtr<ID3D12Resource> target,input[3],focused,fgInput[kRtxFgMaxGenFrames];
+    bool tearingSupported=false;
+    ComPtr<ID3D12RootSignature> root,finalizeRoot;
+    ComPtr<ID3D12DescriptorHeap> heap,finalizeHeap;
+    ComPtr<ID3D12PipelineState> pso,finalizePso;
+    ComPtr<ID3D12Resource> target,input[3],focused,fgInput[kRtxFgMaxGenFrames],fgCompTex;
     ComPtr<ID3D12Resource> offTarget,offFocused,offReadback,offPencil;
     UINT offW=0,offH=0;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT offFootprint{};
@@ -170,17 +171,31 @@ struct Display {
         if(!presentEvent)throw std::runtime_error("Cannot create DX12 present event");
         ComPtr<IDXGIFactory4> factory;
         check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+        ComPtr<IDXGIFactory5> factory5;
+        if(SUCCEEDED(factory.As(&factory5))){
+            BOOL allow=FALSE;
+            if(SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,&allow,sizeof(allow)))&&allow)
+                tearingSupported=true;
+        }
         DXGI_SWAP_CHAIN_DESC1 desc{};
         desc.Width=w;desc.Height=h;desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.SampleDesc.Count=1;desc.BufferCount=3;desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        if(tearingSupported)desc.Flags=DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
         ComPtr<IDXGISwapChain1> sc;
-        check(factory->CreateSwapChainForHwnd(presentQueue.Get(),hwnd,&desc,nullptr,nullptr,&sc));
+        if(FAILED(factory->CreateSwapChainForHwnd(presentQueue.Get(),hwnd,&desc,nullptr,nullptr,&sc))){
+            tearingSupported=false;
+            desc.Flags=0;
+            check(factory->CreateSwapChainForHwnd(presentQueue.Get(),hwnd,&desc,nullptr,nullptr,&sc));
+        }
         check(sc.As(&swap));
         factory->MakeWindowAssociation(hwnd,DXGI_MWA_NO_ALT_ENTER);
         check(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&alloc)));
         check(dev->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,alloc.Get(),nullptr,IID_PPV_ARGS(&cmd)));
         check(cmd->Close());
+        check(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&fgFinAlloc)));
+        check(dev->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,fgFinAlloc.Get(),nullptr,IID_PPV_ARGS(&fgFinCmd)));
+        check(fgFinCmd->Close());
         D3D12_DESCRIPTOR_HEAP_DESC hd={D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,12,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
         check(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&heap)));
         D3D12_DESCRIPTOR_RANGE ranges[]={{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,0,0,0},{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,0,0,1},{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,2,4,0,4}};
@@ -363,7 +378,7 @@ struct Display {
                     d.x/=lerp(max(pixel.x/pixel.y,.1),1,saturate(P(28)));
                     c=lerp(c,RGB(29),P(26)*smoothstep(1.35-max(P(27),.05)*1.15,1.35,length(d)));
                 }
-                if(P(34)>0){
+                if(P(34)>0 && ((flags&0xC0000000u)!=0xC0000000u)){
                     int2 cell=int2(floor(uv/pixel/max(P(35),.5)));
                     uint gs=uint(int(floor(seed+.5)));
                     uint gh=grainHash(uint(cell.x)^grainHash(uint(cell.y)^grainHash(gs)));
@@ -376,7 +391,8 @@ struct Display {
             [numthreads(8,8,1)] void main(uint3 id:SV_DispatchThreadID){
                 uint w,h,x,y;dst.GetDimensions(w,h);
                 if(id.x>=w||id.y>=h)return;
-                float2 uv=(float2(id.x,h-1-id.y)+0.5)/float2(w,h);
+                bool fgHdrOut=((flags&0xC0000000u)==0xC0000000u);
+                float2 uv=(float2(id.x,fgHdrOut?id.y:(h-1-id.y))+0.5)/float2(w,h);
                 if(flags&0x10000000){
                     dst[id.xy]=float4(lens((float2(id.xy)+.5)/float2(w,h),1./float2(w,h)),1);
                     return;
@@ -424,6 +440,74 @@ struct Display {
         D3D12_RESOURCE_DESC rd={D3D12_RESOURCE_DIMENSION_TEXTURE2D,0,w,h,1,1,desc.Format,{1,0},D3D12_TEXTURE_LAYOUT_UNKNOWN,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
         check(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&target)));
         dev->CreateUnorderedAccessView(target.Get(),nullptr,nullptr,heap->GetCPUDescriptorHandleForHeapStart());
+        {
+            D3D12_DESCRIPTOR_HEAP_DESC fhd={D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,UINT((kRtxFgMaxGenFrames+1)*3),D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+            check(dev->CreateDescriptorHeap(&fhd,IID_PPV_ARGS(&finalizeHeap)));
+            D3D12_DESCRIPTOR_RANGE fr[2]={{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,0,0,0},{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,2,0,0,1}};
+            D3D12_ROOT_PARAMETER fp[2]{};
+            fp[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;fp[0].DescriptorTable={2,fr};
+            fp[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;fp[1].Constants={0,0,4};
+            D3D12_ROOT_SIGNATURE_DESC frs={2,fp};
+            ComPtr<ID3DBlob> fblob,ferr;
+            check(D3D12SerializeRootSignature(&frs,D3D_ROOT_SIGNATURE_VERSION_1,&fblob,&ferr));
+            check(dev->CreateRootSignature(0,fblob->GetBufferPointer(),fblob->GetBufferSize(),IID_PPV_ARGS(&finalizeRoot)));
+            const char* finSrc=R"(
+                RWTexture2D<float4> dst:register(u0);
+                Texture2D<float4> srcHdr:register(t0);
+                Buffer<float4> viewLut:register(t1);
+                cbuffer FinOpts:register(b0){uint finFlags;float grainAmt;float grainSize;float seed;}
+                uint grainHash(uint v){
+                    v=v*747796405u+2891336453u;
+                    v=((v>>((v>>28u)+4u))^v)*277803737u;
+                    return (v>>22u)^v;
+                }
+                float3 applyViewLut(float3 c){
+                    float4 hdr=viewLut[0];
+                    float N=hdr.y;
+                    float K=max(hdr.z,1e-7);
+                    float invLogDen=hdr.w;
+                    float3 u=saturate(log2(1.0+max(c,0.0)/K)*invLogDen);
+                    float3 p=u*(N-1.0);
+                    uint3 i0=min(uint3(floor(p)),uint3(N-2.0,N-2.0,N-2.0));
+                    float3 f=p-float3(i0);
+                    uint nU=uint(N+.5),n2=nU*nU;
+                    uint b0=1u+i0.x+i0.y*nU+i0.z*n2;
+                    float3 c000=viewLut[b0].rgb,c100=viewLut[b0+1u].rgb;
+                    float3 c010=viewLut[b0+nU].rgb,c110=viewLut[b0+nU+1u].rgb;
+                    float3 c001=viewLut[b0+n2].rgb,c101=viewLut[b0+n2+1u].rgb;
+                    float3 c011=viewLut[b0+n2+nU].rgb,c111=viewLut[b0+n2+nU+1u].rgb;
+                    return saturate(lerp(lerp(lerp(c000,c100,f.x),lerp(c010,c110,f.x),f.y),
+                                         lerp(lerp(c001,c101,f.x),lerp(c011,c111,f.x),f.y),f.z));
+                }
+                [numthreads(8,8,1)] void main(uint3 id:SV_DispatchThreadID){
+                    uint w,h;dst.GetDimensions(w,h);
+                    if(id.x>=w||id.y>=h)return;
+                    float3 c=max(0,srcHdr[uint2(id.x,h-1-id.y)].rgb);
+                    if(grainAmt>0){
+                        int2 cell=int2(floor(float2(id.x,h-1-id.y)/max(grainSize,.5)));
+                        uint gs=uint(int(floor(seed+.5)));
+                        uint gh=grainHash(uint(cell.x)^grainHash(uint(cell.y)^grainHash(gs)));
+                        float weight=clamp(1-dot(c,float3(.2126,.7152,.0722))*.5,.2,1.);
+                        float noise=float(gh&0x00FFFFFFu)*(1.0/16777216.0)-.5;
+                        c=max(0,c+noise*grainAmt*.5*weight);
+                    }
+                    bool ppTonemapped=((finFlags&2u)!=0u);
+                    if(!ppTonemapped && viewLut[0].x>=.5){
+                        dst[id.xy]=float4(applyViewLut(c),1);
+                        return;
+                    }
+                    if((finFlags&1u)!=0u)c=mul(float3x3(1.70505,-0.62179,-0.08326,
+                                                        -0.13026,1.14080,-0.01055,
+                                                        -0.02400,-0.12897,1.15297),c);
+                    c=max(0,c);
+                    dst[id.xy]=float4(lerp(c*12.92,1.055*pow(c,1./2.4)-0.055,step(0.0031308,c)),1);
+                })";
+            if(FAILED(D3DCompile(finSrc,strlen(finSrc),nullptr,nullptr,nullptr,"main","cs_5_1",0,0,fblob.ReleaseAndGetAddressOf(),ferr.ReleaseAndGetAddressOf())))
+                throw std::runtime_error(ferr?(const char*)ferr->GetBufferPointer():"Finalize shader compilation failed");
+            D3D12_COMPUTE_PIPELINE_STATE_DESC fpd{};
+            fpd.pRootSignature=finalizeRoot.Get();fpd.CS={fblob->GetBufferPointer(),fblob->GetBufferSize()};
+            check(dev->CreateComputePipelineState(&fpd,IID_PPV_ARGS(&finalizePso)));
+        }
         hWinmm=LoadLibraryW(L"winmm.dll");
         if(hWinmm){
             using TimeBeginFn=UINT(WINAPI*)(UINT);
@@ -474,7 +558,14 @@ struct Display {
         if(FAILED(presentCmd->Close()))return 0.0;
         ID3D12CommandList* pl[]={presentCmd.Get()};
         presentQueue->ExecuteCommandLists(1,pl);
-        swap->Present(0,0);
+        if(tearingSupported){
+            if(FAILED(swap->Present(0,DXGI_PRESENT_ALLOW_TEARING))){
+                tearingSupported=false;
+                swap->Present(0,0);
+            }
+        }else{
+            swap->Present(0,0);
+        }
         const uint64_t fv=++presentFenceVal;
         if(SUCCEEDED(presentQueue->Signal(presentFence.Get(),fv))){
             if(presentFence->GetCompletedValue()<fv){
@@ -520,6 +611,7 @@ struct Display {
     }
     void burstWorker(){
         using Clock=std::chrono::steady_clock;
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
         for(;;){
             int bank=-1;
             uint32_t count=0;
@@ -542,9 +634,9 @@ struct Display {
             bool aborted=false;
             if(hasLastPresent&&intervalSec>0.0005){
                 const double sinceLastSec=std::chrono::duration<double>(tArr-lastPresentDone).count();
-                if(sinceLastSec>=0.0&&sinceLastSec<intervalSec*0.92){
-                    const double lead0=std::clamp(emaPresentGpuMs*0.001*0.25,0.0,intervalSec*0.15);
-                    const double delaySec=std::min(std::max(0.0,intervalSec-sinceLastSec-lead0),intervalSec*0.75);
+                if(sinceLastSec>=0.0&&sinceLastSec<intervalSec*0.90){
+                    const double lead0=std::clamp(emaPresentGpuMs*0.001*0.35,0.0,intervalSec*0.25);
+                    const double delaySec=std::min(std::max(0.0,intervalSec-sinceLastSec-lead0),intervalSec*0.70);
                     if(delaySec>0.0004){
                         const auto target0=tArr+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(delaySec));
                         std::unique_lock<std::mutex> lk(burstMutex);
@@ -566,7 +658,7 @@ struct Display {
                 hasLastPresent=true;
                 for(uint32_t i=1;i<count;++i){
                     if(effIntervalSec>0.0005){
-                        const double leadSec=std::clamp(emaPresentGpuMs*0.001,0.0,effIntervalSec*0.40);
+                        const double leadSec=std::clamp(emaPresentGpuMs*0.001*0.85,0.0,effIntervalSec*0.45);
                         const double offsetSec=std::max(0.0,effIntervalSec*double(i)-leadSec);
                         const auto nextAt=t0+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(offsetSec));
                         std::unique_lock<std::mutex> lk(burstMutex);
@@ -799,9 +891,14 @@ struct Display {
         }
         offReadback->Unmap(0,nullptr);
     }
-    void present(RtxEngine& e,const RtxInteropFrame& frame,const RtxFrameParams& camera,int time,Path layer,Path capture={},const CpuFrame& cpuFrame={},int fgSlot=-1,bool reuseInk=false,ID3D12Resource* outTexOverride=nullptr){
-        if(!outTexOverride)flushBurst();
-        ID3D12Resource* dstTarget=outTexOverride?outTexOverride:target.Get();
+    void present(RtxEngine& e,const RtxInteropFrame& frame,const RtxFrameParams& camera,int time,Path layer,Path capture={},const CpuFrame& cpuFrame={},int fgSlot=-1,bool reuseInk=false,ID3D12Resource* outTexOverride=nullptr,bool postCompositeFgHdr=false){
+        if(!outTexOverride&&!postCompositeFgHdr)flushBurst();
+        if(postCompositeFgHdr&&!fgCompTex){
+            D3D12_HEAP_PROPERTIES hp={D3D12_HEAP_TYPE_DEFAULT};
+            D3D12_RESOURCE_DESC rd={D3D12_RESOURCE_DIMENSION_TEXTURE2D,0,w,h,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0},D3D12_TEXTURE_LAYOUT_UNKNOWN,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+            check(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&fgCompTex)));
+        }
+        ID3D12Resource* dstTarget=postCompositeFgHdr?fgCompTex.Get():(outTexOverride?outTexOverride:target.Get());
         bool hasInk=false;
         if(reuseInk){
             hasInk=lastHasInk;
@@ -899,7 +996,8 @@ struct Display {
         flags|=(camera.dofBlades&63u)<<4;
         flags|=UINT(std::clamp(camera.dofCurvature,0.f,1.f)*255.f)<<10;
         flags|=UINT((std::log2(std::clamp(camera.dofAspectRatio,.1f,10.f))/6.643857f+.5f)*1023.f+.5f)<<18;
-        cmd->SetComputeRoot32BitConstant(1,flags|(blur?0x10000000u:0u),0);
+        const UINT hdrFlag=postCompositeFgHdr?0xC0000000u:0u;
+        cmd->SetComputeRoot32BitConstant(1,flags|(blur?0x10000000u:hdrFlag),0);
         float lens[]={camera.camNear,camera.camFar,float(time)};
         float view[]={camera.camPos[0],camera.camPos[1],camera.camPos[2],std::tan(camera.camFovY*.5f),
                       camera.camRight[1],camera.camUp[1],camera.camFwd[1],camera.dofRotationRad};
@@ -914,7 +1012,7 @@ struct Display {
             auto gpu=heap->GetGPUDescriptorHandleForHeapStart();
             gpu.ptr+=6*stride;
             cmd->SetComputeRootDescriptorTable(0,gpu);
-            cmd->SetComputeRoot32BitConstant(1,flags|0x20000000u,0);
+            cmd->SetComputeRoot32BitConstant(1,flags|0x20000000u|hdrFlag,0);
             cmd->Dispatch((w+7)/8,(h+7)/8,1);
             transition(focused.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
@@ -945,6 +1043,7 @@ struct Display {
         check(cmd->Close());
         ID3D12CommandList* list[]={cmd.Get()};
         queue->ExecuteCommandLists(1,list);
+        if(postCompositeFgHdr)return;
         e.waitInteropDx12Done();
         if(!outTexOverride){
             presentTextureSync(dstTarget);
@@ -963,6 +1062,71 @@ struct Display {
                 ink.write(data,size_t(w)*h*4);
                 inkReadback->Unmap(0,nullptr);
             }
+        }
+    }
+    // Converts post-composite DLSS-G outputs (fgGen[0..totalGen-1] + fgCompTex) from bottom-up Linear HDR
+    // into top-down display-ready RGBA8 burst slots in ONE command list + ONE GPU sync.
+    // Pass bank < 0 and totalGen == 0 to finalize fgCompTex directly to screen (e.g. on FG reset frame).
+    void finalizeFrameGenBurst(RtxEngine& e,const RtxInteropFrame& frame,int bank,uint32_t totalGen,int time){
+        if(!fgCompTex)return;
+        if(bank<0)flushBurst();
+        const uint32_t count=(bank>=0)?(totalGen+1u):1u;
+        check(fgFinAlloc->Reset());
+        check(fgFinCmd->Reset(fgFinAlloc.Get(),finalizePso.Get()));
+        ID3D12DescriptorHeap* heaps[]={finalizeHeap.Get()};
+        fgFinCmd->SetDescriptorHeaps(1,heaps);
+        fgFinCmd->SetComputeRootSignature(finalizeRoot.Get());
+        auto stride=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_SHADER_RESOURCE_VIEW_DESC lutSrv{};
+        lutSrv.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+        lutSrv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;
+        lutSrv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        lutSrv.Buffer.NumElements=viewLutCap;
+        const bool ppTonemapped=(params[0]>=0.5f&&params[9]>=0.5f&&params[10]>=0.5f);
+        const UINT finFlags=(acescg?1u:0u)|(ppTonemapped?2u:0u);
+        const float grainAmt=(params[0]>=0.5f&&params[34]>0.0f)?params[34]:0.0f;
+        const float grainSz=std::max(params[35],0.5f);
+        auto tr=[&](ID3D12Resource* r,D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to){
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition={r,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};
+            fgFinCmd->ResourceBarrier(1,&b);
+        };
+        for(uint32_t s=0u;s<count;++s){
+            ID3D12Resource* srcTex=fgCompTex.Get();
+            if(bank>=0&&s<totalGen&&s<kRtxFgMaxGenFrames&&s<frame.fgGenCount&&frame.fgGen[s].ntHandle){
+                const auto& tex=frame.fgGen[s];
+                if(!fgInput[s]||fgGen[s]!=tex.generation){
+                    fgInput[s].Reset();
+                    check(dev->OpenSharedHandle(tex.ntHandle,IID_PPV_ARGS(&fgInput[s])));
+                    fgGen[s]=tex.generation;
+                }
+                srcTex=fgInput[s].Get();
+            }
+            ID3D12Resource* dstTex=(bank>=0)?burstBanks[bank].tex[s].Get():target.Get();
+            auto cpu=finalizeHeap->GetCPUDescriptorHandleForHeapStart();
+            cpu.ptr+=size_t(s)*3u*stride;
+            dev->CreateUnorderedAccessView(dstTex,nullptr,nullptr,cpu);
+            cpu.ptr+=stride;
+            dev->CreateShaderResourceView(srcTex,nullptr,cpu);
+            cpu.ptr+=stride;
+            dev->CreateShaderResourceView(viewLutBuf.Get(),&lutSrv,cpu);
+            tr(srcTex,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            tr(dstTex,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            auto gpu=finalizeHeap->GetGPUDescriptorHandleForHeapStart();
+            gpu.ptr+=size_t(s)*3u*stride;
+            fgFinCmd->SetComputeRootDescriptorTable(0,gpu);
+            struct FinConsts{UINT flags;float grainAmt;float grainSize;float seed;} fc{finFlags,grainAmt,grainSz,float(time*8+int(s))};
+            fgFinCmd->SetComputeRoot32BitConstants(1,4,&fc,0);
+            fgFinCmd->Dispatch((w+7)/8,(h+7)/8,1);
+            tr(srcTex,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+            tr(dstTex,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
+        }
+        check(fgFinCmd->Close());
+        ID3D12CommandList* list[]={fgFinCmd.Get()};
+        queue->ExecuteCommandLists(1,list);
+        e.waitInteropDx12Done();
+        if(bank<0){
+            presentTextureSync(target.Get());
         }
     }
 };
