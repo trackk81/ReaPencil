@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 from maya import cmds
 from maya.api import OpenMaya as om
-from . import viewport as vp,maya_scene,line_graph,renderer,retained_geometry,viewport_sheets
+from . import gpu_line_engine, viewport as vp,maya_scene,line_graph,renderer,retained_geometry,viewport_sheets
 from .gpu_viewport import LiveScene
 
 INTERSECTIONS_OPTION='reaPencilPreviewIntersections'
@@ -176,18 +176,16 @@ def _set_style(style_id,width,color):
     gpu_brush = _gpu_brush(style)
     if hasattr(_library, 'rt_style_brush'):
         from .png_pattern import mask
-        bpr = int(style.get('brush_preset', 0))
+        pattern,bpr,period,amp,rough,density,scale = gpu_line_engine.brush_parameters(style)
         image = mask(style['brush_image']) if gpu_brush and bpr == 4 else None
         params = (c.c_float*4)(bpr if (gpu_brush and bpr in (1, 2, 3, 4)) else 0,
-                              style.get('brush_roughness', 1.), style.get('brush_density', 1.),
+                              rough, density,
                               style.get('brush_stamp_spacing', 24.))
-        _library.rt_style_brush(style_id, params, style.get('brush_width_scale', 1.),
+        _library.rt_style_brush(style_id, params, scale,
                                 style.get('line_opacity', 1.), None if image is None else image.ctypes.data,
                                 0 if image is None else image.shape[1], 0 if image is None else image.shape[0])
-    if hasattr(_library, 'rt_style_pattern'):
-        pat = int(style.get('line_pattern', 0)) if gpu_brush else 0
-        period = float(style.get('pattern_period', 20.))
-        amp = float(style.get('pattern_amplitude', 3.))
+    if hasattr(_library, 'rt_style_pattern') and hasattr(_library, 'rt_style_brush'):
+        pat = pattern if gpu_brush else 0
         dl = float(style.get('dash_length', 0.))
         dg = float(style.get('dash_gap', -1.))
         dash_ratio = (dl / max(dl + dg, 1e-4)) if (pat == 1 and dl > 0. and dg >= 0.) else 0.6
@@ -385,6 +383,12 @@ def _has_newly_visible_mesh():
 
 def prepare(camera_name,aspect,draw_api=4,destination=''):
     global _last_api,_fallback_generation,_visibility_dirty_deferred
+    # Only skip CPU preparation when this panel is using the DX12 pass.
+    # No change to normal VP2 or the fallback during the first packet build.
+    import sys
+    shared = sys.modules.get(__package__+'.rtx_ink')
+    if shared and shared.bound(destination):
+        return
     api_changed=_last_api!=draw_api
     if api_changed:_fallback_generation=-1;_last_api=draw_api
     if not camera_name or not cmds.objExists(camera_name):
@@ -726,6 +730,7 @@ def _prepare(camera_name,aspect,destination=""):
             vp._gpu_scene=LiveScene(path,settings,camera,retained=True)
             vp._gpu_scene.generation=vp._generation;_passes=None
             live=vp._gpu_scene;rebuilt=True;changed=False
+    old_style_passes = _passes if vp._gpu_style_dirty else None
     if vp._gpu_style_dirty:
         # Retain face target arrays on a brush-only edit.
         table={target['node']:target['settings'] for line in line_graph.snapshot() for target in line['sets']}
@@ -743,7 +748,7 @@ def _prepare(camera_name,aspect,destination=""):
     if drawing_dirty:
         live._has_surface_strokes = True
         previous_passes=_passes;_passes=None
-    else:previous_passes=None
+    else:previous_passes=old_style_passes if _passes is None else None
     if _passes is None:
         _passes=renderer.line_style_passes(live.scene,settings)
         for item in _passes:
@@ -757,7 +762,7 @@ def _prepare(camera_name,aspect,destination=""):
     if previous_passes is not None:
         for item,old in zip(_passes,previous_passes):
             if item['line']==old['line'] and item['style_nodes']==old['style_nodes']:
-                for name in ('edge_cache','edge_ranges','edge_counts','deferred_cache'):
+                for name in ('edge_cache','edge_ranges','edge_counts','deferred_cache','_blocks_id','cross_ranges'):
                     if name in old:item[name]=old[name]
     for preset_pass in _passes:
         for preset_style in preset_pass['styles']:
@@ -768,7 +773,8 @@ def _prepare(camera_name,aspect,destination=""):
     if live.scene.get('merge_groups'):raise retained_geometry.UnsupportedRetained('Merge Groups use the legacy GPU viewport')
     if any(s.get(k) for item in _passes for s in item['styles'] for k in ('hidden_lines','distance_reduction')) or any(s.get('dash_length') and not item.get('_route_styles') for item in _passes for s in item['styles']):
         raise retained_geometry.UnsupportedRetained('Advanced brush styles use the legacy GPU viewport')
-    geometry_style_key=json.dumps([[dict({k:v for k,v in style.items() if k not in ('line_color','line_width','width_depth_reduction','alpha_depth_reduction','width_profile','alpha_profile')},_preview_profile=bool(style.get('width_profile') or style.get('alpha_profile') or style.get('line_opacity',1.)!=1.)) for style in p['styles']] for p in _passes],sort_keys=True)
+    geometry_style_key=json.dumps([[gpu_line_engine.geometry_key(style) for style in p['styles']]
+                                   for p in _passes], sort_keys=True)
     style_offset=0
     for item in _passes:
         item['retained_style_offset']=style_offset

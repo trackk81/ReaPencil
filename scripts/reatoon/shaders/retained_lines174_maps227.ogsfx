@@ -53,6 +53,10 @@ attribute FRAGMENTDATA {
     vec4 planeB;
     vec2 strip;
     vec3 centerLine;
+    vec4 capData;
+    vec4 capDepth;
+    vec4 capUV0;
+    vec4 capUV1;
 };
 attribute PIXELDATA { vec4 outColor : COLOR0; };
 
@@ -100,7 +104,7 @@ GLSLShader RTGeometry {
         vec2 delta=(last.xy/last.w-first.xy/first.w)*viewportSize;
         if(dot(delta,delta)<1e-12)return;
         vec2 perpendicular=normalize(vec2(-delta.y,delta.x));
-        vec2 side=perpendicular*(lineWidth+1.0)/viewportSize;
+        vec2 side=perpendicular*(lineWidth+4.0)/viewportSize;
         vec4 pa=planeMatrix*vec4(GS_IN[0].faceA,-dot(GS_IN[0].faceA,GS_IN[0].worldPosition));
         vec4 pb=planeMatrix*vec4(GS_IN[1].faceA,-dot(GS_IN[1].faceA,GS_IN[0].worldPosition));
         bool openBoundary=all(equal(GS_IN[0].faceA,vec3(0.0))) || all(equal(GS_IN[1].faceA,vec3(0.0)));
@@ -109,14 +113,21 @@ GLSLShader RTGeometry {
         float sheetOwner=(openBoundary || crossing)?GS_IN[0].objectId:0.0;
         for(int i=0;i<4;i++) {
             vec4 p=i<2?first:last;float sign=(i%2)==0?1.0:-1.0;
-            p.xy+=side*p.w*sign;
+            vec2 direction=normalize(delta);
+            float extension=(lineWidth+4.0)*.5;
+            p.xy+=(side*sign+direction*(i<2?-1.0:1.0)*extension*2.0/viewportSize)*p.w;
+            vec2 capOrigin=(first.xy/first.w*.5+.5)*viewportSize+viewportOrigin;
+            GS_OUT.capDepth=vec4(first.z/first.w,last.z/last.w,first.w,last.w);
+            GS_OUT.capData=vec4(capOrigin,length(delta)*.5,extension);
             gl_Position=p;GS_OUT.planeA=pa;GS_OUT.planeB=pb;
             GS_OUT.strip=vec2(sign*(lineWidth+1.0)*.5,sheetOwner);
             GS_OUT.secondSheetOwner=GS_IN[1].objectId;
             GS_OUT.lineWorldPosition=mix(GS_IN[0].worldPosition,GS_IN[1].worldPosition,i<2?low:high);
             vec2 screenFirst=(first.xy/first.w*.5+.5)*viewportSize+viewportOrigin;
             GS_OUT.centerLine=vec3(perpendicular,-dot(perpendicular,screenFirst));
-            GS_OUT.brushUV=mix(GS_IN[0].brushUV,GS_IN[1].brushUV,i<2?low:high);
+            GS_OUT.capUV0=mix(GS_IN[0].brushUV,GS_IN[1].brushUV,low);
+            GS_OUT.capUV1=mix(GS_IN[0].brushUV,GS_IN[1].brushUV,high);
+            GS_OUT.brushUV=GS_OUT.capUV0;
             vec2 mapDir=normalize(delta);vec4 mapOrigin=a.w>1e-12?a:first;GS_OUT.mapAxis=vec3(mapDir,-dot(mapDir,(mapOrigin.xy/mapOrigin.w*.5+.5)*viewportSize+viewportOrigin));
             EmitVertex();
         }
@@ -125,6 +136,7 @@ GLSLShader RTGeometry {
 }
 GLSLShader RTPixel {
 #include "sheet_occlusion.ogsfh"
+#include "line_kernel.ogsfh"
     float depthAt(ivec2 pixel,ivec2 size) {
         return texelFetch(sceneDepthSampler,clamp(pixel,ivec2(0),size-1),0).r;
     }
@@ -192,12 +204,18 @@ GLSLShader RTPixel {
             currentWidth*=mix(widthDepthReduction.z,widthDepthReduction.w,t);
             if(currentWidth<=0.0)discard;
         }
-        if(mapAmounts.y>0.0)currentWidth*=mix(1.0,dot(texture(widthMapSampler,PS_IN.brushUV.zw).rgb,vec3(1.0/3.0)),mapAmounts.y);
+        float uvT=clamp(dot(gl_FragCoord.xy-PS_IN.capData.xy,vec2(PS_IN.centerLine.y,-PS_IN.centerLine.x))/PS_IN.capData.z,0.0,1.0);
+        vec4 mappedUV=mix(PS_IN.capUV0,PS_IN.capUV1,uvT*PS_IN.capDepth.z/mix(PS_IN.capDepth.w,PS_IN.capDepth.z,uvT));
+        if(mapAmounts.y>0.0)currentWidth*=mix(1.0,dot(texture(widthMapSampler,mappedUV.zw).rgb,vec3(1.0/3.0)),mapAmounts.y);
         if(currentWidth<=0.0)discard;
-        float coverage=clamp((currentWidth+1.0)*.5-abs(PS_IN.strip.x),0.0,1.0);
+        vec2 tangent=vec2(PS_IN.centerLine.y,-PS_IN.centerLine.x);
+        vec2 rel=gl_FragCoord.xy-PS_IN.capData.xy;
+        float along=dot(rel,tangent);
+        float across=dot(rel,PS_IN.centerLine.xy);
+        float coverage=rpFiltered(currentWidth,along,across,PS_IN.capData.z,tangent.x,tangent.y);
         if(coverage<=0.0)discard;
         if(checkCenterDepth && hasSceneDepth){
-            vec2 center=gl_FragCoord.xy-PS_IN.centerLine.xy*(dot(PS_IN.centerLine.xy,gl_FragCoord.xy)+PS_IN.centerLine.z)-.5;
+            vec2 center=PS_IN.capData.xy+tangent*clamp(along,0.0,PS_IN.capData.z)-.5;
             ivec2 base=ivec2(floor(center)),size=textureSize(sceneDepthSampler,0);
             // The line can be visible on either side of a depth discontinuity.
             // Interpolating foreground/background depth would invent a blocker
@@ -207,9 +225,9 @@ GLSLShader RTPixel {
             float sceneZ=max(max(d00,d10),max(d01,d11));
             float sceneNear=min(min(d00,d10),min(d01,d11));
             // Extrusion changes only x/y, so raster z is the center-line z.
-            float lineZ=gl_FragCoord.z;
+            float lineZ=mix(PS_IN.capDepth.x,PS_IN.capDepth.y,clamp(along/PS_IN.capData.z,0.0,1.0))*.5+.5;
             // Bound depth quantization/float rounding, independent of scene scale.
-            float quant=max(2.0/16777215.0,2.0*abs(uintBitsToFloat(floatBitsToUint(lineZ)+1u)-lineZ));
+            float quant=max(5.0/16777215.0,5.0*abs(uintBitsToFloat(floatBitsToUint(lineZ)+1u)-lineZ));
             // Reuse the same depth footprint if the crease test also needs it.
             float depthSpan=sceneZ-sceneNear;
             float curvature=-1.0,oneSidedCurvature=0.0,foregroundZ=2.0;
@@ -269,7 +287,7 @@ GLSLShader RTPixel {
             gl_FragDepth=z>0.0?uintBitsToFloat(floatBitsToUint(z)-1u):z;
         }
         vec3 mappedColor=lineColor.rgb;
-        if(mapAmounts.x>0.0)mappedColor=mix(mappedColor,texture(colorMapSampler,PS_IN.brushUV.xy).rgb,mapAmounts.x);
+        if(mapAmounts.x>0.0)mappedColor=mix(mappedColor,texture(colorMapSampler,mappedUV.xy).rgb,mapAmounts.x);
         outColor=vec4(mappedColor,lineColor.a*coverage*alphaFactor);
     }
 }

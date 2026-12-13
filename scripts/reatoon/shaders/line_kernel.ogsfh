@@ -1,0 +1,32 @@
+// Common GLSL / HLSL stroke functions for retained drawing and DXR.
+int rpLanes(int kind) { return kind==1?7:kind==2?9:kind==3?5:1; }
+float rpWidth(int kind,float w) { return kind==3?w*.55:w; }
+float rpCutoff(int kind,float density) { return 1.0-(kind==1?.90:kind==2?.67:.84)*density; }
+float rpOffset(int lane,int lanes,float w,float rough,float env,float grain,float drift) {
+    return (float(lane)-float(lanes-1)*.5)*w/float(lanes)*(.6+.4*env)
+        +w*rough*(.13*(grain-.5)+.10*(drift-.5));
+}
+float rpCoverage(float diameter,float distance2x) {
+    return clamp(diameter+.5-distance2x,0.0,1.0);
+}
+float rpTap(float diameter,float x,float y,float len) {
+    float d=x-clamp(x,0.0,len);
+    return rpCoverage(diameter,2.0*sqrt(d*d+y*y));
+}
+float rpCapsule(float diameter,float x,float y,float len,float dx,float dy) {
+    float a=.25*(dx+dy), b=.25*(dx-dy);
+    return .25*(rpTap(diameter,x+a,y+b,len)+rpTap(diameter,x-a,y-b,len)
+               +rpTap(diameter,x+b,y-a,len)+rpTap(diameter,x-b,y+a,len));
+}
+
+float rpWeight(int offset) { return offset==0?.625:.1875; }
+float rpFiltered(float diameter,float x,float y,float len,float dx,float dy) {
+    float result=0.0;
+    for(int j=-1;j<=1;++j)
+    for(int i=-1;i<=1;++i){
+        float a=x+float(i)*dx+float(j)*dy;
+        float b=y-float(i)*dy+float(j)*dx;
+        result+=rpWeight(i)*rpWeight(j)*rpCapsule(diameter,a,b,len,dx,dy);
+    }
+    return result;
+}

@@ -104,3 +104,23 @@ timeline FPS separately with timing disabled. `rp_toon_wave_timing(0)` stops
 recording and leaves the last measured values available. Pass 1 to resume.
 For A/B tests `rp_toon_wave_grouping(flags)` accepts bit 0 for surfaces, bit 1
 for media and bit 2 to include primary hits. The default is 3.
+
+## Playback synchronization
+
+In overlapping playback without the vertex cache, the viewport reads Maya
+mesh and instance data before waiting to reuse the upload buffer. The CPU
+vertex mirror is authoritative for the complete dirty span, including gaps.
+The renderer copies this span in parallel blocks of 16,384 vertices.
+A previous-frame presentation uses a separate DX12 completion value for
+staging writes. The interop signal for GL display can precede rendering
+and must never be used to decide whether the upload buffer is writable.
+A vertex-cache miss also waits before replacing the upload snapshot.
+
+The last-frame profile reports `dynCpu` for CPU mesh work, `instRead` for
+instance collection, `stageWait` for staging acquisition and commit, and
+`stageCopy` for the parallel copy, all in milliseconds. These are included
+in `rtxSync`. The staging fields apply to the deferred upload path only.
+`rtxGl` measures CPU submission, not display latency. For frame pacing use
+successive Maya panel post-render callbacks matched to timeline frames.
+Separate the first frame's setup time and cached loop replays from fresh
+rendering. Record the fraction of intervals over 33.33 ms as well as FPS.

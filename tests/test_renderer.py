@@ -40,6 +40,28 @@ class RendererTests(unittest.TestCase):
             self.assertTrue(np.all(a[32,32,:3]==255))
             self.assertLessEqual(np.abs(a[:,:,:3].astype(int)+a[:,:,3,None].astype(int)-255).max(),1)
 
+    def test_live_pencil_keeps_set_styling_and_alpha(self):
+        meshes = []
+        for x, target in ((-1, 'red'), (1, 'blue')):
+            mesh = quad(0, name=target, size=.6)
+            for point in mesh['vertices']:
+                point[0] += x
+            mesh['line_passes'] = [dict(line='ink', priority=0, face_line_sets=[target])]
+            meshes.append(mesh)
+        scene = dict(camera=dict(position=[0,0,5], target=[0,0,0]), meshes=meshes,
+                     line_sets=dict(red=dict(line_color=[1,0,0], line_width=6.),
+                                    blue=dict(line_color=[0,0,1], line_width=2.)))
+        pixels = render(scene, None, dict(width=256, height=128, supersample=2,
+                                         line_only=True, auxiliary_outputs=False, open_edges=True))
+        self.assertEqual(pixels.shape, (128, 256, 4))
+        self.assertEqual(pixels.dtype, np.uint8)
+        red, green, blue, alpha = pixels.transpose(2, 0, 1)
+        self.assertGreater(red.sum(), 2 * blue.sum())
+        self.assertGreater(blue.sum(), 0)
+        self.assertFalse(green.any())
+        self.assertTrue((red[:, 128:] == 0).all() and (blue[:, :128] == 0).all())
+        np.testing.assert_array_equal(alpha, red + blue)
+
     def test_cel_bands_and_offset(self):
         material = dict(color=[.5, .4, .3], shadow_color=[.1, .1, .1], highlight_color=[1, 1, 1],
                         threshold=.4, highlight_threshold=.8)

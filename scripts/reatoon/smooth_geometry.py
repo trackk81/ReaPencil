@@ -9,6 +9,69 @@ import numpy as np
 from . import legacy_smooth
 
 
+def preview_smooth(path, divisions, pairs):
+    """Read evaluated OpenSubdiv quads, checking every base corner and shared midpoint."""
+    if divisions not in (1,2):
+        return None
+    source=om.MFnMesh(path)
+    if level(path,True,'viewport')!=divisions or legacy_smooth.required(source,'render'):
+        return None
+    data=source.findPlug('outSmoothMesh',False).asMObject()
+    if data.isNull():
+        return None
+    fn=om.MFnMesh(data)
+    counts,verts=source.getVertices()
+    counts=np.asarray(counts,np.int64)
+    verts=np.asarray(verts,np.int64)
+    if not len(verts) or fn.numPolygons!=len(verts)*4**(divisions-1):
+        return None
+    sizes,ids=fn.getVertices()
+    if not np.all(np.asarray(sizes)==4):
+        return None
+    faces=np.asarray(ids,np.int64).reshape(-1,4)
+    starts=np.cumsum(counts)-counts
+    owner=np.repeat(np.arange(len(counts)),counts)
+    row=np.arange(len(verts))
+    corner=np.where(counts[owner]==4,row-starts[owner],0)
+    following=row+1
+    following[np.cumsum(counts)-1]=starts
+    if divisions==2:
+        blocks=faces.reshape(-1,4,4)
+        ring=blocks[:,np.arange(4),np.arange(4)]
+    else:
+        ring=faces
+    mid=ring[row,(corner+1)%4]
+    if (not np.array_equal(ring[row,corner],verts) or
+            not np.array_equal(mid,ring[following,(corner[following]-1)%4])):
+        return None
+    children={}
+    if pairs:
+        lo=np.minimum(verts,verts[following])
+        hi=np.maximum(verts,verts[following])
+        stride=source.numVertices
+        selected=np.asarray(pairs,dtype=np.int64)
+        keys=selected.min(axis=1)*stride+selected.max(axis=1)
+        indices=np.flatnonzero(np.isin(lo*stride+hi,keys))
+        for i in indices:
+            j=following[i]
+            key='%d,%d'%(lo[i],hi[i])
+            chunk=children.setdefault(key,[])
+            chain=[verts[i],mid[i],verts[j]]
+            if divisions==2:
+                chain.insert(1,blocks[i,corner[i],(corner[i]+1)%4])
+                chain.insert(3,blocks[j,corner[j],(corner[j]-1)%4])
+            for a,b in zip(chain,chain[1:]):
+                pair=sorted((int(a),int(b)))
+                if pair not in chunk:
+                    chunk.append(pair)
+        if len(children)!=len(set(keys)) or any(len(v)!=2**divisions for v in children.values()):
+            return None
+    return dict(fn=fn,owners=[data],level=divisions,faces=faces,base_face_ids=np.repeat(owner,4**(divisions-1)),
+                base_edge_children=children,base_face_count=source.numPolygons,
+                base_vertex_count=source.numVertices,base_edge_count=source.numEdges,
+                world_points=_world(fn,path,True),preview_uv=True)
+
+
 def _source_face(values, face_count):
     """Decode a constant face ID stored in Maya's float32 UV channel.
 

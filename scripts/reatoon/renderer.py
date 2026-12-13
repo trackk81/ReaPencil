@@ -641,6 +641,12 @@ def world_line_segments(scene, settings=None, intersections=None, prepared_edges
                 if '_brush_channels' in local:
                     from .brush_channels import edge_groups
                     routes=edge_groups(classifier,camera,local,classify_edge_indices)
+                    if cfg.get('_resident_edges'):
+                        # Generate the interior channel separately. The GPU decides
+                        # which adjacent faces straddle the silhouette each draw.
+                        inner=dict(classifier,outline_mask=np.zeros(len(mask),bool))
+                        routes=[*routes,*((ids[mask[ids]],bits,brush)
+                                for ids,bits,brush in edge_groups(inner,camera,local,classify_edge_indices))]
                 else:
                     ids,flags=classify_edge_indices(classifier,camera,local)
                     routes=[(ids,flags,local)]
@@ -652,6 +658,10 @@ def world_line_segments(scene, settings=None, intersections=None, prepared_edges
                         chosen=clip_edges(mesh,prepared,chosen,flags,local,item['line'],index,segments)
                     if packed:
                         segments.add_edges(mesh,index,prepared,chosen,flags,local,item['line'])
+                        if cfg.get('_resident_edges') and len(chosen):
+                            part=segments.parts[-1]
+                            part['_edge_ids']=chosen
+                            part['_channels']='_brush_channels' in parent_style
                     else:
                         for edge in chosen:
                             pair = prepared['pairs'][edge]
@@ -673,6 +683,8 @@ def world_line_segments(scene, settings=None, intersections=None, prepared_edges
                         if packed:
                             segments.add_edges(mesh,index,dict(vertices=prepared['vertices'],pairs=diagonal_pairs,owners=diagonal_faces,starts=np.arange(len(diagonal_pairs)),counts=np.ones(len(diagonal_pairs),np.int32)),
                                 chosen,np.full(len(diagonal_pairs),4,np.uint16),local,item['line'])
+                            if cfg.get('_resident_edges') and len(chosen):
+                                segments.parts[-1]['_diagonal_ids']=chosen
                         else:
                             for pair in diagonal_pairs[chosen]:
                                 segments.append(dict(a=list(mesh['vertices'][pair[0]]),b=list(mesh['vertices'][pair[1]]),
@@ -1349,6 +1361,10 @@ def render(scene, output_prefix, settings=None, depth_prepass=None, progress=Non
         if hidden is not None:beauty = hidden[..., :3] + beauty * (1 - hidden[..., 3, None])
         beauty = visible[..., :3] + beauty * (1 - visible[..., 3, None])
     auxiliary=cfg.get('auxiliary_outputs',True)
+    if output_prefix is None and line_only and not auxiliary:
+        # Return the exact premultiplied line pass before the PNG white matte.
+        samples = _filter_line_samples(_down(beauty, ss))
+        return np.clip(np.rint(samples * 255), 0, 255).astype(np.uint8)
     prefix = Path(output_prefix).expanduser().resolve()
     prefix.parent.mkdir(parents=True, exist_ok=True)
     paths = {k: str(prefix.parent / (prefix.name + "_" + k + ext)) for k, ext in

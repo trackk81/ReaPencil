@@ -3719,6 +3719,22 @@ struct RtxEngine::Impl {
     bool interopFailed = false;
     bool fgInteropFailed = false;
     bool dx12InFlight = false;
+    // A playback submission already has a completion point. Reuse it only
+    // before staging writes. General queue drains still signal a fresh value.
+    uint64_t playbackComplete = 0;
+    void waitPlaybackUpload() {
+        if (!dx12InFlight) return;
+        if (!playbackComplete || !fence || !fenceEvent) { waitGpu(); return; }
+        if (fence->GetCompletedValue() < playbackComplete) {
+            if (FAILED(fence->SetEventOnCompletion(playbackComplete,fenceEvent)) ||
+                WaitForSingleObject(fenceEvent,INFINITE)!=WAIT_OBJECT_0) {
+                waitGpu();
+                return;
+            }
+        }
+        playbackComplete = 0;
+        dx12InFlight = false;
+    }
 
     void waitGpu() {
         if (!queue || !fence || !fenceEvent) return;
@@ -3729,6 +3745,7 @@ struct RtxEngine::Impl {
             WaitForSingleObject(fenceEvent, INFINITE);
         }
         dx12InFlight = false;
+        playbackComplete = 0;
         fgInFlightFenceVal = 0;
     }
 
@@ -7183,8 +7200,10 @@ struct RtxEngine::Impl {
 
     bool updatePlaybackVertices(const RtxVertex* verts, uint32_t count, uint64_t key, uint32_t start, uint32_t length) {
         const uint64_t bytes = uint64_t(count)*sizeof(RtxVertex);
-        if (!playbackLimit || !key || pendingDynRefit)
+        if (!playbackLimit || !key || pendingDynRefit) {
+            waitPlaybackUpload();
             return updateDynamicVertices(verts,count,0,count,false);
+        }
         for (size_t i=0; i<playbackSlots.size(); ++i) {
             if (playbackSlots[i].key != key) continue;
             if (!commitDynamicStaging(count,start,length,false)) return false;
@@ -7194,6 +7213,7 @@ struct RtxEngine::Impl {
             return true;
         }
         ++playbackMisses;
+        waitPlaybackUpload();
         if (!updateDynamicVertices(verts,count,0,count,false)) return false;
         // Cold cache entries need the full snapshot, but the live VB and
         // its BLASes only need the region changed from the preceding frame.
@@ -7720,11 +7740,18 @@ struct RtxEngine::Impl {
     // monotonic even when the old texture is consumed immediately.
     uint64_t submitPlayback(ID3D12CommandList* list, bool previous) {
         const auto wait = pendingGlInteropFenceVal.load(std::memory_order_acquire);
-        if (wait) queue->Wait(interopFence.Get(), wait);
+        // Preserve GL ownership until the previous composite has released it.
+        if (wait && interopFence->GetCompletedValue() < wait)
+            queue->Wait(interopFence.Get(), wait);
         const auto done = interopFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
         if (previous) queue->Signal(interopFence.Get(), done);
         queue->ExecuteCommandLists(1, &list);
         if (!previous) queue->Signal(interopFence.Get(), done);
+        playbackComplete = 0;
+        if (previous && fence && !fgInFlightFenceVal) {
+            const uint64_t completed = ++fenceVal;
+            if (SUCCEEDED(queue->Signal(fence.Get(),completed))) playbackComplete=completed;
+        }
         return done;
     }
 
@@ -9509,7 +9536,7 @@ std::string RtxEngine::playbackCacheStats() const {
     return out.str();
 }
 RtxVertex* RtxEngine::beginDynamicStaging(const RtxVertex* seedVerts, uint32_t expectedCount) {
-    if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();
+    if (m_impl) m_impl->waitPlaybackUpload();
     return m_impl->beginDynamicStaging(seedVerts, expectedCount);
 }
 bool RtxEngine::commitDynamicStaging(uint32_t expectedCount, uint32_t dirtyStart, uint32_t dirtyCount, bool uvOnly) {
@@ -9976,6 +10003,18 @@ void RtxEngine::markInteropGlSignaled(uint64_t val) {
     while (val > prev && !m_impl->pendingGlInteropFenceVal.compare_exchange_weak(prev, val, std::memory_order_acq_rel, std::memory_order_acquire)) {}
 }
 
+bool RtxEngine::viewerGeometry(uint64_t* addresses) const {
+    if (!m_impl || !addresses) return false;
+    ID3D12Resource* resources[] = {m_impl->tlasBuf.Get(), m_impl->instanceFirstTriBuf.Get(),
+        m_impl->triMatBuf.Get(), m_impl->ibBuf.Get(), m_impl->vbBuf.Get()};
+    for (int i=0; i<5; ++i) {
+        if (!resources[i]) return false;
+        addresses[i]=resources[i]->GetGPUVirtualAddress();
+    }
+    return true;
+}
+
+void* RtxEngine::viewerQueue(){return m_impl->queue.Get();}
 void RtxEngine::waitInteropDx12Done() {
     if (m_impl) m_impl->waitGpu();
 }

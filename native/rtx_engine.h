@@ -560,6 +560,9 @@ public:
     bool isZeroCopyInteropSupported() const;
     uint64_t reserveInteropFenceValue();
     void markInteropGlSignaled(uint64_t val);
+    void* viewerQueue();
+
+    bool viewerGeometry(uint64_t* addresses) const;
     void waitInteropDx12Done();
 
     // Renders frame and outputs either Zero-Copy DX12 shared handles (when outInterop != nullptr and supported)

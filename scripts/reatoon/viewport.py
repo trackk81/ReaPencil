@@ -39,6 +39,8 @@ _callbacks = []
 _node_callbacks = []
 _watchers_stale = True
 _generation = 1
+_time_generation = 0
+_ink_invalidate = None
 _snapshot_generation = -1
 _snapshot = None
 _settings_key = None
@@ -170,7 +172,7 @@ def _sg_real_members(sg_obj):
     except (RuntimeError, TypeError):
         return None
     return frozenset(members)
-def request_refresh(graph_changed=False,style_changed=False):
+def request_refresh(graph_changed=False,style_changed=False,ink_attr=None):
     global _fast_target_revision
     if graph_changed or style_changed:_fast_target_revision+=1
     if graph_changed:
@@ -183,7 +185,7 @@ def request_refresh(graph_changed=False,style_changed=False):
     """Coalesce editor/DG changes; never redraw inside a DG deletion callback."""
     global _gpu_graph_dirty,_gpu_style_dirty
     _gpu_graph_dirty |= graph_changed;_gpu_style_dirty |= style_changed
-    _invalidate()
+    _invalidate(ink_attr=ink_attr)
     _request_redraw()
 
 
@@ -217,9 +219,11 @@ def _mark_visibility_dirty(*_):
         pass
 
 
-def _invalidate(*_):
+def _invalidate(*_, ink_attr=None, ink_selected=None):
     global _generation, _geometry_dirty_all, _time_changed_only
     _generation += 1
+    if _ink_invalidate is not None:
+        _ink_invalidate(_[0] if _ else ink_selected, ink_attr)
     if _ and isinstance(_[0],om.MObject):
         _geometry_dirty_objects.add(om.MObjectHandle(_[0]).hashCode())
     else:
@@ -233,13 +237,14 @@ def _invalidate(*_):
 
 
 def _on_time_changed(*_):
-    global _generation, _last_time_change_ts, _time_change_burst, _time_changed_only
+    global _generation, _time_generation, _last_time_change_ts, _time_change_burst, _time_changed_only
     now = time.perf_counter()
     if now - _last_time_change_ts < 0.45:
         _time_change_burst = min(_time_change_burst + 1, 1000)
     else:
         _time_change_burst = 1
     _last_time_change_ts = now
+    _time_generation += 1
     _generation += 1
     if not _geometry_dirty_all:
         _time_changed_only = True
@@ -274,13 +279,13 @@ def _poly_topology_changed(node, *_):
                 cur_counts = (fn.numVertices, fn.numPolygons, fn.numEdges)
                 if cur_counts == _gpu_scene.topo_counts[idx]:
                     if _gpu_scene.deformable[idx] or _in_playback or (time.perf_counter() - _last_time_change_ts) < 0.5:
-                        _invalidate(node)
+                        _invalidate(node,ink_attr='sameCounts')
                         return
             if _can_incremental_mesh_update():
                 _incremental_reexport_hashes.add(key)
                 _fast_target_revision += 1
                 _incremental_mesh_dirty = True
-                _invalidate()
+                _invalidate(ink_selected=node,ink_attr='topology')
                 return
         except RuntimeError:
             if _can_incremental_mesh_update():
@@ -297,6 +302,7 @@ _VISIBILITY_ATTR_NAMES = frozenset((
 
 
 def _node_dirty_plug(node, plug, *_):
+    base_name = None
     global _gpu_rebuild, _smooth_rebuild_only
     try:
         if plug is not None and not plug.isNull:
@@ -321,7 +327,7 @@ def _node_dirty_plug(node, plug, *_):
                     _gpu_scene.mark_deformable_node(om.MObjectHandle(node).hashCode())
     except RuntimeError:
         pass
-    _invalidate(node)
+    _invalidate(node,ink_attr=base_name)
 
 
 def _scene_changed(*_):
@@ -437,7 +443,7 @@ def _record_incremental_mesh_change(node, added=False):
             _pending_watch_handles.append(om.MObjectHandle(node))
         except RuntimeError:
             pass
-    _invalidate()
+    _invalidate(ink_selected=node,ink_attr='topology')
 
 
 def _flush_incremental_watchers():
@@ -693,7 +699,7 @@ def _attribute_changed(message, *args):
                 if message & (om.MNodeMessage.kConnectionMade|om.MNodeMessage.kConnectionBroken):_scene_changed()
                 request_refresh()
                 return
-            _invalidate(plug.node())
+            _invalidate(plug.node(),ink_attr=base_name)
             if kind == 'mesh' and base_name in ('pnts', 'pt', 'outMesh', 'inMesh', 'tweaks'):
                 if _gpu_scene is not None and hasattr(_gpu_scene, 'mark_deformable_node'):
                     _gpu_scene.mark_deformable_node(node_hash)
@@ -1054,7 +1060,8 @@ def _on_selected_attr_changed(message, *args):
         except RuntimeError:
             return
     _rig_drag_dirty = True
-    _invalidate()
+    # Keep VP2's full rig invalidation but preserve the selected DAG object for DXR.
+    _invalidate(ink_selected=args[0].node() if args else None,ink_attr=base_name if args else None)
     try:
         from . import toon_viewport
         toon_viewport._invalidate_shadows()
@@ -1123,9 +1130,9 @@ def _on_undo_redo(*_):
     # Avoid throwing away the entire GPU scene cache on transform/selection Undo!
     from . import retained_viewport
     _mark_visibility_dirty()
-    _invalidate()
+    _invalidate(ink_attr='undo')
     retained_viewport.on_drag_release()
-    request_refresh()
+    request_refresh(ink_attr='undo')
 
 
 def _start_callbacks():

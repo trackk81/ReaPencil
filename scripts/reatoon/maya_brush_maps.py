@@ -65,7 +65,7 @@ _RAMP_UV_ATTRS = {'uvCoord', 'uvFilterSize', 'uCoord', 'vCoord', 'uvCoord.uCoord
                   'uvFilterSize.uvFilterSizeX', 'uvFilterSize.uvFilterSizeY'}
 
 
-def _sample_fast_ramp(node, cmds, resolution):
+def _sample_fast_ramp(node, cmds, resolution, compact=False):
     """Evaluate pure Maya 2D ramp nodes using 1D Maya colorAtPoint probes (<2 ms)."""
     if cmds.nodeType(node) != 'ramp':
         return None
@@ -118,6 +118,8 @@ def _sample_fast_ramp(node, cmds, resolution):
         pixels = np.asarray(vals, dtype=np.float32)
         if pixels.size != resolution * 3 or not np.isfinite(pixels).all():
             return None
+        if compact:
+            return pixels.reshape((resolution,1,3) if rtype==0 else (1,resolution,3))
         if rtype == 0:
             return np.broadcast_to(pixels.reshape(resolution, 1, 3), (resolution, resolution, 3)).copy()
         return np.broadcast_to(pixels.reshape(1, resolution, 3), (resolution, resolution, 3)).copy()
@@ -160,7 +162,7 @@ def _sample_fast_ramp(node, cmds, resolution):
     return lut[i0] * (1.0 - frac) + lut[i1] * frac
 
 
-def _sample(node, cmds, resolution=RESOLUTION, fast_preview=False):
+def _sample(node, cmds, resolution=RESOLUTION, fast_preview=False, compact=False):
     history = cmds.listHistory(node, pruneDagObjects=True) or [node]
     for source in history:
         kind = cmds.nodeType(source)
@@ -175,7 +177,7 @@ def _sample(node, cmds, resolution=RESOLUTION, fast_preview=False):
             expanded=cmds.workspace(expandName=os.path.expandvars(filename))
             if not os.path.isfile(expanded):
                 raise ValueError('Brush map image was not found: '+expanded)
-    fast_pixels = _sample_fast_ramp(node, cmds, resolution)
+    fast_pixels = _sample_fast_ramp(node, cmds, resolution, compact)
     if fast_pixels is not None:
         return dict(pixels=np.clip(fast_pixels, 0., 1.), repeat=False, uv_domain=[0.,0.,1.,1.],
                     source=node, resolution=resolution, sampling='maya-uv-tile', approximate=False)

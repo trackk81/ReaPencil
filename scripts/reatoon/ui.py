@@ -56,7 +56,8 @@ def install_menu(_attempt=0):
     remove_menu()
     cmds.menu(MENU, label=tr("ReaPencil"), parent=parent, tearOff=True)
     cmds.menuItem(label=tr("Open Line Window"), command=lambda *_: show())
-    from . import post_process
+    from . import post_process, live_viewer
+    cmds.menuItem(label="라이브 뷰어", command=lambda *_: _safe(live_viewer.show))
     cmds.menuItem(label=tr("Post-Processing…"), command=lambda *_: _safe(post_process.show))
     from . import menu_actions
     cmds.menuItem(label=tr("Pencil+ 장면 가져오기 / 이전"),command=lambda *_:_safe(menu_actions.import_pencil_scene))

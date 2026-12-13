@@ -373,7 +373,7 @@ def _line_membership(path, line_sets):
     return chosen, edges
 
 
-def export_scene(camera=None, settings=None, camera_override=None, include_normals=True, geometry_purpose="render", include_materials=True, as_arrays=False, mesh_filter=None, geometry_cache=None, mesh_ready=None, alpha_configuration=None, alpha_transform=None, allow_empty=False, progress=None):
+def export_scene(camera=None, settings=None, camera_override=None, include_normals=True, geometry_purpose="render", include_materials=True, as_arrays=False, mesh_filter=None, geometry_cache=None, mesh_ready=None, alpha_configuration=None, alpha_transform=None, allow_empty=False, progress=None, live_edit=False):
     from . import line_graph
     from .mesh_surface import mesh_function
     from . import smooth_geometry
@@ -420,7 +420,7 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
     native_ready=False;shader_cache={}
     global_smooth_type=cmds.optionVar(query='globalPolyDefaultSmoothDrawType') if geometry_purpose=='render' else None
     mesh_entries = []
-    if geometry_purpose == 'viewport' and mesh_filter is not None and len(mesh_filter) <= 64:
+    if mesh_filter is not None and len(mesh_filter) <= 64:
         for fname in mesh_filter:
             try:
                 sel_f = om.MSelectionList()
@@ -468,7 +468,7 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
     try:
       for mesh_number, (path, name) in enumerate(mesh_entries):
         if progress:progress("export", mesh_number, len(mesh_entries), name)
-        if geometry_purpose=='viewport' and mesh_filter is not None and name not in mesh_filter:continue
+        if mesh_filter is not None and name not in mesh_filter:continue
         if om.MFnDagNode(path).isIntermediateObject:
             continue
         if not path.isVisible():
@@ -512,6 +512,11 @@ def export_scene(camera=None, settings=None, camera_override=None, include_norma
         evaluated=None
         cached=(geometry_cache or {}).get(name) if geometry_purpose=='viewport' and as_arrays and not mesh_edge_provenance and not alpha_config and not surface_records.get(name) else None
         if cached is not None:evaluated=cached['geometry']
+        if live_edit and crease_only_provenance and mesh_filter and as_arrays and not include_normals:
+            try:
+                evaluated=smooth_geometry.preview_smooth(path,divisions,base_crease_pairs)
+            except (RuntimeError,TypeError,ValueError,IndexError):
+                evaluated=None
         if evaluated is None and as_arrays and not mesh_edge_provenance and not include_normals and not alpha_config and not surface_records.get(name):
             from . import native_mesh
             try:

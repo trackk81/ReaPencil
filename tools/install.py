@@ -33,6 +33,7 @@ def install(modules_dir=None, install_dir=None):
     files += list((ROOT / 'rendererDesc').glob('*.xml'))
     files += list((ROOT / 'plug-ins').rglob('*.mll'))
     files += list((ROOT / 'plug-ins').rglob('*.dll'))
+    files += list((ROOT / 'plug-ins').rglob('ReaPencilViewer.exe'))
     files += list((ROOT / 'scripts').glob('*.mel'))
     files += list((ROOT / 'scripts').rglob('*.ogsfx'))
     files += list((ROOT / 'scripts').rglob('*.ogsfh'))

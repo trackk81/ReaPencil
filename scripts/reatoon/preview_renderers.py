@@ -116,15 +116,26 @@ def allowed(panel):
     if _override is None:return True
     return bool(cmds.modelPanel(panel,exists=True) and cmds.modelEditor(panel,q=True,rendererOverrideName=True)==NAME)
 
+_last_active_panel = None
+
 def any_override_active():
     """Return True when at least one ReaPencil Preview panel has Use All Lights ON (RTX/aiToon active)."""
+    global _last_active_panel
     if _override is None:return True
-    for panel in cmds.getPanel(type='modelPanel') or []:
+    # Revalidate the last panel every time. A switch, suspension or closed
+    # window falls through to the complete search, including other panels.
+    def active(panel):
         try:
-            if cmds.modelEditor(panel,q=True,rendererOverrideName=True)==NAME and not is_suspended(panel):
-                return True
+            return cmds.modelEditor(panel,q=True,rendererOverrideName=True)==NAME and not is_suspended(panel)
         except RuntimeError:
-            continue
+            return False
+    if _last_active_panel and active(_last_active_panel):
+        return True
+    for panel in cmds.getPanel(type='modelPanel') or []:
+        if panel != _last_active_panel and active(panel):
+            _last_active_panel = panel
+            return True
+    _last_active_panel = None
     return False
 
 def any_active():
@@ -144,7 +155,7 @@ def release_all_gpu():
     if any_active():
         return
     from . import viewport, toon_viewport, retained_viewport
-    toon_viewport.release_gpu()
+    toon_viewport.release_idle_gpu()
     viewport._release_gpu_scene()
     retained_viewport._key=None
     retained_viewport._deferred_entries=[]

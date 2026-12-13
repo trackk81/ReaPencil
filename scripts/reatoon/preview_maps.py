@@ -194,7 +194,8 @@ def texture(descriptor,interactive=False):
             _sampling=True
             try:
                 use_fast=bool(interactive and entry['revision']>0 and identity not in _refine_now)
-                sampled=maps._sample(node,cmds,fast_preview=use_fast)
+                from .gpu_line_engine import sample_map
+                sampled=sample_map(node,cmds,use_fast)
                 pixels=sampled['pixels']
                 h,w=pixels.shape[:2]
                 rgba=np.ones((h,w,4),np.float32)
@@ -229,8 +230,8 @@ def set_style(style_id,style,interactive=False):
 def expand_passes(passes,scene,settings):
     """Resolve specific brushes with exactly the CPU channel defaults/scaling."""
     if not needs_routing([s for p in passes for s in p['styles']]):return
-    from . import renderer
-    resolved=renderer.line_style_passes(scene,dict(settings,_cpu_brush_channels=True))
+    from . import gpu_line_engine
+    resolved=gpu_line_engine.resolve(scene,settings)
     for item,source in zip(passes,resolved):
         base=list(item['styles']);item['_map_routes']={}
         for owner,raw in enumerate(source['styles'][:len(base)]):

@@ -103,11 +103,18 @@ def export_uv_sets(mesh, path, evaluated, styles):
     if not wanted:
         return
     from .alpha_boundary import _texture_fn
-    fn, owner = _texture_fn(path, evaluated)
+    if evaluated.get('preview_uv'):
+        fn = evaluated['fn']
+    else:
+        fn, owner = _texture_fn(path, evaluated)
     if fn.numVertices != len(mesh['vertices']) or fn.numPolygons != len(mesh['faces']):
         mesh['_brush_map_uvs'] = {alias: _empty_lookup(mesh) for alias in wanted}
         return
-    counts, vertices = fn.getVertices()
+    if evaluated.get('preview_uv'):
+        vertices=evaluated['faces'].reshape(-1)
+        counts=np.full(len(evaluated['faces']),4,dtype=np.int64)
+    else:
+        counts, vertices = fn.getVertices()
     available = set(fn.getUVSetNames())
     current = fn.currentUVSetName()
     cache = {}

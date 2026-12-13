@@ -724,7 +724,7 @@ def set_rtx_lights_off_mode(mode):
         try:
             from . import preview_renderers
             if not preview_renderers.any_override_active():
-                release_gpu(keep_cpu_cache=True)
+                release_idle_gpu(keep_cpu_cache=True)
         except Exception:
             pass
 
@@ -1437,8 +1437,9 @@ def _on_time_changed(*_):
                     _dirty_sgs.add(sg)
                     _dirty_sgs_full.add(sg)
                     mark_dirty()
-        # Skip expensive cmds.allNodeTypes() / cmds.ls() every playback frame when scene has no proxy nodes!
-        if _last_proxy_sig:
+        # The signature also contains Maya instancers. Their transforms are
+        # evaluated in the native pass and never need a file-proxy refresh.
+        if _last_proxy_sig and any(item[1] in ('aiStandIn', 'gpuCache') for item in _last_proxy_sig):
             cur_t = cmds.currentTime(q=True)
             if _last_proxy_sync_time is not None and abs(float(cur_t) - float(_last_proxy_sync_time)) < 1e-4:
                 if is_playing:
@@ -1447,17 +1448,19 @@ def _on_time_changed(*_):
                     _invalidate_shadows()
                 return
             has_anim_proxy = False
-            existing = set(cmds.allNodeTypes() or [])
-            if 'aiStandIn' in existing:
-                for n in cmds.ls(type='aiStandIn') or []:
+            for node, kind, *_rest in _last_proxy_sig:
+                if kind == 'gpuCache':
+                    has_anim_proxy = True
+                    break
+                if kind == 'aiStandIn':
                     try:
-                        if cmds.getAttr(f'{n}.useFrameExtension'):
+                        if cmds.getAttr(node + '.useFrameExtension'):
                             has_anim_proxy = True
                             break
-                    except Exception:
-                        pass
-            if not has_anim_proxy and ('gpuCache' in existing and cmds.ls(type='gpuCache')):
-                has_anim_proxy = True
+                    except RuntimeError:
+                        # Refresh the signature after a rename or removal.
+                        has_anim_proxy = True
+                        break
             if has_anim_proxy:
                 _last_proxy_sync_time = cur_t
                 mark_dirty()
@@ -1701,6 +1704,15 @@ def _invalidate_lights_only(*_):
 
 _last_proxy_sig = None
 _scene_extras_synced = False
+
+
+# Live uses the same material slots and texture IDs as the preview even
+# while all Maya panels are in ordinary VP2. Only defer panel cleanup.
+_live_owner = None
+
+def release_idle_gpu(*, keep_cpu_cache=False):
+    if _live_owner is None:
+        release_gpu(keep_cpu_cache=keep_cpu_cache)
 
 
 def release_gpu(*_, keep_cpu_cache=False):
@@ -2048,7 +2060,10 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             if attr_name in _IGNORED_CONN_ATTRS:
                 return
         elif attr_name in _IGNORED_ATTRS:
-            return
+            # Maya surfaceShader exposes editable color and transparency on its output plugs.
+            if (not attr_name.startswith(('outColor', 'outTransparency'))
+                    or om.MFnDependencyNode(plug.node()).typeName != 'surfaceShader'):
+                return
         node_obj = plug.node()
         if om.MFnDependencyNode(node_obj).typeName == 'aiSkyDomeLight':
             # Intensity/exposure/rotation/castShadows are read live every frame in C++;
@@ -2726,6 +2741,9 @@ def register():
         _dirty = True
         _watchers_stale = True
         _start_scene_callbacks()
+        if hasattr(lib, 'rp_ink_packet') and not cmds.about(batch=True):
+            from . import rtx_ink
+            rtx_ink.install(lib)
         return True
     except Exception:
         if _plugin:
@@ -2741,6 +2759,10 @@ def register():
 def unregister():
     from . import post_animation
     post_animation.uninstall()
+    import sys
+    ink = sys.modules.get(__package__+'.rtx_ink')
+    if ink:
+        ink.uninstall()
     global _library, _plugin, _dirty, _watchers_stale, _next_tex_id, _next_udim_id, _active_udim_tile
     global _drag_filter, _playback_only
     _playback_only = False
@@ -4936,6 +4958,12 @@ def _evaluate_color_source(node, depth=0, out_plug=None):
 
 def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
 
+    # A key edit changes the evaluated output even when the time input stays
+    # fixed. Sampling the curve as a texture would cache the old key value.
+    if ntype.startswith('animCurve') and out_plug == 'output':
+        value = _get_float(node, 'output')
+        return (value, value, value), None, (ntype, node, value)
+
     if ntype == 'file':
         raw_path, cs, _ = _get_node_texture_path_and_cs(node)
         eff_path = _resolve_node_tile_path(node, raw_path)
@@ -6555,6 +6583,8 @@ def _node_attr_sig(node, depth=0, visited=None):
         return ()
     visited.add(node)
     nt = cmds.nodeType(node)
+    if nt.startswith('animCurve'):
+        return (nt, node, _get_float(node, 'output'))
     parts = [nt, node]
     try:
         attrs = cmds.listAttr(node, read=True, write=True, scalar=True, visible=True) or []
@@ -7738,12 +7768,17 @@ def _sync_light_gobos():
 
     # Also evaluate textured .color connections on Arnold aiAreaLight / aiMeshLight / Maya areaLight nodes
     area_lights = cmds.ls(type=['aiAreaLight', 'aiMeshLight', 'areaLight'], long=True) or []
-    for m_sh in (cmds.ls(type='mesh', long=True, noIntermediate=True) or []):
+    # Query the dependency nodes once. Resolving full DAG strings twice per
+    # mesh via cmds.attributeQuery/getAttr can stall light edits for seconds.
+    meshes = om.MItDependencyNodes(om.MFn.kMesh)
+    while not meshes.isDone():
+        fn = om.MFnDagNode(meshes.thisNode())
         try:
-            if cmds.attributeQuery('aiTranslator', node=m_sh, exists=True) and cmds.getAttr(m_sh + '.aiTranslator') == 'mesh_light':
-                area_lights.append(m_sh)
-        except Exception:
-            pass
+            if not fn.isIntermediateObject and fn.findPlug('aiTranslator', False).asString() == 'mesh_light':
+                area_lights.extend(path.fullPathName() for path in fn.getAllPaths())
+        except RuntimeError:
+            pass  # mtoa may not be loaded
+        meshes.next()
     for al in area_lights:
         src_n, src_plug = _source_node(al, 'color')
         _watch_light_input(src_n)
@@ -7820,8 +7855,14 @@ def _sync_arnold_imagers():
                     any_active = True
             elif nt == 'aiImagerColorCorrect':
                 ev = _get_float(n, 'exposure', 0.0)
-                s_v = _get_float(n, 'saturation', 1.0)
-                c_v = _get_float(n, 'contrast', 1.0)
+                s_v = _get_float(n, 'mainSaturation', _get_float(n, 'saturation', 1.0))
+                c_v = _get_float(n, 'mainContrast', _get_float(n, 'contrast', 1.0))
+                gain = np.asarray(_get_rgb(n, 'mainGain', (1.,1.,1.)), dtype=np.float32)
+                offset = np.asarray(_get_rgb(n, 'mainOffset', (0.,0.,0.)), dtype=np.float32)
+                gamma = max(.001, _get_float(n, 'mainGamma', 1.))
+                if abs(gamma-1.)>1e-5 or np.any(gain!=1.) or np.any(offset!=0.):
+                    lut = np.power(np.maximum(lut,0.),1./gamma)*gain + offset
+                    any_active = True
                 p_v = _get_float(n, 'contrastPivot', 0.18)
                 if abs(ev) > 1e-5 or abs(s_v - 1.0) > 1e-4 or abs(c_v - 1.0) > 1e-4:
                     exp_mul *= float(2.0 ** ev)
@@ -9939,7 +9980,10 @@ def _linked_variant(node, attrs, kind, shader):
         if src:
             upstream.add(src)
             upstream.update(cmds.listHistory(src, pruneDagObjects=True) or ())
-    revisions = tuple(sorted((name, _input_revisions.get(name, 0)) for name in upstream))
+    # Maya does not emit attribute-set events for all Graph Editor edits.
+    revisions = tuple(sorted((name, _input_revisions.get(name, 0),
+                              _get_float(name, 'output') if _om_type(name).startswith('animCurve') else None)
+                             for name in upstream))
     return (_branch_revision, cmds.currentTime(query=True), links, revisions)
 
 
@@ -10119,7 +10163,15 @@ def _opacity_channel(shader, field):
     op_source = 0
     alpha_cutout = 0
     scalar_opacity = 1.0
-    op_src, op_plug = _source_node(shader, field('opacity'), 'opacityR', 'opacityG', 'opacityB')
+    op_src, op_plug = _source_node(shader, field('opacity'))
+    if not op_src:
+        # Animated component plugs are constants at the evaluated frame.
+        # Use the same RGB average as unkeyed opacity, retaining real masks.
+        for channel in ('opacityR', 'opacityG', 'opacityB'):
+            src, output = _source_node(shader, channel)
+            if src and not _om_type(src).startswith('animCurve'):
+                op_src, op_plug = src, output
+                break
     if op_src and cmds.objExists(op_src):
         op_udim_tiles = _collect_udim_tiles_in_subgraph(op_src)
         if op_udim_tiles:
@@ -10418,8 +10470,17 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
     spec_rot = _get_float(shader, 'specularRotation', 0.0)
 
     # Optional scalar maps for metalness / specularRoughness / specular / transmission -> pack into 1 RGBA pbrMapsTex
-    met_src, met_plug = _source_node(shader, field('metalness'))
-    rough_src, rough_plug = _source_node(shader, field('specularRoughness'))
+    # A directly keyed scalar already has its evaluated value on the plug.
+    # Packing the animation curve as a texture can reuse a stale value when
+    # an animator changes a key without changing the current time.
+    def scalar_map(attr):
+        src, output = _source_node(shader, field(attr))
+        if src and _om_type(src).startswith('animCurve'):
+            return None, None
+        return src, output
+
+    met_src, met_plug = scalar_map('metalness')
+    rough_src, rough_plug = scalar_map('specularRoughness')
     def gpu_input(attr, dst, node, output):
         return _material_channel(shader, (field(attr),), ('gpu', dst),
                                  lambda: _gpu_chain(node, output, dst, uv1_nodes))
@@ -10432,7 +10493,7 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
                 rough_src, spec_rough = None, 1.
             else:
                 met_src, met_val = None, 1.
-    spec_src, spec_plug = _source_node(shader, field('specular'))
+    spec_src, spec_plug = scalar_map('specular')
     graph = gpu_input('specular', 4, spec_src, spec_plug)
     if graph:
         rtx_proj_layers.extend(graph)
@@ -10442,8 +10503,11 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
         layers = gpu_input(attr, dst, *_source_node(shader, field(attr)))
         return layers if all((pl[6] >> 24) != 9 for pl in layers) else []
 
-    trans_layers = ray_graph('transmission', 12)
-    if trans_layers:
+    trans_w_src, trans_w_plug = scalar_map('transmission')
+    trans_layers = ray_graph('transmission', 12) if trans_w_src else []
+    if not trans_w_src:
+        trans_weight = max(0.0, min(1.0, _get_float(shader, field('transmission'), 0.0)))
+    elif trans_layers:
         trans_w_src, trans_w_plug, trans_weight = None, None, 1.
     else:
         trans_w_src, trans_w_plug, trans_weight, trans_layers = _material_channel(
@@ -10773,6 +10837,10 @@ def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
 
     if ntype == 'surfaceShader':
         emis_col, emis_tex = _resolve_color_and_tex(shader, 'outColor', (0.0, 0.0, 0.0))
+        source, output = _source_node(shader, 'outColor')
+        if source and output == 'outColor' and emis_tex != -1 and cmds.nodeType(source) == 'file':
+            gain = _get_rgb(source, 'colorGain', (1., 1., 1.))
+            emis_col = tuple(c * g for c, g in zip(emis_col, gain))
         op_tex_id = -1
         op_source = 0
         alpha_cutout = 0
@@ -11153,6 +11221,8 @@ def _extract_ai_mix_shader(shader, uv1_nodes=None, depth=0):
 _axf_cache = {}
 
 
+_async_look = 0
+
 def _axf_preview(shader, path):
     import json
     import subprocess
@@ -11173,12 +11243,14 @@ def _axf_preview(shader, path):
     exe = Path(os.environ['MAYA_LOCATION'])/'bin'/'mayapy.exe'
 
     def complete(data):
+        global _async_look
         if _axf_cache.get(key) is not state:
             return
         state.update(result=data, pending=False)
         if not data:
             cmds.warning('ReaPencil: AxF conversion did not produce a supported surface.')
             return
+        _async_look += 1
         for node in state['nodes']:
             groups = _node_to_sgs.get(node, set()) & _active_sgs
             _dirty_sgs.update(groups)

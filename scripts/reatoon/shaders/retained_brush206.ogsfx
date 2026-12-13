@@ -181,6 +181,7 @@ GLSLShader RTPixel {
         n=(n^(n>>13u))*3266489917u;
         return float(n^(n>>16u))/4294967295.0;
     }
+#include "line_kernel.ogsfh"
     float brushNoise(float position,int seed) {
         float fl=floor(position);
         int i0=int(fl);
@@ -275,17 +276,16 @@ GLSLShader RTPixel {
                     float v=.5-across/max(width,.001);
                     coverage=(v>=0.0 && v<=1.0)?texture(brushSampler,vec2(fract(along/max(brushParams.w,.001)),v)).a*brushParams.z:0.0;
                 }else{
-                    int lanes=brush==1?7:brush==2?9:5;
-                    if(brush==3)width*=.55;
+                    int lanes=rpLanes(brush);
+                    width=rpWidth(brush,width);
                     float spacing=width/float(lanes);
-                    float envelope=.6+.4*brushNoise(along*.055,brush*97);
-                    float sharedOffset=width*.1*brushParams.y*(brushNoise(along*.12,brush*73)-.5);
-                    float threshold=1.0-(brush==1?.90:brush==2?.67:.84)*brushParams.z;
+                    float envelope=brushNoise(along*.055,brush*97);
+                    float drift=brushNoise(along*.12,brush*73);
+                    float threshold=rpCutoff(brush,brushParams.z);
                     coverage=0.0;
                     for(int lane=0;lane<lanes;++lane){
                         if(brushNoise(along*.9,lane+brush*41)<=threshold)continue;
-                        float offset=(float(lane)-float(lanes-1)*.5)*spacing*envelope+sharedOffset;
-                        offset+=width*.13*brushParams.y*(brushNoise(along*.65,lane+brush*17)-.5);
+                        float offset=rpOffset(lane,lanes,width,brushParams.y,envelope,brushNoise(along*.65,lane+brush*17),drift);
                         coverage=max(coverage,clamp(spacing*.56+.5-abs(across-offset),0.0,1.0));
                     }
                 }

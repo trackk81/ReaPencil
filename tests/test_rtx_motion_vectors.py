@@ -73,6 +73,18 @@ def _to_fp16(val: float) -> float:
 
 
 class RtxMotionVectorAndDenoiseContractTests(unittest.TestCase):
+    def test_playback_upload_order(self):
+        engine = RTX_ENGINE_CPP.read_text(encoding='utf8')
+        submit = engine.split('uint64_t submitPlayback(', 1)[1].split('return done;', 1)[0]
+        self.assertLess(submit.index('ExecuteCommandLists'), submit.index('queue->Signal(fence.Get()'))
+        miss = engine.split('++playbackMisses;', 1)[1]
+        self.assertLess(miss.index('waitPlaybackUpload();'), miss.index('updateDynamicVertices('))
+        viewport = VIEWPORT_CPP.read_text(encoding='utf8')
+        sync = viewport.split('const bool lateUpload =', 1)[1].split('if (okDyn)', 1)[0]
+        self.assertLess(sync.index('updateMeshBindingsCpu('), sync.index('collectLiveInstances('))
+        self.assertLess(sync.index('collectLiveInstances('), sync.index('directDynStage = gRtxEngine.beginDynamicStaging'))
+        self.assertLess(sync.index('gWorkerPool.parallelFor'), sync.index('commitDynamicStaging('))
+
     def test_dxil_binaries_are_present_and_up_to_date(self):
         for hlsl, dxil in ((PT_HLSL, PT_DXIL), (DN_HLSL, DN_DXIL)):
             self.assertTrue(dxil.exists(), f'Missing compiled shader: {dxil}')

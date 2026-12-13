@@ -252,6 +252,35 @@ def check():
     assert len(mapped['rtx_proj_layers']) == 1 and mapped['pbr_trans_proj_local_idx'] == 0
     cmds.disconnectAttr(field+'.outColorR', vol+'.density')
     assert vp._extract_standard_volume(vol)['pbr_trans_proj_local_idx'] == -1
+    from reatoon import preview_renderers as panels
+    with patch.object(panels, '_override', object()), patch.object(panels, '_last_active_panel', None), \
+            patch.object(cmds, 'getPanel', return_value=['a','b']) as listing, \
+            patch.object(cmds, 'modelEditor', return_value=panels.NAME) as editor, \
+            patch.object(panels, 'is_suspended', return_value=False) as suspended:
+        assert panels.any_override_active() and panels.any_override_active()
+        assert listing.call_count == 1 and editor.call_count == 2
+        suspended.side_effect = lambda p: p == 'a'
+        assert panels.any_override_active() and panels._last_active_panel == 'b'
+        editor.side_effect = RuntimeError('closed')
+        assert not panels.any_override_active() and panels._last_active_panel is None
+    with patch.object(vp, '_last_proxy_sig', (('particles', 'instancer', ()),)), \
+            patch.object(vp, '_last_proxy_sync_time', None), patch.object(vp, '_animated_sg_inputs', {}), \
+            patch.object(vp, 'mark_dirty') as dirty, patch.object(cmds, 'play', return_value=True), \
+            patch.object(cmds, 'allNodeTypes') as types, patch.object(cmds, 'ls') as nodes, \
+            patch.object(panels, 'any_override_active', return_value=True):
+        vp._on_time_changed()
+        types.assert_not_called()
+        nodes.assert_not_called()
+        dirty.assert_not_called()
+        vp._last_proxy_sig = (('cache', 'gpuCache', 'animation.abc'),)
+        vp._on_time_changed()
+        dirty.assert_called_once()
+        vp._last_proxy_sync_time = None
+        vp._last_proxy_sig = (('standin', 'aiStandIn', 'frame.ass'),)
+        with patch.object(cmds, 'getAttr', return_value=True):
+            vp._on_time_changed()
+        assert dirty.call_count == 2
+    print('PASS playback panel lookup, suspension and close')
     print('PASS volume density mapping')
     print('PASS live graphs, stable slots, light map edits and Qt mouse press/release')
 
