@@ -12,6 +12,9 @@
 #include "live_packet.h"
 #include "live_display.h"
 #include "live_object_edits.h"
+#include "live_settings.h"
+#include "live_export.h"
+#include "live_render.h"
 
 using namespace live;
 using Clock=std::chrono::steady_clock;
@@ -38,13 +41,27 @@ static bool compareInk=false;
 static bool playing=true,dirty=true,quit=false;
 static int current,first,last;
 static double limit=0,sceneRate;
+static RenderSettings renderSettings{};
+static RenderRuntimeInfo renderInfo{};
+static SettingsWindow settingsWindow;
+static RenderWindow renderWindow;
+static bool renderSettingsReset=false;
+static bool renderJobPending=false;
 #include "live_controls.h"
 static LRESULT CALLBACK windowProc(HWND h,UINT msg,WPARAM key,LPARAM l){
-    if(msg==WM_GETMINMAXINFO){auto m=(MINMAXINFO*)l;m->ptMinTrackSize={792,350};return 0;}
+    if(msg==WM_GETMINMAXINFO){auto m=(MINMAXINFO*)l;m->ptMinTrackSize={860,350};return 0;}
     if(msg==WM_SIZE){placeViewport(h);paintBar(h);return 0;}
     if(msg==WM_PAINT){PAINTSTRUCT ps;auto dc=BeginPaint(h,&ps);drawBar(h,dc);EndPaint(h,&ps);return 0;}
-    if(msg==WM_CLOSE){quit=true;return 0;}
+    if(msg==WM_CLOSE){
+        if(renderWindow.progress.active){renderWindow.progress.cancelRequested=true;return 0;}
+        quit=true;return 0;
+    }
     if(msg==WM_KEYDOWN){
+        if(key==VK_F9){renderWindow.toggle();paintBar(h);return 0;}
+        if(renderWindow.progress.active){
+            if(key==VK_ESCAPE){renderWindow.progress.cancelRequested=true;renderWindow.progress.statusLine=L"Cancelling...";renderWindow.refresh();}
+            return 0;
+        }
         if(key==VK_SPACE)playing=!playing;
         if(key==VK_HOME){playing=false;current=first;}
         if(key==VK_LEFT||key==VK_RIGHT||key=='D'||key=='F'){
@@ -56,6 +73,7 @@ static LRESULT CALLBACK windowProc(HWND h,UINT msg,WPARAM key,LPARAM l){
         if(key=='L')lines=!lines;
         if(key=='V'&&!(l&(1LL<<30))){exactLines=false;vectorLines=requiredLineMode==1||!vectorLines;lines=true;}
         if(key=='C'&&!cameraNames.empty())selectedCamera=(selectedCamera+1)%int(cameraNames.size());
+        if(key==VK_F2){settingsWindow.toggle();paintBar(h);return 0;}
         if(key==VK_ESCAPE)quit=true;
         dirty=true;return 0;
     }
@@ -67,8 +85,10 @@ static LRESULT CALLBACK windowProc(HWND h,UINT msg,WPARAM key,LPARAM l){
         int x=short(LOWORD(l)),y=short(HIWORD(l))-r.bottom+barHeight;
         if(msg==WM_LBUTTONDOWN){
             if(y<0){
-                POINT pt{x,short(HIWORD(l))};
-                if(PtInRect(&imageArea,pt)){videoSeek=seeking=true;SetCapture(h);}
+                if(!renderWindow.progress.active){
+                    POINT pt{x,short(HIWORD(l))};
+                    if(PtInRect(&imageArea,pt)){videoSeek=seeking=true;SetCapture(h);}
+                }
             }else controlClick(h,x,y,r.right);
         }
         if(seeking){
@@ -101,8 +121,21 @@ struct Layout {
         add(2,base.dynGroupPrimaryOnly,u.dynGroupPrimaryOnly);
     }
 };
+static double queryDisplayHz(HWND hwnd){
+    HMONITOR mon=MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW mi{};mi.cbSize=sizeof(mi);
+    if(GetMonitorInfoW(mon,&mi)){
+        DEVMODEW dm{};dm.dmSize=sizeof(dm);
+        if(EnumDisplaySettingsW(mi.szDevice,ENUM_CURRENT_SETTINGS,&dm)&&dm.dmDisplayFrequency>=24&&dm.dmDisplayFrequency<=1000)
+            return double(dm.dmDisplayFrequency);
+    }
+    return 60.0;
+}
 static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::ofstream& log){
     sessionDir=dir;shown=current;renderAspect=double(w)/h;
+    renderSettings=test?RenderSettings{}:loadRenderSettings();
+    renderInfo=RenderRuntimeInfo{};
+    renderSettingsReset=false;
     std::ifstream(dir/"aspect")>>renderAspect;
     std::vector<std::string> cameraIds;
     auto loadCameras=[&](const Path& root){
@@ -123,25 +156,32 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         if(test)log<<"camera count "<<cameraNames.size()<<" selected "<<selectedCamera<<std::endl;
     };
     loadCameras(dir);
-    WNDCLASSW wc{};
+    HICON bigIcon=static_cast<HICON>(LoadImageW(app,MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON),LR_DEFAULTCOLOR));
+    HICON smallIcon=static_cast<HICON>(LoadImageW(app,MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),LR_DEFAULTCOLOR));
+    WNDCLASSEXW wc{};
+    wc.cbSize=sizeof(wc);
     wc.hbrBackground=(HBRUSH)GetStockObject(BLACK_BRUSH);
     wc.lpfnWndProc=windowProc;wc.hInstance=app;wc.lpszClassName=L"ReaPencilLive";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
-    RegisterClassW(&wc);
+    wc.hIcon=bigIcon;wc.hIconSm=smallIcon;
+    RegisterClassExW(&wc);
     float scale=std::min({1.f,0.8f*GetSystemMetrics(SM_CXSCREEN)/w,0.8f*GetSystemMetrics(SM_CYSCREEN)/h});
     RECT size={0,0,std::max(790L,LONG(w*scale)),LONG(h*scale)+barHeight};
     AdjustWindowRect(&size,WS_OVERLAPPEDWINDOW,FALSE);
     HWND hwnd=CreateWindowW(wc.lpszClassName,L"ReaPencil Live  |  Loading DX12",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
         CW_USEDEFAULT,CW_USEDEFAULT,size.right-size.left,size.bottom-size.top,nullptr,nullptr,app,nullptr);
     if(!hwnd)throw std::runtime_error("Window creation failed");
+    if(bigIcon)SendMessageW(hwnd,WM_SETICON,ICON_BIG,reinterpret_cast<LPARAM>(bigIcon));
+    if(smallIcon)SendMessageW(hwnd,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(smallIcon));
     viewport=CreateWindowW(L"STATIC",nullptr,WS_CHILD|WS_VISIBLE|WS_DISABLED,0,0,w,h,hwnd,nullptr,app,nullptr);
     placeViewport(hwnd);
     if(!test){ShowWindow(hwnd,SW_SHOW);UpdateWindow(hwnd);}
     wchar_t exe[32768];GetModuleFileNameW(nullptr,exe,32768);
+    const std::string shaderDir=(Path(exe).parent_path().parent_path().parent_path()/"scripts/reatoon/shaders").u8string();
     log<<"starting DX12"<<std::endl;
     RtxEngine engine;
     auto require=[&](bool ok){if(!ok)throw std::runtime_error("Renderer: "+engine.lastError());};
     auto pending=std::async(std::launch::async,[&]{
-        return engine.initialize((Path(exe).parent_path().parent_path().parent_path()/"scripts/reatoon/shaders").u8string());
+        return engine.initialize(shaderDir);
     });
     auto loading=Clock::now();
     while(pending.wait_for(std::chrono::milliseconds(80))!=std::future_status::ready){
@@ -154,8 +194,46 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
     }
     require(pending.get());
     log<<"engine initialized ms "<<std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-loading).count()<<std::endl;
+    renderInfo.displayW=w;
+    renderInfo.displayH=h;
+    renderInfo.targetSamples=renderSettings.pausedTargetSamples;
+    renderInfo.dlssAvailable=engine.isDlssAvailable();
+    renderInfo.dlssRrAvailable=engine.isDlssRrAvailable();
+    renderInfo.dlssFgAvailable=engine.isDlssFgAvailable();
+    renderInfo.dlssFgMaxMult=engine.dlssFgMaxMultiplier();
+    renderInfo.fsrFgAvailable=(renderSettings.upscaler==1u)?engine.isFsrFgAvailable():false;
+    renderInfo.displayHz=queryDisplayHz(hwnd);
+    renderInfo.oidnDeviceType=engine.oidnDeviceType();
+    renderInfo.oidnDetected=(renderInfo.oidnDeviceType!=0)||RtxEngine::probeOidnInstalled(shaderDir);
+    renderInfo.dlssInfo=utf8ToWideSettings(engine.dlssStatusString());
+    renderInfo.dlssFgInfo=utf8ToWideSettings(engine.dlssFgStatusString());
+    renderInfo.oidnInfo=utf8ToWideSettings(engine.oidnStatusString());
+    bool fsrFgProbed=(renderSettings.upscaler==1u);
+    if(!test){
+        settingsWindow.create(app,hwnd,&renderSettings,&renderInfo,true,[&](bool needsReset){
+            if(needsReset){renderSettingsReset=true;dirty=true;}
+            paintBar(hwnd);
+        });
+        auto md=loadMayaRenderDefaults(dir,w,h,first,last);
+        renderWindow.initDefaults(md,w,h,first,last,sceneRate,&renderInfo);
+        renderWindow.create(app,hwnd,
+            [&]{renderJobPending=true;},
+            [&]{renderWindow.progress.cancelRequested=true;});
+    }
+    std::filesystem::file_time_type renderDefaultsStamp{};
+    std::filesystem::file_time_type viewLutStamp{};
+    {
+        std::error_code ec;
+        renderDefaultsStamp=std::filesystem::last_write_time(dir/"renderDefaults",ec);
+        viewLutStamp=std::filesystem::last_write_time(dir/"viewLut",ec);
+    }
+    auto nextDefaultsCheck=Clock::now()+std::chrono::seconds(1);
     Display display(viewport,engine,w,h);
     display.acescg=acescg;
+    ViewLut viewLut;
+    if(loadViewLutFile(dir/"viewLut",viewLut)){
+        display.setViewLut(viewLut);
+    }
     RtxSceneUpload base;
     Path sceneDir=dir;
     int sceneVersion=0;
@@ -310,6 +388,36 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
     auto repaint=Clock::now(),checkSync=repaint;
     bool poseMode=false;
     auto poseUntil=repaint;
+    bool fgWasActive=false;
+    int fgPrevFrame=first-1,fgPrevCamera=-1;
+    uint32_t fgPrevMult=1,fgPrevUpscaler=renderSettings.upscaler;
+    uint32_t fgAutoCur=1,fgAutoCand=1,fgAutoFrames=0,fgRealFrames=0;
+    double emaWorkMs=(sceneRate>0.0)?(1000.0/sceneRate):16.67;
+    double emaCycleMs=(sceneRate>0.0)?(1000.0/sceneRate):16.67;
+    bool emaWorkInit=false,emaCycleInit=false;
+    bool lastSubmitValid=false;
+    auto lastSubmitTime=repaint;
+    auto playStepTime=repaint;
+    double fgFracStep=0.0;
+    bool playClockValid=false;
+    auto playOriginTime=repaint;
+    int playOriginFrame=first;
+    int64_t playStepTotal=0;
+    double playClockRate=limit;
+    std::vector<float> fsrFgDepth;
+    auto waitUntilInterruptible=[&](auto targetTime)->bool{
+        const auto target=std::chrono::time_point_cast<Clock::duration>(targetTime);
+        for(;;){
+            auto now=Clock::now();
+            if(now>=target)return true;
+            MSG m;
+            while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}
+            if(quit||!playing||dirty)return false;
+            auto remUs=std::chrono::duration_cast<std::chrono::microseconds>(target-now).count();
+            if(remUs>2000)Sleep(1);
+            else std::this_thread::yield();
+        }
+    };
     statusText=L"LIVE";
     while(!quit){
         MSG msg;
@@ -526,11 +634,42 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         // Draw current-view GPU edges until precise mapped strokes arrive.
         bool waitInk=wanted>=0&&!compareInk&&!layerReady(layer);
         if(waitInk!=lineWaiting){
-            lineWaiting=waitInk;dirty=true;
+            lineWaiting=waitInk;
+            if(!running)dirty=true;
             log<<"line wait "<<lineWaiting<<" frame "<<current<<" shared "<<sharedInk<<std::endl;
+        }
+        if(renderSettingsReset){
+            renderSettingsReset=false;
+            display.flushBurst();
+            engine.resetAccumulation();
+            engine.resetFrameGen();
+            fgWasActive=false;
+            fgRealFrames=0;
+            emaWorkInit=false;
+            emaCycleInit=false;
+            lastSubmitValid=false;
+            playClockValid=false;
+            pausedSamples=0;
+            dirty=true;
+        }
+        if(renderSettings.upscaler==1u&&!fsrFgProbed){
+            fsrFgProbed=true;
+            renderInfo.fsrFgAvailable=engine.isFsrFgAvailable();
         }
         if(start>=repaint){
             displayFps=running?fps:0;
+            renderInfo.paused=!running;
+            renderInfo.targetSamples=renderSettings.pausedTargetSamples;
+            renderInfo.displayHz=queryDisplayHz(hwnd);
+            if(!running)renderInfo.activeFgMult=1u;
+            if(settingsWindow.isVisible()){
+                renderInfo.oidnDeviceType=engine.oidnDeviceType();
+                renderInfo.dlssInfo=utf8ToWideSettings(engine.dlssStatusString());
+                renderInfo.dlssFgInfo=utf8ToWideSettings(engine.dlssFgStatusString());
+                renderInfo.oidnInfo=utf8ToWideSettings(engine.oidnStatusString());
+                renderInfo.altUpscalerInfo=utf8ToWideSettings(engine.altUpscalerInfo());
+                settingsWindow.refresh();
+            }
             paintBar(hwnd);repaint=start+std::chrono::milliseconds(50);
         }
         int latest=revision;
@@ -548,20 +687,63 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             if(test)log<<"object sample "<<current<<" revision "<<revision<<std::endl;
             previous=first-1;dirty=true;
         }
-        if(dirty){pausedSamples=0;begin=start;rendered=0;}
+        if(dirty){pausedSamples=0;begin=start;rendered=0;display.takePresentedFrames();playClockValid=false;lastSubmitValid=false;fgFracStep=0.0;}
         if(lineWaiting)layer.clear();
-        if(!running&&pausedSamples>=24){Sleep(16);continue;}
-        if(current!=previous){
-            auto source=framePath(sceneDir,current);
+        if(!running){
+            playClockValid=false;
+            lastSubmitValid=false;
+            if(fgWasActive){
+                display.flushBurst();
+                engine.resetFrameGen();
+                fgWasActive=false;
+                fgRealFrames=0;
+                renderInfo.activeFgMult=1u;
+            }
+        }
+        if(!test&&start>=nextDefaultsCheck&&!renderWindow.progress.active){
+            nextDefaultsCheck=start+std::chrono::seconds(1);
+            std::error_code ec;
+            auto st=std::filesystem::last_write_time(dir/"renderDefaults",ec);
+            if(!ec&&st!=renderDefaultsStamp){
+                renderDefaultsStamp=st;
+                renderWindow.syncMayaDefaults(loadMayaRenderDefaults(dir,w,h,first,last));
+            }
+            std::error_code ecLut;
+            auto stLut=std::filesystem::last_write_time(dir/"viewLut",ecLut);
+            if(!ecLut&&stLut!=viewLutStamp){
+                viewLutStamp=stLut;
+                ViewLut nextLut;
+                if(loadViewLutFile(dir/"viewLut",nextLut)){
+                    viewLut=std::move(nextLut);
+                    display.setViewLut(viewLut);
+                    dirty=true;
+                    pausedSamples=0;
+                }
+            }
+        }
+        if(!renderJobPending&&!running&&pausedSamples>=int(renderSettings.pausedTargetSamples)){Sleep(16);continue;}
+        if(running&&(!playClockValid||playClockRate!=limit)){
+            playClockValid=true;
+            playOriginTime=start;
+            playStepTime=start;
+            playOriginFrame=current;
+            playStepTotal=0;
+            playClockRate=limit;
+            lastSubmitValid=false;
+        }
+        auto loadFrameGeometry=[&](int frameNum,LiveInk* extraInk){
+            objects.sample(sceneDir,frameNum,first);
+            auto source=framePath(sceneDir,frameNum);
             if(still && !std::filesystem::exists(source))source=framePath(sceneDir,first);
             Stream file(source,true);
             file.vec(cameras);file.vec(verts);file.vec(inst);
             hard.clear();
             if(file.version>=0x52505604)file.vec(hard);
-            objects.lines(hard,inst,current-first,true);
+            objects.lines(hard,inst,frameNum-first,true);
             routeEdges();
             display.gpuInk.uploadHard(display.dev.Get(),hard,1);
-            const auto& layout=layouts.count(current)?layouts.at(current):layouts.at(first);
+            if(extraInk)extraInk->uploadHard(display.dev.Get(),hard,1);
+            const auto& layout=layouts.count(frameNum)?layouts.at(frameNum):layouts.at(first);
             if(verts.size()!=layout.size[0]+layout.size[1]+layout.size[2])throw std::runtime_error("Unexpected frame layout");
             if(layouts.size()>1){
                 std::fill(combined.begin(),combined.end(),RtxVertex{});
@@ -569,10 +751,291 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                     std::copy_n(verts.begin()+a,layout.size[i],combined.begin()+b+layout.start[i]);
             }
             auto& stream=layouts.size()>1?combined:verts;
-            objects.vertices(base,stream,current-first,inst);
+            objects.vertices(base,stream,frameNum-first,inst);
             if(!stream.empty())require(engine.updateDynamicVertices(stream.data(),UINT(stream.size())));
             if(!inst.empty())require(engine.updateInstances(inst));
-            previous=current;
+            previous=frameNum;
+        };
+        if(renderJobPending&&!test){
+            renderJobPending=false;
+            playing=false;
+            display.flushBurst();
+            engine.resetFrameGen();
+            fgWasActive=false;
+            fgRealFrames=0;
+            playClockValid=false;
+
+            const RenderJobConfig cfg=renderWindow.config;
+            const uint32_t outW=std::clamp(cfg.width,16u,8192u);
+            const uint32_t outH=std::clamp(cfg.height,16u,8192u);
+            uint32_t intW=outW,intH=outH;
+            resolveRenderInternalSize(outW,outH,cfg.scalePct,intW,intH);
+            int rFirst=(cfg.outputMode==0u)?current:std::clamp(cfg.startFrame,first,last);
+            int rLast=(cfg.outputMode==0u)?current:std::clamp(cfg.endFrame,first,last);
+            if(rLast<rFirst)std::swap(rFirst,rLast);
+            const int totalFrames=std::max(1,rLast-rFirst+1);
+            const uint32_t targetSpp=std::max(1u,cfg.spp);
+
+            auto& rp=renderWindow.progress;
+            rp.active=true;rp.cancelRequested=false;rp.failed=false;rp.completed=false;
+            rp.frameIndex=0;rp.totalFrames=totalFrames;rp.timelineFrame=rFirst;
+            rp.doneSpp=0;rp.targetSpp=targetSpp;rp.fraction=0.0;
+            rp.statusLine=L"Preparing offline render...";
+            rp.detailLine=std::to_wstring(outW)+L"x"+std::to_wstring(outH)+(cfg.scalePct>100u?(L" (internal "+std::to_wstring(intW)+L"x"+std::to_wstring(intH)+L")"):L"");
+            renderWindow.syncControlsFromConfig();
+            renderWindow.refresh();
+            statusText=L"RENDER";
+            paintBar(hwnd);
+
+            const auto jobStart=Clock::now();
+            auto pumpUi=[&](){
+                MSG m;
+                while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}
+            };
+            auto fmtEta=[&](double frac)->std::wstring{
+                if(frac<0.02)return L"";
+                double elapsedSec=std::chrono::duration<double>(Clock::now()-jobStart).count();
+                int remSec=std::max(0,int(std::llround(elapsedSec*(1.0-frac)/frac)));
+                std::wostringstream es;
+                es<<L"  ·  ETA "<<std::setw(2)<<std::setfill(L'0')<<(remSec/60)<<L":"<<std::setw(2)<<std::setfill(L'0')<<(remSec%60);
+                return es.str();
+            };
+
+            Mp4Writer mp4;
+            bool mp4Open=false;
+            std::filesystem::path mp4Target;
+            std::unique_ptr<LiveInk> customInk;
+            try{
+                if(lines&&(intW!=w||intH!=h)){
+                    customInk=std::make_unique<LiveInk>();
+                    customInk->init(display.dev.Get(),intW,intH);
+                    auto sPath=dir/("styles"+std::to_string(std::max(1,styleVersion)));
+                    if(!customInk->load(sPath))customInk->load(dir/"styles1");
+                    auto staticHard=objects.fixed;
+                    if(!look.routing.empty())for(auto& e:staticHard){e.info=routed(e.info);e.second=routed(e.second);}
+                    customInk->uploadHard(display.dev.Get(),staticHard,0);
+                }
+                if(cfg.outputMode==1u&&cfg.format==2u){
+                    mp4Target=buildFrameOutputPath(cfg.outputPath,rFirst,cfg.padding,cfg.outputMode,cfg.format);
+                    mp4.open(mp4Target,outW,outH,sceneRate);
+                    mp4Open=true;
+                }
+
+                const bool useRrMode=(cfg.denoiseMode==3u)&&renderInfo.dlssRrAvailable;
+                const uint32_t effDenoise=useRrMode?3u:(cfg.denoiseMode==3u?2u:cfg.denoiseMode);
+                const uint64_t intPixels=uint64_t(intW)*intH;
+                const uint32_t maxChunk=(intPixels>4500000ull)?1u:((intPixels>2200000ull)?2u:4u);
+                std::vector<uint16_t> rawHdr16f;
+                std::vector<float> hdrFloat;
+                std::vector<uint8_t> bgra8;
+                bool hasPrevCam=false;
+                float prevCamFwd[3]{},prevCamPos[3]{};
+
+                for(int fi=0;fi<totalFrames;++fi){
+                    pumpUi();
+                    if(rp.cancelRequested||quit)break;
+                    const int f=rFirst+fi;
+                    rp.frameIndex=fi+1;
+                    rp.timelineFrame=f;
+                    loadFrameGeometry(f,customInk.get());
+
+                    auto camSampleF=[&](auto& table)->const RtxFrameParams&{
+                        auto& rows=table.at(selectedCamera);
+                        return rows.at(rows.size()==1?0:std::clamp(f-first,0,int(rows.size())-1));
+                    };
+                    RtxFrameParams fCam=liveCameras.count(selectedCamera)?camSampleF(liveCameras):cameras.at(selectedCamera);
+                    const auto& fLens=liveLenses.count(selectedCamera)?camSampleF(liveLenses):fCam;
+
+                    bool cameraCut=!hasPrevCam;
+                    if(hasPrevCam){
+                        float fwdDot=prevCamFwd[0]*fCam.camFwd[0]+prevCamFwd[1]*fCam.camFwd[1]+prevCamFwd[2]*fCam.camFwd[2];
+                        float dx=fCam.camPos[0]-prevCamPos[0],dy=fCam.camPos[1]-prevCamPos[1],dz=fCam.camPos[2]-prevCamPos[2];
+                        if(fwdDot<0.90f||(dx*dx+dy*dy+dz*dz)>250000.0f)cameraCut=true;
+                    }
+                    memcpy(prevCamFwd,fCam.camFwd,sizeof(prevCamFwd));
+                    memcpy(prevCamPos,fCam.camPos,sizeof(prevCamPos));
+                    hasPrevCam=true;
+
+                    RtxFrameParams rfp=look.params;
+                    #define RCAM(field) memcpy(&rfp.field,&fCam.field,sizeof(rfp.field))
+                    RCAM(viewProj);RCAM(invViewProj);RCAM(viewMatrix);RCAM(projMatrix);RCAM(invViewProjRel);
+                    RCAM(camPos);RCAM(camWorldOrigin);RCAM(camRight);RCAM(camUp);RCAM(camFwd);
+                    RCAM(camFovY);RCAM(camNear);RCAM(camFar);
+                    #undef RCAM
+                    rfp.hasInvViewProjRel=rfp.hasViewProjMatrices=true;
+                    rfp.upscaler=0u;
+                    rfp.dlssMode=useRrMode?1u:0u; // DLAA 100% for Preview DLSS-RR, Native 100% for OIDN/A-Trous/Off
+                    rfp.orbitBoostMode=0u;
+                    rfp.inPlayback=false;
+                    rfp.inInteraction=false;
+                    rfp.fullPlaybackQuality=true;
+                    rfp.dlssFgMultiplier=1u;
+                    rfp.targetSamples=targetSpp;
+                    rfp.indirectClamp=(cfg.fireflyClamp>0.0f)?cfg.fireflyClamp:1e6f;
+                    if(cfg.preset==1u){
+                        rfp.maxDiffDepth=std::max(rfp.maxDiffDepth,2u);
+                        rfp.maxSpecDepth=std::max(rfp.maxSpecDepth,2u);
+                        rfp.maxBounces=std::max(rfp.maxBounces,6u);
+                        rfp.volFogSamples=std::max(rfp.volFogSamples,6u);
+                    }else if(cfg.preset==2u){
+                        rfp.maxDiffDepth=std::max(rfp.maxDiffDepth,4u);
+                        rfp.maxSpecDepth=std::max(rfp.maxSpecDepth,4u);
+                        rfp.maxBounces=std::max(rfp.maxBounces,8u);
+                        rfp.volFogSamples=std::max(rfp.volFogSamples,8u);
+                    }else if(cfg.preset==3u){
+                        rfp.maxDiffDepth=std::max(rfp.maxDiffDepth,6u);
+                        rfp.maxSpecDepth=std::max(rfp.maxSpecDepth,6u);
+                        rfp.maxBounces=std::max(rfp.maxBounces,12u);
+                        rfp.volFogSamples=std::max(rfp.volFogSamples,12u);
+                    }
+
+                    const bool wantPhysDof=lensEnabled&&(fLens.dofApertureRadius>1e-5f)&&(fLens.dofFocusDist>1e-4f)&&!lines&&!useRrMode;
+                    if(wantPhysDof){
+                        rfp.dofApertureRadius=fLens.dofApertureRadius;
+                        rfp.dofFocusDist=fLens.dofFocusDist;
+                        rfp.dofBlades=fLens.dofBlades;
+                        rfp.dofRotationRad=fLens.dofRotationRad;
+                        rfp.dofCurvature=fLens.dofCurvature;
+                        rfp.dofAspectRatio=fLens.dofAspectRatio;
+                    }else{
+                        rfp.dofApertureRadius=0.0f;
+                        rfp.dofFocusDist=0.0f;
+                    }
+
+                    const uint16_t* rColor=nullptr;const float* rDepth=nullptr;const uint16_t* rVol=nullptr;
+                    UINT rcw=0,rch=0,rdw=0,rdh=0,rvw=0,rvh=0;
+                    RtxInteropFrame rFrame{};
+
+                    if(useRrMode&&cameraCut){
+                        // Prime DLSS-RR temporal history on first frame or after a camera cut.
+                        for(int wu=0;wu<3;++wu){
+                            pumpUi();
+                            if(rp.cancelRequested||quit)break;
+                            rfp.sppThisFrame=1u;
+                            rfp.forceResetAccum=(wu==0);
+                            rfp.enableDenoise=true;
+                            rfp.denoiseMode=3u;
+                            require(engine.renderFrame(rfp,look.lights,intW,intH,0,0,rColor,rcw,rch,rDepth,rdw,rdh,&rVol,&rvw,&rvh,&rFrame));
+                        }
+                    }
+
+                    uint32_t doneSpp=0u;
+                    while(doneSpp<targetSpp){
+                        pumpUi();
+                        if(rp.cancelRequested||quit)break;
+                        const uint32_t step=std::min(maxChunk,targetSpp-doneSpp);
+                        const bool isFirst=(doneSpp==0u)&&!(useRrMode&&cameraCut);
+                        const bool isFinal=(doneSpp+step>=targetSpp);
+                        rfp.sppThisFrame=step;
+                        rfp.forceResetAccum=isFirst;
+                        // Run OIDN High / final denoiser ONLY ONCE on the final chunk for maximum speed!
+                        rfp.enableDenoise=(useRrMode||isFinal)&&(effDenoise!=0u);
+                        rfp.denoiseMode=rfp.enableDenoise?effDenoise:0u;
+                        require(engine.renderFrame(rfp,look.lights,intW,intH,0,0,rColor,rcw,rch,rDepth,rdw,rdh,&rVol,&rvw,&rvh,&rFrame));
+                        doneSpp+=step;
+                        rp.doneSpp=doneSpp;
+                        rp.fraction=(double(fi)+double(doneSpp)/double(targetSpp))/double(totalFrames);
+                        rp.statusLine=L"Rendering Frame "+std::to_wstring(fi+1)+L" / "+std::to_wstring(totalFrames)
+                                     +L"  (t="+std::to_wstring(f)+L" · "+std::to_wstring(doneSpp)+L"/"+std::to_wstring(targetSpp)+L" SPP)"+fmtEta(rp.fraction);
+                        renderWindow.refresh();
+                        shown=f;
+                        paintBar(hwnd);
+                    }
+                    if(rp.cancelRequested||quit)break;
+
+                    if(!rFrame.valid&&(!rColor||!rcw||!rch))
+                        throw std::runtime_error("Offline renderer produced no image");
+
+                    std::copy_n(fx.data()+size_t(std::clamp(f-first,0,last-first))*46,46,display.params);
+                    Path frameLayer,frameVec;
+                    if(lines&&(exactLines||vectorLines)&&inkCamera==selectedCamera&&inkVector==int(vectorLines)&&inkVersion>=0){
+                        Path cand=dir/("ink"+std::to_string(inkVersion))/std::to_string(sharedInk?first:f);
+                        if(layerReady(cand)){
+                            if(vectorLines)frameVec=cand;
+                            else frameLayer=cand;
+                        }
+                    }
+                    if(customInk){
+                        if(!frameVec.empty())customInk->loadVectors(display.dev.Get(),frameVec);
+                    }else if(!frameVec.empty()){
+                        display.gpuInk.loadVectors(display.dev.Get(),frameVec);
+                    }
+
+                    RtxFrameParams compCam=rfp;
+                    if(wantPhysDof){
+                        compCam.dofApertureRadius=0.0f;
+                    }else{
+                        compCam.dofApertureRadius=lensEnabled?fLens.dofApertureRadius:0.0f;
+                        compCam.dofFocusDist=fLens.dofFocusDist;
+                        compCam.dofBlades=fLens.dofBlades;
+                        compCam.dofRotationRad=fLens.dofRotationRad;
+                        compCam.dofCurvature=fLens.dofCurvature;
+                        compCam.dofAspectRatio=fLens.dofAspectRatio;
+                    }
+
+                    Display::CpuFrame rCpu{rColor,rcw,rch,rDepth,rdw,rdh,rVol,rvw,rvh};
+                    const float ssaaScale=float(intW)/float(std::max(outW,1u));
+                    display.compositeOffscreenHdr(engine,rFrame,compCam,f,intW,intH,frameLayer,rCpu,customInk.get(),
+                                                  cfg.format==1u,rawHdr16f,ssaaScale);
+                    unpackAndResampleHdr(rawHdr16f.data(),intW,intH,outW,outH,hdrFloat);
+
+                    const bool ppTonemapped=(display.params[0]>=0.5f&&display.params[9]>=0.5f&&display.params[10]>=0.5f);
+                    const ViewLut* exportLut=(!ppTonemapped&&viewLut.enabled)?&viewLut:nullptr;
+                    if(cfg.format==1u){
+                        auto outFile=buildFrameOutputPath(cfg.outputPath,f,cfg.padding,cfg.outputMode,cfg.format);
+                        saveExrHalf(outFile,hdrFloat.data(),outW,outH,acescg);
+                        rp.lastWrittenFile=outFile;
+                    }else if(cfg.format==0u){
+                        linearHdrToSrgbBgra8(hdrFloat.data(),outW,outH,acescg,bgra8,exportLut);
+                        auto outFile=buildFrameOutputPath(cfg.outputPath,f,cfg.padding,cfg.outputMode,cfg.format);
+                        savePngWic(outFile,bgra8.data(),outW,outH);
+                        rp.lastWrittenFile=outFile;
+                    }else{
+                        linearHdrToSrgbBgra8(hdrFloat.data(),outW,outH,acescg,bgra8,exportLut);
+                        mp4.writeFrame(bgra8.data(),outW,outH);
+                        rp.lastWrittenFile=mp4Target;
+                    }
+                }
+
+                if(mp4Open){
+                    mp4.close(!rp.cancelRequested&&!quit);
+                    mp4Open=false;
+                }
+                const double totalSec=std::chrono::duration<double>(Clock::now()-jobStart).count();
+                if(rp.cancelRequested||quit){
+                    rp.statusLine=L"Render cancelled";
+                    rp.detailLine=L"Stopped by user";
+                }else{
+                    rp.completed=true;
+                    rp.fraction=1.0;
+                    std::wostringstream doneMsg;
+                    doneMsg<<L"Completed "<<totalFrames<<(totalFrames==1?L" frame":L" frames")
+                           <<L" in "<<std::fixed<<std::setprecision(1)<<totalSec<<L" s";
+                    rp.statusLine=doneMsg.str();
+                    rp.detailLine=rp.lastWrittenFile.wstring();
+                }
+            }catch(const std::exception& ex){
+                if(mp4Open){try{mp4.close(false);}catch(...){} mp4Open=false;}
+                rp.failed=true;
+                rp.statusLine=L"Render failed";
+                rp.detailLine=utf8ToWideSettings(ex.what());
+                log<<"RENDER ERROR "<<ex.what()<<std::endl;
+            }
+            display.releaseOffscreen();
+            customInk.reset();
+            rp.active=false;
+            rp.cancelRequested=false;
+            renderWindow.syncControlsFromConfig();
+            renderWindow.refresh();
+            statusText=L"LIVE";
+            engine.resetAccumulation();
+            previous=first-1;
+            dirty=true;
+            paintBar(hwnd);
+            continue;
+        }
+        if(current!=previous){
+            loadFrameGeometry(current,nullptr);
         }
         auto cameraSample=[&](auto& table)->const RtxFrameParams&{
             auto& rows=table.at(selectedCamera);
@@ -589,19 +1052,103 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         CAMERA(camFovY);CAMERA(camNear);CAMERA(camFar);
         #undef CAMERA
         fp.hasInvViewProjRel=fp.hasViewProjMatrices=true;
-        fp.sppThisFrame=1;fp.dlssMode=2;fp.denoiseMode=3;fp.orbitBoostMode=0;
-        fp.forceResetAccum=running||dirty;fp.inPlayback=fp.inInteraction=fp.fullPlaybackQuality=running;
-        fp.dlssFgMultiplier=1;
-        const uint16_t* color=nullptr;const float* depth=nullptr;
-        UINT cw=0,ch=0,dw=0,dh=0;
+        const uint32_t remainingPaused=(pausedSamples<int(renderSettings.pausedTargetSamples))
+            ?(renderSettings.pausedTargetSamples-uint32_t(pausedSamples)):1u;
+        const uint32_t stepSpp=running
+            ?std::max(1u,renderSettings.sppThisFrame)
+            :std::max(1u,std::min(renderSettings.sppThisFrame,remainingPaused));
+        fp.sppThisFrame=stepSpp;
+        fp.upscaler=renderSettings.upscaler;
+        fp.dlssMode=renderSettings.dlssMode;
+        fp.enableDenoise=(renderSettings.denoiseMode!=0u);
+        fp.denoiseMode=renderSettings.denoiseMode;
+        fp.orbitBoostMode=0;
+        fp.targetSamples=renderSettings.pausedTargetSamples;
+        fp.forceResetAccum=running||dirty;
+        fp.inPlayback=running;
+        fp.inInteraction=running;
+        fp.fullPlaybackQuality=running?renderSettings.fullPlaybackQuality:true;
+        const int fgMax=supportedFgMaxMult(renderSettings.upscaler,&renderInfo);
+        uint32_t fgMult=1u;
+        if(running&&renderSettings.frameGenMode!=0u&&fgMax>=2&&w>=64u&&h>=64u){
+            if(renderSettings.frameGenMode>=2u){
+                fgMult=std::clamp(renderSettings.frameGenMode,2u,uint32_t(fgMax));
+            }else{
+                const double periodMs=(limit>0.0)?std::max(1000.0/limit,emaWorkMs):std::max(emaWorkMs,4.0);
+                const double realFps=1000.0/std::max(periodMs,1.0);
+                const double targetHz=std::clamp(renderInfo.displayHz,60.0,360.0);
+                uint32_t desired=1u;
+                if(realFps<targetHz*0.92){
+                    int raw=int(std::floor(targetHz/std::max(realFps,1.0)+0.25));
+                    desired=uint32_t(std::clamp(raw,2,fgMax));
+                }
+                if(fgRealFrames<=2u){fgAutoCur=fgAutoCand=desired;fgAutoFrames=0u;}
+                else if(desired==fgAutoCur){fgAutoFrames=0u;}
+                else{
+                    if(desired==fgAutoCand)++fgAutoFrames;
+                    else{fgAutoCand=desired;fgAutoFrames=1u;}
+                    if(fgAutoFrames>=8u){fgAutoCur=desired;fgAutoFrames=0u;}
+                }
+                fgMult=std::min(fgAutoCur,uint32_t(fgMax));
+            }
+        }
+        const bool wantDlssFgNow=running&&(renderSettings.upscaler==0u)&&(fgMult>=2u)&&renderInfo.dlssFgAvailable;
+        const bool wantFsrFgNow=running&&(renderSettings.upscaler==1u)&&(fgMult>=2u)&&renderInfo.fsrFgAvailable;
+        const bool anyFgNow=wantDlssFgNow||wantFsrFgNow;
+        if(!anyFgNow&&fgWasActive){
+            display.flushBurst();
+            engine.resetFrameGen();
+            fgWasActive=false;
+            fgRealFrames=0;
+            lastSubmitValid=false;
+        }
+        const int fgFrameDelta=current-fgPrevFrame;
+        const int fgMaxStep=std::max(12,int(std::ceil(std::max(sceneRate,24.0)*1.25)));
+        const bool fgContinuousForward=(fgFrameDelta>=1&&fgFrameDelta<=fgMaxStep);
+        const bool fgReset=anyFgNow&&(!fgWasActive||dirty||!fgContinuousForward||(selectedCamera!=fgPrevCamera)||(fgMult!=fgPrevMult)||(renderSettings.upscaler!=fgPrevUpscaler));
+        fp.dlssFgMultiplier=wantDlssFgNow?fgMult:1u;
+        fp.dlssFgReset=fgReset;
+        const double estFgMs=emaCycleInit?emaCycleMs:((limit>0.0)?std::max(1000.0/limit,emaWorkMs):emaWorkMs);
+        fp.fgFrameTimeMs=float(std::clamp(estFgMs,4.0,500.0));
+        fp.fgUseSceneMotion=wantFsrFgNow;
+        renderInfo.activeFgMult=anyFgNow?fgMult:1u;
+        const uint16_t* color=nullptr;const float* depth=nullptr;const uint16_t* volFog=nullptr;
+        UINT cw=0,ch=0,dw=0,dh=0,vw=0,vh=0;
         RtxInteropFrame frame{};
         auto measure=Clock::now();
         Path image,vectorFile;
         bool vectorReady=false;
         if(vectorLines){vectorFile=layer;layer.clear();}
         if(compareInk)vectorFile=dir/("vectors"+std::to_string(current));
-            require(engine.renderFrame(fp,look.lights,w,h,0,0,color,cw,ch,depth,dw,dh,nullptr,nullptr,nullptr,&frame));
-            if(!frame.valid)throw std::runtime_error("DX12 shared surface unavailable");
+            require(engine.renderFrame(fp,look.lights,w,h,0,0,color,cw,ch,depth,dw,dh,&volFog,&vw,&vh,wantFsrFgNow?nullptr:&frame));
+            if(!frame.valid&&(!color||!cw||!ch))throw std::runtime_error("DX12 rendered surface unavailable");
+            bool fsrFgProduced=false;
+            if(wantFsrFgNow&&color&&depth&&cw==w&&ch==h&&dw>0u&&dh>0u){
+                const float* depthForFg=depth;
+                if(dw!=w||dh!=h){
+                    fsrFgDepth.resize(size_t(w)*h);
+                    for(UINT y=0;y<h;++y){
+                        UINT sy=std::min(dh-1u,UINT((uint64_t(y)*dh)/h));
+                        const float* srcRow=depth+size_t(sy)*dw;
+                        float* dstRow=fsrFgDepth.data()+size_t(y)*w;
+                        for(UINT x=0;x<w;++x){
+                            UINT sx=std::min(dw-1u,UINT((uint64_t(x)*dw)/w));
+                            dstRow[x]=std::min(srcRow[sx],1.0f);
+                        }
+                    }
+                    depthForFg=fsrFgDepth.data();
+                }else{
+                    fsrFgDepth.resize(size_t(w)*h);
+                    for(size_t k=0;k<size_t(w)*h;++k)fsrFgDepth[k]=std::min(depth[k],1.0f);
+                    depthForFg=fsrFgDepth.data();
+                }
+                fsrFgProduced=engine.evaluateExternalFrameGen(color,depthForFg,w,h,fp,fgReset)&&engine.generatedFrameCount()>0u;
+            }
+            if(running&&anyFgNow)++fgRealFrames;
+            renderInfo.renderW=dw;renderInfo.renderH=dh;
+            renderInfo.displayW=cw;renderInfo.displayH=ch;
+            renderInfo.accumSamples=engine.sampleCount();
+            renderInfo.usedCpuFallback=!frame.valid;
             if(test && (current==first||current==180||current==last)){
                 auto path=dir/((vectorLines?std::string("vector_"):lines?std::string("lines_"):std::string())+(selectedCamera?"cam"+std::to_string(selectedCamera)+"_":std::string())+std::to_string(revision)+"_fx"+std::to_string(fxVersion)+"_"+std::to_string(current)+".rgba");
                 if(!std::filesystem::exists(path))image=path;
@@ -611,7 +1158,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
 
             vectorReady=display.gpuInk.loadVectors(display.dev.Get(),vectorFile);
             if(test&&vectorReady&&display.gpuInk.changedBytes)log<<"ink upload "<<display.gpuInk.changedBytes<<" total "<<display.gpuInk.previous.size()<<std::endl;
-            if(lines&&vectorLines&&!vectorReady&&!compareInk&&!lineWaiting)dirty=true;
+            if(lines&&vectorLines&&!vectorReady&&!compareInk&&!lineWaiting&&!running)dirty=true;
             if(test&&vectorLines&&!vectorReady)image.clear();
             fp.dofApertureRadius=lensEnabled?lens.dofApertureRadius:0;
             fp.dofFocusDist=lens.dofFocusDist;
@@ -619,7 +1166,67 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             fp.dofCurvature=lens.dofCurvature;fp.dofAspectRatio=lens.dofAspectRatio;
             if(test&&!image.empty())log<<"display lens "<<fp.dofFocusDist<<" "<<fp.dofApertureRadius
                 <<" depth "<<bool(frame.depth.ntHandle)<<" pre "<<display.beforeFx<<" lines "<<lines<<std::endl;
-            display.present(engine,frame,fp,current,layer,image);
+            Display::CpuFrame cpuFrame{color,cw,ch,depth,dw,dh,volFog,vw,vh};
+            const uint32_t zcGenCount=(wantDlssFgNow&&frame.valid)?std::min(frame.fgGenCount,kRtxFgMaxGenFrames):0u;
+            const uint32_t cpuGenCount=(!frame.valid&&(wantDlssFgNow||fsrFgProduced))?std::min(engine.generatedFrameCount(),kRtxFgMaxGenFrames):0u;
+            const uint32_t totalGen=zcGenCount?zcGenCount:cpuGenCount;
+            auto updateTimingEma=[&](double workMs,Clock::time_point nowTp){
+                const double cwMs=std::clamp(workMs,1.0,2000.0);
+                if(!emaWorkInit){emaWorkMs=cwMs;emaWorkInit=true;}
+                else{
+                    const double alpha=(cwMs>emaWorkMs*1.5||cwMs<emaWorkMs*0.6)?0.50:0.30;
+                    emaWorkMs=emaWorkMs*(1.0-alpha)+cwMs*alpha;
+                }
+                if(lastSubmitValid){
+                    const double wallMs=std::clamp(std::chrono::duration<double,std::milli>(nowTp-lastSubmitTime).count(),1.0,2000.0);
+                    if(!emaCycleInit){emaCycleMs=wallMs;emaCycleInit=true;}
+                    else{
+                        const double alpha=(wallMs>emaCycleMs*1.5||wallMs<emaCycleMs*0.6)?0.50:0.30;
+                        emaCycleMs=emaCycleMs*(1.0-alpha)+wallMs*alpha;
+                    }
+                }else{
+                    emaCycleMs=(limit>0.0)?std::max(1000.0/limit,cwMs):cwMs;
+                    emaCycleInit=true;
+                }
+                lastSubmitTime=nowTp;
+                lastSubmitValid=true;
+            };
+            if(totalGen>0u&&running&&!test){
+                const uint32_t burstCount=totalGen+1u;
+                const int bank=display.acquireWriteBank(burstCount);
+                for(uint32_t gi=0u;gi<totalGen;++gi){
+                    ID3D12Resource* slotTex=display.burstBanks[bank].tex[gi].Get();
+                    if(zcGenCount){
+                        display.present(engine,frame,fp,current,layer,{},cpuFrame,int(gi),gi>0u,slotTex);
+                    }else{
+                        UINT gw=0u,gh=0u;
+                        const uint16_t* gp=engine.getGeneratedFrame(gi,gw,gh);
+                        Display::CpuFrame genCpu=(gp&&gw>0u&&gh>0u)?Display::CpuFrame{gp,gw,gh,depth,dw,dh,volFog,vw,vh}:cpuFrame;
+                        display.present(engine,frame,fp,current,layer,{},genCpu,-1,gi>0u,slotTex);
+                    }
+                }
+                display.present(engine,frame,fp,current,layer,image,cpuFrame,-1,true,display.burstBanks[bank].tex[totalGen].Get());
+                const auto submitNow=Clock::now();
+                const double fullWorkMs=std::chrono::duration<double,std::milli>(submitNow-start).count();
+                updateTimingEma(fullWorkMs,submitNow);
+                const double basePeriod=(limit>0.0)?std::max(1.0/limit,emaCycleMs*0.001):(emaCycleMs*0.001);
+                const double intervalSec=(basePeriod*0.985)/double(burstCount);
+                display.submitBurst(bank,burstCount,intervalSec);
+            }else{
+                display.present(engine,frame,fp,current,layer,image,cpuFrame,-1,false,nullptr);
+                if(running){
+                    const auto submitNow=Clock::now();
+                    const double fullWorkMs=std::chrono::duration<double,std::milli>(submitNow-start).count();
+                    updateTimingEma(fullWorkMs,submitNow);
+                }
+            }
+            if(anyFgNow){
+                fgWasActive=true;
+                fgPrevFrame=current;
+                fgPrevCamera=selectedCamera;
+                fgPrevMult=fgMult;
+                fgPrevUpscaler=renderSettings.upscaler;
+            }
         if(test && presentedRevision!=revision){
             presentedRevision=revision;
             log<<"look presented "<<revision<<" frame "<<current<<" us "<<std::chrono::duration_cast<std::chrono::microseconds>(
@@ -639,17 +1246,17 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         if(running){
             if(test && end-start>std::chrono::milliseconds(33))
                 log<<"slow frame "<<current<<" ms "<<std::chrono::duration<double,std::milli>(end-start).count()<<" revision "<<revision<<std::endl;
-            ++rendered;
+            rendered+=int(display.takePresentedFrames());
             if(current==first){loop=start;if(test)log<<engine.dlssStatusString()<<std::endl;}
             if(test&&current==last)log<<"loop "<<(last-first+1)/std::chrono::duration<double>(end-loop).count()<<" fps revision "<<revision<<std::endl;
-            if(end-begin>=std::chrono::seconds(1)){
+            if(end-begin>=std::chrono::milliseconds(500)){
                 fps=rendered/std::chrono::duration<double>(end-begin).count();begin=end;rendered=0;
                 if(report++<60)log<<"present "<<fps<<" fps revision "<<revision<<std::endl;
             }
-        }else ++pausedSamples;
+        }else pausedSamples+=int(stepSpp);
         std::wostringstream title;
         title<<L"ReaPencil Live   |   "<<current<<L" / "<<last<<L"    "<<std::fixed<<std::setprecision(1)<<fps
-             <<L" fps   |   Space "<<(playing?L"Pause":L"Play")<<L"   ·   L Line   ·   C Camera   ·   D/F Step   ·   "<<(limit?L"Scene FPS":L"Uncapped");
+             <<L" fps   |   Space "<<(playing?L"Pause":L"Play")<<L"   ·   L Line   ·   C Camera   ·   D/F Step   ·   F2 Settings   ·   F9 Render   ·   "<<(limit?L"Scene FPS":L"Uncapped");
         static std::wstring lastTitle;
         if(title.str()!=lastTitle){
             lastTitle=title.str();
@@ -658,10 +1265,41 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         dirty=false;
         if(running){
             if(compareInk&&current==last)break;
-            current=current==last?first:current+1;
-            if(limit>0)std::this_thread::sleep_until(start+std::chrono::duration<double>(1./limit));
+            const int span=std::max(1,last-first+1);
+            if(limit>0.0){
+                const double elapsedSec=std::chrono::duration<double>(Clock::now()-playOriginTime).count();
+                const int64_t targetOffset=int64_t(std::floor(elapsedSec*limit));
+                const int64_t originOffset=int64_t(playOriginFrame-first);
+                if(targetOffset>playStepTotal){
+                    // Maintain true real-time Scene FPS speed when heavy SPP drops real render FPS below Scene FPS.
+                    playStepTotal=targetOffset;
+                    current=first+int((originOffset+playStepTotal)%span);
+                }else{
+                    ++playStepTotal;
+                    current=first+int((originOffset+playStepTotal)%span);
+                    const auto nextFrameAt=playOriginTime+std::chrono::duration<double>(double(playStepTotal)/limit);
+                    waitUntilInterruptible(nextFrameAt);
+                }
+            }else if(!test&&anyFgNow&&sceneRate>0.0){
+                // In Uncapped mode with FG active, maintain at least real-time Scene FPS speed
+                // when heavy SPP drops real render FPS below Scene FPS (full uncapped speed when faster).
+                const auto nowStep=Clock::now();
+                const double frameWallSec=std::clamp(std::chrono::duration<double>(nowStep-playStepTime).count(),0.001,2.0);
+                playStepTime=nowStep;
+                fgFracStep+=std::max(1.0,frameWallSec*sceneRate);
+                const int maxJump=std::max(12,int(std::ceil(sceneRate*1.25)));
+                const int step=std::clamp(int(std::floor(fgFracStep)),1,maxJump);
+                fgFracStep=std::max(0.0,fgFracStep-double(step));
+                current=first+((current-first+step)%span);
+            }else{
+                playStepTime=Clock::now();
+                fgFracStep=0.0;
+                current=current==last?first:current+1;
+            }
         }
     }
+    renderWindow.destroy();
+    settingsWindow.destroy();
     DestroyWindow(hwnd);
 }
 

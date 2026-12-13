@@ -48,6 +48,8 @@ New-Item -ItemType Directory -Path $build | Out-Null
 Copy-Item -LiteralPath (Join-Path $nativeDir 'viewport_preview_toon.cpp') -Destination (Join-Path $build 'viewport_preview_toon.cpp')
 Copy-Item -LiteralPath (Join-Path $nativeDir 'rtx_engine.h') -Destination (Join-Path $build 'rtx_engine.h')
 Copy-Item -LiteralPath (Join-Path $nativeDir 'rtx_engine.cpp') -Destination (Join-Path $build 'rtx_engine.cpp')
+Copy-Item -LiteralPath (Join-Path $nativeDir 'live_viewer.ico') -Destination (Join-Path $build 'live_viewer.ico')
+Copy-Item -LiteralPath (Join-Path $nativeDir 'live_viewer.rc') -Destination (Join-Path $build 'live_viewer.rc')
 $dlssIncSrc = Join-Path $nativeDir 'dlss\include'
 $dlssLibSrc = Join-Path $nativeDir 'dlss\lib\nvsdk_ngx_d.lib'
 $dlssFlags = ''
@@ -91,7 +93,8 @@ $lines=@(
     'call "%REAPENCIL_VCVARS%" >nul || exit /b 1',
     ('cl /nologo /utf-8 /LD /O2 /MD /EHsc /std:c++17 /DNT_PLUGIN /DREQUIRE_IOSTREAM'+$dlssFlags+' /I"%REAPENCIL_MAYA%\include" /I"%REAPENCIL_XESS%\inc" /I"%REAPENCIL_NATIVE%" viewport_preview_toon.cpp rtx_engine.cpp "%REAPENCIL_NATIVE%\fsr_backend.cpp" "%REAPENCIL_NATIVE%\xess_upscaler.cpp" /link /OUT:"%REAPENCIL_OUTPUT%" /LIBPATH:"%REAPENCIL_MAYA%\lib" Foundation.lib OpenMaya.lib OpenMayaUI.lib OpenMayaRender.lib OpenMayaFX.lib OpenMayaAnim.lib OpenGL32.lib user32.lib d3d12.lib'+$dlssLibs+' /EXPORT:initializePlugin /EXPORT:uninitializePlugin'),
     'if errorlevel 1 exit /b 1',
-    ('cl /nologo /utf-8 /O2 /MD /EHsc /std:c++17 /I"%REAPENCIL_NATIVE%" "%REAPENCIL_NATIVE%\live_viewer.cpp" rtx_engine.obj fsr_backend.obj xess_upscaler.obj /link /SUBSYSTEM:WINDOWS /OUT:ReaPencilViewer.exe d3d12.lib dxgi.lib d3dcompiler.lib user32.lib shell32.lib gdi32.lib'+$dlssLibs),
+    'rc /nologo /fo live_viewer.res live_viewer.rc || exit /b 1',
+    ('cl /nologo /utf-8 /O2 /MD /EHsc /std:c++17 /I"%REAPENCIL_NATIVE%" "%REAPENCIL_NATIVE%\live_viewer.cpp" rtx_engine.obj fsr_backend.obj xess_upscaler.obj live_viewer.res /link /SUBSYSTEM:WINDOWS /OUT:ReaPencilViewer.exe d3d12.lib dxgi.lib d3dcompiler.lib user32.lib shell32.lib gdi32.lib comdlg32.lib ole32.lib windowscodecs.lib mfplat.lib mfreadwrite.lib mfuuid.lib'+$dlssLibs),
     'exit /b %errorlevel%'
 )
 [IO.File]::WriteAllLines((Join-Path $build 'build.cmd'),$lines,[Text.Encoding]::ASCII)

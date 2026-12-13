@@ -1,0 +1,167 @@
+"""Contract tests for Live Viewer Settings UI and OIDN/CPU fallback wiring."""
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class LiveViewerSettingsContractTests(unittest.TestCase):
+    def test_settings_header_exposes_render_controls_and_defaults(self):
+        src = (ROOT / 'native' / 'live_settings.h').read_text(encoding='utf8')
+        for token in (
+            'uint32_t upscaler = 0;',
+            'uint32_t dlssMode = 2;',
+            'uint32_t denoiseMode = 3;',
+            'uint32_t sppThisFrame = 1;',
+            'uint32_t pausedTargetSamples = 24;',
+            'bool fullPlaybackQuality = true;',
+            'uint32_t frameGenMode = 0;',
+            'supportedFgMaxMult(',
+            'clampFgModeForLimit(',
+            'loadRenderSettings()',
+            'saveRenderSettings(',
+            'struct SettingsWindow',
+            'L"FRAME GENERATION  (PLAYBACK)"',
+            'L"Reset Defaults"',
+        ):
+            self.assertIn(token, src)
+
+    def test_controls_and_viewer_wire_settings_button_without_hardcoded_render_modes(self):
+        controls = (ROOT / 'native' / 'live_controls.h').read_text(encoding='utf8')
+        self.assertIn('struct BarLayout', controls)
+        self.assertIn('settingsWindow.toggle()', controls)
+        self.assertIn('L"Settings"', controls)
+
+        viewer = (ROOT / 'native' / 'live_viewer.cpp').read_text(encoding='utf8')
+        self.assertIn('#include "live_settings.h"', viewer)
+        self.assertIn('fp.upscaler=renderSettings.upscaler;', viewer)
+        self.assertIn('fp.dlssMode=renderSettings.dlssMode;', viewer)
+        self.assertIn('fp.denoiseMode=renderSettings.denoiseMode;', viewer)
+        self.assertIn('fp.sppThisFrame=stepSpp;', viewer)
+        self.assertIn('fp.targetSamples=renderSettings.pausedTargetSamples;', viewer)
+        self.assertIn('fp.dlssFgMultiplier=wantDlssFgNow?fgMult:1u;', viewer)
+        self.assertIn('evaluateExternalFrameGen(', viewer)
+        self.assertIn('MAKEINTRESOURCEW(1)', viewer)
+        self.assertIn('Display::CpuFrame cpuFrame', viewer)
+        self.assertNotIn('fp.sppThisFrame=1;fp.dlssMode=2;fp.denoiseMode=3;', viewer)
+
+    def test_live_display_supports_cpu_readback_fallback_for_oidn(self):
+        display = (ROOT / 'native' / 'live_display.h').read_text(encoding='utf8')
+        self.assertIn('struct CpuFrame', display)
+        self.assertIn('struct UploadTex', display)
+        self.assertIn('UploadTex cpuInput[3];', display)
+        self.assertIn('fgInput[kRtxFgMaxGenFrames]', display)
+        self.assertIn('int fgSlot=-1,bool reuseInk=false', display)
+        self.assertIn('presentQueue', display)
+        self.assertIn('void burstWorker()', display)
+        self.assertIn('void submitBurst(', display)
+
+    def test_live_viewer_icon_and_resource_exist(self):
+        ico = ROOT / 'native' / 'live_viewer.ico'
+        rc = ROOT / 'native' / 'live_viewer.rc'
+        build = (ROOT / 'tools' / 'build_toon.ps1').read_text(encoding='utf8')
+        self.assertTrue(ico.is_file() and ico.stat().st_size > 1024)
+        self.assertIn('live_viewer.ico', rc.read_text(encoding='utf8'))
+        self.assertIn('live_viewer.res', build)
+        for lib in ('windowscodecs.lib', 'mfplat.lib', 'mfreadwrite.lib', 'mfuuid.lib', 'comdlg32.lib'):
+            self.assertIn(lib, build)
+
+    def test_live_render_button_and_export_pipeline_contract(self):
+        controls = (ROOT / 'native' / 'live_controls.h').read_text(encoding='utf8')
+        self.assertIn('renderWindow.toggle()', controls)
+        self.assertIn('L"Render"', controls)
+
+        render_h = (ROOT / 'native' / 'live_render.h').read_text(encoding='utf8')
+        for token in (
+            'struct MayaRenderDefaults',
+            'loadMayaRenderDefaults(',
+            'applyRenderPreset(',
+            'resolveRenderInternalSize(',
+            'struct RenderWindow',
+            'L"Start Render"',
+        ):
+            self.assertIn(token, render_h)
+
+        export_h = (ROOT / 'native' / 'live_export.h').read_text(encoding='utf8')
+        for token in ('unpackAndResampleHdr(', 'savePngWic(', 'saveExrHalf(', 'struct Mp4Writer'):
+            self.assertIn(token, export_h)
+
+        display_h = (ROOT / 'native' / 'live_display.h').read_text(encoding='utf8')
+        self.assertIn('void compositeOffscreenHdr(', display_h)
+        self.assertIn('0x40000000u', display_h)
+        self.assertIn('0x80000000u', display_h)
+
+        py_lv = (ROOT / 'scripts' / 'reatoon' / 'live_viewer.py').read_text(encoding='utf8')
+        self.assertIn('def update_render_defaults(', py_lv)
+        self.assertIn("'renderDefaults'", py_lv)
+
+        viewer = (ROOT / 'native' / 'live_viewer.cpp').read_text(encoding='utf8')
+        self.assertIn('!renderJobPending&&!running&&pausedSamples>=', viewer)
+        self.assertIn('WM_CTLCOLORSTATIC', render_h)
+
+    def test_film_grain_uses_pcg_integer_hash_without_fp32_sin_striping(self):
+        display_h = (ROOT / 'native' / 'live_display.h').read_text(encoding='utf8')
+        vp_cpp = (ROOT / 'native' / 'viewport_preview_toon.cpp').read_text(encoding='utf8')
+        viewer = (ROOT / 'native' / 'live_viewer.cpp').read_text(encoding='utf8')
+
+        self.assertIn('uint grainHash(uint v)', display_h)
+        self.assertNotIn('12.9898', display_h)
+        self.assertNotIn('43758.5453', display_h)
+        self.assertIn('float ssaaScale=1.0f', display_h)
+        self.assertIn('localParams[35]=std::max(localParams[35],0.5f)*ssaaScale;', display_h)
+        self.assertIn('const float ssaaScale=float(intW)/float(std::max(outW,1u));', viewer)
+
+        self.assertIn('uint rpGrainHash(uint v)', vp_cpp)
+        self.assertNotIn('12.9898', vp_cpp)
+        self.assertNotIn('43758.5453', vp_cpp)
+
+    def test_maya_ocio_view_transform_3d_lut_contract(self):
+        lut_h = (ROOT / 'native' / 'live_view_lut.h').read_text(encoding='utf8')
+        for token in ('kViewLutMagic', 'struct ViewLut', 'evalViewLut(', 'loadViewLutFile('):
+            self.assertIn(token, lut_h)
+
+        vp_cpp = (ROOT / 'native' / 'viewport_preview_toon.cpp').read_text(encoding='utf8')
+        self.assertIn('rp_toon_bake_view_transform_lut(', vp_cpp)
+        self.assertIn('MColorPickerUtilities::applyViewTransform(', vp_cpp)
+
+        display_h = (ROOT / 'native' / 'live_display.h').read_text(encoding='utf8')
+        self.assertIn('#include "live_view_lut.h"', display_h)
+        self.assertIn('Buffer<float4> viewLut:register(t5);', display_h)
+        self.assertIn('float3 applyViewLut(float3 c)', display_h)
+        self.assertIn('void setViewLut(const ViewLut& lut)', display_h)
+
+        export_h = (ROOT / 'native' / 'live_export.h').read_text(encoding='utf8')
+        self.assertIn('const ViewLut* viewLut = nullptr', export_h)
+        self.assertIn('evalViewLut(*viewLut', export_h)
+
+        viewer = (ROOT / 'native' / 'live_viewer.cpp').read_text(encoding='utf8')
+        self.assertIn('loadViewLutFile(dir/"viewLut"', viewer)
+        self.assertIn('display.setViewLut(viewLut)', viewer)
+        self.assertIn('exportLut', viewer)
+
+        py_lv = (ROOT / 'scripts' / 'reatoon' / 'live_viewer.py').read_text(encoding='utf8')
+        self.assertIn('def update_view_lut(self):', py_lv)
+        self.assertIn('rp_toon_bake_view_transform_lut', py_lv)
+        self.assertIn("'viewLut'", py_lv)
+
+    def test_fg_pacing_and_realtime_speed_guards(self):
+        display = (ROOT / 'native' / 'live_display.h').read_text(encoding='utf8')
+        self.assertIn('desc.BufferCount=3;', display)
+        self.assertIn('timeBeginPeriod', display)
+        self.assertIn('CreateWaitableTimerExW', display)
+        self.assertIn('waitBurstUntil(', display)
+        self.assertIn('emaPresentGpuMs', display)
+        self.assertIn('hasLastPresent', display)
+
+        viewer = (ROOT / 'native' / 'live_viewer.cpp').read_text(encoding='utf8')
+        self.assertIn('emaWorkMs', viewer)
+        self.assertIn('emaCycleMs', viewer)
+        self.assertIn('updateTimingEma', viewer)
+        self.assertNotIn('renderOnlyMs', viewer)
+        self.assertIn('fgMaxStep', viewer)
+        self.assertIn('playStepTime', viewer)
+        self.assertIn('frameWallSec*sceneRate', viewer)
+
+
+if __name__ == '__main__':
+    unittest.main()

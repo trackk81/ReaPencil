@@ -1,25 +1,152 @@
 #pragma once
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include "gpu_ink.h"
+#include "live_view_lut.h"
 namespace live {
 struct Display {
     LiveInk gpuInk;
     ID3D12CommandQueue* queue;
     ComPtr<ID3D12Device> dev;
+    ComPtr<ID3D12CommandQueue> presentQueue;
     ComPtr<IDXGISwapChain3> swap;
-    ComPtr<ID3D12CommandAllocator> alloc;
-    ComPtr<ID3D12GraphicsCommandList> cmd;
+    ComPtr<ID3D12CommandAllocator> alloc,presentAlloc;
+    ComPtr<ID3D12GraphicsCommandList> cmd,presentCmd;
+    ComPtr<ID3D12Fence> presentFence;
+    HANDLE presentEvent=nullptr;
+    uint64_t presentFenceVal=0;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12DescriptorHeap> heap;
     ComPtr<ID3D12PipelineState> pso;
-    ComPtr<ID3D12Resource> target,input[3],focused;
-    uint64_t gen[3]={};
+    ComPtr<ID3D12Resource> target,input[3],focused,fgInput[kRtxFgMaxGenFrames];
+    ComPtr<ID3D12Resource> offTarget,offFocused,offReadback,offPencil;
+    UINT offW=0,offH=0;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT offFootprint{};
+    uint64_t gen[3]={},fgGen[kRtxFgMaxGenFrames]={};
+    bool lastHasInk=false,lastPreview=false;
+    struct BurstBank {
+        ComPtr<ID3D12Resource> tex[kRtxFgMaxGenFrames+1];
+        uint32_t count=0;
+        double intervalSec=0.0;
+        uint64_t seq=0;
+    };
+    BurstBank burstBanks[2];
+    int writeBank=0;
+    std::mutex burstMutex;
+    std::condition_variable burstCv;
+    std::thread burstThread;
+    bool burstStop=false;
+    int pendingBank=-1;
+    int presentingBank=-1;
+    uint64_t burstSeq=0;
+    std::atomic<uint64_t> presentedFrames{0};
+    std::atomic<uint64_t> burstAbortedCount{0};
+    std::atomic<uint64_t> burstDroppedSubFrames{0};
+    HANDLE hiResTimer=nullptr;
+    HMODULE hWinmm=nullptr;
+    bool timerPeriodActive=false;
+    bool hasLastPresent=false;
+    std::chrono::steady_clock::time_point lastPresentDone{};
+    double emaPresentGpuMs=0.5;
+    std::function<void(uint64_t,uint32_t,uint32_t,double,double)> onPresentTelemetry;
+    struct CpuFrame {
+        const uint16_t* color=nullptr; UINT cw=0,ch=0;
+        const float* depth=nullptr;    UINT dw=0,dh=0;
+        const uint16_t* volFog=nullptr; UINT vw=0,vh=0;
+    };
+    struct UploadTex {
+        ComPtr<ID3D12Resource> tex,upload;
+        UINT w=0,h=0,bpp=0;
+        DXGI_FORMAT fmt=DXGI_FORMAT_UNKNOWN;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        void ensure(ID3D12Device* d,UINT width,UINT height,DXGI_FORMAT format,UINT bytesPerPixel){
+            if(tex&&w==width&&h==height&&fmt==format)return;
+            tex.Reset();upload.Reset();
+            w=width;h=height;fmt=format;bpp=bytesPerPixel;
+            D3D12_HEAP_PROPERTIES defHp={D3D12_HEAP_TYPE_DEFAULT};
+            D3D12_RESOURCE_DESC td={D3D12_RESOURCE_DIMENSION_TEXTURE2D,0,w,h,1,1,fmt,{1,0},D3D12_TEXTURE_LAYOUT_UNKNOWN,D3D12_RESOURCE_FLAG_NONE};
+            check(d->CreateCommittedResource(&defHp,D3D12_HEAP_FLAG_NONE,&td,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&tex)));
+            UINT64 totalBytes=0;
+            d->GetCopyableFootprints(&td,0,1,0,&fp,nullptr,nullptr,&totalBytes);
+            D3D12_HEAP_PROPERTIES upHp={D3D12_HEAP_TYPE_UPLOAD};
+            D3D12_RESOURCE_DESC ud={D3D12_RESOURCE_DIMENSION_BUFFER,0,totalBytes,1,1,1,DXGI_FORMAT_UNKNOWN,{1,0},D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+            check(d->CreateCommittedResource(&upHp,D3D12_HEAP_FLAG_NONE,&ud,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&upload)));
+        }
+        void copyFrom(ID3D12GraphicsCommandList* cl,const void* src){
+            char* dst=nullptr;
+            check(upload->Map(0,nullptr,(void**)&dst));
+            const char* bytes=static_cast<const char*>(src);
+            const size_t rowBytes=size_t(w)*bpp;
+            for(UINT row=0;row<h;++row)
+                std::memcpy(dst+size_t(row)*fp.Footprint.RowPitch,bytes+size_t(row)*rowBytes,rowBytes);
+            upload->Unmap(0,nullptr);
+            D3D12_RESOURCE_BARRIER b1{};
+            b1.Transition={tex.Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST};
+            cl->ResourceBarrier(1,&b1);
+            D3D12_TEXTURE_COPY_LOCATION from={upload.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            from.PlacedFootprint=fp;
+            D3D12_TEXTURE_COPY_LOCATION to={tex.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            cl->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+            D3D12_RESOURCE_BARRIER b2{};
+            b2.Transition={tex.Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            cl->ResourceBarrier(1,&b2);
+        }
+    };
+    UploadTex cpuInput[3];
     bool lines=false, beforeFx=true;
-    ComPtr<ID3D12Resource> pencil,imager;
+    ComPtr<ID3D12Resource> pencil,imager,viewLutBuf;
+    UINT viewLutCap=0;
     void setImager(const Imager& values){
         void* data=nullptr;
         check(imager->Map(0,nullptr,&data));
         std::memcpy(data,&values,sizeof(values));
         imager->Unmap(0,nullptr);
+    }
+    void ensureViewLutBuffer(UINT numTexels){
+        const UINT needed=std::max(1u,1u+numTexels);
+        if(viewLutBuf&&viewLutCap>=needed)return;
+        viewLutBuf.Reset();
+        viewLutCap=needed;
+        D3D12_HEAP_PROPERTIES upload={D3D12_HEAP_TYPE_UPLOAD};
+        D3D12_RESOURCE_DESC buf={D3D12_RESOURCE_DIMENSION_BUFFER,0,UINT64(viewLutCap)*16u,1,1,1,DXGI_FORMAT_UNKNOWN,{1,0},D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        check(dev->CreateCommittedResource(&upload,D3D12_HEAP_FLAG_NONE,&buf,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&viewLutBuf)));
+        float hdr[4]={0.0f,0.0f,kViewLutDefaultK,0.0f};
+        void* data=nullptr;
+        check(viewLutBuf->Map(0,nullptr,&data));
+        std::memcpy(data,hdr,sizeof(hdr));
+        viewLutBuf->Unmap(0,nullptr);
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+        srv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;
+        srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Buffer.NumElements=viewLutCap;
+        auto stride=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        auto loc=heap->GetCPUDescriptorHandleForHeapStart();
+        loc.ptr+=5*stride;
+        dev->CreateShaderResourceView(viewLutBuf.Get(),&srv,loc);
+        loc.ptr+=6*stride;
+        dev->CreateShaderResourceView(viewLutBuf.Get(),&srv,loc);
+    }
+    void setViewLut(const ViewLut& lut){
+        const UINT texels=(lut.enabled&&lut.size>=2u)?(lut.size*lut.size*lut.size):0u;
+        ensureViewLutBuffer(std::max(texels,kViewLutDefaultSize*kViewLutDefaultSize*kViewLutDefaultSize));
+        float hdr[4]={
+            (lut.enabled&&texels>0u)?1.0f:0.0f,
+            float(lut.size),
+            lut.shaperK,
+            lut.invLogDen
+        };
+        float* dst=nullptr;
+        check(viewLutBuf->Map(0,nullptr,(void**)&dst));
+        std::memcpy(dst,hdr,sizeof(hdr));
+        if(lut.enabled&&texels>0u&&lut.rgba.size()>=size_t(texels)*4u){
+            std::memcpy(dst+4,lut.rgba.data(),size_t(texels)*4u*sizeof(float));
+        }
+        viewLutBuf->Unmap(0,nullptr);
     }
     float params[48]={};
     UINT w,h;
@@ -28,22 +155,35 @@ struct Display {
         queue=(ID3D12CommandQueue*)e.viewerQueue();
         check(queue->GetDevice(IID_PPV_ARGS(&dev)));
         gpuInk.init(dev.Get(),w,h);
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
+        qd.Priority=D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+        if(FAILED(dev->CreateCommandQueue(&qd,IID_PPV_ARGS(&presentQueue)))){
+            qd.Priority=D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            check(dev->CreateCommandQueue(&qd,IID_PPV_ARGS(&presentQueue)));
+        }
+        check(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&presentAlloc)));
+        check(dev->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,presentAlloc.Get(),nullptr,IID_PPV_ARGS(&presentCmd)));
+        check(presentCmd->Close());
+        check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&presentFence)));
+        presentEvent=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        if(!presentEvent)throw std::runtime_error("Cannot create DX12 present event");
         ComPtr<IDXGIFactory4> factory;
         check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
         DXGI_SWAP_CHAIN_DESC1 desc{};
         desc.Width=w;desc.Height=h;desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
-        desc.SampleDesc.Count=1;desc.BufferCount=2;desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.SampleDesc.Count=1;desc.BufferCount=3;desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
         ComPtr<IDXGISwapChain1> sc;
-        check(factory->CreateSwapChainForHwnd(queue,hwnd,&desc,nullptr,nullptr,&sc));
+        check(factory->CreateSwapChainForHwnd(presentQueue.Get(),hwnd,&desc,nullptr,nullptr,&sc));
         check(sc.As(&swap));
         factory->MakeWindowAssociation(hwnd,DXGI_MWA_NO_ALT_ENTER);
         check(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&alloc)));
         check(dev->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,alloc.Get(),nullptr,IID_PPV_ARGS(&cmd)));
         check(cmd->Close());
-        D3D12_DESCRIPTOR_HEAP_DESC hd={D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,10,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+        D3D12_DESCRIPTOR_HEAP_DESC hd={D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,12,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
         check(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&heap)));
-        D3D12_DESCRIPTOR_RANGE ranges[]={{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,0,0,0},{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,0,0,1},{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,4,0,4}};
+        D3D12_DESCRIPTOR_RANGE ranges[]={{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,0,0,0},{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,0,0,1},{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,2,4,0,4}};
         D3D12_ROOT_PARAMETER p[3]{};
         p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;p[0].DescriptorTable={3,ranges};
         p[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;p[1].Constants={0,0,60};
@@ -58,6 +198,25 @@ struct Display {
             Texture2D<float> depthMap:register(t2);
             ByteAddressBuffer pencil:register(t3);
             Buffer<float> imager:register(t4);
+            Buffer<float4> viewLut:register(t5);
+            float3 applyViewLut(float3 c){
+                float4 hdr=viewLut[0];
+                float N=hdr.y;
+                float K=max(hdr.z,1e-7);
+                float invLogDen=hdr.w;
+                float3 u=saturate(log2(1.0+max(c,0.0)/K)*invLogDen);
+                float3 p=u*(N-1.0);
+                uint3 i0=min(uint3(floor(p)),uint3(N-2.0,N-2.0,N-2.0));
+                float3 f=p-float3(i0);
+                uint n=uint(N);
+                uint nn=n*n;
+                uint b0=1u+i0.z*nn+i0.y*n+i0.x;
+                float3 c00=lerp(viewLut[b0].rgb,viewLut[b0+1u].rgb,f.x);
+                float3 c10=lerp(viewLut[b0+n].rgb,viewLut[b0+n+1u].rgb,f.x);
+                float3 c01=lerp(viewLut[b0+nn].rgb,viewLut[b0+nn+1u].rgb,f.x);
+                float3 c11=lerp(viewLut[b0+nn+n].rgb,viewLut[b0+nn+n+1u].rgb,f.x);
+                return saturate(lerp(lerp(c00,c10,f.y),lerp(c01,c11,f.y),f.z));
+            }
             float curve(float x,uint channel){
                 float i=saturate(x)*255.;
                 uint j=5+channel+3*(uint)i;
@@ -135,7 +294,7 @@ struct Display {
                 float blades=(flags>>4)&63;
                 float curve=((flags>>10)&255)/255.;
                 float aspect=exp2((((flags>>18)&1023)/1023.-.5)*6.643856);
-                int taps=20;
+                int taps=(flags&0x80000000u)?64:20;
                 [loop] for(int i=0;i<taps;++i){
                     float a=i*2.39996323+cameraY.w;
                     float r=radius*sqrt((i+.5)/taps);
@@ -151,6 +310,11 @@ struct Display {
                     weight+=w;
                 }
                 return lerp(center,sum/weight,saturate(radius-.4));
+            }
+            uint grainHash(uint v){
+                v=v*747796405u+2891336453u;
+                v=((v>>((v>>28u)+4u))^v)*277803737u;
+                return (v>>22u)^v;
             }
             float3 process(float2 uv,float2 pixel){
                 float3 c=sampleScene(uv);
@@ -200,9 +364,11 @@ struct Display {
                     c=lerp(c,RGB(29),P(26)*smoothstep(1.35-max(P(27),.05)*1.15,1.35,length(d)));
                 }
                 if(P(34)>0){
-                    float2 cell=floor(uv/pixel/max(P(35),.5))+float2(seed,seed*1.37);
+                    int2 cell=int2(floor(uv/pixel/max(P(35),.5)));
+                    uint gs=uint(int(floor(seed+.5)));
+                    uint gh=grainHash(uint(cell.x)^grainHash(uint(cell.y)^grainHash(gs)));
                     float weight=clamp(1-dot(c,float3(.2126,.7152,.0722))*.5,.2,1.);
-                    float noise=frac(sin(dot(cell,float2(12.9898,78.233)))*43758.5453)-.5;
+                    float noise=float(gh&0x00FFFFFFu)*(1.0/16777216.0)-.5;
                     c=max(0,c+noise*P(34)*.5*weight);
                 }
                 return c;
@@ -217,6 +383,15 @@ struct Display {
                 }
                 float3 c=process(uv,1.0/float2(w,h));
                 if((flags&12)==4)c=composite(c,uv);
+                if(flags&0x40000000u){
+                    dst[id.xy]=float4(max(0,c),1);
+                    return;
+                }
+                bool ppTonemapped=(P(0)>=.5 && P(9)>=.5 && P(10)>=.5);
+                if(!ppTonemapped && viewLut[0].x>=.5){
+                    dst[id.xy]=float4(applyViewLut(c),1);
+                    return;
+                }
                 if(flags&2)c=mul(float3x3(1.70505,-0.62179,-0.08326,
                                            -0.13026,1.14080,-0.01055,
                                            -0.02400,-0.12897,1.15297),c);
@@ -236,26 +411,401 @@ struct Display {
         srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srv.Buffer.NumElements=sizeof(Imager)/sizeof(float);
         auto location=heap->GetCPUDescriptorHandleForHeapStart();
-        location.ptr+=4*dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        auto inc=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        location.ptr+=4*inc;
         dev->CreateShaderResourceView(imager.Get(),&srv,location);
-        location.ptr+=5*dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        location.ptr+=6*inc;
         dev->CreateShaderResourceView(imager.Get(),&srv,location);
+        ensureViewLutBuffer(kViewLutDefaultSize*kViewLutDefaultSize*kViewLutDefaultSize);
         D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
         pd.pRootSignature=root.Get();pd.CS={blob->GetBufferPointer(),blob->GetBufferSize()};
         check(dev->CreateComputePipelineState(&pd,IID_PPV_ARGS(&pso)));
         D3D12_HEAP_PROPERTIES hp={D3D12_HEAP_TYPE_DEFAULT};
         D3D12_RESOURCE_DESC rd={D3D12_RESOURCE_DIMENSION_TEXTURE2D,0,w,h,1,1,desc.Format,{1,0},D3D12_TEXTURE_LAYOUT_UNKNOWN,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-        check(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&target)));
+        check(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&target)));
         dev->CreateUnorderedAccessView(target.Get(),nullptr,nullptr,heap->GetCPUDescriptorHandleForHeapStart());
+        hWinmm=LoadLibraryW(L"winmm.dll");
+        if(hWinmm){
+            using TimeBeginFn=UINT(WINAPI*)(UINT);
+            auto fnBegin=reinterpret_cast<TimeBeginFn>(GetProcAddress(hWinmm,"timeBeginPeriod"));
+            if(fnBegin&&fnBegin(1)==0)timerPeriodActive=true;
+        }
+        hiResTimer=CreateWaitableTimerExW(nullptr,nullptr,0x00000002u,TIMER_ALL_ACCESS);
+        if(!hiResTimer)hiResTimer=CreateWaitableTimerW(nullptr,TRUE,nullptr);
+        burstThread=std::thread([this]{burstWorker();});
     }
+    ~Display(){
+        {
+            std::lock_guard<std::mutex> lk(burstMutex);
+            burstStop=true;
+            pendingBank=-1;
+        }
+        burstCv.notify_all();
+        if(burstThread.joinable())burstThread.join();
+        if(hiResTimer){CloseHandle(hiResTimer);hiResTimer=nullptr;}
+        if(hWinmm){
+            if(timerPeriodActive){
+                using TimeEndFn=UINT(WINAPI*)(UINT);
+                auto fnEnd=reinterpret_cast<TimeEndFn>(GetProcAddress(hWinmm,"timeEndPeriod"));
+                if(fnEnd)fnEnd(1);
+                timerPeriodActive=false;
+            }
+            FreeLibrary(hWinmm);
+            hWinmm=nullptr;
+        }
+        if(presentEvent){CloseHandle(presentEvent);presentEvent=nullptr;}
+    }
+    double presentTextureSync(ID3D12Resource* srcTex,uint64_t seq=0,uint32_t subIdx=0,uint32_t burstCount=1){
+        using Clock=std::chrono::steady_clock;
+        if(!swap||!srcTex)return 0.0;
+        const auto tWake=Clock::now();
+        ComPtr<ID3D12Resource> back;
+        if(FAILED(swap->GetBuffer(swap->GetCurrentBackBufferIndex(),IID_PPV_ARGS(&back))))return 0.0;
+        if(FAILED(presentAlloc->Reset())||FAILED(presentCmd->Reset(presentAlloc.Get(),nullptr)))return 0.0;
+        D3D12_RESOURCE_BARRIER inB[2]={};
+        inB[0].Transition={srcTex,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE};
+        inB[1].Transition={back.Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST};
+        presentCmd->ResourceBarrier(2,inB);
+        presentCmd->CopyResource(back.Get(),srcTex);
+        D3D12_RESOURCE_BARRIER outB[2]={};
+        outB[0].Transition={srcTex,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON};
+        outB[1].Transition={back.Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PRESENT};
+        presentCmd->ResourceBarrier(2,outB);
+        if(FAILED(presentCmd->Close()))return 0.0;
+        ID3D12CommandList* pl[]={presentCmd.Get()};
+        presentQueue->ExecuteCommandLists(1,pl);
+        swap->Present(0,0);
+        const uint64_t fv=++presentFenceVal;
+        if(SUCCEEDED(presentQueue->Signal(presentFence.Get(),fv))){
+            if(presentFence->GetCompletedValue()<fv){
+                presentFence->SetEventOnCompletion(fv,presentEvent);
+                WaitForSingleObject(presentEvent,INFINITE);
+            }
+        }
+        const auto tDone=Clock::now();
+        const double gpuWaitMs=std::chrono::duration<double,std::milli>(tDone-tWake).count();
+        presentedFrames.fetch_add(1,std::memory_order_relaxed);
+        if(onPresentTelemetry){
+            const double doneMs=std::chrono::duration<double,std::milli>(tDone.time_since_epoch()).count();
+            onPresentTelemetry(seq,subIdx,burstCount,doneMs,gpuWaitMs);
+        }
+        return gpuWaitMs;
+    }
+    bool waitBurstUntil(std::unique_lock<std::mutex>& lk,std::chrono::steady_clock::time_point target,uint64_t seq){
+        using Clock=std::chrono::steady_clock;
+        for(;;){
+            if(burstStop||pendingBank>=0||burstSeq!=seq)return false;
+            const auto now=Clock::now();
+            if(now>=target)return true;
+            const auto remUs=std::chrono::duration_cast<std::chrono::microseconds>(target-now).count();
+            if(remUs>2500){
+                const auto wakeBefore=target-std::chrono::microseconds(2000);
+                burstCv.wait_until(lk,wakeBefore,[&]{return burstStop||pendingBank>=0||burstSeq!=seq;});
+            }else if(remUs>400&&hiResTimer){
+                lk.unlock();
+                LARGE_INTEGER due{};
+                due.QuadPart=-static_cast<LONGLONG>(remUs-250)*10LL;
+                if(SetWaitableTimer(hiResTimer,&due,0,nullptr,nullptr,FALSE)){
+                    WaitForSingleObject(hiResTimer,2);
+                }else{
+                    std::this_thread::yield();
+                }
+                lk.lock();
+            }else{
+                lk.unlock();
+                std::this_thread::yield();
+                lk.lock();
+            }
+        }
+    }
+    void burstWorker(){
+        using Clock=std::chrono::steady_clock;
+        for(;;){
+            int bank=-1;
+            uint32_t count=0;
+            double intervalSec=0.0;
+            uint64_t seq=0;
+            {
+                std::unique_lock<std::mutex> lk(burstMutex);
+                burstCv.wait(lk,[&]{return burstStop||pendingBank>=0;});
+                if(burstStop)break;
+                bank=pendingBank;
+                pendingBank=-1;
+                presentingBank=bank;
+                count=burstBanks[bank].count;
+                intervalSec=burstBanks[bank].intervalSec;
+                seq=burstBanks[bank].seq;
+            }
+            const auto tArr=Clock::now();
+            const double totalSpanSec=intervalSec*double(count);
+            double effIntervalSec=intervalSec;
+            bool aborted=false;
+            if(hasLastPresent&&intervalSec>0.0005){
+                const double sinceLastSec=std::chrono::duration<double>(tArr-lastPresentDone).count();
+                if(sinceLastSec>=0.0&&sinceLastSec<intervalSec*0.92){
+                    const double lead0=std::clamp(emaPresentGpuMs*0.001*0.25,0.0,intervalSec*0.15);
+                    const double delaySec=std::min(std::max(0.0,intervalSec-sinceLastSec-lead0),intervalSec*0.75);
+                    if(delaySec>0.0004){
+                        const auto target0=tArr+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(delaySec));
+                        std::unique_lock<std::mutex> lk(burstMutex);
+                        if(!waitBurstUntil(lk,target0,seq)){
+                            aborted=true;
+                            burstAbortedCount.fetch_add(1,std::memory_order_relaxed);
+                            burstDroppedSubFrames.fetch_add(count,std::memory_order_relaxed);
+                        }
+                    }
+                    if(!aborted){
+                        effIntervalSec=std::max(0.001,(totalSpanSec-delaySec)/double(count));
+                    }
+                }
+            }
+            if(!aborted&&count>0u){
+                presentTextureSync(burstBanks[bank].tex[0].Get(),seq,0u,count);
+                const auto t0=Clock::now();
+                lastPresentDone=t0;
+                hasLastPresent=true;
+                for(uint32_t i=1;i<count;++i){
+                    if(effIntervalSec>0.0005){
+                        const double leadSec=std::clamp(emaPresentGpuMs*0.001,0.0,effIntervalSec*0.40);
+                        const double offsetSec=std::max(0.0,effIntervalSec*double(i)-leadSec);
+                        const auto nextAt=t0+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(offsetSec));
+                        std::unique_lock<std::mutex> lk(burstMutex);
+                        if(!waitBurstUntil(lk,nextAt,seq)){
+                            burstAbortedCount.fetch_add(1,std::memory_order_relaxed);
+                            burstDroppedSubFrames.fetch_add(count-i,std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                    const double gpuMs=presentTextureSync(burstBanks[bank].tex[i].Get(),seq,i,count);
+                    emaPresentGpuMs=emaPresentGpuMs*0.75+std::clamp(gpuMs,0.05,30.0)*0.25;
+                    lastPresentDone=Clock::now();
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(burstMutex);
+                presentingBank=-1;
+            }
+            burstCv.notify_all();
+        }
+    }
+    void flushBurst(){
+        std::unique_lock<std::mutex> lk(burstMutex);
+        pendingBank=-1;
+        ++burstSeq;
+        burstCv.notify_all();
+        burstCv.wait(lk,[&]{return presentingBank<0;});
+        hasLastPresent=false;
+    }
+    int acquireWriteBank(uint32_t neededCount){
+        std::unique_lock<std::mutex> lk(burstMutex);
+        if(presentingBank==writeBank){
+            // If worker is still finishing the bank we want to reuse, try the other bank first.
+            if(presentingBank!=(writeBank^1))writeBank^=1;
+            else{
+                ++burstSeq;
+                burstCv.notify_all();
+                burstCv.wait(lk,[&]{return presentingBank!=writeBank;});
+            }
+        }
+        auto& bank=burstBanks[writeBank];
+        for(uint32_t i=0;i<neededCount&&i<=kRtxFgMaxGenFrames;++i){
+            if(!bank.tex[i]){
+                D3D12_HEAP_PROPERTIES hp={D3D12_HEAP_TYPE_DEFAULT};
+                D3D12_RESOURCE_DESC rd={D3D12_RESOURCE_DIMENSION_TEXTURE2D,0,w,h,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D12_TEXTURE_LAYOUT_UNKNOWN,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+                check(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&bank.tex[i])));
+            }
+        }
+        return writeBank;
+    }
+    void submitBurst(int bank,uint32_t count,double intervalSec){
+        {
+            std::lock_guard<std::mutex> lk(burstMutex);
+            burstBanks[bank].count=count;
+            burstBanks[bank].intervalSec=intervalSec;
+            burstBanks[bank].seq=++burstSeq;
+            pendingBank=bank;
+            writeBank=bank^1;
+        }
+        burstCv.notify_all();
+    }
+    uint64_t takePresentedFrames(){return presentedFrames.exchange(0,std::memory_order_relaxed);}
     void transition(ID3D12Resource* r,D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to){
         D3D12_RESOURCE_BARRIER b{};
         b.Transition={r,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};
         cmd->ResourceBarrier(1,&b);
     }
-    void present(RtxEngine& e,const RtxInteropFrame& frame,const RtxFrameParams& camera,int time,Path layer,Path capture={}){
+    void releaseOffscreen(){
+        offTarget.Reset();offFocused.Reset();offReadback.Reset();offPencil.Reset();
+        offW=offH=0;
+    }
+    void ensureOffscreen(UINT rw,UINT rh){
+        if(offTarget&&offW==rw&&offH==rh)return;
+        releaseOffscreen();
+        offW=rw;offH=rh;
+        D3D12_HEAP_PROPERTIES hp={D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC rd={D3D12_RESOURCE_DIMENSION_TEXTURE2D,0,rw,rh,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0},D3D12_TEXTURE_LAYOUT_UNKNOWN,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        check(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&offTarget)));
+        UINT64 bytes=0;
+        dev->GetCopyableFootprints(&rd,0,1,0,&offFootprint,nullptr,nullptr,&bytes);
+        D3D12_HEAP_PROPERTIES rhp={D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC rb={D3D12_RESOURCE_DIMENSION_BUFFER,0,bytes,1,1,1,DXGI_FORMAT_UNKNOWN,{1,0},D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        check(dev->CreateCommittedResource(&rhp,D3D12_HEAP_FLAG_NONE,&rb,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&offReadback)));
+    }
+    // High-quality offline compositor at arbitrary resolution rw x rh outputting Linear HDR RGBA16F.
+    void compositeOffscreenHdr(
+        RtxEngine& e,const RtxInteropFrame& frame,const RtxFrameParams& camera,int time,
+        UINT rw,UINT rh,const Path& layer,const CpuFrame& cpuFrame,LiveInk* customInk,
+        bool skipTonemapForExr,std::vector<uint16_t>& outRgba16f,float ssaaScale=1.0f
+    ){
+        flushBurst();
+        ensureOffscreen(rw,rh);
         bool hasInk=false;
-        if(lines&&!layer.empty()){
+        ID3D12Resource* exactBuf=pencil.Get();
+        if(lines&&!layer.empty()&&rw==w&&rh==h){
+            std::ifstream src(layer,std::ios::binary);
+            if(src){
+                char* dst=nullptr;
+                check(pencil->Map(0,nullptr,(void**)&dst));
+                hasInk=bool(src.read(dst,size_t(w)*h*4));
+                pencil->Unmap(0,nullptr);
+            }
+        }
+        float localParams[48]={};
+        std::memcpy(localParams,params,sizeof(localParams));
+        if(skipTonemapForExr)localParams[10]=0.0f;
+        if(ssaaScale>1.001f)localParams[35]=std::max(localParams[35],0.5f)*ssaaScale;
+        const bool hasVol=frame.valid?frame.hasVolFog:(cpuFrame.volFog&&cpuFrame.vw&&cpuFrame.vh);
+        const bool hasDepth=frame.valid?bool(frame.depth.ntHandle):(cpuFrame.depth&&cpuFrame.dw&&cpuFrame.dh);
+        localParams[46]=camera.dofFocusDist;
+        localParams[47]=(hasDepth&&localParams[46]>0)?camera.dofApertureRadius:0.f;
+        const bool useDepth=hasDepth&&((localParams[0]&&localParams[36])||localParams[47]>0);
+        if(!useDepth)localParams[36]=0;
+
+        check(alloc->Reset());check(cmd->Reset(alloc.Get(),pso.Get()));
+        auto stride=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        auto cpu=heap->GetCPUDescriptorHandleForHeapStart();
+        ID3D12Resource* bound[3]={};
+        if(frame.valid){
+            for(int i=0;i<3;++i){
+                cpu.ptr+=stride;
+                const auto& tex=i==2?frame.depth:i?frame.volFog:frame.color;
+                if((i==1&&!hasVol)||(i==2&&!useDepth)){dev->CreateShaderResourceView(bound[0],nullptr,cpu);continue;}
+                if(!input[i]||gen[i]!=tex.generation){
+                    input[i].Reset();
+                    check(dev->OpenSharedHandle(tex.ntHandle,IID_PPV_ARGS(&input[i])));
+                    gen[i]=tex.generation;
+                }
+                bound[i]=input[i].Get();
+                dev->CreateShaderResourceView(bound[i],nullptr,cpu);
+                transition(bound[i],D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+        }else{
+            if(!cpuFrame.color||!cpuFrame.cw||!cpuFrame.ch)
+                throw std::runtime_error("DX12 rendered surface unavailable");
+            cpuInput[0].ensure(dev.Get(),cpuFrame.cw,cpuFrame.ch,DXGI_FORMAT_R16G16B16A16_FLOAT,8);
+            cpuInput[0].copyFrom(cmd.Get(),cpuFrame.color);
+            bound[0]=cpuInput[0].tex.Get();
+            if(hasVol){
+                cpuInput[1].ensure(dev.Get(),cpuFrame.vw,cpuFrame.vh,DXGI_FORMAT_R16G16B16A16_FLOAT,8);
+                cpuInput[1].copyFrom(cmd.Get(),cpuFrame.volFog);
+                bound[1]=cpuInput[1].tex.Get();
+            }
+            if(useDepth){
+                cpuInput[2].ensure(dev.Get(),cpuFrame.dw,cpuFrame.dh,DXGI_FORMAT_R32_FLOAT,4);
+                cpuInput[2].copyFrom(cmd.Get(),cpuFrame.depth);
+                bound[2]=cpuInput[2].tex.Get();
+            }
+            for(int i=0;i<3;++i){
+                cpu.ptr+=stride;
+                dev->CreateShaderResourceView(bound[i]?bound[i]:bound[0],nullptr,cpu);
+            }
+        }
+        const bool blur=localParams[47]>0;
+        if(blur){
+            if(!offFocused){
+                auto rd=offTarget->GetDesc();
+                D3D12_HEAP_PROPERTIES hp={D3D12_HEAP_TYPE_DEFAULT};
+                check(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&offFocused)));
+            }
+            auto slot=heap->GetCPUDescriptorHandleForHeapStart();
+            slot.ptr+=6*stride;
+            dev->CreateUnorderedAccessView(offTarget.Get(),nullptr,nullptr,slot);
+            slot.ptr+=stride;
+            dev->CreateShaderResourceView(offFocused.Get(),nullptr,slot);
+            slot.ptr+=stride;
+            dev->CreateShaderResourceView(offFocused.Get(),nullptr,slot);
+            slot.ptr+=stride;
+            dev->CreateShaderResourceView(bound[2]?bound[2]:bound[0],nullptr,slot);
+        }
+        dev->CreateUnorderedAccessView(blur?offFocused.Get():offTarget.Get(),nullptr,nullptr,heap->GetCPUDescriptorHandleForHeapStart());
+        LiveInk* activeInk=customInk?customInk:&gpuInk;
+        const bool preview=lines&&!hasInk&&activeInk&&activeInk->draw(cmd.Get(),e,camera);
+        cmd->SetPipelineState(pso.Get());
+        ID3D12DescriptorHeap* heaps[]={heap.Get()};
+        cmd->SetDescriptorHeaps(1,heaps);
+        cmd->SetComputeRootSignature(root.Get());
+        cmd->SetComputeRootDescriptorTable(0,heap->GetGPUDescriptorHandleForHeapStart());
+        cmd->SetComputeRootShaderResourceView(2,(preview?activeInk->rgba.Get():exactBuf)->GetGPUVirtualAddress());
+        UINT flags=UINT(hasVol)|(acescg?2u:0u)|((hasInk||preview)?4u:0u)|(beforeFx?8u:0u)|0x40000000u|0x80000000u;
+        flags|=(camera.dofBlades&63u)<<4;
+        flags|=UINT(std::clamp(camera.dofCurvature,0.f,1.f)*255.f)<<10;
+        flags|=UINT((std::log2(std::clamp(camera.dofAspectRatio,.1f,10.f))/6.643857f+.5f)*1023.f+.5f)<<18;
+        cmd->SetComputeRoot32BitConstant(1,flags|(blur?0x10000000u:0u),0);
+        float lens[]={camera.camNear,camera.camFar,float(time)};
+        float view[]={camera.camPos[0],camera.camPos[1],camera.camPos[2],std::tan(camera.camFovY*.5f),
+                      camera.camRight[1],camera.camUp[1],camera.camFwd[1],camera.dofRotationRad};
+        cmd->SetComputeRoot32BitConstants(1,3,lens,1);
+        cmd->SetComputeRoot32BitConstants(1,48,localParams,4);
+        cmd->SetComputeRoot32BitConstants(1,8,view,52);
+        cmd->Dispatch((rw+7)/8,(rh+7)/8,1);
+        if(blur){
+            transition(offFocused.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            auto gpu=heap->GetGPUDescriptorHandleForHeapStart();
+            gpu.ptr+=6*stride;
+            cmd->SetComputeRootDescriptorTable(0,gpu);
+            cmd->SetComputeRoot32BitConstant(1,flags|0x20000000u,0);
+            cmd->Dispatch((rw+7)/8,(rh+7)/8,1);
+            transition(offFocused.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        for(int i=0;i<3;++i)
+            if(bound[i])transition(bound[i],D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+        transition(offTarget.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION from={offTarget.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        D3D12_TEXTURE_COPY_LOCATION to={offReadback.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        to.PlacedFootprint=offFootprint;
+        cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+        transition(offTarget.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        check(cmd->Close());
+        ID3D12CommandList* list[]={cmd.Get()};
+        queue->ExecuteCommandLists(1,list);
+        e.waitInteropDx12Done();
+
+        // Restore descriptor slots 7 & 8 if live viewer uses `focused` later.
+        if(focused){
+            auto slot=heap->GetCPUDescriptorHandleForHeapStart();
+            slot.ptr+=7*stride;
+            dev->CreateShaderResourceView(focused.Get(),nullptr,slot);
+            slot.ptr+=stride;
+            dev->CreateShaderResourceView(focused.Get(),nullptr,slot);
+        }
+
+        char* mapped=nullptr;
+        check(offReadback->Map(0,nullptr,(void**)&mapped));
+        outRgba16f.resize(size_t(rw)*rh*4u);
+        const size_t rowBytes=size_t(rw)*8u;
+        for(UINT y=0;y<rh;++y){
+            std::memcpy(reinterpret_cast<char*>(outRgba16f.data())+size_t(y)*rowBytes,
+                        mapped+size_t(y)*offFootprint.Footprint.RowPitch,rowBytes);
+        }
+        offReadback->Unmap(0,nullptr);
+    }
+    void present(RtxEngine& e,const RtxInteropFrame& frame,const RtxFrameParams& camera,int time,Path layer,Path capture={},const CpuFrame& cpuFrame={},int fgSlot=-1,bool reuseInk=false,ID3D12Resource* outTexOverride=nullptr){
+        if(!outTexOverride)flushBurst();
+        ID3D12Resource* dstTarget=outTexOverride?outTexOverride:target.Get();
+        bool hasInk=false;
+        if(reuseInk){
+            hasInk=lastHasInk;
+        }else if(lines&&!layer.empty()){
             std::ifstream src(layer,std::ios::binary);
             if(src){
                 char* dst=nullptr;
@@ -267,52 +817,85 @@ struct Display {
         ComPtr<ID3D12Resource> readback,inkReadback;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
         check(alloc->Reset());check(cmd->Reset(alloc.Get(),pso.Get()));
+        transition(dstTarget,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const bool hasVol=frame.valid?frame.hasVolFog:(cpuFrame.volFog&&cpuFrame.vw&&cpuFrame.vh);
+        const bool hasDepth=frame.valid?bool(frame.depth.ntHandle):(cpuFrame.depth&&cpuFrame.dw&&cpuFrame.dh);
         params[46]=camera.dofFocusDist;
-        params[47]=(frame.depth.ntHandle&&params[46]>0)?camera.dofApertureRadius:0.f;
-        const bool useDepth=frame.depth.ntHandle&&((params[0]&&params[36])||params[47]>0);
+        params[47]=(hasDepth&&params[46]>0)?camera.dofApertureRadius:0.f;
+        const bool useDepth=hasDepth&&((params[0]&&params[36])||params[47]>0);
         if(!useDepth)params[36]=0;
+        auto stride=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         auto cpu=heap->GetCPUDescriptorHandleForHeapStart();
-        for(int i=0;i<3;++i){
-            cpu.ptr+=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            const auto& tex=i==2?frame.depth:i?frame.volFog:frame.color;
-            if((i==1&&!frame.hasVolFog)||(i==2&&!useDepth)){dev->CreateShaderResourceView(input[0].Get(),nullptr,cpu);continue;}
-            if(!input[i]||gen[i]!=tex.generation){
-                input[i].Reset();
-                check(dev->OpenSharedHandle(tex.ntHandle,IID_PPV_ARGS(&input[i])));
-                gen[i]=tex.generation;
+        ID3D12Resource* bound[3]={};
+        if(frame.valid){
+            const bool useFgSlot=(fgSlot>=0&&fgSlot<int(kRtxFgMaxGenFrames)&&fgSlot<int(frame.fgGenCount)&&frame.fgGen[fgSlot].ntHandle);
+            for(int i=0;i<3;++i){
+                cpu.ptr+=stride;
+                const auto& tex=i==2?frame.depth:i?frame.volFog:(useFgSlot?frame.fgGen[fgSlot]:frame.color);
+                if((i==1&&!hasVol)||(i==2&&!useDepth)){dev->CreateShaderResourceView(bound[0],nullptr,cpu);continue;}
+                auto& cacheRes=(i==0&&useFgSlot)?fgInput[fgSlot]:input[i];
+                auto& cacheGen=(i==0&&useFgSlot)?fgGen[fgSlot]:gen[i];
+                if(!cacheRes||cacheGen!=tex.generation){
+                    cacheRes.Reset();
+                    check(dev->OpenSharedHandle(tex.ntHandle,IID_PPV_ARGS(&cacheRes)));
+                    cacheGen=tex.generation;
+                }
+                bound[i]=cacheRes.Get();
+                dev->CreateShaderResourceView(bound[i],nullptr,cpu);
+                transition(bound[i],D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
-            dev->CreateShaderResourceView(input[i].Get(),nullptr,cpu);
-            transition(input[i].Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }else{
+            if(!cpuFrame.color||!cpuFrame.cw||!cpuFrame.ch)
+                throw std::runtime_error("DX12 rendered surface unavailable");
+            cpuInput[0].ensure(dev.Get(),cpuFrame.cw,cpuFrame.ch,DXGI_FORMAT_R16G16B16A16_FLOAT,8);
+            cpuInput[0].copyFrom(cmd.Get(),cpuFrame.color);
+            bound[0]=cpuInput[0].tex.Get();
+            if(hasVol){
+                cpuInput[1].ensure(dev.Get(),cpuFrame.vw,cpuFrame.vh,DXGI_FORMAT_R16G16B16A16_FLOAT,8);
+                cpuInput[1].copyFrom(cmd.Get(),cpuFrame.volFog);
+                bound[1]=cpuInput[1].tex.Get();
+            }
+            if(useDepth){
+                cpuInput[2].ensure(dev.Get(),cpuFrame.dw,cpuFrame.dh,DXGI_FORMAT_R32_FLOAT,4);
+                cpuInput[2].copyFrom(cmd.Get(),cpuFrame.depth);
+                bound[2]=cpuInput[2].tex.Get();
+            }
+            for(int i=0;i<3;++i){
+                cpu.ptr+=stride;
+                dev->CreateShaderResourceView(bound[i]?bound[i]:bound[0],nullptr,cpu);
+            }
         }
         const bool blur=params[47]>0;
-        auto stride=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         if(blur){
             auto slot=heap->GetCPUDescriptorHandleForHeapStart();
-            slot.ptr+=5*stride;
+            slot.ptr+=6*stride;
             if(!focused){
                 auto rd=target->GetDesc();
                 rd.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
                 D3D12_HEAP_PROPERTIES hp={D3D12_HEAP_TYPE_DEFAULT};
                 check(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&focused)));
-                dev->CreateUnorderedAccessView(target.Get(),nullptr,nullptr,slot);
                 slot.ptr+=stride;
                 dev->CreateShaderResourceView(focused.Get(),nullptr,slot);
                 slot.ptr+=stride;
                 dev->CreateShaderResourceView(focused.Get(),nullptr,slot);
             }
             slot=heap->GetCPUDescriptorHandleForHeapStart();
-            slot.ptr+=8*stride;
-            dev->CreateShaderResourceView(input[2].Get(),nullptr,slot);
+            slot.ptr+=6*stride;
+            dev->CreateUnorderedAccessView(dstTarget,nullptr,nullptr,slot);
+            slot=heap->GetCPUDescriptorHandleForHeapStart();
+            slot.ptr+=9*stride;
+            dev->CreateShaderResourceView(bound[2]?bound[2]:bound[0],nullptr,slot);
         }
-        dev->CreateUnorderedAccessView(blur?focused.Get():target.Get(),nullptr,nullptr,heap->GetCPUDescriptorHandleForHeapStart());
-        const bool preview=lines&&!hasInk&&gpuInk.draw(cmd.Get(),e,camera);
+        dev->CreateUnorderedAccessView(blur?focused.Get():dstTarget,nullptr,nullptr,heap->GetCPUDescriptorHandleForHeapStart());
+        const bool preview=reuseInk?(lines&&!hasInk&&lastPreview):(lines&&!hasInk&&gpuInk.draw(cmd.Get(),e,camera));
+        if(!reuseInk){lastHasInk=hasInk;lastPreview=preview;}
         cmd->SetPipelineState(pso.Get());
         ID3D12DescriptorHeap* heaps[]={heap.Get()};
         cmd->SetDescriptorHeaps(1,heaps);
         cmd->SetComputeRootSignature(root.Get());
         cmd->SetComputeRootDescriptorTable(0,heap->GetGPUDescriptorHandleForHeapStart());
         cmd->SetComputeRootShaderResourceView(2,(preview?gpuInk.rgba.Get():pencil.Get())->GetGPUVirtualAddress());
-        UINT flags=UINT(frame.hasVolFog)|(acescg?2u:0u)|((hasInk||preview)?4u:0u)|(beforeFx?8u:0u);
+        UINT flags=UINT(hasVol)|(acescg?2u:0u)|((hasInk||preview)?4u:0u)|(beforeFx?8u:0u);
         flags|=(camera.dofBlades&63u)<<4;
         flags|=UINT(std::clamp(camera.dofCurvature,0.f,1.f)*255.f)<<10;
         flags|=UINT((std::log2(std::clamp(camera.dofAspectRatio,.1f,10.f))/6.643857f+.5f)*1023.f+.5f)<<18;
@@ -329,22 +912,17 @@ struct Display {
             // same focused HDR image, never the sharp original RGB channels.
             transition(focused.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             auto gpu=heap->GetGPUDescriptorHandleForHeapStart();
-            gpu.ptr+=5*stride;
+            gpu.ptr+=6*stride;
             cmd->SetComputeRootDescriptorTable(0,gpu);
             cmd->SetComputeRoot32BitConstant(1,flags|0x20000000u,0);
             cmd->Dispatch((w+7)/8,(h+7)/8,1);
             transition(focused.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
-        if(useDepth)transition(input[2].Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
-        for(int i=0;i<=int(frame.hasVolFog);++i)
-            transition(input[i].Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
-        ComPtr<ID3D12Resource> back;
-        if(swap)check(swap->GetBuffer(swap->GetCurrentBackBufferIndex(),IID_PPV_ARGS(&back)));
-        transition(target.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
-        if(back)transition(back.Get(),D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST);
-        if(back)cmd->CopyResource(back.Get(),target.Get());
+        for(int i=0;i<3;++i)
+            if(bound[i])transition(bound[i],D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
         if(!capture.empty()){
-            auto src=target->GetDesc();UINT64 bytes=0;
+            transition(dstTarget,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            auto src=dstTarget->GetDesc();UINT64 bytes=0;
             dev->GetCopyableFootprints(&src,0,1,0,&footprint,nullptr,nullptr,&bytes);
             D3D12_RESOURCE_DESC rd={D3D12_RESOURCE_DIMENSION_BUFFER,0,bytes,1,1,1,DXGI_FORMAT_UNKNOWN,{1,0},D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
             D3D12_HEAP_PROPERTIES hp={D3D12_HEAP_TYPE_READBACK};
@@ -356,18 +934,21 @@ struct Display {
                 cmd->CopyBufferRegion(inkReadback.Get(),0,gpuInk.rgba.Get(),0,rd.Width);
                 transition(gpuInk.rgba.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
-            D3D12_TEXTURE_COPY_LOCATION from={target.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            D3D12_TEXTURE_COPY_LOCATION from={dstTarget,D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
             D3D12_TEXTURE_COPY_LOCATION to={readback.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
             to.PlacedFootprint=footprint;
             cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+            transition(dstTarget,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
+        }else{
+            transition(dstTarget,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
         }
-        if(back)transition(back.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PRESENT);
-        transition(target.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         check(cmd->Close());
         ID3D12CommandList* list[]={cmd.Get()};
         queue->ExecuteCommandLists(1,list);
-        if(swap)check(swap->Present(0,0));
         e.waitInteropDx12Done();
+        if(!outTexOverride){
+            presentTextureSync(dstTarget);
+        }
         if(readback){
             char* data=nullptr;
             check(readback->Map(0,nullptr,(void**)&data));

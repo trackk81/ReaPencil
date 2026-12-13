@@ -7,6 +7,7 @@ import os
 from maya.api import OpenMayaAnim as oma
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -83,6 +84,9 @@ class Session:
         self.ink_vector = False
         self.missing_alpha = set()
         self.style_version = self.style_check = 0
+        self.render_defaults_check = 0
+        self.render_defaults_sig = None
+        self.view_lut_sig = None
         self.style_signature = self.object_slots = None
         self.ink_done = set()
         self.ink_shared = False
@@ -371,6 +375,149 @@ class Session:
                     progress.deleteLater()
                 cmds.refresh(suspend=False)
                 cmds.undoInfo(stateWithoutFlush=undo)
+
+    def update_render_defaults(self):
+        def _attr(name, default):
+            try:
+                return cmds.getAttr(name)
+            except Exception:
+                return default
+        width = max(16, min(8192, int(round(float(_attr('defaultResolution.width', self.width) or self.width)))))
+        height = max(16, min(8192, int(round(float(_attr('defaultResolution.height', self.height) or self.height)))))
+        animation = 1 if bool(_attr('defaultRenderGlobals.animation', False)) else 0
+        start = int(round(float(_attr('defaultRenderGlobals.startFrame', self.first))))
+        end = int(round(float(_attr('defaultRenderGlobals.endFrame', self.last))))
+        if end < start:
+            start, end = end, start
+        padding = max(1, min(8, int(_attr('defaultRenderGlobals.extensionPadding', 4) or 4)))
+        try:
+            root_dir = cmds.workspace(q=True, rootDirectory=True) or ''
+            images_rule = cmds.workspace(fileRuleEntry='images') or 'images'
+            out_dir = Path(root_dir) / images_rule if root_dir else (Path.home() / 'Documents')
+        except Exception:
+            out_dir = Path.home() / 'Documents'
+        raw_prefix = str(_attr('defaultRenderGlobals.imageFilePrefix', '') or '').strip()
+        if not raw_prefix:
+            try:
+                scene_path = cmds.file(q=True, sceneName=True) or ''
+                raw_prefix = Path(scene_path).stem if scene_path else 'ReaPencil'
+            except Exception:
+                raw_prefix = 'ReaPencil'
+        # Strip Maya tokens like <Scene>, <RenderLayer> gracefully and sanitize filename
+        cleaned = raw_prefix.replace('\\', '/')
+        if '/' in cleaned:
+            rel_parent, leaf = cleaned.rsplit('/', 1)
+            safe_parts = [p for p in rel_parent.split('/') if p and p not in ('.', '..') and '<' not in p and '>' not in p]
+            if safe_parts:
+                out_dir = out_dir.joinpath(*safe_parts)
+            raw_prefix = leaf
+        for bad in '<>:"/\\|?*':
+            raw_prefix = raw_prefix.replace(bad, '')
+        prefix = raw_prefix.strip(' .') or 'ReaPencil'
+        payload = (
+            f'width {width}\n'
+            f'height {height}\n'
+            f'animation {animation}\n'
+            f'start {start}\n'
+            f'end {end}\n'
+            f'padding {padding}\n'
+            f'dir {str(out_dir)}\n'
+            f'prefix {prefix}\n'
+        )
+        if payload == self.render_defaults_sig:
+            return
+        self.render_defaults_sig = payload
+        temp = self.folder / 'renderDefaults.tmp'
+        temp.write_text(payload, encoding='utf-8')
+        self._pending_state.setdefault('renderDefaults', time.monotonic())
+        self._publish_state('renderDefaults')
+
+    def update_view_lut(self):
+        def _cm_pref(flag, default):
+            try:
+                return cmds.colorManagementPrefs(q=True, **{flag: True})
+            except Exception:
+                return default
+
+        cm_enabled = bool(_cm_pref('cmEnabled', False))
+        rs_name = str(_cm_pref('renderingSpaceName', '') or '')
+        disp_name = str(_cm_pref('displayName', '') or '')
+        view_name = str(_cm_pref('viewName', '') or '')
+        vt_name = str(_cm_pref('viewTransformName', '') or '')
+        cfg_path = str(_cm_pref('configFilePath', '') or '')
+        sig = (cm_enabled, rs_name, disp_name, view_name, vt_name, cfg_path)
+        if sig == self.view_lut_sig:
+            return
+        self.view_lut_sig = sig
+
+        magic = 0x54554C56  # "VLUT"
+        version = 1
+        size = 33
+        shaper_k = 0.006
+        shaper_max = 64.0
+        temp = self.folder / 'viewLut.tmp'
+        if not cm_enabled:
+            temp.write_bytes(struct.pack('<IIIIff', magic, version, 0, 0, shaper_k, shaper_max))
+            self._pending_state.setdefault('viewLut', time.monotonic())
+            self._publish_state('viewLut')
+            return
+
+        baked = None
+        lib = self.lib or getattr(vp, '_library', None)
+        if lib is not None and hasattr(lib, 'rp_toon_bake_view_transform_lut'):
+            try:
+                fn = lib.rp_toon_bake_view_transform_lut
+                fn.argtypes = [ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_void_p]
+                fn.restype = ctypes.c_int
+                arr = (ctypes.c_float * (size * size * size * 4))()
+                if fn(size, shaper_k, shaper_max, ctypes.byref(arr)) == 1:
+                    baked = bytes(arr)
+            except Exception:
+                baked = None
+
+        if baked is None:
+            # Analytic fallback if native Maya OCIO baker is unavailable (e.g. headless/mocked)
+            import numpy as np
+            u = np.linspace(0.0, 1.0, size, dtype=np.float64)
+            knots = shaper_k * (np.power(1.0 + shaper_max / shaper_k, u) - 1.0)
+            b_g, g_g, r_g = np.meshgrid(knots, knots, knots, indexing='ij')
+            acescg = 'acescg' in rs_name.lower()
+            vlabel = (view_name or vt_name).lower()
+            if 'raw' in vlabel:
+                out_r, out_g, out_b = np.clip(r_g, 0.0, 1.0), np.clip(g_g, 0.0, 1.0), np.clip(b_g, 0.0, 1.0)
+            else:
+                if acescg:
+                    sr =  1.70505 * r_g - 0.62179 * g_g - 0.08326 * b_g
+                    sg = -0.13026 * r_g + 1.14080 * g_g - 0.01055 * b_g
+                    sb = -0.02400 * r_g - 0.12897 * g_g + 1.15297 * b_g
+                else:
+                    sr, sg, sb = r_g, g_g, b_g
+                if 'aces' in vlabel and 'un-tone' not in vlabel:
+                    a0 = 0.59719 * sr + 0.35458 * sg + 0.04823 * sb
+                    a1 = 0.07600 * sr + 0.90834 * sg + 0.01566 * sb
+                    a2 = 0.02840 * sr + 0.13383 * sg + 0.83777 * sb
+                    def _rrt(v):
+                        return (v * (v + 0.0245786) - 0.000090537) / (v * (0.983729 * v + 0.4329510) + 0.238081)
+                    b0, b1, b2 = _rrt(a0), _rrt(a1), _rrt(a2)
+                    lr = np.clip( 1.60475 * b0 - 0.53108 * b1 - 0.07367 * b2, 0.0, 1.0)
+                    lg = np.clip(-0.10208 * b0 + 1.10813 * b1 - 0.00605 * b2, 0.0, 1.0)
+                    lb = np.clip(-0.00327 * b0 - 0.07276 * b1 + 1.07602 * b2, 0.0, 1.0)
+                else:
+                    lr, lg, lb = np.clip(sr, 0.0, 1.0), np.clip(sg, 0.0, 1.0), np.clip(sb, 0.0, 1.0)
+                def _oetf(v):
+                    return np.where(v <= 0.0031308, v * 12.92, 1.055 * np.power(v, 1.0 / 2.4) - 0.055)
+                out_r, out_g, out_b = _oetf(lr), _oetf(lg), _oetf(lb)
+            rgba = np.empty((size, size, size, 4), dtype=np.float32)
+            rgba[..., 0] = np.clip(out_r, 0.0, 1.0)
+            rgba[..., 1] = np.clip(out_g, 0.0, 1.0)
+            rgba[..., 2] = np.clip(out_b, 0.0, 1.0)
+            rgba[..., 3] = 1.0
+            baked = rgba.tobytes()
+
+        header = struct.pack('<IIIIff', magic, version, 1, size, shaper_k, shaper_max)
+        temp.write_bytes(header + baked)
+        self._pending_state.setdefault('viewLut', time.monotonic())
+        self._publish_state('viewLut')
 
     def update_status(self, percent, label):
         value = (percent, label)
@@ -2622,6 +2769,14 @@ class Session:
         except Exception as exc:
             cmds.warning('ReaPencil Live FX: ' + str(exc))
         try:
+            now_rd = time.monotonic()
+            if now_rd >= self.render_defaults_check:
+                self.render_defaults_check = now_rd + 1.0
+                self.update_render_defaults()
+                self.update_view_lut()
+        except Exception:
+            pass
+        try:
             if (time.monotonic() >= self.style_check and not (self.light_due or self.scene_due)
                     and (not self.changed or time.monotonic()-self.style_check>.35)):
                 self.style_check = time.monotonic() + .35
@@ -2702,6 +2857,8 @@ class Session:
         self.cameras,self.camera_ids=self.camera_list()
         self.write_cameras()
         self.atomic_text('aspect', str(self.aspect))
+        self.update_render_defaults()
+        self.update_view_lut()
         from . import post_process as pp
         if pp.find_scene_node() and not pp.anim._fields:
             pp.sync_from_scene(refresh_window=False)

@@ -32,6 +32,8 @@
 
 #include <maya/M3dView.h>
 #include <maya/MAnimControl.h>
+#include <maya/MColorManagementUtilities.h>
+#include <maya/MColorPickerUtilities.h>
 #include <maya/MBoundingBox.h>
 #include <maya/MDagPath.h>
 #include <maya/MDagPathArray.h>
@@ -7336,6 +7338,11 @@ static bool ensurePostProcessGlPipeline() {
         "    const float A = 0.15, B = 0.50, C = 0.10, D = 0.20, E = 0.02, F = 0.30;\n"
         "    return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;\n"
         "}\n"
+        "uint rpGrainHash(uint v) {\n"
+        "    v = v * 747796405u + 2891336453u;\n"
+        "    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;\n"
+        "    return (v >> 22u) ^ v;\n"
+        "}\n"
         "vec3 filmicTonemap(vec3 x) {\n"
         "    vec3 curr = hableCurve(max(x * 2.0, vec3(0.0)));\n"
         "    vec3 wScale = vec3(1.0) / hableCurve(vec3(11.2));\n"
@@ -7457,8 +7464,10 @@ static bool ensurePostProcessGlPipeline() {
         "    }\n"
         "    // 6. Organic Film Grain\n"
         "    if (uLensParams.z > 1e-4) {\n"
-        "        vec2 gCell = floor(gl_FragCoord.xy / max(uLensParams.w, 0.5));\n"
-        "        float h = fract(sin(dot(gCell + vec2(uTimeSeed, uTimeSeed * 1.37), vec2(12.9898, 78.233))) * 43758.5453);\n"
+        "        ivec2 gCell = ivec2(floor(gl_FragCoord.xy / max(uLensParams.w, 0.5)));\n"
+        "        uint gSeed = uint(int(floor(uTimeSeed + 0.5)));\n"
+        "        uint gh = rpGrainHash(uint(gCell.x) ^ rpGrainHash(uint(gCell.y) ^ rpGrainHash(gSeed)));\n"
+        "        float h = float(gh & 0x00FFFFFFu) * (1.0 / 16777216.0);\n"
         "        float gNoise = (h - 0.5) * 2.0;\n"
         "        float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n"
         "        float weight = clamp(1.0 - luma * 0.5, 0.2, 1.0);\n"
@@ -20432,6 +20441,61 @@ extern "C" __declspec(dllexport) void rp_toon_set_rtx_imager_params(
         }
     }
     gRtxImagerLutDirty = true;
+}
+
+// Bake Maya's active OCIO/SynColor Rendering-Space -> Display/View Transform into a shaper-encoded 3D LUT (RGBA32F).
+// Returns 1 on success, 0 if Maya Color Management is disabled or unavailable.
+extern "C" __declspec(dllexport) int rp_toon_bake_view_transform_lut(
+    int size,
+    float shaperK,
+    float shaperMax,
+    float* outRgba32f
+) {
+    if (!outRgba32f || size < 2 || size > 65) return 0;
+    if (!std::isfinite(shaperK) || shaperK <= 1e-7f ||
+        !std::isfinite(shaperMax) || shaperMax <= shaperK) return 0;
+    if (!MColorManagementUtilities::isColorManagementEnabled()) return 0;
+
+    // Sanity probe: ensure Maya's active View Transform responds with valid finite values.
+    const MColor p0 = MColorPickerUtilities::applyViewTransform(MColor(0.0f, 0.0f, 0.0f, 1.0f), MColorPickerUtilities::kForward);
+    const MColor p1 = MColorPickerUtilities::applyViewTransform(MColor(1.0f, 1.0f, 1.0f, 1.0f), MColorPickerUtilities::kForward);
+    if (!std::isfinite(p0.r) || !std::isfinite(p0.g) || !std::isfinite(p0.b) ||
+        !std::isfinite(p1.r) || !std::isfinite(p1.g) || !std::isfinite(p1.b)) {
+        return 0;
+    }
+    if (std::fabs(p1.r - p0.r) + std::fabs(p1.g - p0.g) + std::fabs(p1.b - p0.b) < 1e-5f) {
+        return 0;
+    }
+
+    std::vector<float> knots(static_cast<size_t>(size));
+    const double k = static_cast<double>(shaperK);
+    const double base = 1.0 + static_cast<double>(shaperMax) / k;
+    const double invDen = 1.0 / static_cast<double>(size - 1);
+    for (int i = 0; i < size; ++i) {
+        const double u = static_cast<double>(i) * invDen;
+        knots[static_cast<size_t>(i)] = static_cast<float>(k * (std::pow(base, u) - 1.0));
+    }
+
+    float* dst = outRgba32f;
+    for (int b = 0; b < size; ++b) {
+        const float vb = knots[static_cast<size_t>(b)];
+        for (int g = 0; g < size; ++g) {
+            const float vg = knots[static_cast<size_t>(g)];
+            for (int r = 0; r < size; ++r) {
+                const float vr = knots[static_cast<size_t>(r)];
+                const MColor out = MColorPickerUtilities::applyViewTransform(
+                    MColor(vr, vg, vb, 1.0f),
+                    MColorPickerUtilities::kForward
+                );
+                dst[0] = std::isfinite(out.r) ? std::clamp(out.r, 0.0f, 1.0f) : 0.0f;
+                dst[1] = std::isfinite(out.g) ? std::clamp(out.g, 0.0f, 1.0f) : 0.0f;
+                dst[2] = std::isfinite(out.b) ? std::clamp(out.b, 0.0f, 1.0f) : 0.0f;
+                dst[3] = 1.0f;
+                dst += 4;
+            }
+        }
+    }
+    return 1;
 }
 
 extern "C" __declspec(dllexport) void rp_toon_set_lights_off_mode(int mode) {
