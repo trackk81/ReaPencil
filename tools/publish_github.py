@@ -39,7 +39,7 @@ def prepare():
         'native/maya_ink.inl',
         'native/live_object_edits.h',
         'docs/live-viewer.md',
-        'docs/release_1122.md',
+        'docs/release_1122.md', 'docs/release_1123.md',
         'tools/compare_live_ink.py',
         'tests/test_gpu_line_engine.py',
         'tests/test_live_ink_compare.py',

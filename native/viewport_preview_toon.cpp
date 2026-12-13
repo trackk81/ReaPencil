@@ -989,6 +989,7 @@ struct RtxDynMeshBinding {
     std::vector<int32_t> cornerUv1Ids;
     int dispMode = 0;
     bool isDisplacedSubdiv = false;
+    uint64_t assignmentHash = 0;
     uint64_t dispHash = 0ull;
     uint64_t meshDispAttrHash = 0ull;
     std::vector<float> dispScalar;
@@ -1240,6 +1241,7 @@ struct RtxLiveRigidMesh {
     MDagPath dagPath;
     uint32_t instMeshIdx = 0;
     int32_t overrideMatIdx = -1;
+    uint64_t assignmentHash = 0;
     uint64_t dispHash = 0ull;
     const MeshMaterialLookup* cachedEntry = nullptr;
     unsigned cachedEntryRev = ~0u;
@@ -9629,6 +9631,20 @@ static uint64_t computeMeshDispAttrHash(const MObject& meshNode) {
     );
 }
 
+// Triangle material indices belong to the uploaded binding. The extraction
+// cache may already contain a different assignment from a Live capture.
+static uint64_t meshAssignmentHash(const MeshMaterialLookup& entry) {
+    if (entry.fullBucket >= 0) return uint64_t(entry.fullBucket) + 1;
+    uint64_t hash = 0;
+    for (const auto& group : entry.partialBuckets) {
+        uint64_t faces = 0;
+        for (int face : group.faces)
+            faces ^= rtxHashMix64(uint64_t(face), 0x9e3779b97f4a7c15ULL);
+        hash = rtxHashMix64(hash, rtxHashMix64(uint64_t(group.bucketIdx + 1), faces));
+    }
+    return hash;
+}
+
 static uint64_t computeEntryDispHash(const MeshMaterialLookup& entry) {
     uint64_t bh = 0ull;
     if (entry.fullBucket >= 0) {
@@ -12319,7 +12335,8 @@ static bool syncRtxSceneFromMaya(
         if (canUseFastBase && !gRtxLiveRigidMeshes.empty()) {
             for (const auto& rm : gRtxLiveRigidMeshes) {
                 auto itM = gActiveMeshMap.find(rm.key);
-                if (itM != gActiveMeshMap.end() && computeEntryDispHash(itM->second) != rm.dispHash) {
+                if (itM != gActiveMeshMap.end() && (computeEntryDispHash(itM->second) != rm.dispHash ||
+                        meshAssignmentHash(itM->second) != rm.assignmentHash)) {
                     canUseFastBase = false;
                     break;
                 }
@@ -12445,7 +12462,8 @@ static bool syncRtxSceneFromMaya(
                 for (const auto& b : gRtxDynBindings) {
                     if (!b.dagPath.isValid()) { needDynRebuild = true; break; }
                     auto itM = gActiveMeshMap.find(b.key);
-                    if (itM != gActiveMeshMap.end() && computeEntryDispHash(itM->second) != b.dispHash) {
+                    if (itM != gActiveMeshMap.end() && (computeEntryDispHash(itM->second) != b.dispHash ||
+                        meshAssignmentHash(itM->second) != b.assignmentHash)) {
                         needDynRebuild = true;
                         break;
                     }
@@ -12656,6 +12674,7 @@ static bool syncRtxSceneFromMaya(
                     outBind.isDisplacedSubdiv = c.isDisplacedSubdiv;
                     auto itDispM = gActiveMeshMap.find(key);
                     outBind.dispHash = (itDispM != gActiveMeshMap.end()) ? computeEntryDispHash(itDispM->second) : 0ull;
+                    outBind.assignmentHash = itDispM != gActiveMeshMap.end() ? meshAssignmentHash(itDispM->second) : 0ull;
                     outBind.meshDispAttrHash = computeMeshDispAttrHash(dp.node());
                     outBind.dispScalar = c.dispScalar;
                     outBind.dispVec = c.dispVec;
@@ -13008,6 +13027,7 @@ static bool syncRtxSceneFromMaya(
                 rm.instMeshIdx = imIdx;
                 rm.overrideMatIdx = -1;
                 rm.dispHash = computeEntryDispHash(entry);
+                rm.assignmentHash = meshAssignmentHash(entry);
                 gRtxLiveRigidMeshes.push_back(std::move(rm));
                 gRtxRigidAnimKeys.insert(kv.first);
                 visited.insert(kv.first);
@@ -13094,6 +13114,7 @@ static bool syncRtxSceneFromMaya(
                 outBind.dispMode = c.dispMode;
                 outBind.isDisplacedSubdiv = c.isDisplacedSubdiv;
                 outBind.dispHash = computeEntryDispHash(entry);
+                outBind.assignmentHash = meshAssignmentHash(entry);
                 outBind.meshDispAttrHash = computeMeshDispAttrHash(entry.dagPath.node());
                 outBind.dispScalar = c.dispScalar;
                 outBind.dispVec = c.dispVec;
