@@ -1504,7 +1504,7 @@ _drag_inputs = {
     'fractal': ('amplitude', 'ratio', 'threshold', 'levelMin', 'levelMax', 'frequencyRatio',
                 'time', 'animated', 'inflection', 'invert', 'colorGain', 'colorOffset', 'alphaGain', 'alphaOffset'),
     'aiNoise': ('scale', 'offset', 'octaves', 'lacunarity', 'distortion', 'amplitude', 'time', 'mode', 'color1', 'color2'),
-    'aiCellNoise': ('scale', 'offset', 'octaves', 'lacunarity', 'randomness', 'amplitude', 'time', 'mode', 'palette'),
+    'aiCellNoise': ('scale', 'offset', 'octaves', 'lacunarity', 'randomness', 'amplitude', 'time', 'pattern', 'density', 'coordSpace', 'palette'),
     'simplexNoise': ('amplitude', 'scale', 'octaves', 'ratio', 'frequencyRatio'),
     'layeredTexture': ('color', 'alpha', 'blendMode', 'isVisible'),
 }
@@ -3777,23 +3777,36 @@ def _apply_place2d_sample(arr, params, out_w=None, out_h=None):
     return ((c00 * (1.0 - wx) + c10 * wx) * (1.0 - wy) + (c01 * (1.0 - wx) + c11 * wx) * wy).astype(np.float32)
 
 
-def _eval_2d_maya_ramp(ramp_node, w, h, lut_only=False):
-    """Evaluate a 2D Maya ramp node into (H, W, 4) float32 RGBA (bottom-up v=0..1).
+def _maya_ramp_noise_2d(uu, vv, noise_amp, noise_freq):
+    """Fast pure-NumPy 2D smooth value noise matching Maya ramp.noise/noiseFreq without cmds.colorAtPoint DG stalls."""
+    # Maya ramp noise remains active at noiseFreq=0 (base ~4 cycles) and scales linearly with noiseFreq.
+    freq = np.float32(4.0 + max(0.0, float(noise_freq)) * 8.0)
+    px = uu * freq
+    py = vv * freq
+    ix = np.floor(px).astype(np.int32)
+    iy = np.floor(py).astype(np.int32)
+    fx = px - ix
+    fy = py - iy
+    sx = fx * fx * (3.0 - 2.0 * fx)
+    sy = fy * fy * (3.0 - 2.0 * fy)
 
-    Uses 1D strips (256x1 / 1x256) for unrotated V/U ramps (~1024x fewer pixels, identical GPU filtering)
-    and 256x256 for 2D/rotated ramps (~4x faster interactive ramp dragging!).
-    """
-    rtype = int(_get_float(ramp_node, 'type', 0.0))
-    interp_mode = int(_get_float(ramp_node, 'interpolation', 1.0))
-    indices = cmds.getAttr(f'{ramp_node}.colorEntryList', multiIndices=True) or []
-    entries = []
-    for idx in indices:
-        pos = _get_float(ramp_node, f'colorEntryList[{idx}].position', 0.0)
-        col = _get_rgb(ramp_node, f'colorEntryList[{idx}].color', (0.0, 0.0, 0.0))
-        entries.append((pos, col))
-    entries.sort(key=lambda e: e[0])
+    def _h2(x, y):
+        h = (x.astype(np.uint32) * np.uint32(374761393)) + (y.astype(np.uint32) * np.uint32(668265263))
+        h = (h ^ (h >> np.uint32(13))) * np.uint32(1274126177)
+        h = (h ^ (h >> np.uint32(16))) & np.uint32(0x00FFFFFF)
+        return (h.astype(np.float32) * np.float32(2.0 / 16777215.0)) - np.float32(1.0)
 
-    # Evaluate Maya ramp interpolation accurately (0=None, 1=Linear, 2=ExpUp, 3=ExpDown, 4=Smooth)
+    n00 = _h2(ix, iy)
+    n10 = _h2(ix + 1, iy)
+    n01 = _h2(ix, iy + 1)
+    n11 = _h2(ix + 1, iy + 1)
+    nx0 = n00 + (n10 - n00) * sx
+    nx1 = n01 + (n11 - n01) * sx
+    return (nx0 + (nx1 - nx0) * sy) * np.float32(noise_amp)
+
+
+def _eval_2d_maya_ramp_np(rtype, interp_mode, entries, p2d, rw, rh, u_wave=0.0, v_wave=0.0, noise_amp=0.0, noise_freq=0.5):
+    """Evaluate a 2D Maya ramp analytically in NumPy with place2dTexture, uWave/vWave, noise, and exact Circular radius."""
     t = np.linspace(0.0, 1.0, 512, dtype=np.float32)
     lut = np.zeros((512, 3), dtype=np.float32)
     if entries:
@@ -3819,38 +3832,126 @@ def _eval_2d_maya_ramp(ramp_node, w, h, lut_only=False):
                 cb_arr = np.asarray(cb, dtype=np.float32)
                 lut[mask] = ca_arr[None, :] * (1.0 - u[:, None]) + cb_arr[None, :] * u[:, None]
 
-    if lut_only:
-        return lut
-    p2d = _get_place2d_params(ramp_node)
-    no_rot = (abs(p2d[4]) < 1e-4 and abs(p2d[5]) < 1e-4)
-    if rtype == 0 and no_rot:
-        rh, rw = min(h, 256), 1
-    elif rtype == 1 and no_rot:
-        rh, rw = 1, min(w, 256)
-    else:
-        rh, rw = min(h, 256), min(w, 256)
+    ru, rv, ou, ov, rot, rot_f, wu, wv = p2d
+    has_wave = (abs(u_wave) > 1e-5 or abs(v_wave) > 1e-5)
+    has_p2d = (abs(ru - 1.0) > 1e-5 or abs(rv - 1.0) > 1e-5 or
+               abs(ou) > 1e-5 or abs(ov) > 1e-5 or
+               abs(rot) > 1e-5 or abs(rot_f) > 1e-5)
 
-    u_grid = np.linspace(0.0, 1.0, rw, dtype=np.float32)[None, :]
-    v_grid = np.linspace(0.0, 1.0, rh, dtype=np.float32)[:, None]
+    u_1d = np.linspace(0.0, 1.0, rw, endpoint=False, dtype=np.float32) + (0.5 / rw) if rw > 1 else np.array([0.5], dtype=np.float32)
+    v_1d = np.linspace(0.0, 1.0, rh, endpoint=False, dtype=np.float32) + (0.5 / rh) if rh > 1 else np.array([0.5], dtype=np.float32)
+    uu, vv = np.meshgrid(u_1d, v_1d)
+
+    if has_p2d:
+        # Maya place2dTexture order: 1) rotateFrame around (0.5, 0.5), 2) repeatUV + offsetUV, 3) rotateUV
+        if abs(rot_f) > 1e-5:
+            rad_f = math.radians(rot_f)
+            cf, sf = math.cos(rad_f), math.sin(rad_f)
+            du, dv = uu - 0.5, vv - 0.5
+            uu = du * cf - dv * sf + 0.5
+            vv = du * sf + dv * cf + 0.5
+        uu = uu * ru + ou
+        vv = vv * rv + ov
+        if abs(rot) > 1e-5:
+            rad = math.radians(rot)
+            ca, sa = math.cos(rad), math.sin(rad)
+            du, dv = uu - 0.5, vv - 0.5
+            uu = du * ca - dv * sa + 0.5
+            vv = du * sa + dv * ca + 0.5
+        uu = np.mod(uu, 1.0) if wu else np.clip(uu, 0.0, 1.0)
+        vv = np.mod(vv, 1.0) if wv else np.clip(vv, 0.0, 1.0)
+
+    if has_wave:
+        u_w = uu + np.float32(u_wave) * np.sin(vv * np.float32(2.0 * math.pi))
+        v_w = vv + np.float32(v_wave) * np.sin(uu * np.float32(2.0 * math.pi))
+        uu, vv = u_w, v_w
+
     if rtype == 0:      # V Ramp
-        coord = np.broadcast_to(v_grid, (rh, rw))
+        coord = vv
     elif rtype == 1:    # U Ramp
-        coord = np.broadcast_to(u_grid, (rh, rw))
+        coord = uu
     elif rtype == 2:    # Diagonal
-        coord = 0.5 * (u_grid + v_grid)
+        coord = 0.5 * (uu + vv)
     elif rtype == 3:    # Radial
-        coord = (np.arctan2(v_grid - 0.5, u_grid - 0.5) / (2.0 * math.pi)) % 1.0
+        coord = (np.arctan2(vv - 0.5, uu - 0.5) / (2.0 * math.pi)) % 1.0
     elif rtype == 5:    # Box Ramp
-        coord = np.clip(np.maximum(np.abs(u_grid - 0.5), np.abs(v_grid - 0.5)) * 2.0, 0.0, 1.0)
-    else:               # 4=Circular Ramp (and fallback)
-        coord = np.clip(np.hypot(u_grid - 0.5, v_grid - 0.5) * 2.0, 0.0, 1.0)
+        coord = np.maximum(np.abs(uu - 0.5), np.abs(vv - 0.5)) * 2.0
+    else:               # 4=Circular Ramp (Maya radius reaches 1.0 at corners: hypot(du,dv) * sqrt(2))
+        coord = np.hypot(uu - 0.5, vv - 0.5) * np.float32(math.sqrt(2.0))
 
+    if abs(noise_amp) > 1e-5:
+        coord = coord + _maya_ramp_noise_2d(uu, vv, noise_amp, noise_freq)
+
+    coord = np.clip(coord, 0.0, 1.0)
     idx_f = np.clip(coord * 511.0, 0.0, 511.0).astype(np.int32)
     rgb = lut[idx_f]
     rgba = np.empty((rh, rw, 4), dtype=np.float32)
     rgba[..., :3] = rgb
     rgba[..., 3] = np.mean(rgb, axis=-1)
-    return _apply_place2d_sample(rgba, p2d, rw, rh)
+    return rgba
+
+
+def _eval_2d_maya_ramp(ramp_node, w, h, lut_only=False):
+    """Evaluate a 2D Maya ramp node into (H, W, 4) float32 RGBA (bottom-up v=0..1).
+
+    Supports uWave, vWave, exact Circular Ramp radius, and fast pure-NumPy procedural noise.
+    """
+    rtype = int(_get_float(ramp_node, 'type', 0.0))
+    interp_mode = int(_get_float(ramp_node, 'interpolation', 1.0))
+    indices = cmds.getAttr(f'{ramp_node}.colorEntryList', multiIndices=True) or []
+    entries = []
+    for idx in indices:
+        pos = _get_float(ramp_node, f'colorEntryList[{idx}].position', 0.0)
+        col = _get_rgb(ramp_node, f'colorEntryList[{idx}].color', (0.0, 0.0, 0.0))
+        entries.append((pos, col))
+    entries.sort(key=lambda e: e[0])
+
+    if lut_only:
+        t = np.linspace(0.0, 1.0, 512, dtype=np.float32)
+        lut = np.zeros((512, 3), dtype=np.float32)
+        if entries:
+            lut[t <= entries[0][0]] = entries[0][1]
+            lut[t >= entries[-1][0]] = entries[-1][1]
+            for i in range(len(entries) - 1):
+                pa, ca = entries[i]
+                pb, cb = entries[i + 1]
+                mask = (t >= pa) & (t < pb)
+                if not np.any(mask):
+                    continue
+                if pb <= pa + 1e-7 or interp_mode == 0:
+                    lut[mask] = ca
+                else:
+                    u = (t[mask] - pa) / (pb - pa)
+                    if interp_mode == 2:
+                        u = u * u
+                    elif interp_mode == 3:
+                        u = 1.0 - (1.0 - u) * (1.0 - u)
+                    elif interp_mode == 4:
+                        u = 0.5 * (1.0 - np.cos(u * math.pi))
+                    ca_arr = np.asarray(ca, dtype=np.float32)
+                    cb_arr = np.asarray(cb, dtype=np.float32)
+                    lut[mask] = ca_arr[None, :] * (1.0 - u[:, None]) + cb_arr[None, :] * u[:, None]
+        return lut
+
+    u_wave = _get_float(ramp_node, 'uWave', 0.0)
+    v_wave = _get_float(ramp_node, 'vWave', 0.0)
+    noise_amp = _get_float(ramp_node, 'noise', 0.0)
+    noise_freq = _get_float(ramp_node, 'noiseFreq', 0.5)
+    p2d = _get_place2d_params(ramp_node)
+    no_rot = (abs(p2d[4]) < 1e-4 and abs(p2d[5]) < 1e-4)
+    has_2d_fx = (abs(u_wave) > 1e-5 or abs(v_wave) > 1e-5 or abs(noise_amp) > 1e-5)
+
+    if rtype == 0 and no_rot and not has_2d_fx:
+        rh, rw = min(h, 256), 1
+    elif rtype == 1 and no_rot and not has_2d_fx:
+        rh, rw = 1, min(w, 256)
+    else:
+        rh, rw = min(h, 256), min(w, 256)
+
+    return _eval_2d_maya_ramp_np(
+        rtype, interp_mode, entries, p2d, rw, rh,
+        u_wave=u_wave, v_wave=v_wave, noise_amp=noise_amp, noise_freq=noise_freq,
+    )
 
 
 def _rgb_to_hsv_np(rgb):
@@ -4447,9 +4548,17 @@ def _collect_layered_texture(node, depth=0):
     target_h = DEFAULT_TEX_RES
     target_w = DEFAULT_TEX_RES
 
-    for idx in sorted(indices, reverse=True):
-        if not _get_bool(node, f'inputs[{idx}].isVisible', True):
-            continue
+    # Cull layers completely hidden beneath an opaque None/Over top layer (lower index = higher in Maya layeredTexture)
+    vis_indices = [i for i in sorted(indices) if _get_bool(node, f'inputs[{i}].isVisible', True)]
+    culled_top_down = []
+    for idx in vis_indices:
+        culled_top_down.append(idx)
+        bm_top = int(_get_float(node, f'inputs[{idx}].blendMode', 1.0))
+        a_src_top, _ = _source_node(node, f'inputs[{idx}].alpha')
+        if bm_top in (0, 1) and not a_src_top and _get_float(node, f'inputs[{idx}].alpha', 1.0) >= 0.9999:
+            break
+
+    for idx in reversed(culled_top_down):
         bm = int(_get_float(node, f'inputs[{idx}].blendMode', 1.0))
 
         c_src, c_plug = _source_node(node, f'inputs[{idx}].color')
@@ -4728,63 +4837,40 @@ def _preblend_layered_textures(used_sgs, warm=True):
                 indices = cmds.getAttr(f'{node}.colorEntryList', multiIndices=True) or []
                 rtype = int(_get_float(node, 'type', 0.0))
                 interp_mode = int(_get_float(node, 'interpolation', 1.0))
+                u_wave = _get_float(node, 'uWave', 0.0)
+                v_wave = _get_float(node, 'vWave', 0.0)
+                noise_amp = _get_float(node, 'noise', 0.0)
+                noise_freq = _get_float(node, 'noiseFreq', 0.5)
                 p2d = _get_place2d_params(node)
                 entries = [(_get_float(node, f'colorEntryList[{i}].position', 0.0),
                             _get_rgb(node, f'colorEntryList[{i}].color', (0.0, 0.0, 0.0))) for i in indices]
-                sig = ('ramp2d', node, rtype, p2d, tuple((p, c) for p, c in entries))
+                sig = ('ramp2d', node, rtype, interp_mode, round(u_wave, 4), round(v_wave, 4),
+                       round(noise_amp, 4), round(noise_freq, 4), p2d, tuple((p, c) for p, c in entries))
                 ramp_sig_map[node] = sig
                 if sig in _subgraph_cache or sig in ramp_jobs:
                     continue
-                planned += (256 if rtype in (0, 1) and abs(p2d[4]) < 1e-4 and abs(p2d[5]) < 1e-4 else 256 ** 2) * 64
+                has_2d_fx = (abs(u_wave) > 1e-5 or abs(v_wave) > 1e-5 or abs(noise_amp) > 1e-5)
+                planned += (256 if rtype in (0, 1) and abs(p2d[4]) < 1e-4 and abs(p2d[5]) < 1e-4 and not has_2d_fx else 256 ** 2) * 64
                 if planned > wave_limit:
                     return
-                ramp_jobs[sig] = (rtype, interp_mode, sorted(entries, key=lambda e: e[0]), p2d)
+                ramp_jobs[sig] = (rtype, interp_mode, sorted(entries, key=lambda e: e[0]), p2d, u_wave, v_wave, noise_amp, noise_freq)
             except Exception:
                 continue
 
     def _run_ramp_job(job):
-        rtype, interp_mode, entries, p2d = job
-        t = np.linspace(0.0, 1.0, 512, dtype=np.float32)
-        lut = np.zeros((512, 3), dtype=np.float32)
-        if entries:
-            lut[t <= entries[0][0]] = entries[0][1]
-            lut[t >= entries[-1][0]] = entries[-1][1]
-            for i in range(len(entries) - 1):
-                pa, ca = entries[i]
-                pb, cb = entries[i + 1]
-                mask = (t >= pa) & (t < pb)
-                if not np.any(mask):
-                    continue
-                if pb <= pa + 1e-7 or interp_mode == 0:
-                    lut[mask] = ca
-                else:
-                    u = (t[mask] - pa) / (pb - pa)
-                    if interp_mode == 2: u = u * u
-                    elif interp_mode == 3: u = 1.0 - (1.0 - u) * (1.0 - u)
-                    elif interp_mode == 4: u = 0.5 * (1.0 - np.cos(u * math.pi))
-                    ca_a = np.asarray(ca, dtype=np.float32)
-                    cb_a = np.asarray(cb, dtype=np.float32)
-                    lut[mask] = ca_a[None, :] * (1.0 - u[:, None]) + cb_a[None, :] * u[:, None]
+        rtype, interp_mode, entries, p2d, u_wave, v_wave, noise_amp, noise_freq = job
         no_rot = (abs(p2d[4]) < 1e-4 and abs(p2d[5]) < 1e-4)
-        if rtype == 0 and no_rot:
+        has_2d_fx = (abs(u_wave) > 1e-5 or abs(v_wave) > 1e-5 or abs(noise_amp) > 1e-5)
+        if rtype == 0 and no_rot and not has_2d_fx:
             rh, rw = 256, 1
-        elif rtype == 1 and no_rot:
+        elif rtype == 1 and no_rot and not has_2d_fx:
             rh, rw = 1, 256
         else:
             rh, rw = 256, 256
-        u_grid = np.linspace(0.0, 1.0, rw, dtype=np.float32)[None, :]
-        v_grid = np.linspace(0.0, 1.0, rh, dtype=np.float32)[:, None]
-        if rtype == 0: coord = np.broadcast_to(v_grid, (rh, rw))
-        elif rtype == 1: coord = np.broadcast_to(u_grid, (rh, rw))
-        elif rtype == 2: coord = 0.5 * (u_grid + v_grid)
-        elif rtype == 3: coord = (np.arctan2(v_grid - 0.5, u_grid - 0.5) / (2.0 * math.pi)) % 1.0
-        elif rtype == 5: coord = np.clip(np.maximum(np.abs(u_grid - 0.5), np.abs(v_grid - 0.5)) * 2.0, 0.0, 1.0)
-        else: coord = np.clip(np.hypot(u_grid - 0.5, v_grid - 0.5) * 2.0, 0.0, 1.0)
-        rgb = lut[np.clip(coord * 511.0, 0.0, 511.0).astype(np.int32)]
-        rgba = np.empty((rh, rw, 4), dtype=np.float32)
-        rgba[..., :3] = rgb
-        rgba[..., 3] = np.mean(rgb, axis=-1)
-        return _apply_place2d_sample(rgba, p2d, rw, rh)
+        return _eval_2d_maya_ramp_np(
+            rtype, interp_mode, entries, p2d, rw, rh,
+            u_wave=u_wave, v_wave=v_wave, noise_amp=noise_amp, noise_freq=noise_freq,
+        )
 
     if file_jobs or ramp_jobs:
         f_items = list(file_jobs.items())
@@ -5048,8 +5134,15 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
                             break
             return mid_col, None, ('ramp_facing_front', node, tuple(round(x, 4) for x in mid_col))
         indices = cmds.getAttr(f'{node}.colorEntryList', multiIndices=True) or []
+        rtype = int(_get_float(node, 'type', 0.0))
+        interp_mode = int(_get_float(node, 'interpolation', 1.0))
+        u_wave = _get_float(node, 'uWave', 0.0)
+        v_wave = _get_float(node, 'vWave', 0.0)
+        noise_amp = _get_float(node, 'noise', 0.0)
+        noise_freq = _get_float(node, 'noiseFreq', 0.5)
         p2d = _get_place2d_params(node)
-        sig = ('ramp2d', node, int(_get_float(node, 'type', 0)), p2d, tuple(
+        sig = ('ramp2d', node, rtype, interp_mode, round(u_wave, 4), round(v_wave, 4),
+               round(noise_amp, 4), round(noise_freq, 4), p2d, tuple(
             (_get_float(node, f'colorEntryList[{i}].position'), _get_rgb(node, f'colorEntryList[{i}].color'))
             for i in indices
         ))
@@ -7186,12 +7279,222 @@ def _extract_dual_facing_lut(shadow_ramp, rim_ramp):
     return _upload_texture_array(rgba, ('dual_facing', shd_sig, rim_sig))
 
 
-def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None):
-    """Extract studio aiMatte -> aiLayerRgba (nomal_key + shadow + rim + hight_light) network."""
+def _extract_cell_noise_params(node):
+    """Read Arnold aiCellNoise parameters cleanly (pattern, density, coordSpace/coord_space, scale, etc.)."""
+    sc = _get_rgb(node, 'scale', (1.0, 1.0, 1.0))
+    off = _get_rgb(node, 'offset', (0.0, 0.0, 0.0))
+    octs = max(1.0, min(8.0, float(_get_float(node, 'octaves', 1.0))))
+    lac = max(1.0, _get_float(node, 'lacunarity', 1.92))
+    rnd = _get_float(node, 'randomness', 1.0)
+    amp = _get_float(node, 'amplitude', 1.0)
+    t_val = _get_float(node, 'time', 0.0)
+    pat = int(round(_get_float(node, 'pattern', _get_float(node, 'mode', 0.0))))
+    dens = _get_float(node, 'density', 0.5)
+    cspace = _get_float(node, 'coordSpace', 1.0) if _attr_exists(node, 'coordSpace') else _get_float(node, 'coord_space', 1.0)
+    return sc, off, octs, lac, rnd, amp, t_val, pat, dens, cspace
+
+
+def _extract_cell_noise_mask(node, uv1_nodes=None, depth=0):
+    """If node is aiCellNoise (optionally wrapped in remapHsv / remapValue / reverse / clamp),
+    return a GPU-evaluable cell-noise mask dict with a 512x1 1D transfer LUT, or None.
+    """
+    if not node or not cmds.objExists(node) or depth > 6:
+        return None
+    chain = []
+    cur = node
+    leaf = None
+    for _ in range(7):
+        if not cur or not cmds.objExists(cur):
+            break
+        nt = cmds.nodeType(cur)
+        if nt == 'aiCellNoise':
+            leaf = cur
+            break
+        if nt == 'remapHsv':
+            chain.append(('remapHsv', cur))
+            cur, _ = _source_node(cur, 'color')
+        elif nt == 'remapValue':
+            chain.append(('remapValue', cur))
+            cur, _ = _source_node(cur, 'inputValue')
+        elif nt == 'reverse':
+            chain.append(('reverse', cur))
+            nxt, _ = _source_node(cur, 'input')
+            if not nxt:
+                nxt, _ = _source_node(cur, 'inputX')
+            cur = nxt
+        elif nt == 'clamp':
+            chain.append(('clamp', cur))
+            cur, _ = _source_node(cur, 'input')
+        elif nt == 'luminance':
+            cur, _ = _source_node(cur, 'value')
+        else:
+            break
+    if not leaf:
+        return None
+
+    sc, off, octs, lac, rnd, amp, t_val, pat, dens, cspace = _extract_cell_noise_params(leaf)
+    uses_uv1 = _subgraph_uses_uv1(leaf, uv1_nodes) if uv1_nodes else False
+
+    # Build 512x1 1D transfer LUT applying palette + wrapper ops (bottom-up from leaf to root)
+    pal = _get_rgb(leaf, 'palette', (1.0, 1.0, 1.0))
+    t = np.linspace(0.0, 1.0, RAMP_WIDTH, dtype=np.float32)
+    lut_rgb = np.stack([t * np.float32(pal[0]), t * np.float32(pal[1]), t * np.float32(pal[2])], axis=-1)
+    op_sigs = []
+    for kind, op_node in reversed(chain):
+        if kind == 'remapHsv':
+            lut_rgb = _apply_remap_hsv_rgb(op_node, lut_rgb)
+            op_sigs.append(('remapHsv', _remap_hsv_sig(op_node)))
+        elif kind == 'remapValue':
+            imin = _get_float(op_node, 'inputMin', 0.0)
+            imax = _get_float(op_node, 'inputMax', 1.0)
+            omin = _get_float(op_node, 'outputMin', 0.0)
+            omax = _get_float(op_node, 'outputMax', 1.0)
+            v_lut, v_id = _scalar_curve_lut(op_node, 'value')
+            tt = np.clip((lut_rgb[..., 0] - imin) / max(imax - imin, 1e-6), 0.0, 1.0)
+            cv = v_lut[np.clip(tt * 511.0, 0.0, 511.0).astype(np.int32)] if (not v_id and v_lut is not None) else tt
+            ov = (omin + cv * (omax - omin)).astype(np.float32)
+            lut_rgb = np.stack([ov, ov, ov], axis=-1)
+            v_idx = cmds.getAttr(f'{op_node}.value', multiIndices=True) or []
+            v_pts = tuple((round(_get_float(op_node, f'value[{i}].value_Position', 0.0), 4),
+                           round(_get_float(op_node, f'value[{i}].value_FloatValue', 0.0), 4)) for i in v_idx)
+            op_sigs.append(('remapValue', round(imin, 4), round(imax, 4), round(omin, 4), round(omax, 4), v_pts))
+        elif kind == 'reverse':
+            lut_rgb = 1.0 - lut_rgb
+            op_sigs.append(('reverse',))
+        elif kind == 'clamp':
+            mn = _get_rgb(op_node, 'min', (0.0, 0.0, 0.0))
+            mx = _get_rgb(op_node, 'max', (1.0, 1.0, 1.0))
+            for ch in range(3):
+                lut_rgb[..., ch] = np.clip(lut_rgb[..., ch], mn[ch], mx[ch])
+            op_sigs.append(('clamp', mn, mx))
+
+    rgba = np.ones((1, RAMP_WIDTH, 4), dtype=np.float32)
+    rgba[0, :, :3] = np.clip(lut_rgb, 0.0, 1.0)
+    rgba[0, :, 3] = rgba[0, :, 0]
+    lut_sig = ('toon_cell_lut', tuple(round(x, 4) for x in pal), tuple(op_sigs))
+    lut_tex_id = _upload_texture_array(rgba, lut_sig)
+    return dict(
+        scale=sc, offset=off, octaves=octs, lacunarity=lac,
+        randomness=rnd, amplitude=amp, time=t_val,
+        pattern=pat, density=dens, coord_space=cspace,
+        lut_tex_id=lut_tex_id, uses_uv1=uses_uv1,
+    )
+
+
+def _ai_layer_blend_op_code(layer_node, idx):
+    """Map Arnold aiLayerRgba.operation{idx} string to GPU layered toon blend code."""
+    try:
+        op_name = str(cmds.getAttr(f'{layer_node}.operation{idx}', asString=True) or 'over').lower()
+    except Exception:
+        op_name = 'over'
+    if op_name in ('plus', 'add'):
+        return 1
+    if op_name == 'multiply':
+        return 2
+    if op_name == 'screen':
+        return 3
+    if op_name in ('minus', 'subtract'):
+        return 4
+    return 0  # overwrite / over
+
+
+def _resolve_toon_term_b(node, plug, uv1_nodes):
+    """Resolve a 2D UV or procedural Term B mask for a layered toon combiner."""
+    if not node or not cmds.objExists(node):
+        return None
+    cn = _extract_cell_noise_mask(node, uv1_nodes=uv1_nodes)
+    if cn is not None:
+        return dict(is_cell_noise=True, cell=cn, tex_id=cn['lut_tex_id'],
+                    uses_uv1=cn['uses_uv1'], is_alpha=False, const_val=1.0, invert=False)
+    uses_uv1 = _subgraph_uses_uv1(node, uv1_nodes) if uv1_nodes else False
+    const_rgb, tex_id = _resolve_source_color_and_tex(node, src_plug=plug, default=(1.0, 1.0, 1.0))
+    is_alpha = bool(plug and 'alpha' in plug.lower())
+    return dict(
+        is_cell_noise=False, cell=None, tex_id=tex_id,
+        uses_uv1=uses_uv1, is_alpha=is_alpha,
+        const_val=float(const_rgb[0]), invert=False,
+    )
+
+
+def _trace_toon_layer_combiner(mix_src, mix_plug, uv1_nodes):
+    """Trace a mix{idx} network into (term_a_tuple, term_b_dict, combine_op).
+
+    Supports direct aiToon/facingRatio/projection, binary Arnold/Maya math combiners
+    (aiAdd, aiMultiply, aiSubtract, aiMax, aiMin, multiplyDivide, plusMinusAverage),
+    and pure 2D UV / aiCellNoise masks.
+    combine_op: 0=A only, 1=A*B, 2=A+B, 3=A-B, 4=B-A, 5=B only, 6=max(A,B), 7=min(A,B).
+    """
+    if not mix_src or not cmds.objExists(mix_src):
+        return None, None, 0
+
+    direct = _trace_toon_mask(mix_src)
+    if direct[0] is not None or direct[2] is not None or direct[3] is not None:
+        return direct, None, 0
+
+    nt = cmds.nodeType(mix_src)
+    bin_op = None
+    in1_attr, in2_attr = 'input1', 'input2'
+    if nt == 'aiMultiply':
+        bin_op = 1
+    elif nt == 'aiAdd':
+        bin_op = 2
+    elif nt == 'aiSubtract':
+        bin_op = 3
+    elif nt == 'aiMax':
+        bin_op = 6
+    elif nt == 'aiMin':
+        bin_op = 7
+    elif nt == 'multiplyDivide':
+        md_op = int(round(_get_float(mix_src, 'operation', 1.0)))
+        if md_op == 1:
+            bin_op = 1
+    elif nt == 'plusMinusAverage':
+        pma_op = int(round(_get_float(mix_src, 'operation', 1.0)))
+        if pma_op in (1, 2):
+            bin_op = 2 if pma_op == 1 else 3
+            in1_attr, in2_attr = 'input3D[0]', 'input3D[1]'
+
+    if bin_op is not None:
+        s1, p1 = _source_node(mix_src, in1_attr)
+        s2, p2 = _source_node(mix_src, in2_attr)
+        if not s1 and in1_attr == 'input1':
+            s1, p1 = _source_node(mix_src, 'input1X')
+        if not s2 and in2_attr == 'input2':
+            s2, p2 = _source_node(mix_src, 'input2X')
+        a1 = _trace_toon_mask(s1) if s1 else (None, False, None, None, None)
+        a2 = _trace_toon_mask(s2) if s2 else (None, False, None, None, None)
+        has1 = (a1[0] is not None or a1[2] is not None or a1[3] is not None)
+        has2 = (a2[0] is not None or a2[2] is not None or a2[3] is not None)
+        if has1 and not has2:
+            tb = _resolve_toon_term_b(s2, p2, uv1_nodes) if s2 else dict(
+                is_cell_noise=False, cell=None, tex_id=-1, uses_uv1=False, is_alpha=False,
+                const_val=float(_get_rgb(mix_src, in2_attr, (1.0, 1.0, 1.0) if bin_op == 1 else (0.0, 0.0, 0.0))[0]),
+                invert=False,
+            )
+            return a1, tb, bin_op
+        if has2 and not has1:
+            op_swapped = 4 if bin_op == 3 else bin_op
+            tb = _resolve_toon_term_b(s1, p1, uv1_nodes) if s1 else dict(
+                is_cell_noise=False, cell=None, tex_id=-1, uses_uv1=False, is_alpha=False,
+                const_val=float(_get_rgb(mix_src, in1_attr, (1.0, 1.0, 1.0) if bin_op == 1 else (0.0, 0.0, 0.0))[0]),
+                invert=False,
+            )
+            return a2, tb, op_swapped
+
+    # Pure 2D UV or procedural mask (no aiToon/facingRatio/projection)
+    tb = _resolve_toon_term_b(mix_src, mix_plug, uv1_nodes)
+    if tb is not None and (tb['tex_id'] >= 0 or tb['is_cell_noise'] or tb['const_val'] > 1e-4):
+        return None, tb, 5
+    return None, None, 0
+
+
+def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None, uv1_nodes=None):
+    """Extract studio aiMatte -> aiLayerRgba (nomal_key + midtone + shadow + rim + hight_light) network."""
     # Layer 1: base / key color (enabled by default on aiLayerRgba)
     key_src, _ = _source_node(layer_node, 'input1')
     base_file_node = _primary_file_node(key_src) if key_src else None
     key_col, key_tex = _resolve_color_and_tex(layer_node, 'input1', (0.8, 0.8, 0.8))
+    key_uses_uv1 = _subgraph_uses_uv1(key_src, uv1_nodes) if (key_src and uv1_nodes) else False
 
     found_toon = False
     base_weight = 1.0
@@ -7222,48 +7525,163 @@ def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None):
     rim_tint = 0.0
     rim_facing_ramp = None
 
+    # Multi-layer GPU stack entries (packed into RtxWorldProjLayer when needed for >1 shadow / combiners / UV1 / specColor)
+    gpu_toon_layers = []
+    diffuse_layer_count = 0
+    needs_gpu_stack = bool(key_uses_uv1)
+
     def _resolve_layer_col(attr_name, default_col):
         dedup = _try_resolve_tinted_same_tex(layer_node, attr_name, base_file_node, key_tex)
         if dedup is not None:
             return dedup
         return _resolve_color_and_tex(layer_node, attr_name, default_col)
 
+    def _append_gpu_toon_layer(
+        layer_col, layer_tex, col_uses_uv1, blend_op,
+        mask_type_a, invert_a, proj_tex_a, weight_a,
+        combine_op, term_b,
+        outside_val=0.0, spec_aniso_v=0.0, spec_rot_v=0.0,
+        proj_mat16=None, extra_facing_id=-1,
+    ):
+        flags = (blend_op & 15) | ((mask_type_a & 15) << 4)
+        if invert_a:
+            flags |= (1 << 8)
+        flags |= ((combine_op & 7) << 9)
+        if col_uses_uv1:
+            flags |= (1 << 13)
+        uv_mask_tex = -1
+        mat16 = proj_mat16
+        if term_b is not None:
+            if term_b.get('invert'):
+                flags |= (1 << 12)
+            if term_b.get('uses_uv1'):
+                flags |= (1 << 14)
+            if term_b.get('is_alpha'):
+                flags |= (1 << 17)
+            uv_mask_tex = int(term_b.get('tex_id', -1))
+            if term_b.get('is_cell_noise') and term_b.get('cell') is not None:
+                flags |= (1 << 15)
+                cn = term_b['cell']
+                sc, off = cn['scale'], cn['offset']
+                mat16 = (
+                    float(sc[0]), float(sc[1]), float(sc[2]), float(cn['pattern']),
+                    float(off[0]), float(off[1]), float(off[2]), float(cn['lacunarity']),
+                    float(cn['randomness']), float(cn['density']), float(cn['amplitude']), float(cn['octaves']),
+                    float(cn['time']), float(cn['coord_space']), float(spec_aniso_v), float(spec_rot_v),
+                )
+            elif uv_mask_tex < 0 and mask_type_a != 2 and mask_type_a != 5:
+                outside_val = float(term_b.get('const_val', 1.0))
+        if mat16 is None:
+            ef = float(extra_facing_id) if extra_facing_id >= 0 else -1.0
+            if extra_facing_id >= 0:
+                flags |= (1 << 16)
+            mat16 = (
+                0.0, 0.0, 0.0, ef,
+                0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, float(spec_aniso_v), float(spec_rot_v),
+            )
+        gpu_toon_layers.append((
+            mat16,
+            (float(layer_col[0]), float(layer_col[1]), float(layer_col[2])),
+            float(weight_a),
+            int(layer_tex),
+            int(proj_tex_a),
+            int(uv_mask_tex),
+            int(flags),
+            float(outside_val),
+        ))
+
     for idx in range(2, 9):
         if not _get_bool(layer_node, f'enable{idx}', False):
             continue
-        mix_src, _ = _source_node(layer_node, f'mix{idx}')
-        toon_node, inverted, facing_ramp, proj_info, remap_node = _trace_toon_mask(mix_src)
-        if not toon_node and not facing_ramp and not proj_info:
+        mix_src, mix_plug = _source_node(layer_node, f'mix{idx}')
+        blend_op = _ai_layer_blend_op_code(layer_node, idx)
+        if blend_op != 0:
+            needs_gpu_stack = True
+
+        in_src, _ = _source_node(layer_node, f'input{idx}')
+        col_uses_uv1 = _subgraph_uses_uv1(in_src, uv1_nodes) if (in_src and uv1_nodes) else False
+        if col_uses_uv1:
+            needs_gpu_stack = True
+
+        if not mix_src:
+            mix_val = _get_float(layer_node, f'mix{idx}', 0.0)
+            if mix_val > 1e-4:
+                l_col, l_tex = _resolve_layer_col(f'input{idx}', (1.0, 1.0, 1.0))
+                needs_gpu_stack = True
+                found_toon = True
+                _append_gpu_toon_layer(
+                    l_col, l_tex, col_uses_uv1, blend_op,
+                    0, False, -1, mix_val,
+                    0, None,
+                )
+            continue
+
+        term_a, term_b, combine_op = _trace_toon_layer_combiner(mix_src, mix_plug, uv1_nodes)
+        if term_a is None and term_b is None:
             continue
         found_toon = True
+        if combine_op != 0:
+            needs_gpu_stack = True
+        if term_b is not None and (term_b.get('uses_uv1') or term_b.get('is_cell_noise')):
+            needs_gpu_stack = True
+
         layer_name = (cmds.getAttr(f'{layer_node}.name{idx}') or '').lower() if _attr_exists(layer_node, f'name{idx}') else ''
         is_hl_layer = ('light' in layer_name or 'spec' in layer_name or 'hi' in layer_name)
         is_rim_layer = ('rim' in layer_name)
 
+        if term_a is None:
+            # Pure 2D UV or procedural mask layer
+            l_col, l_tex = _resolve_layer_col(f'input{idx}', (1.0, 1.0, 1.0))
+            _append_gpu_toon_layer(
+                l_col, l_tex, col_uses_uv1, blend_op,
+                0, False, -1, 1.0,
+                5, term_b,
+            )
+            continue
+
+        toon_node, inverted, facing_ramp, proj_info, remap_node = term_a
+
         if toon_node is None and proj_info is not None:
             # Pure 3D planar projection mask (e.g. anime window reflection stripes)
-            spec_col, highlight_tex = _resolve_layer_col(f'input{idx}', (1.0, 1.0, 1.0))
+            l_col, l_tex = _resolve_layer_col(f'input{idx}', (1.0, 1.0, 1.0))
+            spec_col, highlight_tex = l_col, l_tex
             highlight_source = 3
             highlight_facing_id = -1
             highlight_mix = 1.0
             proj_data = proj_info
             proj_target = 1
+            _, p_mat16, p_rgba, p_sig = proj_info
+            p_tid = _upload_texture_array(p_rgba, ('proj2d', p_sig))
+            _append_gpu_toon_layer(
+                l_col, l_tex, col_uses_uv1, blend_op,
+                4, inverted, p_tid, 1.0,
+                combine_op, term_b, proj_mat16=tuple(float(v) for v in p_mat16),
+            )
             continue
 
         if toon_node is None and facing_ramp is not None:
-            # Pure samplerInfo.facingRatio ramp: dedicated L4(rim) Over-layer vs L5(hight_light)
+            # Pure samplerInfo.facingRatio ramp (optionally combined with 2D UV mask via aiAdd/aiMultiply)
+            l_col, l_tex = _resolve_layer_col(f'input{idx}', (1.0, 1.0, 1.0))
+            fr_lut_id = _extract_facing_ramp_lut(facing_ramp)
+            _append_gpu_toon_layer(
+                l_col, l_tex, col_uses_uv1, blend_op,
+                3, inverted, fr_lut_id, 1.0,
+                combine_op, term_b,
+            )
             if is_rim_layer:
-                rim_col, _ = _resolve_layer_col(f'input{idx}', (1.0, 1.0, 1.0))
+                rim_col = l_col
                 rim_facing_ramp = facing_ramp
                 rim_weight = 1.0
                 rim_width = -1.0  # Marks Over-blend L4(rim) using shadowFacingSampler.g
             elif is_hl_layer or shadow_mix > 0.0:
-                spec_col, highlight_tex = _resolve_layer_col(f'input{idx}', (1.0, 1.0, 1.0))
+                spec_col, highlight_tex = l_col, l_tex
                 highlight_source = 2
-                highlight_facing_id = _extract_facing_ramp_lut(facing_ramp)
+                highlight_facing_id = fr_lut_id
                 highlight_mix = 1.0
             else:
-                shadow_col, shadow_tex = _resolve_layer_col(f'input{idx}', (0.3, 0.3, 0.3))
+                shadow_col, shadow_tex = l_col, l_tex
                 shadow_facing_ramp = facing_ramp
                 shadow_mix = 1.0
                 shadow_invert = 0
@@ -7279,7 +7697,8 @@ def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None):
         is_rim_switch = (t_base <= 1e-4 and t_rim > 0.0 and not is_spec_switch)
 
         if is_spec_switch:
-            spec_col, highlight_tex = _resolve_layer_col(f'input{idx}', (1.0, 1.0, 1.0))
+            l_col, l_tex = _resolve_layer_col(f'input{idx}', (1.0, 1.0, 1.0))
+            spec_col, highlight_tex = l_col, l_tex
             spec_weight = t_spec
             spec_rough = _get_float(toon_node, 'specularRoughness', 0.2)
             spec_aniso = _get_float(toon_node, 'specularAnisotropy', 0.0)
@@ -7287,40 +7706,95 @@ def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None):
             sr_node, _ = _source_node(toon_node, 'specularTonemap')
             spec_ramp_id = _extract_ramp_lut(sr_node, remap_hsv_node=remap_node) if sr_node else -1
             highlight_source = 0
-            highlight_facing_id = _extract_facing_ramp_lut(facing_ramp) if facing_ramp is not None else -1
+            hf_id = _extract_facing_ramp_lut(facing_ramp) if facing_ramp is not None else -1
+            highlight_facing_id = hf_id
             rough_proj = _extract_spec_roughness_proj(toon_node)
             if rough_proj is not None and proj_data is None:
                 proj_data = rough_proj
                 proj_target = 2
             highlight_mix = 1.0
+
+            # Honor aiToon.specularColor connection (e.g. remapHsv -> aiCellNoise for fractured ice highlights!)
+            layer_term_b = term_b
+            layer_combine = combine_op
+            sc_src, sc_plug = _source_node(toon_node, 'specularColor')
+            if sc_src and layer_term_b is None:
+                sc_tb = _resolve_toon_term_b(sc_src, sc_plug, uv1_nodes)
+                if sc_tb is not None and (sc_tb['is_cell_noise'] or sc_tb['tex_id'] >= 0):
+                    layer_term_b = sc_tb
+                    layer_combine = 1  # multiply specular lobe by specularColor texture/procedural
+                    needs_gpu_stack = True
+            elif not sc_src:
+                # Scalar specularColor scales the specular mask amplitude
+                spec_weight = t_spec * float(t_spec_col[0])
+
+            _append_gpu_toon_layer(
+                l_col, l_tex, col_uses_uv1, blend_op,
+                2, inverted, spec_ramp_id, spec_weight,
+                layer_combine, layer_term_b,
+                outside_val=spec_rough, spec_aniso_v=spec_aniso, spec_rot_v=spec_rot,
+                extra_facing_id=hf_id,
+            )
         elif is_rim_switch:
-            rim_col, _ = _resolve_layer_col(f'input{idx}', (1.0, 1.0, 1.0))
+            l_col, l_tex = _resolve_layer_col(f'input{idx}', (1.0, 1.0, 1.0))
+            rim_col = l_col
             rim_weight = t_rim
             rim_width = _get_float(toon_node, 'rimLightWidth', 0.2)
             rim_tint = _get_float(toon_node, 'rimLightTint', 0.0)
+            _append_gpu_toon_layer(
+                l_col, l_tex, col_uses_uv1, blend_op,
+                5, inverted, -1, rim_weight,
+                combine_op, term_b, outside_val=rim_width,
+            )
         elif (is_hl_layer or shadow_mix > 0.0) and facing_ramp is not None and not inverted:
             # Highlight masked by diffuse litMask * facingRatio ramp (e.g. AAA.mb shdsg4)
-            spec_col, highlight_tex = _resolve_layer_col(f'input{idx}', (1.0, 1.0, 1.0))
+            l_col, l_tex = _resolve_layer_col(f'input{idx}', (1.0, 1.0, 1.0))
+            spec_col, highlight_tex = l_col, l_tex
             highlight_source = 1
-            highlight_facing_id = _extract_facing_ramp_lut(facing_ramp)
+            hf_id = _extract_facing_ramp_lut(facing_ramp)
+            highlight_facing_id = hf_id
             highlight_mix = 1.0
+            br_node, _ = _source_node(toon_node, 'baseTonemap')
+            this_br_id = _extract_ramp_lut(br_node, remap_hsv_node=remap_node) if br_node else -1
             if base_ramp_id < 0:
                 base_weight = t_base
-                br_node, _ = _source_node(toon_node, 'baseTonemap')
-                base_ramp_id = _extract_ramp_lut(br_node) if br_node else -1
+                base_ramp_id = this_br_id
+            _append_gpu_toon_layer(
+                l_col, l_tex, col_uses_uv1, blend_op,
+                1, False, this_br_id, t_base,
+                combine_op, term_b, extra_facing_id=hf_id,
+            )
         else:
-            shadow_col, shadow_tex = _resolve_layer_col(f'input{idx}', (0.3, 0.3, 0.3))
+            l_col, l_tex = _resolve_layer_col(f'input{idx}', (0.3, 0.3, 0.3))
+            diffuse_layer_count += 1
+            if diffuse_layer_count > 1:
+                needs_gpu_stack = True
             br_node, _ = _source_node(toon_node, 'baseTonemap')
             if br_node and _is_facing_ratio_ramp(br_node):
                 # aiRampRgb.input <- samplerInfo.facingRatio overrides N.L with N.V (e.g. ccc.mb glass dome)
                 base_weight = 0.0
                 base_ramp_id = -1
+                shadow_col, shadow_tex = l_col, l_tex
                 shadow_mix = 1.0
                 shadow_invert = 1
                 shadow_facing_ramp = (br_node, inverted)
+                fr_lut_id = _extract_facing_ramp_lut(br_node)
+                _append_gpu_toon_layer(
+                    l_col, l_tex, col_uses_uv1, blend_op,
+                    3, inverted, fr_lut_id, 1.0,
+                    combine_op, term_b,
+                )
             else:
+                this_br_id = _extract_ramp_lut(br_node, remap_hsv_node=remap_node) if br_node else -1
+                sf_id = _extract_facing_ramp_lut(facing_ramp) if facing_ramp is not None else -1
+                _append_gpu_toon_layer(
+                    l_col, l_tex, col_uses_uv1, blend_op,
+                    1, inverted, this_br_id, t_base,
+                    combine_op, term_b, extra_facing_id=sf_id,
+                )
+                shadow_col, shadow_tex = l_col, l_tex
                 base_weight = t_base
-                base_ramp_id = _extract_ramp_lut(br_node, remap_hsv_node=remap_node) if br_node else -1
+                base_ramp_id = this_br_id
                 shadow_mix = 1.0
                 shadow_invert = 1 if inverted else 0
                 if facing_ramp is not None:
@@ -7378,7 +7852,7 @@ def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None):
         _, proj_matrix, p_rgba, psig = proj_data
         proj_tex_id = _upload_texture_array(p_rgba, ('proj2d', psig))
 
-    return dict(
+    spec = dict(
         toon_mode=1,
         base_weight=base_weight,
         base_color=key_col,
@@ -7412,9 +7886,13 @@ def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None):
         proj_tex_id=proj_tex_id,
         proj_target=proj_target,
         proj_matrix=proj_matrix,
+        rtx_base_uv_set=1 if key_uses_uv1 else 0,
         source_kind='layered_aiLayerRgba',
         source_node=layer_node,
     )
+    if needs_gpu_stack and gpu_toon_layers:
+        spec['rtx_proj_layers'] = tuple(gpu_toon_layers)
+    return spec
 
 
 def _eval_layer_color_2d(layer_node, attr, default=(0.8, 0.8, 0.8)):
@@ -8896,7 +9374,9 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
         dist = _get_float(node, 'distortion', 0.0) if not is_cell else _get_float(node, 'randomness', 1.0)
         amp = _get_float(node, 'amplitude', 1.0)
         t_val = _get_float(node, 'time', 0.0)
-        mode_n = int(_get_float(node, 'mode', 0.0))
+        mode_n = int(round(_get_float(node, 'pattern', _get_float(node, 'mode', 0.0)))) if is_cell else int(_get_float(node, 'mode', 0.0))
+        dens = _get_float(node, 'density', 0.5) if is_cell else 1.0
+        cspace = _get_float(node, 'coordSpace', 0.0) if _attr_exists(node, 'coordSpace') else _get_float(node, 'coord_space', 1.0 if is_cell else 0.0)
         c1 = _get_rgb(node, 'color1', (0.0, 0.0, 0.0)) if not is_cell else (0.0, 0.0, 0.0)
         c2 = _get_rgb(node, 'color2', (1.0, 1.0, 1.0)) if not is_cell else _get_rgb(node, 'palette', (1.0, 1.0, 1.0))
         t = np.linspace(0.0, 1.0, RAMP_WIDTH, dtype=np.float32)
@@ -8907,13 +9387,13 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
             float(sc[0]), float(sc[1]), float(sc[2]), float(octs),
             float(off[0]), float(off[1]), float(off[2]), float(lac),
             float(dist), 1.0 if is_cell else 0.0, float(amp), float(mode_n),
-            float(t_val), _get_float(node, 'coordSpace', 0), 0.0, 1.0,
+            float(t_val), float(cspace), float(dens), 1.0,
         )
         return dict(
             mat16=mat16,
             arr=rgba,
             sig=('dxr_noise3d', mat16, nt, tuple(round(x, 4) for x in sc), tuple(round(x, 4) for x in off),
-                 round(octs, 2), round(lac, 3), round(dist, 3), round(amp, 3), mode_n, c1, c2),
+                 round(octs, 2), round(lac, 3), round(dist, 3), round(amp, 3), mode_n, round(dens, 4), c1, c2),
             clamp_outside=False,
             outside_rgb=c1,
             uv_mask_tex=-1,
@@ -11494,12 +11974,12 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
     if ntype == 'aiMatte':
         col_src, _ = _source_node(shader, 'color')
         if col_src and cmds.nodeType(col_src) == 'aiLayerRgba':
-            return _extract_layered_toon(col_src, allow_flat=True, matte_node=shader)
+            return _extract_layered_toon(col_src, allow_flat=True, matte_node=shader, uv1_nodes=uv1_nodes)
         if col_src and cmds.nodeType(col_src) == 'aiToon':
             return _extract_direct_aitoon(col_src)
         return _arnold_special(shader, ntype, uv1_nodes, depth)
     if ntype == 'aiLayerRgba':
-        return _extract_layered_toon(shader, allow_flat=True)
+        return _extract_layered_toon(shader, allow_flat=True, uv1_nodes=uv1_nodes)
     if ntype == 'aiLayerShader':
         return _extract_layer_shader(shader) or _layered_surface(shader, uv1_nodes, depth)
     # Direct diagnostic/procedural node plugged into shadingEngine (e.g. aiAmbientOcclusion, aiCurvature, checker)
@@ -11674,14 +12154,15 @@ def _push_bucket_to_cpp(sg, spec, targets_str):
             float(spec.get('normal_strength', 1.0)),
             int(spec.get('pbr_maps_tex_id', -1)),
         )
-    if int(spec['toon_mode']) == 2 and hasattr(_library, 'rp_toon_set_last_bucket_rtx_detail'):
-        _library.rp_toon_set_last_bucket_rtx_detail(
-            int(spec.get('rtx_base_uv_set', 0)),
-            int(spec.get('rtx_detail_tex_id', -1)),
-            int(spec.get('rtx_detail_uv_set', 0)),
-            int(spec.get('rtx_detail_bm', 1)),
-            float(spec.get('rtx_detail_alpha', 1.0)),
-        )
+    if int(spec['toon_mode']) in (1, 2) and hasattr(_library, 'rp_toon_set_last_bucket_rtx_detail'):
+        if int(spec['toon_mode']) == 2 or int(spec.get('rtx_base_uv_set', 0)) != 0:
+            _library.rp_toon_set_last_bucket_rtx_detail(
+                int(spec.get('rtx_base_uv_set', 0)),
+                int(spec.get('rtx_detail_tex_id', -1)),
+                int(spec.get('rtx_detail_uv_set', 0)),
+                int(spec.get('rtx_detail_bm', 1)),
+                float(spec.get('rtx_detail_alpha', 1.0)),
+            )
     if int(spec['toon_mode']) == 2 and hasattr(_library, 'rp_toon_set_last_bucket_pbr_trans_sss'):
         _library.rp_toon_set_last_bucket_pbr_trans_sss(
             float(spec.get('pbr_transmission', 0.0)),
@@ -11709,7 +12190,7 @@ def _push_bucket_to_cpp(sg, spec, targets_str):
             float(spec.get('disp_scale', 0.0)),
             int(spec.get('disp_mode', 0)),
         )
-    if int(spec['toon_mode']) == 2 and hasattr(_library, 'rp_toon_set_last_bucket_rtx_proj_extras'):
+    if int(spec['toon_mode']) in (1, 2) and hasattr(_library, 'rp_toon_set_last_bucket_rtx_proj_extras'):
         proj_layers = spec.get('rtx_proj_layers') or ()
         n_pl = len(proj_layers)
         if n_pl > 0:

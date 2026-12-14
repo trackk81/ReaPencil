@@ -707,12 +707,13 @@ float evalNoise3D(float3 p, int octaves, float lacunarity, float distortion, flo
     return saturate((acc / max(norm, 1e-5f)) * max(amplitude, 0.0f));
 }
 
-float evalCellNoise3D(float3 p, float randomness, float amplitude, int mode) {
+float evalCellNoiseSingle(float3 p, float randomness, int pattern, float density) {
     int3 ip = (int3)floor(p);
     float3 fp = frac(p);
     float minD1 = 8.0f;
     float minD2 = 8.0f;
-    float cellId = 0.0f;
+    int3 bestCell1 = ip;
+    int3 bestCell2 = ip;
     float rnd = saturate(randomness);
     [loop]
     for (int dz = -1; dz <= 1; ++dz) {
@@ -724,17 +725,55 @@ float evalCellNoise3D(float3 p, float randomness, float amplitude, int mode) {
                 float d = length(diff);
                 if (d < minD1) {
                     minD2 = minD1;
+                    bestCell2 = bestCell1;
                     minD1 = d;
-                    cellId = hash31(cell);
+                    bestCell1 = cell;
                 } else if (d < minD2) {
                     minD2 = d;
+                    bestCell2 = cell;
                 }
             }
         }
     }
-    // mode: 0=noise/cell, 1=worley1 (F1), 2=worley2 (F2-F1), 3=alligator
-    float v = (mode == 0) ? cellId : ((mode == 2) ? (minD2 - minD1) : minD1);
-    return saturate(v * max(amplitude, 0.0f));
+    // Arnold cell_noise pattern enum:
+    // 0=noise1, 1=noise2, 2=cell1, 3=cell2, 4=worley1, 5=worley2, 6=alligator
+    if (pattern == 2 || pattern == 0) {
+        float keep = hash31(bestCell1 + int3(19, 37, 73));
+        if (density < 0.9999f && keep > density) return 0.0f;
+        return hash31(bestCell1);
+    }
+    if (pattern == 3 || pattern == 1) {
+        float keep = hash31(bestCell2 + int3(19, 37, 73));
+        if (density < 0.9999f && keep > density) return 0.0f;
+        return hash31(bestCell2);
+    }
+    if (pattern == 5) {
+        return saturate(minD2 - minD1);
+    }
+    if (pattern == 6) {
+        return saturate((minD2 - minD1) * 1.25f);
+    }
+    return saturate(minD1);
+}
+
+float evalArnoldCellNoise3D(float3 p, int pattern, int octaves, float lacunarity, float randomness, float amplitude, float density) {
+    int nOct = clamp(octaves, 1, 8);
+    float acc = 0.0f;
+    float norm = 0.0f;
+    float amp = 1.0f;
+    float freq = 1.0f;
+    [loop]
+    for (int i = 0; i < nOct; ++i) {
+        acc += evalCellNoiseSingle(p * freq, randomness, pattern, density) * amp;
+        norm += amp;
+        amp *= 0.5f;
+        freq *= max(lacunarity, 1.0f);
+    }
+    return saturate((acc / max(norm, 1e-5f)) * max(amplitude, 0.0f));
+}
+
+float evalCellNoise3D(float3 p, float randomness, float amplitude, int mode) {
+    return evalArnoldCellNoise3D(p, mode, 1, 1.92f, randomness, amplitude, 1.0f);
 }
 
 // --- Real-Time Per-Pixel 2D Maya/Arnold MayaFractal (infinite resolution, Arnold-compatible fBM) ---
@@ -1053,7 +1092,7 @@ float4 evalWorldProjLayer(
         float4 v3 = projParamVec(pl.worldToProjUv, 3u);
         float3 np = (v3.y == 3 ? float3(baseUv,0) : worldPos) * v0.xyz + v1.xyz + float3(v3.x, v3.x * 0.73f, v3.x * 1.31f);
         float nv = (v2.y > 0.5f)
-            ? evalCellNoise3D(np, v2.x, v2.z, (int)round(v2.w))
+            ? evalArnoldCellNoise3D(np, (int)round(v2.w), (int)round(v0.w), v1.w, v2.x, v2.z, v3.z)
             : evalNoise3D(np, (int)round(v0.w), v1.w, v2.x, v2.z);
         pCol = sampleLut1D(pl.projTexIdx, nv);
         if (v2.y == 0 && v2.w == 1) {
@@ -4045,7 +4084,7 @@ float traceToonShadowFast(float3 origin, float3 dir) {
     return (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 0.0f : 1.0f;
 }
 
-float4 evalToonSurface(RtxMaterial mat, RtxToonData td, float3 worldPos, float3 shadN, float3 geomN, float2 uv, float3 V, float hitT) {
+float4 evalToonSurface(RtxMaterial mat, RtxToonData td, float3 worldPos, float3 shadN, float3 geomN, float2 uv, float2 uv1, float3 V, float hitT) {
     float3 N = normalize(shadN);
     if (dot(N, V) < 0.0f) N = -N;
     float3 gN = geomN;
@@ -4079,7 +4118,10 @@ float4 evalToonSurface(RtxMaterial mat, RtxToonData td, float3 worldPos, float3 
         return float4(max(col, float3(0.0f, 0.0f, 0.0f)), outAlpha);
     }
 
+    const bool hasLayeredStack = (td.toonMode == 1) && (mat.projLayerCount > 0u);
+
     const bool pureFlatUnlit = (td.toonMode == 1)
+        && !hasLayeredStack
         && (td.highlightMix >= 0.999f)
         && (td.highlightSource == 2)
         && (td.highlightFacingTexIdx < 0)
@@ -4097,12 +4139,200 @@ float4 evalToonSurface(RtxMaterial mat, RtxToonData td, float3 worldPos, float3 
     }
 
     float effRough = (td.projTarget == 2 && td.projTexIdx >= 0) ? projSample.r : mat.specRoughness;
+    float2 keyUv = ((mat.flags & 16u) != 0u) ? uv1 : uv;
     float3 keyCol = mat.baseColor;
     if (mat.baseTexIdx >= 0) {
-        keyCol *= sampleMatTex(mat.baseTexIdx, uv).rgb;
+        keyCol *= sampleMatTex(mat.baseTexIdx, keyUv).rgb;
     }
 
     uint count = min(gToonLightCount, 4u);
+
+    // Multi-layer aiLayerRgba GPU toon stack: supports arbitrary ordered layers (midtone + shadow + rim + highlight),
+    // aiAdd/aiMultiply/aiSubtract combiners, UV1 ("mask") ramps, and live per-pixel aiCellNoise specular masks.
+    if (hasLayeredStack) {
+        float3 lDir[4];
+        uint lFlg[4];
+        float4 lCol[4];
+        float lLitNdotL[4];
+        float lShdVis[4];
+        float maxLitNdotL = 0.0f;
+
+        bool stackNeedsLights = false;
+        uint nLayers = min(mat.projLayerCount, 16u);
+        for (uint li = 0u; li < nLayers; ++li) {
+            uint mta = (gProjLayers[mat.projLayerStart + li].flags >> 4u) & 15u;
+            if (mta == 1u || mta == 2u || mta == 5u) {
+                stackNeedsLights = true;
+                break;
+            }
+        }
+        if (stackNeedsLights && count > 0u) {
+            [unroll]
+            for (uint i = 0u; i < 4u; ++i) {
+                if (i >= count) break;
+                float4 df = gToonLightDirFlags[i];
+                float4 cl = gToonLightColorLum[i];
+                float3 L = normalize(df.xyz);
+                uint lf = (uint)(df.w + 0.5f);
+                float ndotl = max(dot(N, L), 0.0f);
+                float shadowVis = 1.0f;
+                if (i == 0u && ndotl > 0.0f && gToonCastShadows != 0u && gToonShadowDensity > 0.0f) {
+                    float3 shdOrig = worldPos + gN * max(2e-3f, hitT * 1.5e-4f) + L * 1e-3f;
+                    float vis = traceToonShadowFast(shdOrig, L);
+                    shadowVis = lerp(1.0f, vis, saturate(gToonShadowDensity));
+                }
+                lDir[i] = L;
+                lFlg[i] = lf;
+                lCol[i] = cl;
+                lLitNdotL[i] = ndotl * shadowVis;
+                lShdVis[i] = shadowVis;
+                maxLitNdotL = max(maxLitNdotL, lLitNdotL[i]);
+            }
+        } else if (stackNeedsLights) {
+            maxLitNdotL = max(dot(N, V), 0.0f);
+        }
+
+        float ndotv = saturate(dot(N, V));
+        float3 result = keyCol;
+
+        [loop]
+        for (uint li = 0u; li < nLayers; ++li) {
+            RtxWorldProjLayer pl = gProjLayers[mat.projLayerStart + li];
+            uint blendOp = pl.flags & 15u;
+            uint maskTypeA = (pl.flags >> 4u) & 15u;
+            bool invertA = ((pl.flags & 256u) != 0u);
+            uint combineOp = (pl.flags >> 9u) & 7u;
+            bool invertB = ((pl.flags & 4096u) != 0u);
+            bool colUv1 = ((pl.flags & 8192u) != 0u);
+            bool maskBUv1 = ((pl.flags & 16384u) != 0u);
+            bool maskBCell = ((pl.flags & 32768u) != 0u);
+            bool hasExtraFacing = ((pl.flags & 65536u) != 0u);
+            bool maskBAlpha = ((pl.flags & 131072u) != 0u);
+
+            float4 v0 = (maskTypeA != 4u) ? projParamVec(pl.worldToProjUv, 0u) : float4(0, 0, 0, -1);
+            float4 v1 = (maskTypeA != 4u) ? projParamVec(pl.worldToProjUv, 1u) : float4(0, 0, 0, 0);
+            float4 v2 = (maskTypeA != 4u) ? projParamVec(pl.worldToProjUv, 2u) : float4(0, 0, 0, 0);
+            float4 v3 = (maskTypeA != 4u) ? projParamVec(pl.worldToProjUv, 3u) : float4(0, 0, 0, 0);
+
+            float maskA = 1.0f;
+            if (maskTypeA == 0u) {
+                maskA = saturate(pl.alpha);
+            } else if (maskTypeA == 1u) {
+                float diffSum = 0.0f;
+                if (count > 0u) {
+                    [loop]
+                    for (uint i = 0u; i < count; ++i) {
+                        if ((lFlg[i] & 1u) != 0u) {
+                            float diffScale = (gToonEnergyConserving != 0u) ? INV_PI : 1.0f;
+                            float u = saturate(lLitNdotL[i] * diffScale * lCol[i].a);
+                            float tone = (pl.projTexIdx >= 0) ? sampleLut1D(pl.projTexIdx, u).r : u;
+                            diffSum += tone * lCol[i].r;
+                        }
+                    }
+                } else {
+                    float u = saturate(max(dot(N, V), 0.0f));
+                    diffSum = (pl.projTexIdx >= 0) ? sampleLut1D(pl.projTexIdx, u).r : u;
+                }
+                maskA = saturate(diffSum * pl.alpha);
+            } else if (maskTypeA == 2u) {
+                float specSum = 0.0f;
+                RtxToonData tmpTd = td;
+                tmpTd.specAnisotropy = v3.z;
+                tmpTd.specRotation = v3.w;
+                float layerRough = (td.projTarget == 2 && td.projTexIdx >= 0) ? projSample.r : pl.outsideVal;
+                if (count > 0u) {
+                    [loop]
+                    for (uint i = 0u; i < count; ++i) {
+                        if ((lFlg[i] & 2u) != 0u && pl.alpha > 0.0f) {
+                            float sVal = evalToonSpecLobe(tmpTd, N, lDir[i], V, layerRough) * lShdVis[i] * lCol[i].a;
+                            float u = saturate(sVal);
+                            float sTone = (pl.projTexIdx >= 0) ? sampleLut1D(pl.projTexIdx, u).r : u;
+                            specSum += sTone * lCol[i].r;
+                        }
+                    }
+                } else if (pl.alpha > 0.0f) {
+                    float sVal = evalToonSpecLobe(tmpTd, N, V, V, layerRough);
+                    float u = saturate(sVal);
+                    specSum = (pl.projTexIdx >= 0) ? sampleLut1D(pl.projTexIdx, u).r : u;
+                }
+                maskA = saturate(specSum * pl.alpha);
+            } else if (maskTypeA == 3u) {
+                maskA = (pl.projTexIdx >= 0) ? sampleLut1D(pl.projTexIdx, ndotv).r : ndotv;
+                maskA = saturate(maskA * pl.alpha);
+            } else if (maskTypeA == 4u) {
+                float2 puv = mul(pl.worldToProjUv, float4(worldPos, 1.0f)).xy;
+                maskA = (pl.projTexIdx >= 0) ? saturate(sampleMatTex(pl.projTexIdx, puv).r) : 0.0f;
+            } else if (maskTypeA == 5u) {
+                float fresnel = 1.0f - ndotv;
+                float edge = 1.0f - clamp(pl.outsideVal, 0.001f, 0.999f);
+                maskA = smoothstep(edge - 0.02f, edge + 0.02f, fresnel) * step(0.001f, maxLitNdotL) * pl.alpha;
+            }
+            if (invertA) {
+                maskA = 1.0f - maskA;
+            }
+            if (hasExtraFacing && !maskBCell) {
+                int efIdx = (int)round(v0.w);
+                if (efIdx >= 0) {
+                    maskA *= sampleLut1D(efIdx, ndotv).r;
+                }
+            }
+
+            float maskB = 1.0f;
+            if (combineOp != 0u) {
+                float2 uvB = maskBUv1 ? uv1 : uv;
+                if (maskBCell) {
+                    float3 np = (abs(v3.y - 3.0f) < 0.5f ? float3(uvB, 0.0f) : worldPos) * v0.xyz + v1.xyz
+                              + float3(v3.x, v3.x * 0.73f, v3.x * 1.31f);
+                    float cn = evalArnoldCellNoise3D(np, (int)round(v0.w), (int)round(v2.w), v1.w, v2.x, v2.z, v2.y);
+                    maskB = (pl.uvMaskTexIdx >= 0) ? sampleLut1D(pl.uvMaskTexIdx, cn).r : cn;
+                } else if (pl.uvMaskTexIdx >= 0) {
+                    float4 ms = sampleMatTex(pl.uvMaskTexIdx, uvB);
+                    maskB = maskBAlpha ? ms.a : ms.r;
+                } else {
+                    maskB = (maskTypeA != 2u && maskTypeA != 5u) ? pl.outsideVal : 1.0f;
+                }
+                if (invertB) {
+                    maskB = 1.0f - maskB;
+                }
+            }
+
+            float mask = maskA;
+            if (combineOp == 1u) mask = maskA * maskB;
+            else if (combineOp == 2u) mask = maskA + maskB;
+            else if (combineOp == 3u) mask = maskA - maskB;
+            else if (combineOp == 4u) mask = maskB - maskA;
+            else if (combineOp == 5u) mask = maskB;
+            else if (combineOp == 6u) mask = max(maskA, maskB);
+            else if (combineOp == 7u) mask = min(maskA, maskB);
+            mask = saturate(mask);
+
+            float3 layerCol = pl.color;
+            if (pl.colorTexIdx >= 0) {
+                layerCol *= sampleMatTex(pl.colorTexIdx, colUv1 ? uv1 : uv).rgb;
+            }
+
+            if (blendOp == 1u) {
+                result = result + layerCol * mask;
+            } else if (blendOp == 2u) {
+                result = lerp(result, result * layerCol, mask);
+            } else if (blendOp == 3u) {
+                result = lerp(result, 1.0f - (1.0f - result) * (1.0f - layerCol), mask);
+            } else if (blendOp == 4u) {
+                result = lerp(result, result - layerCol, mask);
+            } else {
+                result = lerp(result, layerCol, mask);
+            }
+        }
+
+        if (mat.emissionWeight > 0.0f) {
+            result += mat.emissionColor * mat.emissionWeight;
+        }
+        if (td.clampOutput != 0) {
+            result = saturate(result);
+        }
+        return float4(max(result, float3(0.0f, 0.0f, 0.0f)), outAlpha);
+    }
+
     float3 diffAccum = float3(0.0f, 0.0f, 0.0f);
     float3 specAccum = float3(0.0f, 0.0f, 0.0f);
     float maxLitNdotL = 0.0f;
@@ -4672,7 +4902,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             if (bounce == 0u && ((mat.flags & 256u) != 0u)) {
                 RtxToonData td = gToonData[hit.matId];
                 float hitDistFromCam = length(hit.pos - camRayOrig);
-                float4 toonRes = evalToonSurface(mat, td, hit.pos, hit.shadN, hit.geomN, hit.uv, -rayDir, hitDistFromCam);
+                float4 toonRes = evalToonSurface(mat, td, hit.pos, hit.shadN, hit.geomN, hit.uv, hit.uv1, -rayDir, hitDistFromCam);
                 if (toonRes.a < 0.004f) {
                     if (toonTransLayers < maxToonTransLayers + 2u) {
                         ++toonTransLayers;

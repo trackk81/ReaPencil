@@ -11232,7 +11232,7 @@ static void buildRtxMaterialsAndTextures(
         m.transDispersion = std::max(0.0f, p.pbrTransDispersion);
         m.pad2 = 0.0f;
         m.pad3 = 0.0f;
-        if (p.toonMode == 2 && !p.rtxProjLayers.empty()) {
+        if ((p.toonMode == 2 || p.toonMode == 1) && !p.rtxProjLayers.empty()) {
             uint32_t startIdx = static_cast<uint32_t>(allProjLayers.size());
             uint32_t avail = (startIdx < 512u) ? (512u - startIdx) : 0u;
             uint32_t cnt = std::min(static_cast<uint32_t>(p.rtxProjLayers.size()), avail);
