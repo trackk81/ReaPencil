@@ -98,7 +98,7 @@ struct Display {
         }
     };
     UploadTex cpuInput[3];
-    bool lines=false, beforeFx=true;
+    bool shading=true, lines=false, beforeFx=true;
     ComPtr<ID3D12Resource> pencil,imager,viewLutBuf;
     UINT viewLutCap=0;
     void setImager(const Imager& values){
@@ -201,7 +201,7 @@ struct Display {
         D3D12_DESCRIPTOR_RANGE ranges[]={{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,0,0,0},{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,0,0,1},{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,2,4,0,4}};
         D3D12_ROOT_PARAMETER p[3]{};
         p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;p[0].DescriptorTable={3,ranges};
-        p[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;p[1].Constants={0,0,60};
+        p[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;p[1].Constants={0,0,61};
         p[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;p[2].Descriptor={3,0};
         D3D12_ROOT_SIGNATURE_DESC rs={3,p};
         ComPtr<ID3DBlob> blob,err;
@@ -250,14 +250,18 @@ struct Display {
                 float4 data[12];
                 float4 eyeAndTan;
                 float4 cameraY;
+                uint extraFlags;
             }
             #define P(i) data[(i)/4][(i)%4]
             #define RGB(i) float3(P(i),P((i)+1),P((i)+2))
-            float3 composite(float3 c,float2 uv){
+            float4 samplePencil(float2 uv){
                 uint w,h;dst.GetDimensions(w,h);
                 uint2 p=min(uint2(saturate(uv)*float2(w,h)),uint2(w-1,h-1));
                 uint packed=pencil.Load(4*((h-1-p.y)*w+p.x));
-                float4 layer=float4(packed&255,(packed>>8)&255,(packed>>16)&255,packed>>24)/255.;
+                return float4(packed&255,(packed>>8)&255,(packed>>16)&255,packed>>24)/255.;
+            }
+            float3 composite(float3 c,float2 uv){
+                float4 layer=samplePencil(uv);
                 return c*(1-layer.a)+layer.rgb;
             }
             float3 sampleScene(float2 uv){
@@ -393,6 +397,25 @@ struct Display {
                 if(id.x>=w||id.y>=h)return;
                 bool fgHdrOut=((flags&0xC0000000u)==0xC0000000u);
                 float2 uv=(float2(id.x,fgHdrOut?id.y:(h-1-id.y))+0.5)/float2(w,h);
+                if((extraFlags&1u)!=0u){
+                    float4 layer=(flags&4u)?samplePencil(uv):float4(0,0,0,0);
+                    if(flags&0x40000000u){
+                        if((extraFlags&2u)!=0u){
+                            dst[id.xy]=float4(max(0,layer.rgb),saturate(layer.a));
+                        }else{
+                            float3 c=float3(1,1,1)*(1.0-layer.a)+layer.rgb;
+                            dst[id.xy]=float4(max(0,c),1);
+                        }
+                        return;
+                    }
+                    float3 c=float3(1,1,1)*(1.0-layer.a)+layer.rgb;
+                    if(flags&2u)c=mul(float3x3(1.70505,-0.62179,-0.08326,
+                                               -0.13026,1.14080,-0.01055,
+                                               -0.02400,-0.12897,1.15297),c);
+                    c=saturate(c);
+                    dst[id.xy]=float4(lerp(c*12.92,1.055*pow(c,1./2.4)-0.055,step(0.0031308,c)),1);
+                    return;
+                }
                 if(flags&0x10000000){
                     dst[id.xy]=float4(lens((float2(id.xy)+.5)/float2(w,h),1./float2(w,h)),1);
                     return;
@@ -747,7 +770,7 @@ struct Display {
     void compositeOffscreenHdr(
         RtxEngine& e,const RtxInteropFrame& frame,const RtxFrameParams& camera,int time,
         UINT rw,UINT rh,const Path& layer,const CpuFrame& cpuFrame,LiveInk* customInk,
-        bool skipTonemapForExr,std::vector<uint16_t>& outRgba16f,float ssaaScale=1.0f
+        bool skipTonemapForExr,std::vector<uint16_t>& outRgba16f,float ssaaScale=1.0f,bool transparentBg=false
     ){
         flushBurst();
         ensureOffscreen(rw,rh);
@@ -812,7 +835,7 @@ struct Display {
                 dev->CreateShaderResourceView(bound[i]?bound[i]:bound[0],nullptr,cpu);
             }
         }
-        const bool blur=localParams[47]>0;
+        const bool blur=shading&&localParams[47]>0;
         if(blur){
             if(!offFocused){
                 auto rd=offTarget->GetDesc();
@@ -849,6 +872,8 @@ struct Display {
         cmd->SetComputeRoot32BitConstants(1,3,lens,1);
         cmd->SetComputeRoot32BitConstants(1,48,localParams,4);
         cmd->SetComputeRoot32BitConstants(1,8,view,52);
+        const UINT extraFlags=(shading?0u:1u)|((!shading&&transparentBg)?2u:0u);
+        cmd->SetComputeRoot32BitConstant(1,extraFlags,60);
         cmd->Dispatch((rw+7)/8,(rh+7)/8,1);
         if(blur){
             transition(offFocused.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -962,7 +987,7 @@ struct Display {
                 dev->CreateShaderResourceView(bound[i]?bound[i]:bound[0],nullptr,cpu);
             }
         }
-        const bool blur=params[47]>0;
+        const bool blur=shading&&params[47]>0;
         if(blur){
             auto slot=heap->GetCPUDescriptorHandleForHeapStart();
             slot.ptr+=6*stride;
@@ -1004,6 +1029,8 @@ struct Display {
         cmd->SetComputeRoot32BitConstants(1,3,lens,1);
         cmd->SetComputeRoot32BitConstants(1,48,params,4);
         cmd->SetComputeRoot32BitConstants(1,8,view,52);
+        const UINT extraFlags=shading?0u:1u;
+        cmd->SetComputeRoot32BitConstant(1,extraFlags,60);
         cmd->Dispatch((w+7)/8,(h+7)/8,1);
         if(blur){
             // Sharpen, chromatic aberration and bloom must all sample the
@@ -1082,9 +1109,9 @@ struct Display {
         lutSrv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;
         lutSrv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         lutSrv.Buffer.NumElements=viewLutCap;
-        const bool ppTonemapped=(params[0]>=0.5f&&params[9]>=0.5f&&params[10]>=0.5f);
+        const bool ppTonemapped=!shading||(params[0]>=0.5f&&params[9]>=0.5f&&params[10]>=0.5f);
         const UINT finFlags=(acescg?1u:0u)|(ppTonemapped?2u:0u);
-        const float grainAmt=(params[0]>=0.5f&&params[34]>0.0f)?params[34]:0.0f;
+        const float grainAmt=(shading&&params[0]>=0.5f&&params[34]>0.0f)?params[34]:0.0f;
         const float grainSz=std::max(params[35],0.5f);
         auto tr=[&](ID3D12Resource* r,D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to){
             D3D12_RESOURCE_BARRIER b{};

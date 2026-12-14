@@ -7,25 +7,27 @@ static bool locked=true,videoSeek=false;
 static RECT imageArea{};
 static int lineCount=0,requiredLineMode=0;
 static bool lineWaiting=false;
-static bool vectorLines=false,exactLines=false,lines=false,autoSync=true,livePose=true,follow=false,seeking=false;
+static bool vectorLines=false,exactLines=false,shading=true,lines=false,autoSync=true,livePose=true,follow=false,seeking=false;
 static int selectedCamera=0,progress=100,shown=0;
 static std::vector<std::wstring> cameraNames;
 static Path sessionDir;
 static double displayFps=0;
 static std::wstring statusText=L"Loading";
 struct BarLayout {
-    int bw,camW,aspectW,settingsW,renderW;
-    int lineX,camX,aspectX,settingsX,renderX;
+    int bw,shadeW,camW,aspectW,settingsW,renderW;
+    int lineX,shadeX,camX,aspectX,settingsX,renderX;
     int rateX,poseX,autoX,followX,syncX;
     explicit BarLayout(int w){
-        bw=std::clamp(w/8,86,128);
-        camW=std::clamp(w/6,124,210);
-        aspectW=std::clamp(bw,90,126);
-        settingsW=std::clamp(bw-12,76,106);
-        renderW=std::clamp(bw-18,70,96);
+        bw=std::clamp(w/9,86,118);
+        shadeW=std::clamp(w/9,92,114);
+        camW=std::clamp(w/7,108,176);
+        aspectW=std::clamp(w/9,88,112);
+        settingsW=std::clamp(w/11,74,96);
+        renderW=std::clamp(w/12,66,86);
         const int gap=6;
         lineX=w-bw-12;
-        camX=lineX-camW-gap;
+        shadeX=lineX-shadeW-gap;
+        camX=shadeX-camW-gap;
         aspectX=camX-aspectW-gap;
         settingsX=aspectX-settingsW-gap;
         renderX=settingsX-renderW-gap;
@@ -77,6 +79,8 @@ static void drawBar(HWND parent,HDC dc){
     rect(lay.camX,8,lay.camX+lay.camW,36,RGB(49,55,66));
     if(!cameraNames.empty())text(cameraNames[selectedCamera],lay.camX+10,9,lay.camX+lay.camW-28,white);
     text(L"▾",lay.camX+lay.camW-22,9,lay.camX+lay.camW-4,gray);
+    rect(lay.shadeX,8,lay.shadeX+lay.shadeW,36,shading?RGB(24,91,77):RGB(55,60,70));
+    text(shading?L"Shading ON":L"Shading OFF",lay.shadeX,9,lay.shadeX+lay.shadeW,shading?mint:white,true);
     rect(lay.lineX,8,w-12,36,lines?RGB(24,91,77):RGB(55,60,70));
     std::wstring lineLabel=lines?L"Line  GPU":L"Line  OFF";
     if(lines&&vectorLines)lineLabel=lineCount<0?L"Vector error":lineCount<last-first+1?L"Vec "+std::to_wstring(lineCount)+L"/"+std::to_wstring(last-first+1):L"Line  Vector";
@@ -125,7 +129,8 @@ static void controlClick(HWND hwnd,int x,int y,int w){
     }
     if(renderWindow.progress.active)return;
     if(y<39&&x<52)playing=!playing;
-    else if(y<39&&x>=lay.lineX&&x<=w-12)lines=!lines;
+    else if(y<39&&x>=lay.lineX&&x<=w-12){lines=!lines;if(!lines&&!shading)shading=true;}
+    else if(y<39&&x>=lay.shadeX&&x<lay.shadeX+lay.shadeW){shading=!shading;if(!shading&&!lines)lines=true;}
     else if(y<39&&x>=lay.camX&&x<lay.camX+lay.camW){
         HMENU menu=CreatePopupMenu();
         for(int i=0;i<int(cameraNames.size());++i)

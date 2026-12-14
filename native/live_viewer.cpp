@@ -70,7 +70,8 @@ static LRESULT CALLBACK windowProc(HWND h,UINT msg,WPARAM key,LPARAM l){
             playing=false;
             current=std::clamp(from+((key==VK_RIGHT||key=='F')?1:-1),first,last);
         }
-        if(key=='L')lines=!lines;
+        if(key=='L'){lines=!lines;if(!lines&&!shading)shading=true;paintBar(h);}
+        if(key=='S'){shading=!shading;if(!shading&&!lines)lines=true;paintBar(h);}
         if(key=='V'&&!(l&(1LL<<30))){exactLines=false;vectorLines=requiredLineMode==1||!vectorLines;lines=true;}
         if(key=='C'&&!cameraNames.empty())selectedCamera=(selectedCamera+1)%int(cameraNames.size());
         if(key==VK_F2){settingsWindow.toggle();paintBar(h);return 0;}
@@ -823,6 +824,10 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             display.lines=lines;dirty=true;
             log<<"lines "<<lines<<std::endl;
         }
+        if(display.shading!=shading){
+            display.shading=shading;dirty=true;
+            log<<"shading "<<shading<<std::endl;
+        }
         Path layer;
         if(wanted>=0&&inkCamera==selectedCamera&&inkVector==int(vectorLines)&&inkVersion>=0)
             layer=dir/("ink"+std::to_string(inkVersion))/std::to_string(sharedInk?first:current);
@@ -1130,7 +1135,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                     UINT rcw=0,rch=0,rdw=0,rdh=0,rvw=0,rvh=0;
                     RtxInteropFrame rFrame{};
 
-                    if(useRrMode&&cameraCut){
+                    if(shading&&useRrMode&&cameraCut){
                         // Prime DLSS-RR temporal history on first frame or after a camera cut.
                         for(int wu=0;wu<3;++wu){
                             pumpUi();
@@ -1143,24 +1148,25 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                         }
                     }
 
+                    const uint32_t frameTargetSpp=shading?targetSpp:1u;
                     uint32_t doneSpp=0u;
-                    while(doneSpp<targetSpp){
+                    while(doneSpp<frameTargetSpp){
                         pumpUi();
                         if(rp.cancelRequested||quit)break;
-                        const uint32_t step=std::min(maxChunk,targetSpp-doneSpp);
-                        const bool isFirst=(doneSpp==0u)&&!(useRrMode&&cameraCut);
-                        const bool isFinal=(doneSpp+step>=targetSpp);
+                        const uint32_t step=std::min(maxChunk,frameTargetSpp-doneSpp);
+                        const bool isFirst=(doneSpp==0u)&&!(shading&&useRrMode&&cameraCut);
+                        const bool isFinal=(doneSpp+step>=frameTargetSpp);
                         rfp.sppThisFrame=step;
                         rfp.forceResetAccum=isFirst;
                         // Run OIDN High / final denoiser ONLY ONCE on the final chunk for maximum speed!
-                        rfp.enableDenoise=(useRrMode||isFinal)&&(effDenoise!=0u);
+                        rfp.enableDenoise=shading&&(useRrMode||isFinal)&&(effDenoise!=0u);
                         rfp.denoiseMode=rfp.enableDenoise?effDenoise:0u;
                         require(engine.renderFrame(rfp,look.lights,intW,intH,0,0,rColor,rcw,rch,rDepth,rdw,rdh,&rVol,&rvw,&rvh,&rFrame));
                         doneSpp+=step;
                         rp.doneSpp=doneSpp;
-                        rp.fraction=(double(fi)+double(doneSpp)/double(targetSpp))/double(totalFrames);
+                        rp.fraction=(double(fi)+double(doneSpp)/double(frameTargetSpp))/double(totalFrames);
                         rp.statusLine=L"Rendering Frame "+std::to_wstring(fi+1)+L" / "+std::to_wstring(totalFrames)
-                                     +L"  (t="+std::to_wstring(f)+L" · "+std::to_wstring(doneSpp)+L"/"+std::to_wstring(targetSpp)+L" SPP)"+fmtEta(rp.fraction);
+                                     +L"  (t="+std::to_wstring(f)+L" · "+std::to_wstring(doneSpp)+L"/"+std::to_wstring(frameTargetSpp)+L" SPP)"+fmtEta(rp.fraction);
                         renderWindow.refresh();
                         shown=f;
                         paintBar(hwnd);
@@ -1199,17 +1205,32 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
 
                     Display::CpuFrame rCpu{rColor,rcw,rch,rDepth,rdw,rdh,rVol,rvw,rvh};
                     const float ssaaScale=float(intW)/float(std::max(outW,1u));
+                    const bool transparentBg=!shading&&(cfg.format!=2u);
                     display.compositeOffscreenHdr(engine,rFrame,compCam,f,intW,intH,frameLayer,rCpu,customInk.get(),
-                                                  cfg.format==1u,rawHdr16f,ssaaScale);
+                                                  cfg.format==1u,rawHdr16f,ssaaScale,transparentBg);
                     unpackAndResampleHdr(rawHdr16f.data(),intW,intH,outW,outH,hdrFloat);
 
                     const bool ppTonemapped=(display.params[0]>=0.5f&&display.params[9]>=0.5f&&display.params[10]>=0.5f);
-                    const ViewLut* exportLut=(!ppTonemapped&&viewLut.enabled)?&viewLut:nullptr;
+                    const ViewLut* exportLut=(shading&&!ppTonemapped&&viewLut.enabled)?&viewLut:nullptr;
                     if(cfg.format==1u){
                         auto outFile=buildFrameOutputPath(cfg.outputPath,f,cfg.padding,cfg.outputMode,cfg.format);
                         saveExrHalf(outFile,hdrFloat.data(),outW,outH,acescg);
                         rp.lastWrittenFile=outFile;
                     }else if(cfg.format==0u){
+                        if(transparentBg){
+                            const size_t pxCount=size_t(outW)*outH;
+                            for(size_t pi=0;pi<pxCount;++pi){
+                                float a=hdrFloat[pi*4u+3u];
+                                if(a>1e-5f){
+                                    float invA=1.0f/a;
+                                    hdrFloat[pi*4u+0u]*=invA;
+                                    hdrFloat[pi*4u+1u]*=invA;
+                                    hdrFloat[pi*4u+2u]*=invA;
+                                }else{
+                                    hdrFloat[pi*4u+0u]=hdrFloat[pi*4u+1u]=hdrFloat[pi*4u+2u]=0.0f;
+                                }
+                            }
+                        }
                         linearHdrToSrgbBgra8(hdrFloat.data(),outW,outH,acescg,bgra8,exportLut);
                         auto outFile=buildFrameOutputPath(cfg.outputPath,f,cfg.padding,cfg.outputMode,cfg.format);
                         savePngWic(outFile,bgra8.data(),outW,outH);
@@ -1592,10 +1613,10 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                 fps=rendered/std::chrono::duration<double>(end-begin).count();begin=end;rendered=0;
                 if(report++<60)log<<"present "<<fps<<" fps revision "<<revision<<std::endl;
             }
-        }else pausedSamples+=int(stepSpp);
+        }else pausedSamples+=shading?int(stepSpp):int(renderSettings.pausedTargetSamples);
         std::wostringstream title;
         title<<L"ReaPencil Live   |   "<<current<<L" / "<<last<<L"    "<<std::fixed<<std::setprecision(1)<<fps
-             <<L" fps   |   Space "<<(playing?L"Pause":L"Play")<<L"   ·   L Line   ·   C Camera   ·   D/F Step   ·   F2 Settings   ·   F9 Render   ·   "<<(limit?L"Scene FPS":L"Uncapped");
+             <<L" fps   |   Space "<<(playing?L"Pause":L"Play")<<L"   ·   S Shading   ·   L Line   ·   C Camera   ·   D/F Step   ·   F2 Settings   ·   F9 Render   ·   "<<(limit?L"Scene FPS":L"Uncapped");
         static std::wstring lastTitle;
         if(title.str()!=lastTitle){
             lastTitle=title.str();

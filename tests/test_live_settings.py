@@ -204,6 +204,39 @@ class LiveViewerSettingsContractTests(unittest.TestCase):
         self.assertIn('DXGI_PRESENT_ALLOW_TEARING', display)
         self.assertIn('THREAD_PRIORITY_HIGHEST', display)
 
+    def test_shading_and_line_two_toggle_buttons_and_line_only_mode(self):
+        controls = (ROOT / 'native' / 'live_controls.h').read_text(encoding='utf8')
+        display = (ROOT / 'native' / 'live_display.h').read_text(encoding='utf8')
+        viewer = (ROOT / 'native' / 'live_viewer.cpp').read_text(encoding='utf8')
+
+        for token in (
+            'shading=true,lines=false',
+            'shadeW',
+            'shadeX',
+            'L"Shading ON"',
+            'L"Shading OFF"',
+            'if(!lines&&!shading)shading=true;',
+            'if(!shading&&!lines)lines=true;',
+        ):
+            self.assertIn(token, controls)
+
+        for token in (
+            'bool shading=true, lines=false, beforeFx=true;',
+            'p[1].Constants={0,0,61};',
+            'uint extraFlags;',
+            'float4 samplePencil(float2 uv)',
+            'if((extraFlags&1u)!=0u)',
+            'bool transparentBg=false',
+        ):
+            self.assertIn(token, display)
+
+        for token in (
+            "if(key=='S'){shading=!shading;if(!shading&&!lines)lines=true;paintBar(h);}",
+            'if(display.shading!=shading)',
+            'const bool transparentBg=!shading&&(cfg.format!=2u);',
+        ):
+            self.assertIn(token, viewer)
+
 
 if __name__ == '__main__':
     unittest.main()

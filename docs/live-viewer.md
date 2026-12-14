@@ -13,7 +13,8 @@ Maya 2025에서 RTX를 켜고 원근 카메라 패널을 선택한 다음 **ReaP
 | Settings | `F2`로도 열거나 닫습니다. 업스케일러(NVIDIA DLSS / AMD FSR / Intel XeSS), 내부 해상도(`Native 100%`, `DLAA 100%`, `Quality 67%`, `Balanced 58%`, `Perf 50%`, `Ultra 33%`), 디노이저(`DLSS-RR`, `Hybrid + OIDN`, `GPU A-Trous`, `Off`), 프레임당 샘플(`1–16 SPP`), 정지 누적 목표 샘플(`1–256 SPP`), 재생 레이 품질(`Full Rays / Fast Rays`), 재생 프레임 생성(`Off / Auto / 2x–6x`, RTX 40·50 DLSS-FG 및 AMD FSR-FG 지원)을 실시간으로 변경할 수 있습니다. |
 | 카메라 이름 | 캐시 생성 시 기록한 원근 카메라 중 하나를 선택합니다. C로 순환합니다. Maya 패널 카메라는 바뀌지 않습니다. |
 | Render ratio | 기본값입니다. 창을 늘리면 여백을 두고 렌더 비율을 유지합니다. Free ratio를 선택하면 창 전체로 늘립니다. |
-| Line | 버튼이나 L로 라인을 켜거나 끕니다. 처음에는 OFF이며 켜면 기본으로 GPU를 사용합니다. |
+| Shading | 버튼이나 S로 쉐이딩 표시를 켜거나 끕니다. 기본값은 ON이며, OFF로 끄면 라인만 표시(라이브 뷰어·MP4는 흰 배경, PNG/EXR 렌더는 투명 배경 알파 출력)합니다. |
+| Line | 버튼이나 L로 라인을 켜거나 끕니다. 기본값은 OFF이며, 켜면 쉐이딩과 함께 기본 GPU 라인이 합성됩니다. |
 | Scene FPS / Uncapped | 하단에서 클릭하면 Maya의 재생 FPS 제한과 최대 속도 재생을 전환합니다. |
 | Pose | 현재 포즈에 영향을 주는 키나 컨트롤러를 수정하면 해당 포즈를 먼저 보여 줍니다. Follow가 꺼져 있고 다른 구간의 키만 바꾸면 재생 위치를 유지한 채 그 구간을 갱신합니다. 기본값은 ON입니다. |
 | Auto | 편집이 약 0.65초 멈추면 변경 구간을 순차 평가합니다. 기본값은 ON입니다. |
