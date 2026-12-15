@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -252,6 +253,19 @@ struct RtxGeometryGroup {
     std::vector<uint32_t> opaqueTriMats;      // material index per opaque triangle
     std::vector<uint32_t> nonOpaqueIndices;   // alpha-cutout or transparent glass triangles
     std::vector<uint32_t> nonOpaqueTriMats;   // material index per non-opaque triangle
+
+    // Optional read-only vertex span into the Live scene cache. The shared
+    // owner holds the mapping through the last upload, including rebuilds.
+    std::shared_ptr<const RtxVertex> mapped;
+    size_t mappedCount = 0;
+    size_t vertexCount() const { return mapped ? mappedCount : vertices.size(); }
+    const RtxVertex* vertexData() const { return mapped ? mapped.get() : vertices.data(); }
+    void makeVerticesWritable() {
+        if (!mapped) return;
+        vertices.assign(mapped.get(), mapped.get() + mappedCount);
+        mapped.reset();
+        mappedCount = 0;
+    }
 };
 
 struct RtxInstanceMesh {

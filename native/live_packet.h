@@ -37,19 +37,44 @@ struct Stream {
         if(reading)v.resize(size_t(n));
         bytes(v.data(),n*sizeof(typename V::value_type));
     }
-    void group(RtxGeometryGroup& g) {
-        vec(g.vertices);vec(g.opaqueIndices);vec(g.opaqueTriMats);
+    // Static groups may borrow the vertex array from a mapped base file.
+    // Indices and material spans remain editable. The on-disk ABI is unchanged.
+    std::shared_ptr<const uint8_t> mapping;
+    size_t mappedSize=0;
+    uint64_t borrowedBytes=0;
+    void group(RtxGeometryGroup& g, bool fixed=false) {
+        if(reading && fixed && mapping) {
+            uint64_t count=0;pod(count);
+            const auto offset=static_cast<size_t>(file.tellg());
+            if(offset>mappedSize || count>(mappedSize-offset)/sizeof(RtxVertex) ||
+               count>(1ull<<33)/sizeof(RtxVertex) || offset%alignof(RtxVertex))
+                throw std::runtime_error("Invalid mapped vertex span");
+            g.vertices.clear();g.mapped.reset();g.mappedCount=size_t(count);
+            if(count){
+                g.mapped=std::shared_ptr<const RtxVertex>(mapping,
+                    reinterpret_cast<const RtxVertex*>(mapping.get()+offset));
+                borrowedBytes+=count*sizeof(RtxVertex);
+                file.seekg(std::streamoff(count*sizeof(RtxVertex)),std::ios::cur);
+            }
+        } else if(!reading && g.mapped) {
+            uint64_t count=g.vertexCount();pod(count);
+            file.write(reinterpret_cast<const char*>(g.vertexData()),count*sizeof(RtxVertex));
+        } else {
+            if(reading){g.mapped.reset();g.mappedCount=0;}
+            vec(g.vertices);
+        }
+        vec(g.opaqueIndices);vec(g.opaqueTriMats);
         vec(g.nonOpaqueIndices);vec(g.nonOpaqueTriMats);
     }
     void base(RtxSceneUpload& u) {
-        group(u.groupBoth);group(u.groupShadowOnly);group(u.groupPrimaryOnly);
+        group(u.groupBoth,true);group(u.groupShadowOnly,true);group(u.groupPrimaryOnly,true);
         group(u.dynGroupBoth);group(u.dynGroupShadowOnly);group(u.dynGroupPrimaryOnly);
         uint64_t n=u.instanceMeshes.size();pod(n);
         if(n>1000000)throw std::runtime_error("Bad instance count");
         if(reading)u.instanceMeshes.resize(n);
         for(auto& m:u.instanceMeshes) {
             auto offset=m.extGeom?m.extMatBase:0u;pod(offset);
-            group(m.extGeom?const_cast<RtxGeometryGroup&>(*m.extGeom):m.geom);
+            group(m.extGeom?const_cast<RtxGeometryGroup&>(*m.extGeom):m.geom,true);
             if(reading && offset) {
                 for(auto& i:m.geom.opaqueTriMats)i+=offset;
                 for(auto& i:m.geom.nonOpaqueTriMats)i+=offset;

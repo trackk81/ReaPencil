@@ -136,7 +136,9 @@ struct ObjectEdits {
                         }
                         if(p.instance==~0u && low<=high){
                             uint32_t start=low;
-                            for(unsigned j=0;j<p.group;++j)start+=uint32_t(groups[j]->vertices.size());
+                            for(unsigned j=0;j<p.group;++j)start+=uint32_t(groups[j]->vertexCount());
+                            if(high>=source.vertexCount())throw std::runtime_error("Invalid retired vertex span");
+                            source.makeVerticesWritable();
                             retired.push_back({start,high-low+1});
                             for(unsigned j=low;j<=high;++j)source.vertices[j].pos[0]=std::numeric_limits<float>::quiet_NaN();
                         }

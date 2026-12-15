@@ -95,6 +95,7 @@
 #include <maya/MViewport2Renderer.h>
 
 #include "gpu_ink.h"
+#include "proxy_mesh.h"
 
 using namespace MHWRender;
 
@@ -945,7 +946,9 @@ static bool gRtxInitTried = false;
 static bool gRtxActiveThisFrame = false;
 // The RTX composite normally skips Maya mesh draws. After a smooth topology
 // change VP2 must rebuild its selection buffers before the next pick.
-static bool gRtxRefreshPickGeometry = false;
+// Refresh pick buffers for the affected meshes only. A whole-scene VP2
+// pass here also asks MtoA to load the stand-ins a second time.
+static MSelectionList gRtxPickMeshes;
 static reatoon_rtx::RtxEngine gRtxEngine;
 static unsigned gWaveMode = 0;
 extern "C" __declspec(dllexport) void rp_toon_wave_mode(unsigned mode) {
@@ -5131,6 +5134,12 @@ public:
         return static_cast<MDisplayMode>(m);
     }
     MClearOperation& clearOperation() override { return mClearOperation; }
+};
+
+class SmoothPickPass : public StandardScenePass {
+public:
+    SmoothPickPass() : StandardScenePass("ReaPencil_smoothPick") {}
+    const MSelectionList* objectSetOverride() override { return &gRtxPickMeshes; }
 };
 
 class BaseNonToonPass : public MSceneRender {
@@ -9324,7 +9333,7 @@ static bool extractMeshToRtxGroup(
 
     // O(1) flat-array vertex welding across shared smooth (vid, nid, uid, uid1) corners:
     // cuts smooth dynamic/static vertex counts, CPU deform scatter, and PCIe upload by ~4x with zero hash overhead!
-    struct WeldKey { int32_t nid; int32_t uid; int32_t uid1; };
+    struct WeldKey { int32_t nid, uid, uid1, previous; };
     static std::vector<int32_t> sFirstEmit;
     static std::vector<WeldKey> sEmitKeys;
     sFirstEmit.assign(nPts, -1);
@@ -9366,16 +9375,19 @@ static bool extractMeshToRtxGroup(
         }
         if (usedNid >= 0) {
             int32_t existing = sFirstEmit[static_cast<size_t>(vid)];
-            if (existing >= 0) {
+            // Reuse both sides of a UV seam or hard edge. Keep UV and normal
+            // IDs distinct even for equal values so later edits remain local.
+            for (int probe=0; existing>=0 && probe<8; ++probe) {
                 const WeldKey& ek = sEmitKeys[static_cast<size_t>(existing)];
                 if (ek.nid == usedNid && ek.uid == usedUid && ek.uid1 == usedUid1) {
                     return startVertOffset + static_cast<uint32_t>(existing);
                 }
+                existing = ek.previous;
             }
         }
         const uint32_t newLocal = static_cast<uint32_t>(sEmitKeys.size());
-        sEmitKeys.push_back({ usedNid, usedUid, usedUid1 });
-        if (usedNid >= 0 && sFirstEmit[static_cast<size_t>(vid)] < 0) {
+        sEmitKeys.push_back({ usedNid, usedUid, usedUid1, sFirstEmit[static_cast<size_t>(vid)] });
+        if (usedNid >= 0) {
             sFirstEmit[static_cast<size_t>(vid)] = static_cast<int32_t>(newLocal);
         }
         const float* pp = &wPtsPtr[static_cast<size_t>(vid) * 3u];
@@ -11164,9 +11176,15 @@ static std::vector<reatoon_rtx::RtxLight> resolvedRtxLights() {
 
     return rtxLights;
 }
+// Extra materials are indexed from the end of the bucket array. Keep
+// their original indices and opacity/transmission flags on incremental edits.
+static std::vector<reatoon_rtx::RtxMaterial> gRtxExtraMaterials;
+static std::vector<reatoon_rtx::RtxToonData> gRtxExtraToon;
+static size_t gRtxExtraStart = 0;
 static void buildRtxMaterialsAndTextures(
     std::vector<reatoon_rtx::RtxMaterial>& outMaterials,
-    std::vector<reatoon_rtx::RtxTextureUpload>& outTextures
+    std::vector<reatoon_rtx::RtxTextureUpload>& outTextures,
+    bool incremental = false
 ) {
     outMaterials.clear();
     outMaterials.reserve(gActiveBuckets.size() + 32);
@@ -11281,6 +11299,10 @@ static void buildRtxMaterialsAndTextures(
             }
         }
         gRtxActiveToonData.push_back(td);
+    }
+    if (incremental && outMaterials.size() == gRtxExtraStart) {
+        outMaterials.insert(outMaterials.end(), gRtxExtraMaterials.begin(), gRtxExtraMaterials.end());
+        gRtxActiveToonData.insert(gRtxActiveToonData.end(), gRtxExtraToon.begin(), gRtxExtraToon.end());
     }
     if(gLiveCapture) gViewerLook.layers=allProjLayers;
     else if (!allProjLayers.empty()) {
@@ -11710,7 +11732,7 @@ static bool syncRtxSceneFromMaya(
         auto tMatStart = std::chrono::steady_clock::now();
         std::vector<reatoon_rtx::RtxMaterial> mats;
         std::vector<reatoon_rtx::RtxTextureUpload> texs;
-        buildRtxMaterialsAndTextures(mats, texs);
+        buildRtxMaterialsAndTextures(mats, texs, true);
         appendLiveMeshLightMaterials(mats);
         if (gRtxEngine.updateMaterials(mats, texs)) {
             auto tMatEnd = std::chrono::steady_clock::now();
@@ -11779,7 +11801,10 @@ static bool syncRtxSceneFromMaya(
             } else {
                 readVisFlagsCached(ent, v, pv, cs);
                 sm = v ? readSmoothSigFast(ent) : 0;
-                if (sm != ent.lastSmoothSig) gRtxRefreshPickGeometry = true;
+                if (!gLiveCapture && sm != ent.lastSmoothSig &&
+                    (!hasIsoFilter || isPathInIsoKeys(ent.dagPath, isoKeys))) {
+                    gRtxPickMeshes.add(ent.dagPath);
+                }
                 ent.lastSmoothSig = sm;
             }
             // Already-bound dynamic & rigid-instanced meshes handle animated visibility toggles in-place via 0.02ms
@@ -11883,7 +11908,7 @@ static bool syncRtxSceneFromMaya(
         auto tMatStart = std::chrono::steady_clock::now();
         std::vector<reatoon_rtx::RtxMaterial> mats;
         std::vector<reatoon_rtx::RtxTextureUpload> texs;
-        buildRtxMaterialsAndTextures(mats, texs);
+        buildRtxMaterialsAndTextures(mats, texs, true);
         appendLiveMeshLightMaterials(mats);
         if (gRtxEngine.updateMaterials(mats, texs)) {
             auto tMatEnd = std::chrono::steady_clock::now();
@@ -12323,6 +12348,7 @@ static bool syncRtxSceneFromMaya(
     if (gRtxUploadedHasAnyMesh && gRtxHasBaseLayout && !gRtxBaseStaticMeshes.empty()
         && gRtxUploadedProxyRev == gRtxProxyRevision
         && gRtxUploadedMeshLightSig == curMeshLightSig
+        && (gRtxExtraMaterials.empty() || gRtxExtraStart == gActiveBuckets.size())
         && !(gRtxUploadedHasIso && !hasIsoFilter)) {
         const unsigned curNonToonCount = gHasNonToonObjects ? gNonToonObjects.length() : 0u;
         bool canUseFastBase = (curNonToonCount == gRtxBaseNonToonCount)
@@ -12354,7 +12380,7 @@ static bool syncRtxSceneFromMaya(
         if (canUseFastBase) {
             std::vector<reatoon_rtx::RtxMaterial> mats;
             std::vector<reatoon_rtx::RtxTextureUpload> texs;
-            buildRtxMaterialsAndTextures(mats, texs);
+            buildRtxMaterialsAndTextures(mats, texs, true);
             appendLiveMeshLightMaterials(mats);
 
             auto isBucketNonOpaque = [&](int bIdx) -> bool {
@@ -12649,14 +12675,12 @@ static bool syncRtxSceneFromMaya(
                         const size_t off = dstGrp.opaqueIndices.size();
                         dstGrp.opaqueIndices.resize(off + c.opaqueIndices.size());
                         for (size_t ii = 0; ii < c.opaqueIndices.size(); ++ii) dstGrp.opaqueIndices[off + ii] = vBase + c.opaqueIndices[ii];
-                        dstGrp.opaqueTriMats.reserve(dstGrp.opaqueTriMats.size() + c.opaqueTriMats.size());
                         for (uint32_t lm : c.opaqueTriMats) dstGrp.opaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                     }
                     if (!c.nonOpaqueIndices.empty()) {
                         const size_t off = dstGrp.nonOpaqueIndices.size();
                         dstGrp.nonOpaqueIndices.resize(off + c.nonOpaqueIndices.size());
                         for (size_t ii = 0; ii < c.nonOpaqueIndices.size(); ++ii) dstGrp.nonOpaqueIndices[off + ii] = vBase + c.nonOpaqueIndices[ii];
-                        dstGrp.nonOpaqueTriMats.reserve(dstGrp.nonOpaqueTriMats.size() + c.nonOpaqueTriMats.size());
                         for (uint32_t lm : c.nonOpaqueTriMats) dstGrp.nonOpaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                     }
                     outBind.key = key;
@@ -12951,7 +12975,8 @@ static bool syncRtxSceneFromMaya(
 
     reatoon_rtx::RtxSceneUpload upload;
     buildRtxMaterialsAndTextures(upload.materials, upload.textures);
-    if(gLiveCapture) gViewerMaterialCount=upload.materials.size();
+    const size_t bucketCount = upload.materials.size();
+    if(gLiveCapture) gViewerMaterialCount=bucketCount;
     // Pre-reserve static buffers to avoid repeated std::vector reallocations on large scenes
     if (gActiveMeshMap.size() > 32) {
         size_t estTris = gActiveMeshMap.size() * 1400u;
@@ -13004,6 +13029,8 @@ static bool syncRtxSceneFromMaya(
         for(auto i=gActiveMeshMap.cbegin();i!=gActiveMeshMap.cend();++i)ordered.push_back(i);
         std::sort(ordered.begin(),ordered.end(),[](auto a,auto b){return a->first<b->first;});
     }
+    size_t totalCachedVerts = 0;
+    for (const auto& item : gRtxMeshGeomCache) totalCachedVerts += item.second.vertices.size();
     auto original=gActiveMeshMap.cbegin();
     for(size_t mi=0;mi<gActiveMeshMap.size();++mi){
         const auto& kv=*(gLiveCapture?ordered[mi]:original++);
@@ -13090,14 +13117,12 @@ static bool syncRtxSceneFromMaya(
                     const size_t off = grp->opaqueIndices.size();
                     grp->opaqueIndices.resize(off + c.opaqueIndices.size());
                     for (size_t ii = 0; ii < c.opaqueIndices.size(); ++ii) grp->opaqueIndices[off + ii] = vBase + c.opaqueIndices[ii];
-                    grp->opaqueTriMats.reserve(grp->opaqueTriMats.size() + c.opaqueTriMats.size());
                     for (uint32_t lm : c.opaqueTriMats) grp->opaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                 }
                 if (!c.nonOpaqueIndices.empty()) {
                     const size_t off = grp->nonOpaqueIndices.size();
                     grp->nonOpaqueIndices.resize(off + c.nonOpaqueIndices.size());
                     for (size_t ii = 0; ii < c.nonOpaqueIndices.size(); ++ii) grp->nonOpaqueIndices[off + ii] = vBase + c.nonOpaqueIndices[ii];
-                    grp->nonOpaqueTriMats.reserve(grp->nonOpaqueTriMats.size() + c.nonOpaqueTriMats.size());
                     for (uint32_t lm : c.nonOpaqueTriMats) grp->nonOpaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                 }
                 outBind.key = kv.first;
@@ -13199,7 +13224,6 @@ static bool syncRtxSceneFromMaya(
                     for (size_t ii = 0; ii < c.opaqueIndices.size(); ++ii) {
                         grp->opaqueIndices[dstOff + ii] = vBase + c.opaqueIndices[ii];
                     }
-                    grp->opaqueTriMats.reserve(grp->opaqueTriMats.size() + c.opaqueTriMats.size());
                     for (uint32_t lm : c.opaqueTriMats) grp->opaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                 }
                 if (!c.nonOpaqueIndices.empty()) {
@@ -13208,7 +13232,6 @@ static bool syncRtxSceneFromMaya(
                     for (size_t ii = 0; ii < c.nonOpaqueIndices.size(); ++ii) {
                         grp->nonOpaqueIndices[dstOff + ii] = vBase + c.nonOpaqueIndices[ii];
                     }
-                    grp->nonOpaqueTriMats.reserve(grp->nonOpaqueTriMats.size() + c.nonOpaqueTriMats.size());
                     for (uint32_t lm : c.nonOpaqueTriMats) grp->nonOpaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                 }
                 RtxBaseStaticRecord rec;
@@ -13240,8 +13263,11 @@ static bool syncRtxSceneFromMaya(
                 }
             } else {
                 // Cap static CPU geometry cache at ~4M verts (~160MB) so 13M+ tri mega-scenes never hoard GBs of duplicate RAM!
-                size_t totalCachedVerts = 0;
-                for (const auto& ck : gRtxMeshGeomCache) totalCachedVerts += ck.second.vertices.size();
+                // Account for replacement, without rescanning thousands of cached meshes.
+                if (itC != gRtxMeshGeomCache.end()) {
+                    totalCachedVerts -= itC->second.vertices.size();
+                    gRtxMeshGeomCache.erase(itC);
+                }
                 reatoon_rtx::RtxGeometryGroup tmpGrp;
                 RtxDynMeshBinding uvBind;
                 if (extractMeshToRtxGroup(
@@ -13270,9 +13296,8 @@ static bool syncRtxSceneFromMaya(
                         gRtxStaticQuickHashes[kv.first] = computeMeshQuickHash(entry.dagPath);
                     }
                     if (totalCachedVerts + localC.vertices.size() <= 4000000u) {
+                        totalCachedVerts += localC.vertices.size();
                         gRtxMeshGeomCache[kv.first] = std::move(localC);
-                    } else {
-                        gRtxMeshGeomCache.erase(kv.first);
                     }
                 }
             }
@@ -13944,6 +13969,9 @@ static bool syncRtxSceneFromMaya(
         gArnoldOptsHandle = MObjectHandle();
         return false;
     }
+    gRtxExtraStart = bucketCount;
+    gRtxExtraMaterials.assign(upload.materials.begin()+bucketCount, upload.materials.end());
+    gRtxExtraToon.assign(gRtxActiveToonData.begin()+bucketCount, gRtxActiveToonData.end());
     gRtxHasUploadFailure = false;
     auto tUpload = std::chrono::steady_clock::now();
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -13958,7 +13986,8 @@ static bool syncRtxSceneFromMaya(
         << "ms sky=" << static_cast<int>(ms(tInit, tSky))
         << "ms extract=" << static_cast<int>(ms(tSky, tExtract))
         << "ms gpuUpload+BVH=" << static_cast<int>(ms(tExtract, tUpload))
-        << "ms staticTris=" << staticTris << " dynTris=" << dynTris
+        << "ms staticVerts=" << (upload.groupBoth.vertices.size()+upload.groupShadowOnly.vertices.size()+upload.groupPrimaryOnly.vertices.size())
+        << " staticTris=" << staticTris << " dynTris=" << dynTris
         << " dynMeshes=" << gRtxDynBindings.size()
         << " instMeshes=" << upload.instanceMeshes.size()
         << " instances=" << upload.instances.size()
@@ -17812,6 +17841,7 @@ class PreviewToonOverride : public MRenderOverride {
         SkyVisDepthPass(12), SkyVisDepthPass(13), SkyVisDepthPass(14), SkyVisDepthPass(15)
     };
     StandardScenePass stdScene{"ReaPencil_scene", false, false};
+    SmoothPickPass smoothPick;
     StandardScenePass stdDefaultMatScene{"ReaPencil_scene_default_mat", false, true};
     StandardScenePass alphaSurface{"ReaPencil_alpha_surface", true, false};
     QuadDrawBgPass quadDrawBg;
@@ -18535,15 +18565,15 @@ public:
                     }
                 }
             }
+            gRtxPickMeshes.clear();
             if ((gHasPbrBuckets || (gHasAiToonBuckets && gRtxHandlesAiToon) || hasProxyOrInstancer || volFogActive) && gRtxEnabled) {
                 gRtxActiveThisFrame = syncRtxSceneFromMaya(panelDest, gFrameIsoActive, gFrameIsoKeys);
             }
-            if (gRtxActiveThisFrame && gRtxRefreshPickGeometry) {
+            if (gRtxActiveThisFrame && gRtxPickMeshes.length()) {
                 // Run the regular shaded and wire passes once. The following
                 // clear + RTX composite replace their pixels, not their pick data.
-                applyBackgroundClear(stdScene);
-                ops.push_back(&stdScene);
-                gRtxRefreshPickGeometry = false;
+                applyBackgroundClear(smoothPick);
+                ops.push_back(&smoothPick);
             }
             // Decide physical Ray-Traced Thin-Lens DOF vs GPU Bokeh Post-DOF:
             //   - Stationary pure RTX PBR scenes -> true physical thin-lens ray-traced DOF in DXR!
@@ -19335,6 +19365,10 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gRtxStaticPoseHashes.clear();
     gRtxStaticQuickHashes.clear();
     gRtxMeshGeomCache.clear();
+    gRtxExtraMaterials.clear();
+    gRtxExtraToon.clear();
+    gRtxExtraStart = 0;
+    gRtxPickMeshes.clear();
     gRtxDynGeomCache.clear();
     gPreviousDisp = {};
     gCachedDirLightPaths.clear();
@@ -20142,6 +20176,32 @@ extern "C" __declspec(dllexport) int rp_toon_rtx_proxy_reuse_asset(const char* a
     if (it == gRtxActiveProxyAssets.end() || it->second.geom.vertices.empty()) return 0;
     gRtxPendingProxyAssets[k] = std::move(it->second);
     return 1;
+}
+
+// A private builder keeps partially read archives out of the active scene.
+// The caller owns it until destroy, including after a failed append/commit.
+extern "C" __declspec(dllexport) RtxProxyAssetData* rp_proxy_create() noexcept {
+    try { return new RtxProxyAssetData; } catch (...) { return nullptr; }
+}
+extern "C" __declspec(dllexport) void rp_proxy_destroy(RtxProxyAssetData* asset) noexcept {
+    delete asset;
+}
+extern "C" __declspec(dllexport) int rp_proxy_append(
+        RtxProxyAssetData* asset, const reatoon_proxy::Mesh* mesh, size_t inputSize) noexcept {
+    if (!asset || !mesh || inputSize!=sizeof(*mesh)) return 0;
+    try { return reatoon_proxy::append(asset->geom, *mesh) ? 1 : 0; }
+    catch (...) { return 0; }
+}
+extern "C" __declspec(dllexport) uint32_t rp_proxy_commit(
+        RtxProxyAssetData* asset, const char* key, const reatoon_rtx::RtxMaterial* mats, uint32_t count) noexcept {
+    if (!asset || !key || !*key || !mats || !count || asset->geom.vertices.empty()) return 0;
+    try {
+        const auto size=uint32_t(asset->geom.vertices.size());
+        asset->key=key;
+        asset->materials.assign(mats,mats+count);
+        gRtxPendingProxyAssets[key]=std::move(*asset);
+        return size;
+    } catch (...) { return 0; }
 }
 
 extern "C" __declspec(dllexport) void rp_toon_rtx_proxy_add_asset(

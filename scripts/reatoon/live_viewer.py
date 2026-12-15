@@ -79,6 +79,7 @@ class Session:
         self.fx_samples = None
         self.fx_fields = None
         self.fx_curves = set()
+        self.fx_animated = {}
         self.ink_active = self.ink_error = self.ink_playing = False
         self.ink_camera = -1
         self.ink_vector = False
@@ -88,6 +89,9 @@ class Session:
         self.render_defaults_sig = None
         self.view_lut_sig = None
         self.style_signature = self.object_slots = None
+        self._hard_edges = False
+        self._stale_edges = set()
+        self.object_paths = set()
         self.ink_done = set()
         self.ink_shared = False
         self.ink_cache_revised = False
@@ -197,7 +201,7 @@ class Session:
         """Keep the existing frame files only for identical animated layouts."""
         import filecmp
         dest = self.scene_dir
-        if not previous or next(previous.glob('variant*'), None) is not None:
+        if not previous or (previous/'still').exists() or next(previous.glob('variant*'), None) is not None:
             return False
         try:
             # Compare actual bytes, not file size or a timestamp. The first
@@ -300,6 +304,55 @@ class Session:
         except (KeyError, RuntimeError, ValueError, TypeError):
             return None
 
+    @staticmethod
+    def _clock_free():
+        # Check all time outputs, including unwarpedTime. Ignore only Maya's
+        # orphan expressions which have no consumers in the scene.
+        if cmds.ls(type=('animCurve', 'cacheFile')):
+            return False
+        if any(cmds.listConnections(node, s=False, d=True) for node in cmds.ls(type='expression')):
+            return False
+        return not any(cmds.nodeType(dst) != 'expression'
+                       for node in cmds.ls(type='time')
+                       for dst in cmds.listConnections(node, s=False, d=True) or [])
+
+    @staticmethod
+    def _static_ass_proxies():
+        # proxy_scene_signature rows for aiStandIn include useFrameExtension
+        # at slot 3. A cache, instancer or file sequence needs normal sampling.
+        return all(len(row) >= 4 and row[1] == 'aiStandIn' and not row[3]
+                   and row[2].lower().endswith(('.ass', '.ass.gz'))
+                   for row in vp._last_proxy_sig or ())
+
+    def _hold_instances(self, root):
+        """Share the camera and static ASS transforms without treating them as baked mesh spans."""
+        if not vp._last_proxy_sig or not self._static_ass_proxies():
+            return False
+        try:
+            stride = int((root/'lineLayout').read_text())
+            if not 320 <= stride <= 16384:
+                return False
+            path = root/f'frame{self.first}'
+            with path.open('rb') as stream:
+                if struct.unpack('<IQ', stream.read(12)) != (0x52505604, len(self.cameras)):
+                    return False
+                stream.seek(len(self.cameras)*stride, 1)
+                vertices, instances = struct.unpack('<QQ', stream.read(16))
+                if vertices or not 0 < instances <= len(vp._last_proxy_sig):
+                    return False
+                # live_packet.h v4 and the Windows RtxInstanceDesc ABI.
+                stream.seek(instances * struct.calcsize('<I12fB3xi'), 1)
+                if stream.read(9) != bytes(8):  # no animated hard edges or extra data
+                    return False
+            # The viewer atomically replaces frame files on pose, key and undo.
+            # Keep the initial packet independent even when frame one changes.
+            temp = root/'instanceHold.tmp'
+            shutil.copyfile(path, temp)
+            temp.replace(root/'instanceHold')
+            return True
+        except (OSError, ValueError, struct.error):
+            return False
+
     def capture(self, reuse=None):
         saved = cmds.currentTime(q=True)
         undo = cmds.undoInfo(q=True, state=True)
@@ -311,7 +364,14 @@ class Session:
             cmds.refresh(suspend=True)
             if saved!=self.first:
                 cmds.currentTime(self.first)
-            vp.sync(True)
+            clock_free = self._clock_free()
+            # Reuse the native buckets from a clean RTX Preview. Membership
+            # rebuilds and any unresolved edits still require a fresh scan.
+            warm = (self.scene_dir is None and vp._last_cpp_sync_sig is not None
+                    and vp._last_include_maya_std and vp._scene_extras_synced
+                    and not (vp._dirty or vp._watchers_stale or vp._drag_nodes)
+                    and (saved == self.first or (clock_free and self._static_ass_proxies())))
+            vp.sync(not warm)
             # The VP2 compiler skips image lighting for scenes without a
             # PBR material. Live still needs its environment/background.
             if not vp._light_tex_nodes and 'aiSkyDomeLight' in cmds.allNodeTypes() and cmds.ls(type='aiSkyDomeLight'):
@@ -351,14 +411,14 @@ class Session:
                     previous = None
                     self.send(4, frame)
                 if frame == self.first:
-                    if (not cmds.ls(type=('animCurve','cacheFile')) and
-                            not any(cmds.nodeType(dst)!='expression' or cmds.listConnections(dst,s=False,d=True)
-                                    for node in cmds.ls(type='time')
-                                    for dst in cmds.listConnections(node+'.outTime',s=False,d=True) or []) and
-                            self._static_line_range(geometry=True,probe=True)):
-                        ((self.scene_dir or self.folder)/'still').write_text(str(round(saved)),encoding='ascii')
-                        self.still_stream=True
-                        break
+                    if clock_free and previous is not None:
+                        baked = self._static_line_range(geometry=True, probe=True)
+                        if baked or self._hold_instances(root):
+                            (root/'still').write_text(str(round(saved)), encoding='ascii')
+                            # Only a fully baked shot can use phase 9 for all
+                            # geometry edits. Instances retain motion bindings.
+                            self.still_stream = baked
+                            break
                     if reuse and self.reuse_motion(reuse):
                         break
                     need = ((self.scene_dir or self.folder) / f'frame{frame}').stat().st_size * (self.last - frame)
@@ -554,7 +614,8 @@ class Session:
         packed = pp.pack_floats(cfg)
         options=(int(vp.lines_before_effects()),int(vp.dof_enabled()))
         from array import array
-        if not self.fx_dirty and self.fx_fields is pp.anim._fields and self.previous_fx is not None:
+        cache_valid = not self.fx_dirty and self.fx_fields is pp.anim._fields and self.previous_fx is not None
+        if cache_valid:
             if (packed, options) == self.previous_fx:
                 return
             # Scrubbing evaluates keyed controls in Maya. The viewer already
@@ -565,30 +626,42 @@ class Session:
                     offset = (int(frame) - self.first) * len(packed)
                     if self.fx_samples[offset:offset+len(packed)] == array('f', packed):
                         self.previous_fx = (packed, options)
+                        self.fx_animated = {key: cfg[key] for key in self.fx_animated}
                         return
-        values = array('f')
-        # Evaluate only animated channels at the cached times without moving the timeline.
-        animated = {}
-        curves = set()
-        for key, paths in pp.anim._fields.items():
-            sources = cmds.keyframe(paths, q=True, name=True) or []
-            if sources:
-                curves.update(sources)
-                animated[key] = paths
-        if animated:
-            for frame in range(self.first, self.last + 1):
-                row = cfg.copy()
-                for key, paths in animated.items():
-                    samples = [cmds.getAttr(plug, time=frame) for plug in paths]
-                    row[key] = samples if len(paths)>1 else samples[0]
-                values.extend(pp.pack_floats(row))
+        count = self.last - self.first + 1
+        if (cache_valid and self.fx_samples is not None
+                and all(cfg[k] == v for k, v in self.fx_animated.items())):
+            # A static slider or colour edit can patch just those columns in
+            # every cached row. Keep the other channels' exact keyed samples.
+            values = self.fx_samples[:]
+            for i, (before, after) in enumerate(zip(self.previous_fx[0], packed)):
+                if before != after:
+                    values[i::len(packed)] = array('f', [after]) * count
+            animated, curves = self.fx_animated, self.fx_curves
         else:
-            values = array('f', packed) * (self.last-self.first+1)
+            values = array('f')
+            animated = {}
+            curves = set()
+            for key, paths in pp.anim._fields.items():
+                sources = cmds.keyframe(paths, q=True, name=True) or []
+                if sources:
+                    curves.update(sources)
+                    animated[key] = paths
+            if animated:
+                for frame in range(self.first, self.last + 1):
+                    row = cfg.copy()
+                    for key, paths in animated.items():
+                        samples = [cmds.getAttr(plug, time=frame) for plug in paths]
+                        row[key] = samples if len(paths)>1 else samples[0]
+                    values.extend(pp.pack_floats(row))
+            else:
+                values = array('f', packed) * count
         self.fx_version += 1
         (self.folder/f'fx{self.fx_version}').write_bytes(values.tobytes())
         self.atomic_text('fxVersion', f'{self.fx_version} {options[0]} {options[1]}')
         self.fx_fields = pp.anim._fields
         self.fx_curves = curves
+        self.fx_animated = {key: cfg[key] for key in animated}
         self.fx_samples = values if animated else None
         self.fx_dirty = False
         self.previous_fx = (packed,options)
@@ -690,6 +763,7 @@ class Session:
             cmds.warning('ReaPencil Live Line: ' + str(error))
         if self.object_slots is None:
             self.object_slots = {}
+            self.object_paths.clear()
             self.motion_kinds={}
             motion=(self.scene_dir or self.folder)/'motionKinds'
             if motion.exists():
@@ -698,6 +772,7 @@ class Session:
             self.requires_view_time = False
             for line in ((self.scene_dir or self.folder)/'objects').read_text(encoding='utf8').splitlines():
                 slot, _, path = line.partition(' ')
+                self.object_paths.add(path)
                 # Maya's VP2 smooth geometry extractor reads the normal context.
                 if not self.requires_view_time and self.motion_kinds.get(int(slot)) == 2:
                     self.requires_view_time = bool(cmds.objExists(path+'.displaySmoothMesh')
@@ -711,6 +786,9 @@ class Session:
         self.atomic_text('lineMode', str(mode))
         self.atomic_text('styleVersion', str(self.style_version))
         self.style_signature = signature
+        self._hard_edges = any(mask & 16 for *_, mask, _angle in struct.iter_unpack('<I6fIf', data))
+        if self._hard_edges:
+            self.shape_dirty.update(self._stale_edges)
         if self.style_version > 3:
             try:
                 (self.folder/f'styles{self.style_version-3}').unlink(missing_ok=True)
@@ -774,6 +852,8 @@ class Session:
                                                 and cmds.getAttr(node+'.useFrameExtension')):
                 return False
         try:
+            if not geometry and ((self.scene_dir or self.folder)/'instanceHold').exists():
+                return True
             stride = int(((self.scene_dir or self.folder)/'lineLayout').read_text())
             if stride < 320 or stride > 16384:
                 return False
@@ -1525,12 +1605,18 @@ class Session:
                 self.reset_ink(patch=True)
             if not self.shape_dirty:
                 return
-        if self.history_dirty or self.smooth_dirty or (not self.still_stream and not self.motion):
+        # Phase 9 moves vertices only. Phase 12 also recaptures the
+        # world-space hard edges, including after a style is re-enabled.
+        refresh_edges = self.still_stream and self._hard_edges
+        if refresh_edges or self.history_dirty or self.smooth_dirty or (not self.still_stream and not self.motion):
             paths=set(self.shape_dirty)
             if self.patch_objects(paths,paths):
                 self.last_shape_sync=time.monotonic()
                 if self.ink_active and self.ink_vector:
                     self.reset_ink(patch=True)
+                return
+            if refresh_edges:
+                self.request_scene('hard-edge geometry')
                 return
         if not self.still_stream or self.ink_cache_revised or self.motion:
             if self.smooth_dirty:
@@ -1576,6 +1662,7 @@ class Session:
         smooth,self.smooth_dirty=self.smooth_dirty,set()
         ((self.scene_dir or self.folder)/'shape.tmp').replace((self.scene_dir or self.folder)/f'shape{self.shape_revision+1}')
         self.shape_revision += 1
+        self._stale_edges.update(paths)
         self.last_shape_sync=time.monotonic()
         if self.ink_camera>=0:
             previous=self.line_snapshot
@@ -1710,11 +1797,13 @@ class Session:
     def sync_view(self):
         if self.focus_dirty:
             self.sync_focus_targets()
-        if self.seek_dirty:
-            self.seek_dirty = False
-            if self.follow:
-                self.seek_revision += 1
-                self.atomic_text('followFrame', f'{self.seek_revision} {round(cmds.currentTime(q=True))}')
+        if not (self.camera_dirty or self.lens_dirty):
+            return
+        # The EXE consumes numbered packets in order and removes each after
+        # reading it. Keep the latest edits dirty until it has caught up,
+        # especially when minimised or when an animated shot needs all keys.
+        if self.camera_revision and (self.folder/f'camera{self.camera_revision}').exists():
+            return
         # Full camera packets already carry the latest lens.
         self.lens_dirty.difference_update(self.camera_dirty)
         for index in tuple(self.lens_dirty):
@@ -1920,7 +2009,8 @@ class Session:
                     self.patch_slots = None
             self.send(6, frame, output)
 
-    def animate(self):
+    def sync_transport(self):
+        """Publish only the latest seek during playback, without evaluating geometry."""
         flags = self.folder / 'settings'
         if flags.exists():
             snapshot = self.folder / 'settings.read'
@@ -1931,6 +2021,13 @@ class Session:
                 self.seek_dirty = True
             elif not self.auto and self.pending:
                 self.update_status(0, 'PAUSED')
+        if self.seek_dirty:
+            if self.follow:
+                self.seek_revision += 1
+                self.atomic_text('followFrame', f'{self.seek_revision} {round(cmds.currentTime(q=True))}')
+            self.seek_dirty = False
+
+    def animate(self):
         self.sync_view()
         self.sync_shapes()
         for code in range(1, 5):
@@ -2261,6 +2358,7 @@ class Session:
                 self.replaced_shapes.add(path)
             if path in topology and self.motion_kinds[slot]==2:
                 self.samples[path]=(self.scene_dir or self.folder,self.revision,slot,self.first)
+        self._stale_edges.difference_update(topology)
         self.direct_mesh.difference_update(paths)
         self.shape_dirty.difference_update(paths)
         self.history_dirty.difference_update(paths)
@@ -2381,6 +2479,10 @@ class Session:
             self.busy=False
         if old:
             self.retired_scenes.append(old)
+        # Camera packets live outside the versioned scene directories. A
+        # queued override for an old index must not mask this new capture.
+        if self.camera_revision and (self.folder/f'camera{self.camera_revision}').exists():
+            self.send_camera(-1)
         self.camera_dirty.clear()
         self.lens_dirty.clear()
         self.camera_overrides.clear()
@@ -2396,6 +2498,7 @@ class Session:
         self.members=members
         self.smooth_dirty.clear()
         self.revision=self.shape_revision=0
+        self._stale_edges.clear()
         self.shape_dirty.clear()
         self.history_dirty.clear()
         self.lighting_changed=self.finish_drag=self.changed=self.reconnect=False
@@ -2648,7 +2751,9 @@ class Session:
         self.transform_state={}
         self.transform_pending={}
         self.member_ids={i for _,i in self.members}
-        for name in self.object_slots or {}:
+        # object_slots contains both shapes and their parent aliases. Register
+        # once per exported shape and walk its ancestors only from that path.
+        for name in self.object_paths:
             try:
                 dag = om.MSelectionList().add(name).getDagPath(0)
                 shape = dag.node()
@@ -2743,6 +2848,12 @@ class Session:
                 cmds.warning(path.read_text(errors='replace')[-600:] if path.exists() else 'Live Viewer failed')
             self.close()
             return
+        # During Maya playback the viewer already owns the cached frames.
+        # A seek is safe here, even while geometry work is paused.
+        try:
+            self.sync_transport()
+        except (OSError, RuntimeError, ValueError) as exc:
+            cmds.warning('ReaPencil Live Follow: ' + str(exc))
         if self.busy or cmds.play(q=True, state=True):
             return
         try:
@@ -2916,8 +3027,20 @@ class Session:
             _session = None
 
 
+def _perspective_shape(camera):
+    path = om.MSelectionList().add(camera).getDagPath(0)
+    if path.node().hasFn(om.MFn.kTransform):
+        path.extendToShape()
+    if not path.node().hasFn(om.MFn.kCamera) or om.MFnCamera(path).isOrtho():
+        raise RuntimeError('ReaPencil Live: Select a perspective camera.')
+    return path.fullPathName()
+
+
 def launch(panel, camera, first, last, width, height, test=False):
     global _session
+    # Normalize a public caller's camera transform to the shape IDs used by
+    # camera_list before replacing any working session.
+    camera = _perspective_shape(camera)
     if _session:
         _session.close()
     _session = Session(panel, camera, first, last, width, height)
@@ -2931,9 +3054,10 @@ def launch(panel, camera, first, last, width, height, test=False):
 
 def show():
     from maya.api import OpenMayaUI
-    panel = cmds.getPanel(withFocus=True)
-    if panel not in cmds.getPanel(type='modelPanel'):
-        panel = next(p for p in cmds.getPanel(visiblePanels=True) if p in cmds.getPanel(type='modelPanel'))
+    from .view_scope import active_model_panel
+    panel = active_model_panel()
+    if not panel:
+        raise RuntimeError('ReaPencil Live: Open a perspective viewport.')
     view = OpenMayaUI.M3dView.getM3dViewFromModelPanel(panel)
     camera = view.getCamera().fullPathName()
     first, last = (int(cmds.playbackOptions(q=True, **{field: True})) for field in ('minTime', 'maxTime'))

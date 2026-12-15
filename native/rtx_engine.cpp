@@ -4013,6 +4013,11 @@ struct RtxEngine::Impl {
         return true;
     }
 
+    // DX12 resource widths and CopyBufferRegion offsets are 64 bit. Our
+    // shader address math is unsigned 32 bit. Leave the last page unused,
+    // and let the adapter decide whether a large committed buffer fits.
+    static constexpr uint64_t kMaxBufBytes = (1ull << 32) - 4096ull;
+
     void writeBufferSrv(uint32_t slot, ID3D12Resource* res, uint32_t count, uint32_t stride) {
         D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
         d.Format = DXGI_FORMAT_UNKNOWN;
@@ -5102,13 +5107,13 @@ struct RtxEngine::Impl {
         uint64_t curTris = 0ull;
 
         auto planGroup = [&](const RtxGeometryGroup* grp, uint8_t mask, bool isDynamic, int32_t instMeshIdx, uint32_t matBase) {
-            if (!grp || grp->vertices.empty()) return;
+            if (!grp || !grp->vertexCount()) return;
             GroupSpan sp;
             sp.grp = grp;
             sp.vBase = static_cast<uint32_t>(curVerts);
             sp.matBase = matBase;
             spans.push_back(sp);
-            curVerts += grp->vertices.size();
+            curVerts += grp->vertexCount();
 
             auto planPart = [&](const std::vector<uint32_t>& idxList, const std::vector<uint32_t>& matList, bool isOpaque) {
                 if (idxList.size() < 3 || matList.empty()) return;
@@ -5116,7 +5121,10 @@ struct RtxEngine::Impl {
                 // Chunk huge static groups (>2M tris) into ~2M-tri BLAS slices:
                 // keeps VB/IB/TriMat layout 100% identical while slashing peak BLAS scratch & per-delete refit/rebuild cost!
                 const size_t kMaxStaticBlasTris = 2000000u;
-                const bool doChunk = (!isDynamic && instMeshIdx < 0 && totalTris > kMaxStaticBlasTris);
+                // A stand-in can be much larger than the regular mesh chunks.
+                // Each instance already maps to a list of parts, including the
+                // triangle base for each part. Bound its peak build scratch too.
+                const bool doChunk = !isDynamic && totalTris > kMaxStaticBlasTris;
                 const size_t stepTris = doChunk ? kMaxStaticBlasTris : totalTris;
                 for (size_t tOff = 0; tOff < totalTris; tOff += stepTris) {
                     const size_t tCnt = std::min(stepTris, totalTris - tOff);
@@ -5132,7 +5140,7 @@ struct RtxEngine::Impl {
                         }
                     } else {
                         minV = sp.vBase;
-                        maxV = sp.vBase + static_cast<uint32_t>(grp->vertices.size());
+                        maxV = sp.vBase + static_cast<uint32_t>(grp->vertexCount());
                     }
                     SubGeom sg = {};
                     sg.firstIndex = static_cast<uint32_t>(curIndices + tOff * 3u);
@@ -5173,6 +5181,15 @@ struct RtxEngine::Impl {
         planGroup(&scene.dynGroupBoth, 0x07u, true, -1, 0u);
         planGroup(&scene.dynGroupShadowOnly, 0x06u, true, -1, 0u);
         planGroup(&scene.dynGroupPrimaryOnly, 0x05u, true, -1, 0u);
+        // Check before narrowing the aggregate counts or doubling dynamic
+        // reservations. All geometry paths (including Live) share this layout.
+        if (curVerts > kMaxBufBytes / sizeof(RtxVertex) ||
+            curIndices > kMaxBufBytes / sizeof(uint32_t) ||
+            curTris > kMaxBufBytes / sizeof(uint32_t)) {
+            err = "RTX geometry exceeds the shader address range (" + std::to_string(curVerts) +
+                  " verts, " + std::to_string(curTris) + " tris)";
+            return false;
+        }
         dynVertCount = static_cast<uint32_t>(curVerts) - dynVertStart;
         const uint32_t dynIdxCount = static_cast<uint32_t>(curIndices) - dynIdxStart;
         const uint32_t dynTriCount = static_cast<uint32_t>(curTris) - dynTriStart;
@@ -5195,18 +5212,22 @@ struct RtxEngine::Impl {
         }
 
         const bool hugeScene = (curTris > 5000000ull || curVerts > 15000000ull);
-        dynVertCap = std::max<uint32_t>(dynVertCount * 2u, hugeScene ? 65536u : 262144u);
-        dynIdxCap = std::max<uint32_t>(dynIdxCount * 2u, hugeScene ? 196608u : 786432u);
-        dynTriCap = std::max<uint32_t>(dynTriCount * 2u, hugeScene ? 65536u : 262144u);
+        // Sacrifice edit headroom before rejecting geometry which already
+        // fits. Overlay allocations can grow on demand after the initial upload.
+        constexpr uint32_t maxVerts = uint32_t(kMaxBufBytes / sizeof(RtxVertex));
+        constexpr uint32_t maxWords = uint32_t(kMaxBufBytes / sizeof(uint32_t));
+        dynVertCap = std::min(maxVerts - dynVertStart, std::max(dynVertCount * 2u, hugeScene ? 65536u : 262144u));
+        dynIdxCap = std::min(maxWords - dynIdxStart, std::max(dynIdxCount * 2u, hugeScene ? 196608u : 786432u));
+        dynTriCap = std::min(maxWords - dynTriStart, std::max(dynTriCount * 2u, hugeScene ? 65536u : 262144u));
         const uint32_t kOverlayVertReserve = hugeScene ? 262144u : 131072u;
         const uint32_t kOverlayIdxReserve = hugeScene ? 786432u : 393216u;
         const uint32_t kOverlayTriReserve = hugeScene ? 262144u : 131072u;
         overlayVertStart = dynVertStart + dynVertCap;
         overlayIdxStart = dynIdxStart + dynIdxCap;
         overlayTriStart = dynTriStart + dynTriCap;
-        vbCapVerts = overlayVertStart + kOverlayVertReserve;
-        ibCapIndices = overlayIdxStart + kOverlayIdxReserve;
-        tmCapTris = overlayTriStart + kOverlayTriReserve;
+        vbCapVerts = std::min(maxVerts, overlayVertStart + kOverlayVertReserve);
+        ibCapIndices = std::min(maxWords, overlayIdxStart + kOverlayIdxReserve);
+        tmCapTris = std::min(maxWords, overlayTriStart + kOverlayTriReserve);
         matCapCount = std::max<uint32_t>(static_cast<uint32_t>(mats.size()) + 128u, 512u);
         overlayBlasList.clear();
         overlayTlasInstances.clear();
@@ -5216,8 +5237,8 @@ struct RtxEngine::Impl {
         const uint64_t ibBytesTotal = static_cast<uint64_t>(ibCapIndices) * sizeof(uint32_t);
         const uint64_t tmBytesTotal = static_cast<uint64_t>(tmCapTris) * sizeof(uint32_t);
         const uint64_t matBytesTotal = static_cast<uint64_t>(matCapCount) * sizeof(RtxMaterial);
-        if (vbBytesTotal >= 2147483648ull || ibBytesTotal >= 2147483648ull || tmBytesTotal >= 2147483648ull) {
-            err = "RTX scene exceeds 2GB D3D12 single-buffer limit (" + std::to_string(curVerts) + " verts, " + std::to_string(curTris) + " tris)";
+        if (vbBytesTotal > kMaxBufBytes || ibBytesTotal > kMaxBufBytes || tmBytesTotal > kMaxBufBytes || matBytesTotal > kMaxBufBytes) {
+            err = "RTX geometry and edit reserve exceed the shader address range (" + std::to_string(curVerts) + " verts, " + std::to_string(curTris) + " tris)";
             return false;
         }
 
@@ -5244,15 +5265,15 @@ struct RtxEngine::Impl {
             rtSlots[0].reset();
             rtSlots[1].reset();
             activeRtSlot = -1;
-            dynVertCap = std::max<uint32_t>(dynVertCount + 4096u, 16384u);
-            dynIdxCap = std::max<uint32_t>(dynIdxCount + 12288u, 49152u);
-            dynTriCap = std::max<uint32_t>(dynTriCount + 4096u, 16384u);
+            dynVertCap = std::min(maxVerts - dynVertStart, std::max<uint32_t>(dynVertCount + 4096u, 16384u));
+            dynIdxCap = std::min(maxWords - dynIdxStart, std::max<uint32_t>(dynIdxCount + 12288u, 49152u));
+            dynTriCap = std::min(maxWords - dynTriStart, std::max<uint32_t>(dynTriCount + 4096u, 16384u));
             overlayVertStart = dynVertStart + dynVertCap;
             overlayIdxStart = dynIdxStart + dynIdxCap;
             overlayTriStart = dynTriStart + dynTriCap;
-            vbCapVerts = overlayVertStart + 4096u;
-            ibCapIndices = overlayIdxStart + 12288u;
-            tmCapTris = overlayTriStart + 4096u;
+            vbCapVerts = std::min(maxVerts, overlayVertStart + 4096u);
+            ibCapIndices = std::min(maxWords, overlayIdxStart + 12288u);
+            tmCapTris = std::min(maxWords, overlayTriStart + 4096u);
             uint64_t retryVbBytes = static_cast<uint64_t>(vbCapVerts) * sizeof(RtxVertex);
             uint64_t retryIbBytes = static_cast<uint64_t>(ibCapIndices) * sizeof(uint32_t);
             uint64_t retryTmBytes = static_cast<uint64_t>(tmCapTris) * sizeof(uint32_t);
@@ -5364,8 +5385,8 @@ struct RtxEngine::Impl {
         uint64_t vbOff = 0ull, ibOff = 0ull, tmOff = 0ull;
         for (const auto& sp : spans) {
             const auto& g = *sp.grp;
-            const size_t vBytes = g.vertices.size() * sizeof(RtxVertex);
-            streamCopyRaw(vbBuf.Get(), vbOff, g.vertices.data(), vBytes);
+            const size_t vBytes = g.vertexCount() * sizeof(RtxVertex);
+            streamCopyRaw(vbBuf.Get(), vbOff, g.vertexData(), vBytes);
             vbOff += vBytes;
 
             if (g.opaqueIndices.size() >= 3 && !g.opaqueTriMats.empty()) {
@@ -5948,7 +5969,6 @@ struct RtxEngine::Impl {
         const bool growTm = (needTm > tmCapTris);
         if (!growVb && !growIb && !growTm) return true;
 
-        constexpr uint64_t kMaxBufBytes = 2147483648ull - 4096ull;
         const uint64_t maxVbElems = kMaxBufBytes / sizeof(RtxVertex);
         const uint64_t maxIbElems = kMaxBufBytes / sizeof(uint32_t);
         const uint64_t maxTmElems = kMaxBufBytes / sizeof(uint32_t);
@@ -6062,7 +6082,6 @@ struct RtxEngine::Impl {
         uint32_t needT,
         std::vector<ComPtr<ID3D12Resource>>& keepAlive
     ) {
-        constexpr uint64_t kMaxBufBytes = 2147483648ull - 4096ull;
         const uint64_t maxVElems = kMaxBufBytes / sizeof(RtxVertex);
         const uint64_t maxIElems = kMaxBufBytes / sizeof(uint32_t);
         const uint64_t maxTElems = kMaxBufBytes / sizeof(uint32_t);
@@ -6174,11 +6193,10 @@ struct RtxEngine::Impl {
         appendOv(ovShadowOnly, 0x06u);
         appendOv(ovPrimaryOnly, 0x05u);
 
-        constexpr uint64_t kMaxBufBytes = 2147483648ull - 4096ull;
         if ((static_cast<uint64_t>(overlayVertStart) + ovVerts.size()) * sizeof(RtxVertex) > kMaxBufBytes ||
             (static_cast<uint64_t>(overlayIdxStart) + ovIndices.size()) * sizeof(uint32_t) > kMaxBufBytes ||
             (static_cast<uint64_t>(overlayTriStart) + ovTriMats.size()) * sizeof(uint32_t) > kMaxBufBytes) {
-            return false; // Exceeds 2GB D3D12 single-buffer limit -> caller falls back to uploadScene()
+            return false; // Exceeds the shader address range -> caller falls back to uploadScene()
         }
 
         waitGpu();
@@ -6551,7 +6569,6 @@ struct RtxEngine::Impl {
         appendOv(ovShadowOnly, 0x06u);
         appendOv(ovPrimaryOnly, 0x05u);
 
-        constexpr uint64_t kMaxBufBytes = 2147483648ull - 4096ull;
         if ((static_cast<uint64_t>(overlayVertStart) + ovVerts.size()) * sizeof(RtxVertex) > kMaxBufBytes ||
             (static_cast<uint64_t>(overlayIdxStart) + ovIndices.size()) * sizeof(uint32_t) > kMaxBufBytes ||
             (static_cast<uint64_t>(overlayTriStart) + ovTriMats.size()) * sizeof(uint32_t) > kMaxBufBytes) {

@@ -2,9 +2,11 @@
 
 Maya 2025 / Windows x64용 선 렌더링 플러그인입니다. 뷰포트 프리뷰와 최종 CPU 렌더, 라인셋, 독립 브러시, Merge Groups, 렌더 요소와 PNG·SVG·EPS 출력을 지원합니다.
 
-## 1.1.18 업데이트
+## 1.1.28 업데이트
 
-ReaPencil Preview에서 Arnold U/V 램프와 UDIM 좌표를 올바르게 처리하도록 수정했습니다. 이 문제로 일부 재질의 스페큘러가 Arnold 렌더보다 강하게 표시됐습니다. [1.1.18 변경 사항](docs/release_1118.md)
+대형 장면의 카메라 뷰에서 ReaPencil Preview와 Live Viewer가 렌더링을 시작하지 못하던 문제를 수정했습니다. Arnold 스탠드인 처리와 카메라·재질 편집을 개선하고 Maya 및 Arnold 셰이더 지원을 확대했습니다.
+
+[변경 사항](docs/release_1128.md) · [카메라와 라이브 뷰어](docs/release_1128_camera.md) · [셰이더 지원 범위](docs/release_1128_shaders.md)
 
 ## 설치
 

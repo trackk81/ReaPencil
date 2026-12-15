@@ -378,12 +378,12 @@ def _hsv_to_rgb_np(hsv):
     return np.stack([r, g, b], axis=-1).astype(np.float32)
 
 
-def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=512):
+def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=512, input_name=None):
     """Evaluate an Arnold shader graph node inside a proxy .ass into (rgba_tuple, tex_2d_or_None)."""
     if not node or depth > 16:
         return (0.0, 0.0, 0.0, 1.0), None
     nid = int(c.cast(node, c.c_void_p).value or 0)
-    if nid in eval_cache:
+    if input_name is None and nid in eval_cache:
         return eval_cache[nid]
 
     entry = arnold.AiNodeGetNodeEntry(node)
@@ -405,8 +405,7 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=512)
             return cv, tx
         fv = float(cv[comp])
         if tx is not None:
-            ch = tx[..., comp]
-            out = np.stack([ch, ch, ch, ch], axis=-1).astype(np.float32)
+            out = np.broadcast_to(tx[..., comp:comp+1], tx.shape)
             return (fv, fv, fv, fv), out
         return (fv, fv, fv, fv), None
 
@@ -428,11 +427,15 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=512)
             elif pt == arnold.AI_TYPE_RGB:
                 v = arnold.AiNodeGetRGB(node, pname)
                 base_v = [float(v.r), float(v.g), float(v.b), 1.0]
+            elif pt == arnold.AI_TYPE_VECTOR:
+                v = arnold.AiNodeGetVec(node, pname)
+                base_v = [float(v.x), float(v.y), float(v.z), 1.0]
             ch_vals = list(base_v)
             ch_texs = [None, None, None, None]
             ref_sh = None
             any_sub = False
-            for ci, sfx in enumerate(("r", "g", "b", "a")):
+            suffixes = "xyz" if pt == arnold.AI_TYPE_VECTOR else "rgba" if pt == arnold.AI_TYPE_RGBA else "rgb"
+            for ci, sfx in enumerate(suffixes):
                 slk, scomp = _get_link_comp(f"{pname}.{sfx}")
                 if slk:
                     any_sub = True
@@ -467,24 +470,28 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=512)
         if pt == arnold.AI_TYPE_RGB:
             v = arnold.AiNodeGetRGB(node, pname)
             return (float(v.r), float(v.g), float(v.b), 1.0), None
+        if pt == arnold.AI_TYPE_VECTOR:
+            v = arnold.AiNodeGetVec(node, pname)
+            return (float(v.x), float(v.y), float(v.z), 1.0), None
         if pt == arnold.AI_TYPE_FLOAT:
             f = float(arnold.AiNodeGetFlt(node, pname))
-            return (f, f, f, f), None
-        return default, None
+        elif pt in (arnold.AI_TYPE_INT, arnold.AI_TYPE_ENUM):
+            f = float(arnold.AiNodeGetInt(node, pname))
+        elif pt == arnold.AI_TYPE_BOOLEAN:
+            f = float(arnold.AiNodeGetBool(node, pname))
+        else:
+            return default, None
+        return (f, f, f, f), None
 
     def _eval_param_float(pname, default=0.0):
-        if not _has(pname):
-            return float(default), None
-        lk, comp = _get_link_comp(pname)
-        if lk:
-            cv, tx = _eval_arnold_node(arnold, lk, base_dir, eval_cache, depth + 1, bake_res)
-            cidx = comp if comp in (0, 1, 2, 3) else 0
-            if tx is not None:
-                ch = tx[..., cidx]
-                out = np.stack([ch, ch, ch, ch], axis=-1).astype(np.float32)
-                return float(cv[cidx]), out
-            return float(cv[cidx]), None
-        return float(arnold.AiNodeGetFlt(node, pname)), None
+        cv, tx = _eval_param_rgba(pname, (float(default),) * 4)
+        return float(cv[0]), tx
+
+    if input_name is not None:
+        return _eval_param_rgba(input_name)
+
+    from . import arnold_math
+    math_name = "ai" + ename.title().replace("_", "")
 
     res = ((0.0, 0.0, 0.0, 1.0), None)
 
@@ -599,15 +606,33 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=512)
                 rgb = _apply_rng(np.array(cv[:3], dtype=np.float32))
                 res = ((float(rgb[0]), float(rgb[1]), float(rgb[2]), cv[3]), None)
 
-    elif ename == "complement":
-        cv, tx = _eval_param_rgba("input", (0.0, 0.0, 0.0, 1.0))
-        if tx is not None:
-            out = tx.copy()
-            out[..., :3] = 1.0 - out[..., :3]
-            mean = out.mean(axis=(0, 1))
-            res = ((float(mean[0]), float(mean[1]), float(mean[2]), float(mean[3])), out)
+    elif math_name in arnold_math.INPUTS or ename == "clamp":
+        if ename == "clamp":
+            names = ("input", "min", "max") if arnold.AiNodeGetInt(node, "mode") == 0 else ("input", "min_color", "max_color")
         else:
-            res = ((1.0 - cv[0], 1.0 - cv[1], 1.0 - cv[2], cv[3]), None)
+            names = arnold_math.INPUTS[math_name]
+        inputs = [_eval_param_rgba(p) for p in names]
+        shape = max((t.shape[:2] for _, t in inputs if t is not None),
+                    key=lambda s: s[0] * s[1], default=None)
+        args = [np.asarray(v[:3], dtype=np.float32) if t is None else _match_2d(t, shape)[..., :3]
+                for v, t in inputs]
+        if ename == "clamp":
+            rgb = np.clip(*args)
+        else:
+            options = [arnold.AiNodeGetFlt(node, p) if p in ("frequency", "phase")
+                       else arnold.AiNodeGetInt(node, p) for p in arnold_math.OPTIONS.get(math_name, ())]
+            rgb = arnold_math.evaluate(math_name, options, *args)
+        if shape:
+            out = np.ones((*shape, 4), dtype=np.float32)
+            out[..., :3] = rgb
+            res = (tuple(map(float, out.mean(axis=(0, 1)))), out)
+        else:
+            res = ((*map(float, rgb), 1.0), None)
+
+    elif ename == "ambient_occlusion":
+        # UV baking has no ray context. Preserve the authored unoccluded
+        # input and leave actual geometry occlusion to the DXR lighting pass.
+        res = _eval_param_rgba("white", (1.0, 1.0, 1.0, 1.0))
 
     elif ename == "rgb_to_float":
         cv, tx = _eval_param_rgba("input", (0.0, 0.0, 0.0, 1.0))
@@ -621,6 +646,8 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=512)
                 return (r + g + b) / 3.0
             if mode == "sum":
                 return r + g + b
+            if mode in ("r", "g", "b"):
+                return (r, g, b)["rgb".index(mode)]
             return 0.2126 * r + 0.7152 * g + 0.0722 * b
         if tx is not None:
             v = _conv(tx[..., 0], tx[..., 1], tx[..., 2]).astype(np.float32)
@@ -670,40 +697,26 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=512)
             res = ((f, f, f, f), None)
 
     elif ename == "switch_rgba":
-        idx_v, idx_t = _eval_param_float("index", 0.0)
-        c0_v, c0_t = _eval_param_rgba("input0", (0.0, 0.0, 0.0, 1.0))
-        c1_v, c1_t = _eval_param_rgba("input1", (1.0, 1.0, 1.0, 1.0))
-        if idx_t is not None or c0_t is not None or c1_t is not None:
-            ref = idx_t if idx_t is not None else (c0_t if c0_t is not None else c1_t)
-            sh = ref.shape[:2]
-            sel = (_match_2d(idx_t, sh)[..., 0] if idx_t is not None else np.full(sh, idx_v, dtype=np.float32)) >= 0.5
-            g0 = _to_grid(c0_v, c0_t, sh)
-            g1 = _to_grid(c1_v, c1_t, sh)
-            out = np.where(sel[..., None], g1, g0)
-            mean = out.mean(axis=(0, 1))
-            res = ((float(mean[0]), float(mean[1]), float(mean[2]), float(mean[3])), out)
+        # Arnold has twenty input slots. Evaluate only the slots the selector
+        # touches, especially for the many compare-driven masks in ASS files.
+        idx_v, idx_t = _eval_param_float("index")
+        if idx_t is None:
+            res = _eval_param_rgba(f"input{max(0, min(19, round(idx_v)))}")
         else:
-            res = (c1_v if idx_v >= 0.5 else c0_v, None)
-
-    elif ename in ("multiply", "add", "subtract"):
-        a_v, a_t = _eval_param_rgba("input1", (1.0, 1.0, 1.0, 1.0))
-        b_v, b_t = _eval_param_rgba("input2", (1.0, 1.0, 1.0, 1.0))
-        if a_t is not None or b_t is not None:
-            sh = a_t.shape[:2] if a_t is not None else b_t.shape[:2]
-            ga = _to_grid(a_v, a_t, sh)
-            gb = _to_grid(b_v, b_t, sh)
-            if ename == "multiply": out = ga * gb
-            elif ename == "add": out = ga + gb
-            else: out = np.maximum(ga - gb, 0.0)
-            mean = out.mean(axis=(0, 1))
-            res = ((float(mean[0]), float(mean[1]), float(mean[2]), float(mean[3])), out)
-        else:
-            if ename == "multiply":
-                res = (tuple(a_v[i] * b_v[i] for i in range(4)), None)
-            elif ename == "add":
-                res = (tuple(a_v[i] + b_v[i] for i in range(4)), None)
+            ids = np.clip(np.rint(idx_t[..., 0]), 0, 19).astype(np.uint8)
+            slots = np.flatnonzero(np.bincount(ids.ravel()))
+            if len(slots) == 1:
+                res = _eval_param_rgba(f"input{slots[0]}")
             else:
-                res = (tuple(max(a_v[i] - b_v[i], 0.0) for i in range(4)), None)
+                out = np.empty((*ids.shape, 4), dtype=np.float32)
+                for j, i in enumerate(slots):
+                    cv, tx = _eval_param_rgba(f"input{i}")
+                    value = np.asarray(cv, dtype=np.float32) if tx is None else _match_2d(tx, ids.shape)
+                    if j == 0:
+                        out[:] = value
+                    else:
+                        np.copyto(out, value, where=ids[..., None] == i)
+                res = (tuple(map(float, out.mean(axis=(0, 1)))), out)
 
     elif ename == "color_correct":
         cv, tx = _eval_param_rgba("input", (0.5, 0.5, 0.5, 1.0))
@@ -944,7 +957,7 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=512)
 
     else:
         # Generic passthrough: try common input links or RGB params
-        for inp in ("input", "color", "input1", "base_color", "default_color"):
+        for inp in ("input", "color", "input1", "base_color", "default_color", "default", "passthrough"):
             if _has(inp):
                 res = _eval_param_rgba(inp, (0.5, 0.5, 0.5, 1.0))
                 break
@@ -977,12 +990,12 @@ def _arnold_find_image_file(arnold, node, param_name, depth=0):
     return None, "srgb"
 
 
-def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, asset_sig=""):
+def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, asset_sig="", _depth=0):
     """Translate an Arnold AtNode shader inside a proxy .ass/.usd into RtxMaterialC."""
     from . import toon_viewport as tv
 
     m = _make_default_mat(arnold_owned=True)
-    if not shader_node:
+    if not shader_node or _depth > 16:
         return m
     if eval_cache is None:
         eval_cache = {}
@@ -990,13 +1003,86 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
     ename = arnold.AiNodeEntryGetName(entry) if entry else ""
     sh_name = arnold.AiNodeGetName(shader_node) or str(int(c.cast(shader_node, c.c_void_p).value or 0))
 
-    # Unwrap mix_shader / layer_shader / passthrough
-    if ename in ("layer_shader", "mix_shader"):
-        for sub_p in ("input1", "shader1", "shader2", "input2"):
-            if arnold.AiNodeEntryLookUpParameter(entry, sub_p):
-                sub = arnold.AiNodeGetLink(shader_node, sub_p)
-                if sub:
-                    return _extract_arnold_material(arnold, sub, base_dir, eval_cache, asset_sig)
+    # Keep the same surface slots and physical units as the Maya translator.
+    aliases = {}
+    if ename == "openpbr_surface":
+        aliases = dict(base="base_weight", diffuse_roughness="base_diffuse_roughness",
+                       metalness="base_metalness", specular="specular_weight", specular_IOR="specular_ior",
+                       coat="coat_weight", coat_IOR="coat_ior", transmission="transmission_weight",
+                       subsurface="subsurface_weight", subsurface_radius="subsurface_radius_scale",
+                       subsurface_scale="subsurface_radius", subsurface_anisotropy="subsurface_scatter_anisotropy",
+                       opacity="geometry_opacity", emission="emission_luminance", normal="geometry_normal",
+                       thin_walled="geometry_thin_walled", thin_film_IOR="thin_film_ior")
+    elif ename == "car_paint":
+        aliases = dict(diffuse_roughness="base_roughness")
+    elif ename == "standard_hair":
+        aliases = dict(specular_roughness="roughness", specular_IOR="ior", specular_color="specular_tint")
+
+    def _name(p):
+        return aliases.get(p, p)
+
+    def _has(p):
+        return bool(entry and arnold.AiNodeEntryLookUpParameter(entry, _name(p)))
+
+    # Cache evaluated links per surface input so linked weights, component
+    # connections and swizzles use exactly the same data as the color path.
+    linked = {}
+
+    def _link(p):
+        if p not in linked:
+            linked[p] = (_eval_arnold_node(arnold, shader_node, base_dir, eval_cache, input_name=_name(p))
+                         if _has(p) and arnold.AiNodeIsLinked(shader_node, _name(p)) else None)
+        return linked[p]
+
+    def _get_rgb(p, default):
+        if not _has(p):
+            return default
+        if _link(p):
+            return _link(p)[0][:3]
+        kind = arnold.AiParamGetType(arnold.AiNodeEntryLookUpParameter(entry, _name(p)))
+        if kind == arnold.AI_TYPE_FLOAT:
+            return (float(arnold.AiNodeGetFlt(shader_node, _name(p))),) * 3
+        if kind == arnold.AI_TYPE_RGBA:
+            col = arnold.AiNodeGetRGBA(shader_node, _name(p))
+        else:
+            col = arnold.AiNodeGetRGB(shader_node, _name(p))
+        return (float(col.r), float(col.g), float(col.b))
+
+    def _get_flt(p, default):
+        if not _has(p):
+            return default
+        if _link(p):
+            return float(_link(p)[0][0])
+        return float(arnold.AiNodeGetFlt(shader_node, _name(p)))
+
+    # A proxy triangle owns one material slot. Select the dominant closure
+    # for layered BSDFs, respecting disabled layers and explicit switches.
+    choices = []
+    if ename == "switch_shader":
+        index = _link("index")
+        value = index[0][0] if index else arnold.AiNodeGetInt(shader_node, "index")
+        choices = [f"input{max(0, min(19, round(value)))}"]
+    elif ename == "mix_shader":
+        choices = ["shader1", "shader2"]
+        if _get_flt("mix", 0.5) >= 0.5:
+            choices.reverse()
+    elif ename == "layer_shader":
+        weights = {}
+        for i in range(1, 9):
+            key = f"input{i}"
+            if not arnold.AiNodeGetBool(shader_node, f"enable{i}") or not arnold.AiNodeIsLinked(shader_node, key):
+                continue
+            alpha = max(0., min(1., _get_flt(f"mix{i}", 1.)))
+            if alpha:
+                weights = {k: w * (1. - alpha) for k, w in weights.items()}
+                weights[key] = alpha
+        choices = sorted(weights, key=weights.get, reverse=True)
+    elif ename in ("passthrough", "matte"):
+        choices = ["passthrough"]
+    for key in choices:
+        sub = arnold.AiNodeGetLink(shader_node, key)
+        if sub:
+            return _extract_arnold_material(arnold, sub, base_dir, eval_cache, asset_sig, _depth + 1)
 
     def _upload_baked_tex(tx, param_tag):
         ck = ("proxy_baked", asset_sig, sh_name, param_tag)
@@ -1004,37 +1090,52 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
             return tv._tex_cache[ck][0]
         return tv._upload_texture_array(np.ascontiguousarray(tx, dtype=np.float32), ck)
 
-    def _apply_color_param(pname, default_rgb):
-        """Return (rgb_tuple, tex_id) evaluating linked Arnold shader graphs (layer_rgba/color_correct/image/uv_transform/ramp)."""
-        if not _has(pname):
-            return default_rgb, -1
-        lk = arnold.AiNodeGetLink(shader_node, pname)
-        if lk:
-            cv, tx = _eval_arnold_node(arnold, lk, base_dir, eval_cache)
-            if tx is not None:
-                tid = _upload_baked_tex(tx, pname)
-                if tid >= 0:
-                    return (1.0, 1.0, 1.0), tid
-            return (max(0.0, cv[0]), max(0.0, cv[1]), max(0.0, cv[2])), -1
-        return _get_rgb(pname, default_rgb), -1
+    def _apply_color_param(pname, default_rgb, weight=None, field=None):
+        # Base/emission have a single RGB texture slot. Bake a mapped
+        # scalar weight into that texture rather than discarding the mask.
+        color = _link(pname)
+        rgb = _get_rgb(pname, default_rgb)
+        tx = color[1] if color else None
+        wt = _link(weight) if weight else None
+        if wt and wt[1] is not None:
+            mask = wt[1]
+            sh = mask.shape[:2] if tx is None else max((tx.shape[:2], mask.shape[:2]), key=math.prod)
+            baked = np.ones((*sh, 4), dtype=np.float32)
+            baked[..., :3] = _match_2d(tx, sh)[..., :3] if tx is not None else rgb
+            baked[..., :3] *= _match_2d(mask, sh)[..., :1]
+            tx = baked
+        if tx is not None:
+            tid = _upload_baked_tex(tx, pname)
+            if tid >= 0:
+                if wt and wt[1] is not None:
+                    setattr(m, field, 1.)
+                return (1.0, 1.0, 1.0), tid
+        return tuple(max(0., v) for v in rgb), -1
 
-    def _has(p):
-        return bool(entry and arnold.AiNodeEntryLookUpParameter(entry, p))
+    def _mapped_scalars():
+        # Match evaluateMaterial() in rtx_pathtracer.hlsl. Unmapped channels
+        # are multiplicative identities and retain their material constants.
+        channels = (("metalness", "metalness"), ("specular_roughness", "specRoughness"),
+                    ("specular", "specWeight"), ("transmission", "transmission"))
+        maps = [(i, field, _link(p)[1]) for i, (p, field) in enumerate(channels)
+                if _link(p) and _link(p)[1] is not None]
+        if maps:
+            sh = max((t.shape[:2] for _, _, t in maps), key=math.prod)
+            packed = np.ones((*sh, 4), dtype=np.float32)
+            for i, _, tx in maps:
+                packed[..., i] = _match_2d(tx, sh)[..., 0]
+            m.pbrTexIdx = _upload_baked_tex(packed, "pbr")
+            if m.pbrTexIdx >= 0:
+                for _, field, _ in maps:
+                    setattr(m, field, 1.)
+        coat = _link("coat")
+        if coat and coat[1] is not None:
+            m.coatTexIdx = _upload_baked_tex(coat[1], "coat")
+            if m.coatTexIdx >= 0:
+                m.coatWeight = 1.
 
-    def _get_rgb(p, default):
-        if not _has(p):
-            return default
-        col = arnold.AiNodeGetRGB(shader_node, p)
-        return (float(col.r), float(col.g), float(col.b))
-
-    def _get_flt(p, default):
-        if not _has(p):
-            return default
-        return float(arnold.AiNodeGetFlt(shader_node, p))
-
-    if ename in ("standard_surface", "aiStandardSurface", "MayaStandardSurface"):
-        bc = _get_rgb("base_color", (0.8, 0.8, 0.8))
-        m.baseColor[0], m.baseColor[1], m.baseColor[2] = bc
+    if ename in ("standard_surface", "aiStandardSurface", "MayaStandardSurface",
+                 "openpbr_surface", "car_paint", "standard_hair"):
         m.baseWeight = _get_flt("base", 1.0)
         sc = _get_rgb("specular_color", (1.0, 1.0, 1.0))
         m.specColor[0], m.specColor[1], m.specColor[2] = sc
@@ -1050,14 +1151,10 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
         m.coatIOR = max(1.01, _get_flt("coat_IOR", 1.5))
         m.sssWeight = _get_flt("subsurface", 0.0)
         m.transmission = _get_flt("transmission", 0.0)
-        sc2 = _get_rgb("subsurface_color", (1.0, 1.0, 1.0))
-        m.sssColor[0], m.sssColor[1], m.sssColor[2] = sc2
         sr = _get_rgb("subsurface_radius", (1.0, 1.0, 1.0))
         m.sssRadius[0], m.sssRadius[1], m.sssRadius[2] = sr
         m.sssScale = max(0.0, _get_flt("subsurface_scale", 1.0))
         m.sssAniso = max(-0.95, min(0.95, _get_flt("subsurface_anisotropy", 0.0)))
-        tc = _get_rgb("transmission_color", (1.0, 1.0, 1.0))
-        m.transColor[0], m.transColor[1], m.transColor[2] = tc
         m.transDepth = max(0.0, _get_flt("transmission_depth", 0.0))
         ts = _get_rgb("transmission_scatter", (0.0, 0.0, 0.0))
         m.transScatter[0], m.transScatter[1], m.transScatter[2] = ts
@@ -1066,46 +1163,25 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
         m.thinFilmThickness = max(0.0, _get_flt("thin_film_thickness", 0.0))
         m.thinFilmIOR = max(1.01, _get_flt("thin_film_IOR", 1.5))
         m.transDispersion = max(0.0, _get_flt("transmission_dispersion", 0.0))
-        if _has("thin_walled") and arnold.AiNodeGetBool(shader_node, "thin_walled"):
+        if ename == "openpbr_surface":
+            m.thinFilmThickness *= 1000. * _get_flt("thin_film_weight", 0.)
+            if _get_flt("transmission_dispersion_scale", 0.) > 0.:
+                m.transDispersion = _get_flt("transmission_dispersion_abbe_number", 20.)
+        if _has("thin_walled") and arnold.AiNodeGetBool(shader_node, _name("thin_walled")):
             m.flags |= 64
-        op = _get_rgb("opacity", (1.0, 1.0, 1.0))
-        m.opacity = max(0.0, min(1.0, (op[0] + op[1] + op[2]) / 3.0))
-        ec = _get_rgb("emission_color", (1.0, 1.0, 1.0))
-        m.emissionColor[0], m.emissionColor[1], m.emissionColor[2] = ec
+        _mapped_scalars()
         m.emissionWeight = _get_flt("emission", 0.0)
-
-        # Base color (supports full Arnold shader graphs: layer_rgba, color_correct, uv_transform, image, ramp_rgb, etc.)
-        bc_rgb, bc_tid = _apply_color_param("base_color", (0.8, 0.8, 0.8))
-        m.baseColor[0], m.baseColor[1], m.baseColor[2] = bc_rgb
-        if bc_tid >= 0:
-            m.baseTexIdx = bc_tid
-
-        # Opacity texture (alpha cutout / foliage!)
-        of, _ = _arnold_find_image_file(arnold, shader_node, "opacity")
-        if of:
-            tid = _load_texture_file_for_proxy(of, "raw", base_dir)
-            if tid >= 0:
-                m.opacityTexIdx = tid
-                m.opacity = 1.0
-                m.flags |= 1  # alpha cutout
-
-        # Subsurface color/texture
-        if m.sssWeight > 1e-4:
-            sc_rgb, sc_tid = _apply_color_param("subsurface_color", (1.0, 1.0, 1.0))
-            m.sssColor[0], m.sssColor[1], m.sssColor[2] = sc_rgb
-            if sc_tid >= 0:
-                m.sssTexIdx = sc_tid
-
-        # Emission color/texture
-        if m.emissionWeight > 1e-4:
-            ec_rgb, ec_tid = _apply_color_param("emission_color", (1.0, 1.0, 1.0))
-            m.emissionColor[0], m.emissionColor[1], m.emissionColor[2] = ec_rgb
-            if ec_tid >= 0:
-                m.emissionTexIdx = ec_tid
+        m.baseColor[:], m.baseTexIdx = _apply_color_param("base_color", (0.8,)*3, "base", "baseWeight")
+        if m.sssWeight > 0.:
+            m.sssColor[:], m.sssTexIdx = _apply_color_param("subsurface_color", (1.,)*3)
+        if m.emissionWeight > 0. or _link("emission"):
+            m.emissionColor[:], m.emissionTexIdx = _apply_color_param("emission_color", (1.,)*3, "emission", "emissionWeight")
+        if m.transmission > 0.:
+            m.transColor[:], m.transTexIdx = _apply_color_param("transmission_color", (1.,)*3)
 
         # Normal map
         if _has("normal"):
-            nlink = arnold.AiNodeGetLink(shader_node, "normal")
+            nlink = arnold.AiNodeGetLink(shader_node, _name("normal"))
             if nlink:
                 nentry = arnold.AiNodeGetNodeEntry(nlink)
                 nname = arnold.AiNodeEntryGetName(nentry) if nentry else ""
@@ -1153,16 +1229,6 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
             m.baseColor[0], m.baseColor[1], m.baseColor[2] = bc_rgb
             if bc_tid >= 0:
                 m.baseTexIdx = bc_tid
-        if _has("opacity"):
-            op = _get_rgb("opacity", (1.0, 1.0, 1.0))
-            m.opacity = max(0.0, min(1.0, (op[0] + op[1] + op[2]) / 3.0))
-            of, _ = _arnold_find_image_file(arnold, shader_node, "opacity")
-            if of:
-                tid = _load_texture_file_for_proxy(of, "raw", base_dir)
-                if tid >= 0:
-                    m.opacityTexIdx = tid
-                    m.opacity = 1.0
-                    m.flags |= 1
     else:
         # Generic fallback: probe base_color / color
         for cp in ("base_color", "color", "diffuse_color"):
@@ -1172,6 +1238,21 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
                 if bc_tid >= 0:
                     m.baseTexIdx = bc_tid
                 break
+    if _has("opacity"):
+        opacity = _link("opacity")
+        if opacity:
+            rgb, tx = opacity
+            m.opacity = max(0., min(1., sum(rgb[:3]) / 3.))
+            if tx is not None:
+                # The shader samples R. Keep component selection and any
+                # connected math instead of searching for a raw image.
+                scalar = tx[..., :3].mean(axis=-1, keepdims=True)
+                m.opacityTexIdx = _upload_baked_tex(np.broadcast_to(scalar, tx.shape), "opacity")
+                if m.opacityTexIdx >= 0:
+                    m.opacity = 1.
+                    m.flags |= 1
+        else:
+            m.opacity = max(0., min(1., sum(_get_rgb("opacity", (1.,)*3)) / 3.))
     return m
 
 
@@ -1210,7 +1291,65 @@ def _arnold_node_matrix(arnold, node):
     return mat
 
 
-def _triangulate_polymesh(arnold, pm_node, world_mat, mat_list, mat_map, base_dir, eval_cache=None, asset_sig=""):
+class _Mesh(c.Structure):
+    """Borrowed numeric arrays, in the order defined in native/proxy_mesh.h."""
+    _fields_ = [(n, c.c_uint32) for n in ('faces', 'corners', 'points', 'normals', 'uvs', 'slots')] + [
+        (n, c.c_void_p) for n in ('sides', 'vids', 'nids', 'uids', 'pos', 'normal', 'uv',
+                                  'world', 'normalMatrix', 'slotIds', 'materials', 'transparent')]
+
+
+class _Builder:
+    """Stream polymeshes straight to the native asset without a second scene-sized copy."""
+    def __init__(self, lib):
+        self.lib = lib
+        lib.rp_proxy_create.argtypes = []
+        lib.rp_proxy_create.restype = c.c_void_p
+        lib.rp_proxy_destroy.argtypes = [c.c_void_p]
+        lib.rp_proxy_destroy.restype = None
+        lib.rp_proxy_append.argtypes = [c.c_void_p, c.POINTER(_Mesh), c.c_size_t]
+        lib.rp_proxy_append.restype = c.c_int
+        lib.rp_proxy_commit.argtypes = [c.c_void_p, c.c_char_p, c.POINTER(RtxMaterialC), c.c_uint32]
+        lib.rp_proxy_commit.restype = c.c_uint32
+        self.ptr = lib.rp_proxy_create()
+        if not self.ptr:
+            raise MemoryError('Could not allocate an Arnold mesh builder')
+
+    def append(self, sides, vids, pos, nids, normals, uids, uv, world, slots, materials, mat_list):
+        if nids is None or len(nids) != len(vids):
+            normals = None
+        if uids is None or len(uids) != len(vids):
+            uv = None
+        if slots is not None and len(slots) != len(sides):
+            slots = None
+        nmat = None
+        if normals is not None:
+            try:
+                nmat = np.linalg.inv(world[:3, :3]).T
+            except np.linalg.LinAlgError:
+                nmat = world[:3, :3]
+            nmat = np.ascontiguousarray(nmat, dtype=np.float32)
+        world = np.ascontiguousarray(world, dtype=np.float32)
+        ids = (c.c_uint32 * len(materials))(*materials)
+        alpha = (c.c_uint8 * len(materials))(*(
+            mat_list[i].opacity < .995 or mat_list[i].opacityTexIdx >= 0 or mat_list[i].transmission > .01
+            for i in materials))
+        arrays = (sides, vids, nids, uids, pos, normals, uv, world, nmat, slots)
+        mesh = _Mesh(len(sides), len(vids), len(pos), len(normals) if normals is not None else 0,
+                     len(uv) if uv is not None else 0, len(materials),
+                     *(a.ctypes.data if a is not None else None for a in arrays),
+                     c.addressof(ids), c.addressof(alpha))
+        if not self.lib.rp_proxy_append(self.ptr, c.byref(mesh), c.sizeof(mesh)):
+            raise ValueError('Invalid Arnold polymesh or insufficient memory')
+
+    def commit(self, key, materials):
+        return self.lib.rp_proxy_commit(self.ptr, key.encode('utf-8'), materials, len(materials))
+
+    def close(self):
+        self.lib.rp_proxy_destroy(self.ptr)
+        self.ptr = None
+
+
+def _triangulate_polymesh(arnold, pm_node, world_mat, mat_list, mat_map, base_dir, eval_cache=None, asset_sig="", builder=None):
     """Fast NumPy vectorized extraction of one Arnold polymesh into (verts_10f, op_idx, op_mat, nonop_idx, nonop_mat)."""
     nsides_arr = _arnold_array_to_numpy(arnold, arnold.AiNodeGetArray(pm_node, "nsides"), np.uint32, 1)
     vidxs = _arnold_array_to_numpy(arnold, arnold.AiNodeGetArray(pm_node, "vidxs"), np.uint32, 1)
@@ -1247,6 +1386,11 @@ def _triangulate_polymesh(arnold, pm_node, world_mat, mat_list, mat_map, base_di
             local_mat_ids.append(_register_shader(arnold.AiArrayGetPtr(sh_arr, i)))
     else:
         local_mat_ids.append(_register_shader(arnold.AiNodeGetPtr(pm_node, "shader")))
+
+    if builder is not None:
+        builder.append(nsides_arr, vidxs, vlist, nidxs, nlist, uvidxs, uvlist,
+                       world_mat, shidxs, local_mat_ids, mat_list)
+        return None
 
     # Transform positions (row-vector convention: p' = p @ M[:3,:3] + M[3,:3])
     rot3 = world_mat[:3, :3]
@@ -1394,7 +1538,7 @@ def _triangulate_polymesh(arnold, pm_node, world_mat, mat_list, mat_map, base_di
     return verts, op_idx, op_mat, no_idx, no_mat
 
 
-def load_proxy_asset(raw_path, node_type="aiStandIn", frame_num=None, use_frame_ext=False, geom_path=""):
+def load_proxy_asset(raw_path, node_type="aiStandIn", frame_num=None, use_frame_ext=False, geom_path="", native=None):
     """Extract & cache a proxy file (.ass, .abc, .usd/.usda/.usdc) via an isolated Arnold AiUniverse()."""
     resolved = _resolve_proxy_path(raw_path, frame_num=frame_num, use_frame_ext=use_frame_ext)
     if not resolved or not os.path.exists(resolved):
@@ -1410,7 +1554,7 @@ def load_proxy_asset(raw_path, node_type="aiStandIn", frame_num=None, use_frame_
     frame_key = int(round(float(frame_num))) if (frame_num is not None and ext in (".abc", ".usd", ".usda", ".usdc")) else 0
     cache_key = (resolved, mtime_ns, frame_key, str(geom_path or ""))
     cached = _PROXY_ASSET_CACHE.get(cache_key)
-    if cached is not None:
+    if cached is not None and cached.get("verts") is not None:
         return cached
 
     arnold = _ensure_arnold()
@@ -1422,6 +1566,7 @@ def load_proxy_asset(raw_path, node_type="aiStandIn", frame_num=None, use_frame_
     if not universe:
         return None
 
+    builder = None
     try:
         # Ensure Arnold procedural plugins (alembic_proc, usd_proc) are discoverable
         global _ARNOLD_PLUGINS_LOADED
@@ -1556,9 +1701,12 @@ def load_proxy_asset(raw_path, node_type="aiStandIn", frame_num=None, use_frame_
         no_mat_chunks = []
         v_offset = 0
 
+        if native is not None and hasattr(native, "rp_proxy_create"):
+            builder = _Builder(native)
+
         def _append_mesh(pm_node, xform_mat):
             nonlocal v_offset
-            res = _triangulate_polymesh(arnold, pm_node, xform_mat, mat_list, mat_map, base_dir, eval_cache, asset_sig)
+            res = _triangulate_polymesh(arnold, pm_node, xform_mat, mat_list, mat_map, base_dir, eval_cache, asset_sig, builder)
             if res is None:
                 return
             v, oi, om_, ni, nm_ = res
@@ -1595,6 +1743,17 @@ def load_proxy_asset(raw_path, node_type="aiStandIn", frame_num=None, use_frame_
                 tmat = gmat
             _append_mesh(tgt, tmat)
 
+        if builder is not None:
+            if not mat_list:
+                return None
+            packed = (RtxMaterialC * len(mat_list))(*mat_list)
+            count = builder.commit(asset_sig, packed)
+            if not count:
+                return None
+            asset = dict(key=asset_sig, verts=None, vertex_count=count, num_mats=len(mat_list),
+                         has_internal_shaders=any(k != 0 for k in mat_map))
+            _PROXY_ASSET_CACHE[cache_key] = asset
+            return asset
         if not verts_chunks:
             return None
 
@@ -1621,6 +1780,8 @@ def load_proxy_asset(raw_path, node_type="aiStandIn", frame_num=None, use_frame_
         _PROXY_ASSET_CACHE[cache_key] = asset
         return asset
     finally:
+        if builder is not None:
+            builder.close()
         arnold.AiUniverseDestroy(universe)
 
 
@@ -1761,9 +1922,11 @@ def sync_proxies_to_cpp(lib):
                     node_type=ntype,
                     frame_num=fnum,
                     use_frame_ext=use_fext,
-                    geom_path=gpath,
+                    geom_path=gpath, native=lib,
                 )
-            except Exception:
+                reused_cpp = bool(asset and asset.get("verts") is None)
+            except Exception as exc:
+                om.MGlobal.displayWarning(f"ReaPencil could not read {node} ({raw_path}): {exc}")
                 asset = None
         if asset is None:
             continue

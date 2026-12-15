@@ -37,6 +37,31 @@ static bool layerReady(const Path& path){
     const DWORD flags=GetFileAttributesW(path.c_str());
     return flags!=INVALID_FILE_ATTRIBUTES&&!(flags&FILE_ATTRIBUTE_DIRECTORY);
 }
+// Large static vertex streams would otherwise occupy several GiB of
+// committed memory in addition to Maya and DX12. Keep the cache read-only.
+// If mapping is unavailable Stream::base uses the normal vector reader.
+static uint64_t loadLiveBase(const Path& path,RtxSceneUpload& scene){
+    Stream input(path,true);
+    auto file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,
+                          nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(file!=INVALID_HANDLE_VALUE){
+        LARGE_INTEGER size{};
+        if(GetFileSizeEx(file,&size) && size.QuadPart>=256ll*1024*1024){
+            HANDLE section=CreateFileMappingW(file,nullptr,PAGE_READONLY,0,0,nullptr);
+            if(section){
+                auto view=static_cast<const uint8_t*>(MapViewOfFile(section,FILE_MAP_READ,0,0,0));
+                CloseHandle(section);
+                if(view){
+                    input.mapping=std::shared_ptr<const uint8_t>(view,[](auto p){UnmapViewOfFile(p);});
+                    input.mappedSize=size_t(size.QuadPart);
+                }
+            }
+        }
+        CloseHandle(file);
+    }
+    input.base(scene);
+    return input.borrowedBytes;
+}
 static bool compareInk=false;
 static bool playing=true,dirty=true,quit=false;
 static int current,first,last;
@@ -410,16 +435,24 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
     Path sceneDir=dir;
     int sceneVersion=0;
     std::map<int,Layout> layouts;
-    std::vector<HardEdge> hard;
     size_t counts[3]{};
     std::vector<RtxVertex> combined,verts;
     std::vector<RtxInstanceDesc> inst;
     ObjectEdits objects;
+    bool staticEdgesRead=false,staticEdgesDirty=true;
     auto loadGeometry=[&](){
         layouts.clear();
-        hard.clear();
+        objects=ObjectEdits{};
+        staticEdgesRead=false;
+        staticEdgesDirty=true;
+        if(display.gpuInk.hardEdges[0]){
+            engine.waitInteropDx12Done();
+            display.gpuInk.hardEdges[0].Reset();
+            display.gpuInk.edgeCounts[0]=0;
+        }
         base=RtxSceneUpload{};
-        Stream(sceneDir/"base",true).base(base);
+        const auto borrowed=loadLiveBase(sceneDir/"base",base);
+        if(test)log<<"mapped static vertex bytes "<<borrowed<<std::endl;
         layouts[first].append(base,nullptr);
         for(int i=first+1;i<=last;++i){
             auto p=sceneDir/("variant"+std::to_string(i));
@@ -431,15 +464,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             variant.group(other.dynGroupPrimaryOnly);
             layouts[i].append(base,&other);
         }
-        if(std::filesystem::exists(sceneDir/"hardStatic")){
-            Stream fixed(sceneDir/"hardStatic",true);
-            fixed.vec(hard);
-        }
-        objects=ObjectEdits{};
         objects.index(base);
-        objects.fixed=hard;
-        display.gpuInk.uploadHard(display.dev.Get(),hard,0);
-        hard.clear();
         counts[0]=base.dynGroupBoth.vertices.size();
         counts[1]=base.dynGroupShadowOnly.vertices.size();
         counts[2]=base.dynGroupPrimaryOnly.vertices.size();
@@ -455,8 +480,28 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         if(id>=look.routing.size() || look.routing[id]<0)return packed;
         return (packed&0xffff0000u)|uint32_t(look.routing[id]);
     };
-    auto routeEdges=[&](){
+    auto routeEdges=[&](std::vector<HardEdge>& hard){
         if(!look.routing.empty())for(auto& e:hard){e.info=routed(e.info);e.second=routed(e.second);}
+    };
+    // Shading-only sessions need neither the static edge file nor its D3D
+    // upload heap. Keep the unedited data for future reassignments and Undo.
+    auto uploadStaticEdges=[&](LiveInk& ink){
+        if(!staticEdgesRead){
+            if(std::filesystem::exists(sceneDir/"hardStatic")){
+                Stream fixed(sceneDir/"hardStatic",true);
+                fixed.vec(objects.fixed);
+            }
+            staticEdgesRead=true;
+            if(test)log<<"static edge cache "<<objects.fixed.size()<<std::endl;
+        }
+        if(objects.edits.empty()&&look.routing.empty()){
+            ink.uploadHard(display.dev.Get(),objects.fixed,0);
+        }else{
+            auto hard=objects.fixed;
+            objects.lines(hard,inst,0,false);
+            routeEdges(hard);
+            ink.uploadHard(display.dev.Get(),hard,0);
+        }
     };
     bool edited=false;
     auto update=[&](){
@@ -502,9 +547,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                     RtxGeometryGroup empty;
                     require(engine.updateOverlay(empty,empty,empty,base.materials,base.textures,changes,inst));
                 }
-                hard=objects.fixed;
-                objects.lines(hard,inst,0,false);
-                routeEdges();display.gpuInk.uploadHard(display.dev.Get(),hard,0);
+                staticEdgesDirty=true;
                 if(test)log<<"material patches "<<changes.size()<<" topology "<<rebuild<<" objects "<<objects.edits.size()<<std::endl;
             }
         }
@@ -709,6 +752,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                             if(old==src.size())std::copy(src.begin(),src.end(),it);
                             else dst.insert(dst.erase(it,it+old),src.begin(),src.end());
                         };
+                        group.makeVerticesWritable();
                         splice(group.vertices,v,count,data);
                         if(kind){
                             uint32_t tri,n;input.pod(tri);input.pod(n);
@@ -792,7 +836,8 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                     if(frame<first||frame>last||!MoveFileExW(file.c_str(),dst.c_str(),MOVEFILE_REPLACE_EXISTING))
                         throw std::runtime_error("Frame commit failed");
                     if(preview){
-                        pose=frame;poseMode=true;current=frame;
+                        // Wake a converged, paused viewer even when the edit is on another frame.
+                        pose=frame;poseMode=true;current=frame;dirty=true;
                         poseUntil=start+std::chrono::milliseconds(450);
                     }
                     if(frame==previous){previous=first-1;dirty=true;}
@@ -887,6 +932,10 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             if(test)log<<"object sample "<<current<<" revision "<<revision<<std::endl;
             previous=first-1;invalidateFrameCache();dirty=true;
         }
+        if(lines&&display.gpuInk.drawHard&&staticEdgesDirty){
+            uploadStaticEdges(display.gpuInk);
+            staticEdgesDirty=false;
+        }
         if(dirty){pausedSamples=0;begin=start;rendered=0;display.takePresentedFrames();playClockValid=false;lastSubmitValid=false;fgFracStep=0.0;fgPrevScenePos=-1.0;prevRenderScenePos=-1.0;prevRenderFrame=first-1;}
         if(lineWaiting)layer.clear();
         if(!running){
@@ -947,7 +996,12 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             s.valid=false;
             objects.sample(sceneDir,frameNum,first);
             auto source=framePath(sceneDir,frameNum);
-            if(still && !std::filesystem::exists(source))source=framePath(sceneDir,first);
+            if(still && !std::filesystem::exists(source)){
+                // Pose, key edits and Undo replace individual frame files, including
+                // the first. Unedited instanced frames retain the original packet.
+                source=sceneDir/"instanceHold";
+                if(!std::filesystem::exists(source))source=framePath(sceneDir,first);
+            }
             Stream file(source,true);
             file.vec(s.cameras);
             std::vector<RtxVertex> rawVerts;
@@ -956,7 +1010,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             s.hard.clear();
             if(file.version>=0x52505604)file.vec(s.hard);
             objects.lines(s.hard,s.inst,frameNum-first,true);
-            if(!look.routing.empty())for(auto& e:s.hard){e.info=routed(e.info);e.second=routed(e.second);}
+            routeEdges(s.hard);
             const auto& layout=layouts.count(frameNum)?layouts.at(frameNum):layouts.at(first);
             if(rawVerts.size()!=layout.size[0]+layout.size[1]+layout.size[2])throw std::runtime_error("Unexpected frame layout");
             if(layouts.size()>1){
@@ -1040,9 +1094,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                     customInk->init(display.dev.Get(),intW,intH);
                     auto sPath=dir/("styles"+std::to_string(std::max(1,styleVersion)));
                     if(!customInk->load(sPath))customInk->load(dir/"styles1");
-                    auto staticHard=objects.fixed;
-                    if(!look.routing.empty())for(auto& e:staticHard){e.info=routed(e.info);e.second=routed(e.second);}
-                    customInk->uploadHard(display.dev.Get(),staticHard,0);
+                    if(customInk->drawHard)uploadStaticEdges(*customInk);
                 }
                 if(cfg.outputMode==1u&&cfg.format==2u){
                     mp4Target=buildFrameOutputPath(cfg.outputPath,rFirst,cfg.padding,cfg.outputMode,cfg.format);

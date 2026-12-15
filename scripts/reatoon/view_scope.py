@@ -55,6 +55,30 @@ def member_mask(names,members):
     return out
 
 
+def active_model_panel():
+    """Keep the active viewport when a menu, dock or the Script Editor takes focus."""
+    from maya import cmds
+    from maya.api import OpenMayaUI as ui
+    panels = set(cmds.getPanel(type='modelPanel') or ())
+    focus = cmds.getPanel(withFocus=True)
+    if focus in panels:
+        return focus
+    visible = [p for p in cmds.getPanel(visiblePanels=True) or () if p in panels]
+    if len(visible) > 1:
+        try:
+            active = ui.M3dView.active3dView().widget()
+        except RuntimeError:
+            active = None
+        if active:
+            for panel in visible:
+                try:
+                    if ui.M3dView.getM3dViewFromModelPanel(panel).widget() == active:
+                        return panel
+                except RuntimeError:
+                    continue
+    return visible[0] if visible else None
+
+
 def panel_for_destination(destination):
     from maya import cmds
     panels=cmds.getPanel(type='modelPanel') or []
