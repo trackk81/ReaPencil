@@ -105,7 +105,8 @@ void Shade(uint i:SV_DispatchThreadID) {
         work.em=em;
         work.effClamp=effClamp;
         surfaces[id]=work;
-        // Shade reads SurfaceHit by value. Keep the original intersection for Light.
+        // Later kernels reload the hit. Preserve signed OSL normals for them.
+        hits[id].shadN=hit.shadN;
         lit=true;
         break;
     }

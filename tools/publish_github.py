@@ -60,6 +60,11 @@ def prepare():
         'tests/test_directional_drag.py', 'docs/release_1129.md',
         'tests/test_osl_expression.py', 'tests/maya_osl_materials.py',
         'tests/maya_osl_scene.py', 'docs/release_1130.md',
+        'tests/maya_osl_geometry.py', 'tests/maya_osl_native.py', 'tests/maya_osl_source.py',
+        'tests/test_osl_arnold_worker.py', 'tests/test_osl_bake.py', 'tests/test_osl_render.py',
+        'docs/release_1131.md', 'docs/release_1132.md', 'tests/maya_osl_mix.py',
+        'docs/release_1133.md', 'tests/maya_osl_drag.py',
+        'docs/release_1134.md', 'tests/maya_osl_gpu.py', 'tests/test_osl_compiler.py',
     ))
     entries.extend(p for p in (ROOT/'native/fsr_sdk').rglob('*.h') if p.is_file())
     entries.extend(p for p in (ROOT/'THIRD_PARTY_LICENSES').rglob('*')

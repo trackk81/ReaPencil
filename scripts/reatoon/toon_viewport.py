@@ -21,6 +21,7 @@ from maya.api import OpenMaya as om
 from maya.api import OpenMayaRender as omr
 
 from . import arnold_math
+from . import osl_source
 from .texture_budget import estimate_texture, weighted_map, work_budget_bytes
 from .texture_cache import PixelCache
 
@@ -49,6 +50,7 @@ _sky_ibl_cache = {}    # signature -> (sh_27_float32, env_atlas_rgba_float32)
 _sg_spec_cache = {}    # (sg, include_maya_std, uv1_key) -> spec dict or None
 _sync_eval_cache = PixelCache(128 * _MIB, array_index=1)  # ephemeral per-sync (node, plug, udim_tile) -> (const_rgb, rgba_2d, sig)
 _in_sync_eval = False
+_compiling_sg = None
 _sync_preblend_nodes = set()  # source names only, for replay after pixel eviction
 _collecting_layers = set()
 _sync_dep_cache = {}   # ephemeral per-sync node_name -> MFnDependencyNode for fast OpenMaya API 2.0 reads
@@ -1517,6 +1519,7 @@ _playback_only = False
 _drag_nodes = set()
 _drag_sgs = set()
 _drag_light = False
+_osl_drag_drivers = {}  # SG -> controller name -> numeric plugs wired to OSL
 _preview_cpu = False
 _preview_slots = {}
 _channel_edits = {}
@@ -1542,9 +1545,29 @@ _drag_inputs = {
 _drag_types = set(_curve_attrs) | set(_drag_inputs)
 
 
-def _drag_snapshot(node, nt):
+def _active_osl_drivers():
+    # A pinned attrFieldSliderGrp does not need to select its controller.
+    # A shared driver should be sampled only once per tick across all SGs.
+    fields = {}
+    for sg in _osl_drag_drivers.keys() & _active_sgs:
+        for node, attrs in _osl_drag_drivers[sg].items():
+            fields.setdefault(node, set()).update(attrs)
+    return {node: tuple(sorted(attrs)) for node, attrs in fields.items()}
+
+
+def _drag_snapshot(node, nt, fields=None):
     if nt in _curve_attrs:
         return _curve_snapshot(node, _curve_attrs[nt])
+    if fields is not None and node not in fields and osl_source.is_osl_type(nt):
+        # Only inspect shaders which are selected or signalled dirty. Never
+        # evaluate a connected input or a computed shader output here.
+        source = osl_source.discover(node)
+        fields[node] = tuple(source.input_plug(k) for k, kind in source.inputs.items()
+                             if kind in ('int', 'float', 'color', 'vector'))
+    attrs = fields.get(node) if fields is not None else None
+    dep = _om_dep(node) if attrs is not None else None
+    if attrs is None:
+        attrs = _drag_inputs[nt]
     values = []
     prefixes = ('',)
     if nt == 'layeredTexture':
@@ -1552,8 +1575,8 @@ def _drag_snapshot(node, nt):
         values.extend(indices)
         prefixes = [f'inputs[{idx}].' for idx in indices]
     for prefix in prefixes:
-        for attr in _drag_inputs[nt]:
-            plug = _om_find_plug(node, prefix + attr)
+        for attr in attrs:
+            plug = dep.findPlug(attr, False) if dep is not None else _om_find_plug(node, prefix + attr)
             if plug is None or plug.isDestination:
                 continue
             if plug.isCompound:
@@ -1578,6 +1601,10 @@ def _note_drag(node):
     _dirty_sgs_full.update(affected)
     if light:
         _drag_light = _sky_dirty = True
+    if _live_owner is not None:
+        # Polling does not fire Live's Maya attribute callback. Its own tick
+        # must publish changes even with no active VP2 override.
+        _live_owner.changed = True
     mark_dirty()
     _schedule_vp_refresh(16)
 
@@ -1591,6 +1618,8 @@ def _finish_live_drag():
         _dirty_sgs.update(_drag_sgs)
         _dirty_sgs_full.update(_drag_sgs)
         _sky_dirty |= _drag_light
+        if _live_owner is not None:
+            _live_owner.changed = True
         mark_dirty()
         _schedule_vp_refresh(16)
     _drag_light = False
@@ -1643,6 +1672,7 @@ def _install_live_drag():
             self.timer.timeout.connect(self.tick)
             self.snapshots = {}
             self.candidates = set()
+            self.fields = {}
 
         def eventFilter(self, obj, event):
             kind = event.type()
@@ -1655,14 +1685,16 @@ def _install_live_drag():
                     # A selection click alone must not invalidate a material.
                     if rtx_enabled() and not isinstance(obj, QtWidgets.QGraphicsView) and not (
                             isinstance(obj, QtWidgets.QWidget) and isinstance(obj.parentWidget(), QtWidgets.QGraphicsView)):
-                        for node in cmds.ls(selection=True, objectsOnly=True) or ():
+                        self.fields = _active_osl_drivers()
+                        selected = cmds.ls(selection=True, objectsOnly=True) or ()
+                        for node in self.fields.keys() | set(selected):
                             if node not in _node_to_sgs and node not in _light_tex_nodes:
                                 continue
                             try:
                                 nt = cmds.nodeType(node)
-                                if nt in _drag_types:
-                                    self.snapshots[node] = _drag_snapshot(node, nt)
-                            except RuntimeError:
+                                if node in self.fields or nt in _drag_types or osl_source.is_osl_type(nt):
+                                    self.snapshots[node] = _drag_snapshot(node, nt, self.fields)
+                            except (RuntimeError, ValueError, TypeError):
                                 pass
                     self.timer.start()
             elif kind in (QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.ApplicationDeactivate) and self.timer.isActive():
@@ -1673,6 +1705,7 @@ def _install_live_drag():
             self.timer.stop()
             self.candidates.clear()
             self.snapshots.clear()
+            self.fields.clear()
             _finish_live_drag()
 
         def tick(self):
@@ -1689,9 +1722,9 @@ def _install_live_drag():
                     continue
                 try:
                     nt = cmds.nodeType(node)
-                    if nt not in _drag_types:
+                    if node not in self.fields and nt not in _drag_types and not osl_source.is_osl_type(nt):
                         continue
-                    sig = _drag_snapshot(node, nt)
+                    sig = _drag_snapshot(node, nt, self.fields)
                     previous = self.snapshots.get(node)
                     self.snapshots[node] = sig
                     # Dirty propagation reaches downstream nodes too. When a drag is
@@ -1700,7 +1733,7 @@ def _install_live_drag():
                     # Real attribute writes are handled independently in _attr_changed.
                     if previous is not None and previous != sig:
                         _note_drag(node)
-                except RuntimeError:
+                except (RuntimeError, ValueError, TypeError):
                     continue
 
     _drag_filter = GraphDrag()
@@ -1804,11 +1837,14 @@ def release_gpu(*_, keep_cpu_cache=False):
     if not keep_cpu_cache:
         _file_raw_cache.clear()
         _axf_cache.clear()
+        from . import osl_preview
+        osl_preview.clear()
     _subgraph_cache.clear()
     _sky_ibl_cache.clear()
     _sg_spec_cache.clear()
     _node_to_sgs.clear()
     _sg_upstream.clear()
+    _osl_drag_drivers.clear()
     _animated_sg_inputs.clear()
     _light_tex_nodes.clear()
     _live_hashes.clear()
@@ -1855,7 +1891,8 @@ def _watch_single_obj(obj):
             return
         _watched_node_keys.add(key)
         _node_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(obj, _attr_changed))
-        if om.MFnDependencyNode(obj).typeName in _drag_types:
+        nt = om.MFnDependencyNode(obj).typeName
+        if nt in _drag_types or osl_source.is_osl_type(nt):
             _node_callbacks.append(om.MNodeMessage.addNodeDirtyCallback(obj, _drag_input_dirty))
         if obj.hasFn(om.MFn.kSet):
             if obj.hasFn(om.MFn.kShadingEngine):
@@ -2163,8 +2200,17 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             mark_dirty()
             _schedule_vp_refresh(16)
         if (not is_conn and _drag_filter and _drag_filter.timer.isActive()
-                and ntype in _TOON_NODE_TYPES and ntype not in ('aiStandardSurface', 'standardSurface', 'aiStandardVolume')):
+                and ((ntype in _TOON_NODE_TYPES and ntype not in ('aiStandardSurface', 'standardSurface', 'aiStandardVolume'))
+                     or attr_name in _drag_filter.fields.get(nname, ()))):
             _note_drag(nname)
+            if nname in _drag_filter.snapshots and nname in _drag_filter.fields:
+                # A slider may deliver both kAttributeSet and an updated
+                # local value. Don't publish the same edit again on the
+                # next poll if Live has already consumed the callback.
+                try:
+                    _drag_filter.snapshots[nname] = _drag_snapshot(nname, ntype, _drag_filter.fields)
+                except (RuntimeError, ValueError, TypeError):
+                    pass
         if ntype == 'mesh':
             if attr_name not in _MESH_DISP_ATTRS:
                 return
@@ -2327,6 +2373,7 @@ def _watch_toon_nodes():
         _watched_node_keys.clear()
     existing_types = set(cmds.allNodeTypes() or [])
     active_types = [t for t in _TOON_NODE_TYPES if t in existing_types]
+    active_types.extend(t for t in osl_source.external_types(refresh=True) if t in existing_types)
     if active_types:
         names = cmds.ls(type=active_types) or []
         if names:
@@ -2833,6 +2880,8 @@ def register():
 def unregister():
     global _last_edit_time
     _last_edit_time = None
+    from . import osl_preview
+    osl_preview.clear()
     from . import post_animation
     post_animation.uninstall()
     import sys
@@ -3088,6 +3137,11 @@ def _upload_texture_array(rgba_f32, cache_key, replace=False):
         return -1
     if _preview_cpu and not replace and id(rgba_f32) in _preview_slots:
         return _live_texture(('preview', *_preview_slots[id(rgba_f32)][1:]), rgba_f32)
+    if (not replace and isinstance(cache_key, tuple) and len(cache_key) == 2
+            and cache_key[0] == 'tex2d' and isinstance(cache_key[1], tuple)
+            and cache_key[1][:1] == ('osl-uv',)):
+        # Animated OSL changes pixels, not the GPU binding for this output.
+        return _live_texture(('osl', cache_key[1][1]), rgba_f32)
     existing = _tex_cache.get(cache_key)
     if existing is not None and not replace:
         return existing[0]
@@ -4564,7 +4618,7 @@ def _extract_plug_scalar(arr, const_rgb, src_node, src_plug, depth=0):
     plug = src_plug or ''
     nt = cmds.nodeType(src_node) if (src_node and cmds.objExists(src_node)) else ''
     # Named OSL float outputs (including "Alpha") are replicated into RGB.
-    use_alpha = ('Alpha' in plug and nt != 'aiOslShader')
+    use_alpha = ('Alpha' in plug and not osl_source.is_osl_type(nt))
     if arr is None:
         if plug.endswith(('G', 'Y', '3Dy')) or 'outColorG' in plug:
             val = float(const_rgb[1])
@@ -5097,6 +5151,8 @@ def _evaluate_color_source(node, depth=0, out_plug=None):
 
     if _in_sync_eval:
         ep_key = _eval_cache_plug_key(ntype, out_plug)
+        if ntype == 'aiOslShader' or (ntype.startswith('ai') and osl_source.is_osl_type(ntype)):
+            ep_key = (ep_key, _compiling_sg)
         if _preview_cpu:
             ep_key = (ep_key, bool(depth))
         ck = (node, ep_key) if _active_udim_tile is None else (node, ep_key, _active_udim_tile)
@@ -5117,7 +5173,10 @@ def _evaluate_color_source(node, depth=0, out_plug=None):
         if scale < 1.:
             arr = _resize_2d(arr, max(1, round(h * scale)), max(1, round(w * scale)))
         res = rgb, arr, ('preview', node, out_plug, _active_udim_tile, sig)
-        _preview_slots[id(arr)] = (arr, node, out_plug, _active_udim_tile)
+        # A single OSL node can evaluate different object-space textures per
+        # SG, even though its Maya node, output and tile are identical.
+        scope = _compiling_sg if osl_source.is_osl_type(ntype) else None
+        _preview_slots[id(arr)] = (arr, node, out_plug, _active_udim_tile, scope)
     if _in_sync_eval and res is not None:
         _sync_eval_cache[ck] = res
     return res
@@ -5131,7 +5190,7 @@ def _file_rgb_adjustment(node):
 
 
 def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
-    if ntype == 'aiOslShader':
+    if osl_source.is_osl_type(ntype):
         from . import osl_preview
         return osl_preview.sample(node, out_plug, depth)
 
@@ -8798,9 +8857,16 @@ def _extract_normal_map(shader, normal_attr='normalCamera'):
 def _extract_normal_map_impl(shader, normal_attr='normalCamera'):
     """Extract normalCamera (aiNormalMap / bump2d / aiBump2d / aiBump3d + chained normal inputs) into tangent-space RGBA (UDIM-aware)."""
     global _active_udim_tile
-    nc_src, _ = _source_node(shader, normal_attr)
+    nc_src, nc_plug = _source_node(shader, normal_attr)
     if not nc_src or not cmds.objExists(nc_src):
         return -1, 1.0
+    nt = _om_type(nc_src)
+    if nt in ('aiMultiply', 'multiplyDivide') or osl_source.is_osl_type(nt):
+        from . import osl_preview
+        normal = osl_preview.normal(nc_src, nc_plug)
+        if normal is not None:
+            key = ('osl-normal', shader, normal_attr, _compiling_sg, _active_udim_tile)
+            return _live_texture(key, normal), 1.0
     udim_tiles = _collect_udim_tiles_in_subgraph(nc_src)
     if udim_tiles:
         tile_ids = {}
@@ -10587,6 +10653,11 @@ def _linked_variant(node, attrs, kind, shader):
         if src:
             upstream.add(src)
             upstream.update(cmds.listHistory(src, pruneDagObjects=True) or ())
+    # DAG controls driving OSL inputs are pruned from this history. Their
+    # revisions cannot validate a saved variant. Let the OSL baker reuse
+    # results by its complete input and geometry signature instead.
+    if any(osl_source.is_osl_type(_om_type(name)) for name in upstream):
+        return None
     # Maya does not emit attribute-set events for all Graph Editor edits.
     revisions = tuple(sorted((name, _input_revisions.get(name, 0),
                               _get_float(name, 'output') if _om_type(name).startswith('animCurve') else None)
@@ -10679,8 +10750,9 @@ def _patch_material_channels(sg, spec, uv1_nodes):
 
 
 def _compile_material(sg, shader, uv1_nodes, include_maya_standard, reusable, variants=None):
-    global _channel_context
-    previous = _channel_context
+    global _channel_context, _compiling_sg
+    previous = _channel_context, _compiling_sg
+    _compiling_sg = sg
     compiled = {}
     if variants is None:
         variants = {}
@@ -10724,7 +10796,7 @@ def _compile_material(sg, shader, uv1_nodes, include_maya_standard, reusable, va
         spec['_channel_owner'] = shader
         return spec
     finally:
-        _channel_context = previous
+        _channel_context, _compiling_sg = previous
 
 
 def _patch_graph_inputs(sg, spec):
@@ -11045,7 +11117,13 @@ def _packed_channels(met_src, met_plug, rough_src, rough_plug, spec_src, spec_pl
                 trans_weight = 1.0 if t_2d is not None else max(0.0, min(1.0, float(t_s_val)))
             packed = _pack_pbr_channels(m_s_val, m_2d, r_s_val, r_2d, s_s_val, s_2d, t_s_val, t_2d)
             if packed is not None:
-                pbr_maps_tex = _upload_texture_array(packed, ('pbr_maps', m_s, met_plug, r_s, rough_plug, s_s, spec_plug, t_s, trans_w_plug))
+                ports = ((met_src, met_plug), (rough_src, rough_plug),
+                         (spec_src, spec_plug), (trans_w_src, trans_w_plug))
+                if any(src and osl_source.is_osl_type(_om_type(src)) for src, _ in ports):
+                    # Reuse one mutable slot across repeated slider updates.
+                    pbr_maps_tex = _live_texture(('osl-pbr', _compiling_sg, ports), packed)
+                else:
+                    pbr_maps_tex = _upload_texture_array(packed, ('pbr_maps', m_s, met_plug, r_s, rough_plug, s_s, spec_plug, t_s, trans_w_plug))
     return pbr_maps_tex, met_val, spec_rough, spec_weight, trans_weight
 
 
@@ -11079,10 +11157,17 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
     def field(name):
         return aliases.get(name, name)
     base_weight = _get_float(shader, field('base'), 1.0)
-    base_col, base_tex, base_uv_set, detail_tex, detail_uv_set, detail_bm, detail_alpha, rtx_proj_layers = (
-        _resolve_base_color_with_world_proj(shader, uv1_nodes, attr=field('baseColor'))
-    )
-    rtx_proj_layers = list(rtx_proj_layers)
+    from . import osl_gpu
+    programs, gpu_ports = ((), set()) if aliases else osl_gpu.material(shader, uv1_nodes)
+    if 0 in gpu_ports:
+        base_col, base_tex, base_uv_set = (1., 1., 1.), -1, 0
+        detail_tex, detail_uv_set, detail_bm, detail_alpha, rtx_proj_layers = -1, 0, 1, 1., []
+    else:
+        base_col, base_tex, base_uv_set, detail_tex, detail_uv_set, detail_bm, detail_alpha, rtx_proj_layers = (
+            _resolve_base_color_with_world_proj(shader, uv1_nodes, attr=field('baseColor'))
+        )
+        rtx_proj_layers = list(rtx_proj_layers)
+    rtx_proj_layers.extend(programs)
     osl_tint = None
     paint, output = _source_node(shader, field('baseColor'))
     osl_paint = paint and _om_type(paint) == 'aiOslShader'
@@ -11107,6 +11192,8 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
     # Packing the animation curve as a texture can reuse a stale value when
     # an animator changes a key without changing the current time.
     def scalar_map(attr):
+        if osl_gpu.target(attr) in gpu_ports:
+            return None, None
         src, output = _source_node(shader, field(attr))
         if src and _om_type(src).startswith('animCurve'):
             return None, None
@@ -11115,6 +11202,8 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
     met_src, met_plug = scalar_map('metalness')
     rough_src, rough_plug = scalar_map('specularRoughness')
     def gpu_input(attr, dst, node, output):
+        if osl_gpu.target(attr) in gpu_ports:
+            return ()
         return _material_channel(shader, (field(attr),), ('gpu', dst),
                                  lambda: _gpu_chain(node, output, dst, uv1_nodes))
 
@@ -11159,6 +11248,12 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
     if r is not None: spec_rough = r
     if sp is not None: spec_weight = sp
     if tr is not None: trans_weight = tr
+    # Keep the native unlit shortcut from discarding procedural specular.
+    # These placeholders are overwritten at the hit before BSDF evaluation.
+    if 1 in gpu_ports:
+        met_val = 1.
+    if 3 in gpu_ports:
+        spec_weight = 1.
 
     # Transmission & Subsurface Scattering (exact Arnold aiStandardSurface parameters)
     def bind_graph(attr, dst):
@@ -11211,7 +11306,9 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
     # Emission -> reuse emissionColor + highlightTexture slot when textured
     emis_weight = _get_float(shader, field('emission'), 0.0)
     emis_col, emis_tex = (0., 0., 0.), -1
-    if osl_tint is not None:
+    if 5 in gpu_ports:
+        emis_col = (1., 1., 1.)
+    elif osl_tint is not None:
         emis_col = osl_tint
     elif emis_weight > 0.:
         emis_col = (1., 1., 1.)
@@ -11231,7 +11328,8 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
         op_tex_id, op_source, alpha_cutout, scalar_opacity = _material_channel(
             shader, (field('opacity'), 'opacity'), 'opacity', lambda: _opacity_channel(shader, field))
 
-    normal_tex, normal_strength = _extract_normal_map(shader, field('normalCamera'))
+    normal_tex, normal_strength = ((-1, 1.) if 4 in gpu_ports else
+                                   _extract_normal_map(shader, field('normalCamera')))
 
     return dict(
         toon_mode=2,
@@ -11759,9 +11857,15 @@ def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
 
 def _extract_ai_flat(shader, uv1_nodes=None, attr='color'):
     """Extract Arnold aiFlat (unlit flat/emissive color, supporting 2D textures & DXR dynamic nodes)."""
-    base_col, base_tex, base_uv_set, detail_tex, detail_uv_set, detail_bm, detail_alpha, rtx_proj_layers = (
-        _resolve_base_color_with_world_proj(shader, uv1_nodes, attr=attr)
-    )
+    from . import osl_gpu
+    programs, _ = osl_gpu.material(shader, uv1_nodes, flat=attr)
+    if programs:
+        base_col, base_tex, base_uv_set = (1., 1., 1.), -1, 0
+        detail_tex, detail_uv_set, detail_bm, detail_alpha, rtx_proj_layers = -1, 0, 1, 1., programs
+    else:
+        base_col, base_tex, base_uv_set, detail_tex, detail_uv_set, detail_bm, detail_alpha, rtx_proj_layers = (
+            _resolve_base_color_with_world_proj(shader, uv1_nodes, attr=attr)
+        )
     if rtx_proj_layers:
         emis_col = (1.0, 1.0, 1.0)
         emis_tex = -1
@@ -11843,19 +11947,41 @@ def _extract_ai_mix_shader(shader, uv1_nodes=None, depth=0):
         return None
     sh1, _ = _source_node(shader, 'shader1')
     sh2, _ = _source_node(shader, 'shader2')
-    s1 = _extract_shader_node(sh1, uv1_nodes=uv1_nodes, include_maya_standard=True, depth=depth + 1) if sh1 else None
-    s2 = _extract_shader_node(sh2, uv1_nodes=uv1_nodes, include_maya_standard=True, depth=depth + 1) if sh2 else None
-    if s1 is None and s2 is None:
-        return None
+
+    def extract(branch):
+        return _extract_shader_node(branch, uv1_nodes=uv1_nodes,
+                                    include_maya_standard=True, depth=depth + 1)
+
+    if not sh1 or not sh2:
+        return extract(sh1 or sh2)
+    mode = int(_get_float(shader, 'mode', 0.0))  # 0=blend, 1=add
+    mix_src, mix_plug = _source_node(shader, 'mix')
+    # A uniform OSL switch often selects a diagnostic shader. Request the
+    # weight first so the inactive branch doesn't enqueue its own UV bakes.
+    osl_mix = None
+    if mode == 0 and mix_src and osl_source.is_osl_type(_om_type(mix_src)):
+        from . import osl_gpu
+        switch = osl_gpu.mix_value(mix_src, mix_plug)
+        osl_mix = (_eval_scalar_input(shader, 'mix', 0.5, depth=0) if switch is None else
+                   (switch, None, ('osl-switch', mix_src, mix_plug, switch)))
+        value, mask, _ = osl_mix
+        if mask is None and (value <= 0.001 or value >= 0.999):
+            active, alternate = (sh1, sh2) if value <= 0.001 else (sh2, sh1)
+            spec = extract(active)
+            return spec if spec is not None else extract(alternate)
+
+    # A material program writes final channels. A spatial or additive mix
+    # must resolve its two intermediate values before combining them.
+    from . import osl_gpu
+    with osl_gpu.fallback():
+        s1, s2 = extract(sh1), extract(sh2)
     if s1 is None:
         return s2
     if s2 is None:
         return s1
 
-    mode = int(_get_float(shader, 'mode', 0.0))  # 0=blend, 1=add
-    mix_src, mix_plug = _source_node(shader, 'mix')
     # Case 1: Dynamic DXR mix driver (samplerInfo.flippedNormal/facingRatio, aiAO, aiCurvature, aiNoise, projection)
-    if mix_src and cmds.objExists(mix_src):
+    if osl_mix is None and mix_src and cmds.objExists(mix_src):
         m_proj = _extract_world_proj_chain(mix_src, out_plug=mix_plug)
         if m_proj is not None:
             out = dict(s1)
@@ -11890,7 +12016,7 @@ def _extract_ai_mix_shader(shader, uv1_nodes=None, depth=0):
             return out
 
     # Case 2 / 3: Scalar or 2D texture mask mix
-    m_val, m_2d, m_sig = _eval_scalar_input(shader, 'mix', 0.5, depth=0)
+    m_val, m_2d, m_sig = osl_mix if osl_mix is not None else _eval_scalar_input(shader, 'mix', 0.5, depth=0)
     w = float(max(0.0, min(1.0, float(np.mean(m_2d)) if m_2d is not None else m_val)))
     if m_2d is None and mode == 0:
         if w <= 0.001:
@@ -12213,6 +12339,10 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
         return _external_surface(shader, ntype, uv1_nodes)
     if ntype in _ARNOLD_FIELDS:
         return _arnold_surface(shader, ntype, uv1_nodes)
+    from . import osl_gpu
+    if ntype in ('aiTwoSided', 'aiWireframe', 'aiShadowMatte'):
+        with osl_gpu.fallback():
+            return _arnold_special(shader, ntype, uv1_nodes, depth)
     if ntype in _ARNOLD_EXTRA or ntype in _BEAUTY_INPUTS or ntype == 'aiClipGeo':
         return _arnold_special(shader, ntype, uv1_nodes, depth)
     if ntype == 'aiToon':
@@ -12228,7 +12358,8 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
     if ntype == 'rampShader':
         return _maya_ramp_surface(shader)
     if ntype == 'layeredShader':
-        return _maya_layered_surface(shader, uv1_nodes, depth)
+        with osl_gpu.fallback():
+            return _maya_layered_surface(shader, uv1_nodes, depth)
     if ntype == 'shadingMap':
         spec = _extract_ai_flat(shader, uv1_nodes, 'shadingMapColor')
         (spec['opacity_tex_id'], spec['opacity_source'], spec['pbr_alpha_cutout'],
@@ -12257,7 +12388,8 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
     if ntype == 'aiLayerRgba':
         return _extract_layered_toon(shader, allow_flat=True, uv1_nodes=uv1_nodes)
     if ntype == 'aiLayerShader':
-        return _extract_layer_shader(shader) or _layered_surface(shader, uv1_nodes, depth)
+        with osl_gpu.fallback():
+            return _extract_layer_shader(shader) or _layered_surface(shader, uv1_nodes, depth)
     # Direct diagnostic/procedural node plugged into shadingEngine (e.g. aiAmbientOcclusion, aiCurvature, checker)
     if ntype in ('aiAmbientOcclusion', 'aiCurvature', 'aiTriplanar', 'aiNoise', 'aiCellNoise'):
         d_proj = _extract_world_proj_chain(shader)
@@ -12322,6 +12454,7 @@ def _register_sg_upstream(sg):
     """Replace this SG's dependencies only after a complete traversal."""
     upstream = set()
     animated = set()
+    drivers = {}
     dep = _om_dep(sg)
     if dep is None:
         return
@@ -12332,25 +12465,46 @@ def _register_sg_upstream(sg):
             om.MItDependencyGraph.kDepthFirst,
             om.MItDependencyGraph.kNodeLevel,
         )
-        while not it_dg.isDone():
-            obj = it_dg.currentNode()
+        # MItDependencyGraph can stop at MtoA's dynamic output plugs. Follow
+        # the physical OSL input connections too, once per upstream node.
+        pending = []
+        while pending or not it_dg.isDone():
+            explicit = bool(pending)
+            obj = pending.pop() if explicit else it_dg.currentNode()
             if obj.hasFn(om.MFn.kDagNode) and not obj.hasFn(om.MFn.kLight):
-                it_dg.prune()
-                it_dg.next()
+                if not explicit:
+                    it_dg.prune()
+                    it_dg.next()
                 continue
+            if not explicit:
+                it_dg.next()
             fn = om.MFnDependencyNode(obj)
             un = fn.name()
+            if un in upstream:
+                continue
             upstream.add(un)
             # Artist controls wired into an OSL input may live on a transform.
             # Watch just that driver, without traversing a whole DAG hierarchy.
-            if fn.typeName == 'aiOslShader':
+            if osl_source.is_osl_type(fn.typeName):
                 for port in fn.getConnections():
                     if not port.isDestination:
                         continue
-                    driver = port.source().node()
-                    if driver.hasFn(om.MFn.kTransform):
-                        upstream.add(om.MFnDependencyNode(driver).name())
+                    source = port.source()
+                    if source.isNull:
+                        continue
+                    driver = source.node()
+                    driver_fn = om.MFnDependencyNode(driver)
+                    if driver.hasFn(om.MFn.kTransform) or driver_fn.typeName == 'network':
+                        control = driver_fn.name()
+                        upstream.add(control)
                         _watch_single_obj(driver)
+                        attr = source.attribute()
+                        if (not source.isElement and
+                                (attr.hasFn(om.MFn.kNumericAttribute) or attr.hasFn(om.MFn.kEnumAttribute)
+                                 or attr.hasFn(om.MFn.kUnitAttribute))):
+                            drivers.setdefault(control, set()).add(source.partialName(useLongNames=True))
+                    elif driver_fn.name() not in upstream:
+                        pending.append(driver)
             if fn.typeName.startswith('animCurveT'):
                 for plug in fn.findPlug('output', False).destinations():
                     dest = om.MFnDependencyNode(plug.node()).name()
@@ -12358,7 +12512,6 @@ def _register_sg_upstream(sg):
                     animated.add((dest, attr))
             if fn.typeName in _TOON_NODE_TYPES or fn.typeName not in _UNWATCHABLE_NODE_TYPES:
                 _watch_single_obj(obj)
-            it_dg.next()
     except Exception:
         return
     for name in _sg_upstream.get(sg, set()) - upstream:
@@ -12370,6 +12523,10 @@ def _register_sg_upstream(sg):
     for name in upstream:
         _node_to_sgs.setdefault(name, set()).add(sg)
     _sg_upstream[sg] = upstream
+    if drivers:
+        _osl_drag_drivers[sg] = drivers
+    else:
+        _osl_drag_drivers.pop(sg, None)
     inputs = {(node, attr) for node, attr in animated if node in upstream}
     if inputs:
         _animated_sg_inputs[sg] = inputs
@@ -12721,6 +12878,10 @@ def _sync_scene(force=False):
                         if sg in _dirty_sgs_has_conn:
                             _register_sg_upstream(sg)
                         updated_specs.append((sg, _sg_to_bucket_idx[sg], spec))
+                if mat_ok and updated_specs:
+                    from . import osl_gpu
+                    if osl_gpu.exceeds_budget(osl_gpu.current_specs()):
+                        mat_ok = False  # Rebalance the complete scene below.
             finally:
                 _in_sync_eval = False
                 _sync_preblend_nodes.clear()
@@ -12905,6 +13066,8 @@ def _sync_scene(force=False):
                 _register_sg_upstream(sg)
             if spec is not None:
                 sg_specs[sg] = spec
+        from . import osl_gpu
+        osl_gpu.enforce_budget(sg_specs, sg_uv1_nodes, include_maya_std)
     finally:
         _in_sync_eval = False
         _sync_preblend_nodes.clear()

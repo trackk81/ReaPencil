@@ -585,52 +585,31 @@ float4 sampleMatTex(int texIdx, float2 uv) {
         uint udimIdx = (uint)(texIdx - kUdimTexIdBase);
         if (udimIdx >= kMaxUdimSets) return float4(1.0f, 1.0f, 1.0f, 1.0f);
         RtxUdimSet u = gUdimSets[udimIdx];
-        if (u.cols <= 0 || u.rows <= 0) {
-            int fb = u.fallbackTexIdx;
-            if (fb >= 0 && fb < kUdimTexIdBase) {
-                return gTextures[NonUniformResourceIndex(fb)].SampleLevel(gLinearClamp, saturate(uv), 0);
-            }
-            return float4(1.0f, 1.0f, 1.0f, 1.0f);
-        }
-        int tileU = (int)floor(uv.x);
-        int tileV = (int)floor(uv.y);
-        float2 localUv = uv - float2((float)tileU, (float)tileV);
-        int du = tileU - u.minU;
-        int dv = tileV - u.minV;
-        int resolvedTex = lookupUdimTile(u, du, dv);
-        // Handle barycentric precision jitter across integer tile boundaries (both upper and lower edges)
-        if (resolvedTex < 0) {
-            int stepU = (localUv.x < 1e-4f) ? -1 : ((localUv.x > 1.0f - 1e-4f) ? 1 : 0);
-            int stepV = (localUv.y < 1e-4f) ? -1 : ((localUv.y > 1.0f - 1e-4f) ? 1 : 0);
-            if (stepU != 0) {
-                int cand = lookupUdimTile(u, du + stepU, dv);
-                if (cand >= 0) {
-                    resolvedTex = cand;
-                    localUv.x = (stepU < 0) ? 1.0f : 0.0f;
-                }
-            }
-            if (resolvedTex < 0 && stepV != 0) {
-                int cand = lookupUdimTile(u, du, dv + stepV);
-                if (cand >= 0) {
-                    resolvedTex = cand;
-                    localUv.y = (stepV < 0) ? 1.0f : 0.0f;
-                }
-            }
-            if (resolvedTex < 0 && stepU != 0 && stepV != 0) {
-                int cand = lookupUdimTile(u, du + stepU, dv + stepV);
-                if (cand >= 0) {
-                    resolvedTex = cand;
-                    localUv = float2((stepU < 0) ? 1.0f : 0.0f, (stepV < 0) ? 1.0f : 0.0f);
+        int resolvedTex = -1;
+        float2 localUv = saturate(uv);
+        if (u.cols > 0 && u.rows > 0) {
+            int2 tile = (int2)floor(uv);
+            localUv = uv - float2(tile);
+            int2 offset = tile - int2(u.minU, u.minV);
+            // Probe the exact tile, then U, V and the corner, in that order.
+            // Keep one copy of this lookup inside each inlined ray query.
+            int stepU = localUv.x < 1e-4f ? -1 : (localUv.x > 1.0f - 1e-4f ? 1 : 0);
+            int stepV = localUv.y < 1e-4f ? -1 : (localUv.y > 1.0f - 1e-4f ? 1 : 0);
+            [loop] for (uint k = 0; k < 4u; ++k) {
+                if (((k & 1) && !stepU) || ((k & 2) && !stepV)) continue;
+                int du = (k & 1) ? stepU : 0;
+                int dv = (k & 2) ? stepV : 0;
+                resolvedTex = lookupUdimTile(u, offset.x + du, offset.y + dv);
+                if (resolvedTex >= 0) {
+                    if (du) localUv.x = du < 0 ? 1.0f : 0.0f;
+                    if (dv) localUv.y = dv < 0 ? 1.0f : 0.0f;
+                    break;
                 }
             }
         }
-        if (resolvedTex >= 0 && resolvedTex < kUdimTexIdBase) {
-            return gTextures[NonUniformResourceIndex(resolvedTex)].SampleLevel(gLinearClamp, localUv, 0);
-        }
-        if (u.fallbackTexIdx >= 0 && u.fallbackTexIdx < kUdimTexIdBase) {
-            return gTextures[NonUniformResourceIndex(u.fallbackTexIdx)].SampleLevel(gLinearClamp, saturate(localUv), 0);
-        }
-        return float4(1.0f, 1.0f, 1.0f, 1.0f);
+        if (resolvedTex < 0 || resolvedTex >= kUdimTexIdBase) resolvedTex = u.fallbackTexIdx;
+        if (resolvedTex < 0 || resolvedTex >= kUdimTexIdBase) return 1.0f;
+        return gTextures[NonUniformResourceIndex(resolvedTex)].SampleLevel(gLinearClamp, saturate(localUv), 0);
     }
     return gTextures[NonUniformResourceIndex(texIdx)].SampleLevel(gLinearWrap, uv, 0);
 }
@@ -642,9 +621,11 @@ float4 projParamVec(float4x4 m, uint idx) {
 
 float4 sampleLut1D(int texIdx, float u) {
     float s = saturate(u);
-    if (texIdx < 0) return float4(s, s, s, s);
+    // The host uploads these 512x1 ramps as physical textures. Inlining the
+    // UDIM resolver at every ramp in every shadow query bloats the pipeline.
+    if (texIdx < 0 || texIdx >= kUdimTexIdBase) return float4(s, s, s, s);
     float su = clamp(s, 0.5f / 512.0f, 1.0f - 0.5f / 512.0f);
-    return sampleMatTex(texIdx, float2(su, 0.5f));
+    return gTextures[NonUniformResourceIndex(texIdx)].SampleLevel(gLinearWrap, float2(su, 0.5f), 0);
 }
 
 // --- 3D Procedural Noise (aiNoise FBM & aiCellNoise Worley) ---
@@ -717,8 +698,8 @@ float evalCellNoiseSingle(float3 p, float randomness, int pattern, float density
     float rnd = saturate(randomness);
     [loop]
     for (int dz = -1; dz <= 1; ++dz) {
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
+        [loop] for (int dy = -1; dy <= 1; ++dy) {
+            [loop] for (int dx = -1; dx <= 1; ++dx) {
                 int3 cell = ip + int3(dx, dy, dz);
                 float3 jitter = lerp(float3(0.5f, 0.5f, 0.5f), hash33(cell), rnd);
                 float3 diff = float3(dx, dy, dz) + jitter - fp;
@@ -1146,6 +1127,8 @@ float3 evalSpotGobo(RtxLight lt, float3 dirFromLight) {
 }
 
 #include "osl_paint.hlsli"
+#include "osl_program.hlsli"
+#include "osl_brush.hlsli"
 
 float3 liveGraphOp(RtxWorldProjLayer pl, uint op, float4 inputColor);
 
@@ -1221,9 +1204,19 @@ float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary, float3 hit
 }
 
 // --- Shadow Ray with Colored Transmissive Attenuation, Glass & Alpha Cutout ---
+// A separate pipeline for scenes known by the host to contain no transparent
+// geometry. This keeps the shadow material interpreter out of opaque PSOs.
+bool rpOpaqueScene() {
+#if defined(RP_OPAQUE_SCENE)
+    return true;
+#else
+    return (gSceneFlags & 1u) == 0u;
+#endif
+}
+
 float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
     float remT = max(tMax - 2e-3f, 2e-3f);
-    const bool opaqueOnly = ((gSceneFlags & 1u) == 0u);
+    const bool opaqueOnly = rpOpaqueScene();
     if (opaqueOnly) {
         RayDesc ray;
         ray.Origin = origin;
@@ -1533,7 +1526,7 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
     ray.TMin = 1e-3f;
     ray.TMax = 1e20f;
 
-    const bool opaqueOnly = ((gSceneFlags & 1u) == 0u);
+    const bool opaqueOnly = rpOpaqueScene();
     const uint rayFlags = opaqueOnly ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(gScene, rayFlags, mask, ray);
@@ -1830,7 +1823,7 @@ float matteVisibility(float3 p, float3 n, uint objectId) {
 }
 
 EvalMat evaluateMaterial(
-    RtxMaterial m, float3 worldPos, float3 N, bool frontFace,
+    RtxMaterial m, float3 worldPos, inout float3 N, bool frontFace,
     float2 uv0, float2 uv1, float facingRatio, SurfaceHit surface, float3 rayDir, inout uint rng
 ) {
     EvalMat em;
@@ -1866,6 +1859,7 @@ EvalMat evaluateMaterial(
     float3 graphCoat = m.coatColor;
     float graphCoatRough = m.coatRoughness;
     bool graphEmits = false;
+    bool oslSurface = false;
     if (m.projLayerCount > 0u) {
         float4 live = 0, top = 0, below = 0;
         const uint kDynMask = (2048u | 4096u | 8192u | 16384u | 32768u | 65536u | 131072u | 262144u | 524288u);
@@ -1873,6 +1867,27 @@ EvalMat evaluateMaterial(
         for (uint pi = 0u; pi < m.projLayerCount; ++pi) {
             RtxWorldProjLayer pl = gProjLayers[m.projLayerStart + pi];
             uint op = pl.flags >> 24u;
+            if (op == 30u) {
+                oslSurface = true;
+                // OSL instructions are grouped in fours, after one or two
+                // matrix records. Never read into a neighbouring material.
+                uint count = (pl.flags >> 8u) & 255u;
+                uint size = 1u + (pl.flags & 1u) + ((count + 3u) >> 2u);
+                if (count == 0u || count > 128u || size > m.projLayerCount - pi) break;
+                rpOSLProgram(m.projLayerStart + pi, count, worldPos, N, rayDir,
+                             surface.geomN, frontFace, uv0, bCol, rough, met, sW,
+                             graphEmission, graphEmits, graphSpec);
+                pi += size - 1u;
+                continue;
+            }
+            if (op == 31u) {
+                oslSurface = true;
+                if (m.projLayerCount - pi < 5u) break;
+                rpOSLBrush(m.projLayerStart + pi, worldPos, N, rayDir, uv0, surface.t,
+                           rng, bCol, rough, met, graphEmission, graphEmits);
+                pi += 4u;
+                continue;
+            }
             if (op == 27u || op == 29u) continue;
             if (op == 28u) {
                 bCol = rpOSLPaint(pl, bCol, worldPos, N, rayDir, baseUv, rng);
@@ -2039,7 +2054,7 @@ EvalMat evaluateMaterial(
         em.emission *= sampleMatTex(m.emissionTexIdx, baseUv).rgb;
     }
     em.unlit = ((m.flags & 8u) != 0u) || (m.baseWeight <= 1e-4f && sW <= 1e-4f && met <= 1e-4f && em.coatWeight <= 1e-4f && em.transmission <= 1e-4f && rawSssW <= 1e-4f);
-    if (!graphEmits && em.unlit && m.projLayerCount > 0u && m.emissionTexIdx < 0 && m.emissionWeight > 0.0f) {
+    if (!graphEmits && !oslSurface && em.unlit && m.projLayerCount > 0u && m.emissionTexIdx < 0 && m.emissionWeight > 0.0f) {
         em.emission *= bColClamped;
     }
     return em;
@@ -4082,7 +4097,7 @@ float traceToonShadowFast(float3 origin, float3 dir) {
     ray.Direction = dir;
     ray.TMin = 1e-3f;
     ray.TMax = 1e15f;
-    const bool opaqueOnly = ((gSceneFlags & 1u) == 0u);
+    const bool opaqueOnly = rpOpaqueScene();
     if (opaqueOnly) {
         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
         q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0x02u, ray);
@@ -4980,7 +4995,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
             }
 
             float hitFacingRatio = saturate(abs(dot(hit.shadN, -rayDir)));
-            EvalMat em = evaluateMaterial(mat, hit.pos, hit.shadN, hit.frontFace, hit.uv, hit.uv1, hitFacingRatio, hit, rayDir, rng);
+            float3 materialNormal = hit.shadN;
+            EvalMat em = evaluateMaterial(mat, hit.pos, materialNormal, hit.frontFace, hit.uv, hit.uv1, hitFacingRatio, hit, rayDir, rng);
+            hit.shadN = materialNormal;
 
             // Exiting a transmissive dielectric back-face (refract out to air OR Total Internal Reflection!)
             if (inMedium && !hit.frontFace && em.transmission > 0.01f) {

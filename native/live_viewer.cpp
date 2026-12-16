@@ -378,19 +378,21 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
     RtxEngine engine;
     auto require=[&](bool ok){if(!ok)throw std::runtime_error("Renderer: "+engine.lastError());};
     ShaderProgress shaderProgress(ShaderProgress::Task::Live);
-    auto pending=std::async(std::launch::async,[&]{
-        return engine.initialize(shaderDir,&shaderProgress);
-    });
+    auto prepare=[&](auto task){
+        auto loading=Clock::now();
+        auto pending=std::async(std::launch::async,task);
+        while(pending.wait_for(std::chrono::milliseconds(80))!=std::future_status::ready){
+            MSG event;
+            while(PeekMessageW(&event,nullptr,0,0,PM_REMOVE)){TranslateMessage(&event);DispatchMessageW(&event);}
+            if(quit||std::filesystem::exists(dir/"stop"))ExitProcess(0);
+            auto seconds=std::chrono::duration_cast<std::chrono::seconds>(Clock::now()-loading).count();
+            auto title=L"ReaPencil Live   |   Preparing DX12 shaders   "+std::to_wstring(seconds)+L" s   |   Esc  Cancel";
+            SetWindowTextW(hwnd,title.c_str());
+        }
+        require(pending.get());
+    };
     auto loading=Clock::now();
-    while(pending.wait_for(std::chrono::milliseconds(80))!=std::future_status::ready){
-        MSG event;
-        while(PeekMessageW(&event,nullptr,0,0,PM_REMOVE)){TranslateMessage(&event);DispatchMessageW(&event);}
-        if(quit||std::filesystem::exists(dir/"stop"))ExitProcess(0);
-        auto seconds=std::chrono::duration_cast<std::chrono::seconds>(Clock::now()-loading).count();
-        auto title=L"ReaPencil Live   |   Preparing DX12 shaders   "+std::to_wstring(seconds)+L" s   |   Esc  Cancel";
-        SetWindowTextW(hwnd,title.c_str());
-    }
-    require(pending.get());
+    prepare([&]{return engine.initialize(shaderDir,&shaderProgress);});
     log<<"engine initialized ms "<<std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-loading).count()<<std::endl;
     renderInfo.displayW=w;
     renderInfo.displayH=h;
@@ -553,6 +555,10 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                 staticEdgesDirty=true;
                 if(test)log<<"material patches "<<changes.size()<<" topology "<<rebuild<<" objects "<<objects.edits.size()<<std::endl;
             }
+        }
+        if(engine.needsFullPipeline()){
+            log<<"preparing transparent shadow pipeline"<<std::endl;
+            prepare([&]{return engine.prepareFullPipeline();});
         }
         log<<"look "<<revision<<" mats "<<base.materials.size()<<" tex "<<base.textures.size()<<" lights "<<look.lights.size()<<" toon "<<look.params.toonLightCount<<" sky "<<look.width<<"x"<<look.height<<" intensity "<<look.params.skyIntensity<<std::endl;
         dirty=true;

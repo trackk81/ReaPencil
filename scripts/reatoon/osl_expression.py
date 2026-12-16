@@ -5,6 +5,7 @@ interpreted as data using explicit operators, never as Python or OSL code.
 """
 
 import re
+from functools import lru_cache
 
 import numpy as np
 
@@ -43,16 +44,20 @@ def _require(condition):
         raise ValueError("Unsupported OSL")
 
 
+@lru_cache(maxsize=64)
 def _tokens(source):
     offset, tokens = 0, []
     while offset < len(source):
         match = _TOKEN.match(source, offset)
-        _require(match is not None and len(tokens) < 1024)
+        if match is None or len(tokens) >= 1024:
+            # Cache rejection too. Large Arnold programs can feed several
+            # material inputs on every mouse move.
+            return ()
         offset = match.end()
         token = match.group()
         if not token.isspace() and not token.startswith(("//", "/*")):
             tokens.append(token)
-    return tokens + [""]
+    return (*tokens, "")
 
 
 def _cast(kind, x):
@@ -138,6 +143,7 @@ def _call(name, args):
 class _Shader:
     def __init__(self, code, lookup, resolution):
         self.tokens = _tokens(code)
+        _require(self.tokens)
         self.i = 0
         self.lookup = lookup
         self.resolution = resolution

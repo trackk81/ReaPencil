@@ -22,10 +22,11 @@ shader ReaTestSwatch(
 }
 """
 
-UNSUPPORTED = """
+PROCEDURAL = """
 shader ReaTestProcedural(color Pigment = color(0.3), output color Ink = 0)
 {
-    Ink = Pigment * noise("perlin", u, v);
+    float grain = noise("perlin", u, v);
+    Ink = Pigment * grain;
 }
 """
 
@@ -48,6 +49,9 @@ def check():
     import mtoa.core
     mtoa.core.createOptions()
     from reatoon import toon_viewport as tv
+
+    # This suite verifies the CPU texture upload path, including RTX fallback.
+    cmds.optionVar(intValue=('reaPencilOslGpu', 0))
 
     def constant(node, plug, expected):
         assert cmds.objExists(node + "." + plug), plug
@@ -114,10 +118,18 @@ def check():
         assert key != new_key
         np.testing.assert_allclose(changed[0, 0], [.6, .65, .7, .5], atol=1e-6)
 
-    procedural = create_osl(UNSUPPORTED)
+    from reatoon import osl_preview, osl_bake
+    procedural = create_osl(PROCEDURAL)
     cmds.setAttr(procedural + ".Pigment", .25, .6, .45, type="float3")
-    constant(procedural, "Ink", (.25, .6, .45))
-    print(f"PASS MtoA OSL parameters, named outputs, {w}x{h} UV upload and Pigment fallback")
+    cmds.optionVar(intValue=('reaPencilOslResolution', 64))
+    _, baked, _ = tv._evaluate_color_source(procedural, out_plug="Ink")
+    assert baked is not None and baked.shape == (64, 64, 4)
+    assert np.ptp(baked[..., 0]) > .01
+    np.testing.assert_allclose(baked[..., 0]*2.4, baked[..., 1], atol=.002)
+    osl_preview.clear()
+    with patch.object(osl_bake, "run", side_effect=RuntimeError("expected worker failure")):
+        constant(procedural, "Ink", (.25, .6, .45))
+    print(f"PASS MtoA OSL parameters, named outputs, {w}x{h} UV upload, noise and worker fallback")
 
 
 if __name__ == "__main__":

@@ -450,6 +450,8 @@ public:
     ~RtxEngine();
 
     bool initialize(const std::string& shaderDir, ShaderProgress* liveProgress = nullptr);
+    bool needsFullPipeline() const;
+    bool prepareFullPipeline();
     void shutdown();
     bool isAvailable() const;
     bool hasVolumeMesh() const;

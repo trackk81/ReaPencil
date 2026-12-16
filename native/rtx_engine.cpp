@@ -3142,6 +3142,7 @@ struct RtxEngine::Impl {
 
     ComPtr<ID3D12RootSignature> ptRootSig;
     ComPtr<ID3D12PipelineState> ptPso;
+    bool opaquePipeline = false;
     // Optional single-sample GPU wavefront path. The normal PT root
     // signature and progressive editor pipeline remain independent.
     struct Wavefront {
@@ -4194,7 +4195,7 @@ struct RtxEngine::Impl {
         return true;
     }
 
-    bool init(const std::string& shaderDir, ShaderProgress& progress) {
+    bool init(const std::string& shaderDir, ShaderProgress& progress, bool live = false) {
         if (available) return true;
         err.clear();
 
@@ -4292,7 +4293,10 @@ struct RtxEngine::Impl {
         std::vector<uint8_t> ptDxil, dnDxil;
         std::string ptPath = shaderDir + "\\rtx_pathtracer.dxil";
         std::string dnPath = shaderDir + "\\rtx_denoise.dxil";
-        if (!readBinaryFile(ptPath, ptDxil)) { err = "Missing shader: " + ptPath; return false; }
+        // The Live viewer can prepare a larger pipeline on demand. Maya's
+        // in-process renderer continues to initialize the full pipeline.
+        opaquePipeline = live && readBinaryFile(shaderDir + "/rtx_opaque.dxil", ptDxil);
+        if (!opaquePipeline && !readBinaryFile(ptPath, ptDxil)) { err = "Missing shader: " + ptPath; return false; }
         if (!readBinaryFile(dnPath, dnDxil)) { err = "Missing shader: " + dnPath; return false; }
 
         progress.step(2);
@@ -7783,6 +7787,27 @@ struct RtxEngine::Impl {
         return done;
     }
 
+    bool prepareFullPipeline() {
+        if (!opaquePipeline || !hasAnyNonOpaqueOrTrans) return true;
+        std::vector<uint8_t> dxil;
+        if (!readBinaryFile(cachedShaderDir + "/rtx_pathtracer.dxil", dxil)) {
+            err = "Missing full path tracer";
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = ptRootSig.Get();
+        desc.CS = {dxil.data(), dxil.size()};
+        ComPtr<ID3D12PipelineState> full;
+        if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&full)))) {
+            err = "CreateComputePipelineState(full PT) failed";
+            return false;
+        }
+        if (dx12InFlight) waitGpu();
+        ptPso = std::move(full);
+        opaquePipeline = false;
+        return true;
+    }
+
     bool renderFrame(
         const RtxFrameParams& params,
         const std::vector<RtxLight>& lights,
@@ -7807,6 +7832,7 @@ struct RtxEngine::Impl {
         if (outVolH) *outVolH = 0u;
         dlssFg.lastGeneratedCount = 0u;
         if (!available || !hasScene || displayWidth == 0 || displayHeight == 0) return false;
+        if (opaquePipeline && hasAnyNonOpaqueOrTrans && !prepareFullPipeline()) return false;
         if (dx12InFlight) {
             waitGpu();
         }
@@ -9299,10 +9325,14 @@ RtxEngine::~RtxEngine() {
 
 bool RtxEngine::initialize(const std::string& shaderDir, ShaderProgress* liveProgress) {
     if (m_impl->available) return true;
-    if (liveProgress) return m_impl->init(shaderDir, *liveProgress);
+    if (liveProgress) return m_impl->init(shaderDir, *liveProgress, true);
     ShaderProgress progress(ShaderProgress::Task::Preview);
     return m_impl->init(shaderDir, progress);
 }
+bool RtxEngine::needsFullPipeline() const {
+    return m_impl && m_impl->opaquePipeline && m_impl->hasAnyNonOpaqueOrTrans;
+}
+bool RtxEngine::prepareFullPipeline() { return m_impl && m_impl->available && m_impl->prepareFullPipeline(); }
 void RtxEngine::shutdown() { if (m_impl) m_impl->shutdown(); }
 bool RtxEngine::isAvailable() const { return m_impl && m_impl->available; }
 const std::string& RtxEngine::lastError() const { return m_impl->err; }
