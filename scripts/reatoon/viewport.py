@@ -67,6 +67,7 @@ _selection_callbacks=[]
 _rig_drag_dirty=False
 _smooth_rebuild_only=False
 _visibility_dirty=False
+_visibility_generation=0
 
 
 _fast_target_revision=0
@@ -205,8 +206,11 @@ def _request_redraw():
 
 
 def _mark_visibility_dirty(*_):
-    global _visibility_dirty
+    global _visibility_dirty, _visibility_generation
     _visibility_dirty = True
+    # The retained renderer consumes the dirty flag. A background CPU line
+    # job must still detect that its original set of visible meshes changed.
+    _visibility_generation += 1
     try:
         from . import retained_viewport
         retained_viewport.mark_dirty()

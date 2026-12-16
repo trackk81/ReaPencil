@@ -65,22 +65,38 @@ float3 rpBrushUnit(float3 v, float3 fallback) {
     return n > 1.e-16 ? v * rsqrt(n) : fallback;
 }
 
-// Project a one-pixel camera footprint onto the tangent plane. For secondary
-// rays use the current hit distance as a cone estimate in perspective views.
-float rpBrushFootprint(float3x3 toLocal, float3 N, float3 incident, float dist) {
+// Project a pixel to the local tangent plane. Both BrushStudio's filtering
+// and BrushHatch's signed line differentials use the same camera footprint.
+void rpSurfaceSteps(float3 N, float3 incident, float dist, out float3 dx, out float3 dy) {
     float w = abs(gInvViewProj[3][2]) > 1.e-6 ? dist * max(.05, abs(dot(incident, gCamFwd))) : 1;
-    float3 dx = mul(gInvViewProj, float4(2*w / max(1u,gWidth), 0, 0, 0)).xyz;
-    float3 dy = mul(gInvViewProj, float4(0, 2*w / max(1u,gHeight), 0, 0)).xyz;
+    dx = mul(gInvViewProj, float4(2*w / max(1u,gWidth), 0, 0, 0)).xyz;
+    dy = mul(gInvViewProj, float4(0, 2*w / max(1u,gHeight), 0, 0)).xyz;
     float facing = dot(incident, N);
     float3 slope = incident / (facing < 0 ? min(-.02, facing) : max(.02, facing));
-    dx = mul(toLocal, dx - slope * dot(N, dx));
-    dy = mul(toLocal, dy - slope * dot(N, dy));
+    dx -= slope * dot(N, dx);
+    dy -= slope * dot(N, dy);
+}
+
+float rpBrushFootprint(float3x3 toLocal, float3 N, float3 incident, float dist) {
+    float3 dx, dy;
+    rpSurfaceSteps(N, incident, dist, dx, dy);
+    dx = mul(toLocal, dx);
+    dy = mul(toLocal, dy);
     return sqrt(max(dot(dx, dx), dot(dy, dy)));
+}
+
+// The brush uses its own parameter layout in the same register file as
+// ordinary OSL. Each lane mask marks fields written by a Maya input.
+// An unconnected field always takes its authored value, even if a previous
+// program used the same register at this hit.
+float4 rpBrushMerge(float4 value, float4 fallback, uint mask) {
+    return select((mask & uint4(1,2,4,8)) != 0, value, fallback);
 }
 
 void rpOSLBrush(uint first, float3 worldPos, inout float3 N, float3 rayDir, float2 uv,
                 float distanceToCamera, inout uint rng, inout float3 base, inout float rough,
-                inout float metal, inout float3 emission, inout bool emits) {
+                inout float metal, inout float3 emission, inout bool emits, RPSurfaceDerivs derivs,
+                float4 regs[16]) {
     RtxWorldProjLayer root = gProjLayers[first];
     RtxWorldProjLayer controls = gProjLayers[first + 1u];
     RtxWorldProjLayer palette = gProjLayers[first + 2u];
@@ -92,10 +108,41 @@ void rpOSLBrush(uint first, float3 worldPos, inout float3 N, float3 rayDir, floa
     float4 finish = projParamVec(controls.worldToProjUv, 3u); // warmth, rough, metal, map mix
     float4 material = projParamVec(surface, 0u);
     float4 light = projParamVec(surface, 1u);
+    float3 supplied = projParamVec(surface, 2u).xyz;
+    float3 encoded = projParamVec(surface, 3u).xyz;
+    float4 upper = projParamVec(palette.worldToProjUv, 0u);
+    float4 lower = projParamVec(palette.worldToProjUv, 1u);
+    float4 sun = projParamVec(palette.worldToProjUv, 2u);
+    float4 accent = projParamVec(palette.worldToProjUv, 3u);
+    float4x4 masks = gProjLayers[first + 4u].worldToProjUv;
+    float3 inputs = projParamVec(masks, 3u).xyz;
     float3 mask = controls.color;
+    if (root.flags & 16u) {
+        float4x4 desc = gProjLayers[first + 5u].worldToProjUv;
+        uint4 maps = uint4(projParamVec(desc, 0u));
+        uint4 fields = uint4(projParamVec(desc, 1u));
+        uint4 knobs = uint4(projParamVec(desc, 2u));
+        uint4 tints = uint4(projParamVec(desc, 3u));
+        if (maps.x) root.color = regs[0].xyz;
+        if (maps.y) mask = regs[1].xyz;
+        if (maps.z) encoded = regs[2].xyz;
+        if (maps.w) supplied = regs[3].xyz;
+        if (fields.x) palette.color = regs[4].xyz;
+        inputs = rpBrushMerge(regs[5], float4(inputs,0), fields.y).xyz;
+        material = rpBrushMerge(regs[6], material, fields.z);
+        light = rpBrushMerge(regs[7], light, fields.w);
+        shape = rpBrushMerge(regs[8], shape, knobs.x);
+        stroke = rpBrushMerge(regs[9], stroke, knobs.y);
+        relief = rpBrushMerge(regs[10], relief, knobs.z);
+        finish = rpBrushMerge(regs[11], finish, knobs.w);
+        upper = rpBrushMerge(regs[12], upper, tints.x);
+        lower = rpBrushMerge(regs[13], lower, tints.y);
+        sun = rpBrushMerge(regs[14], sun, tints.z);
+        accent = rpBrushMerge(regs[15], accent, tints.w);
+    }
     if (controls.colorTexIdx >= 0) mask = sampleMatTex(controls.colorTexIdx, uv).rgb;
     float amount = saturate(shape.x * luminance(mask));
-    if (inspect == 5u) { emission = amount.xxx; emits = true; return; }
+    float3 surfaceN = N;
 
     // Maya row vectors are transposed by the column-major structured buffer.
     // The normalized cofactor matrix retains the sign of reflected transforms.
@@ -103,12 +150,10 @@ void rpOSLBrush(uint first, float3 worldPos, inout float3 N, float3 rayDir, floa
     float3 pos = mul(root.worldToProjUv, float4(worldPos,1)).xyz;
     float3x3 cof = float3x3(cross(toLocal[1],toLocal[2]), cross(toLocal[2],toLocal[0]),
                             cross(toLocal[0],toLocal[1]));
-    float3 supplied = projParamVec(surface, 2u).xyz;
     float3 orig = dot(supplied, supplied) > .00001 ? normalize(supplied) : N;
     float3 raw = normalize(mul(cof, orig)) * (dot(toLocal[0],cof[0]) < 0 ? -1 : 1);
     float3 n = raw;
     if (finish.w > 0) {
-        float3 encoded = projParamVec(surface, 3u).xyz;
         if (controls.projTexIdx >= 0) encoded = sampleMatTex(controls.projTexIdx, uv).rgb;
         float3 obj = encoded * 2 - 1;
         if (dot(obj,obj) > 1.e-6) {
@@ -118,7 +163,9 @@ void rpOSLBrush(uint first, float3 worldPos, inout float3 N, float3 rayDir, floa
     }
 
     float size = max(.0001, shape.y);
-    float fw = saturate(rpBrushFootprint(toLocal, N, rayDir, distanceToCamera) / size);
+    float width = relief.y <= .0001 ? max(length(mul(toLocal,derivs.dPdx)), length(mul(toLocal,derivs.dPdy)))
+                                     : rpBrushFootprint(toLocal, N, rayDir, distanceToCamera);
+    float fw = saturate(width / size);
     float aa = 1 - smoothstep(.3, 1, fw);
     float blur = .04 + .55*stroke.w + 1.5*fw;
     float3 q = pos / size;
@@ -148,19 +195,34 @@ void rpOSLBrush(uint first, float3 worldPos, inout float3 N, float3 rayDir, floa
         tint += weight * dye;
         ridge += weight * grooves;
     }
-    float3 correction = move * (size / max(.0001, relief.y));
+    float3 correction = 0;
+    if (relief.y > .0001) {
+        correction = move * (size / relief.y);
+    } else if (dot(supplied, supplied) <= .00001) {
+        // Automatic radius. Resolve the dab's tangent displacement through
+        // the local position Jacobian, then apply it to d(normalize(N)).
+        // A constant normal on a planar face contributes exactly zero.
+        float3 dx = mul(toLocal, derivs.dPdx);
+        float3 dy = mul(toLocal, derivs.dPdy);
+        float3 area = cross(dx, dy);
+        float invDet = rcp(max(1.e-15, dot(area, area)));
+        float ax = dot(cross(move * size, dy), area) * invDet;
+        float ay = dot(cross(dx, move * size), area) * invDet;
+        float3 dn = mul(cof, derivs.dNdx * ax + derivs.dNdy * ay);
+        float3 unnormalized = mul(cof, orig);
+        float signN = dot(toLocal[0],cof[0]) < 0 ? -1 : 1;
+        correction = (dn - raw * dot(dn, raw)) * (signN / max(1.e-15, length(unnormalized)));
+    }
     correction *= min(1.0, .43 / max(1.e-8, length(correction)));
     float3 jitter = tint - n * dot(n, tint);
     float3 changed = rpBrushUnit(n + aa*relief.x*((1-finish.w)*correction + relief.z*jitter), n);
     float3 painted = rpBrushUnit(lerp(raw, changed, amount), raw);
     float3 brushN = rpBrushUnit(mul(painted, toLocal), N);
+    N = brushN;
+    if (inspect == 5u) { emission = amount.xxx; emits = true; return; }
 
     float lightNoise = tint.x + .45*tint.z + .49*stroke.z*ridge;
     float warmth = tint.y + .23*ridge;
-    float4 upper = projParamVec(palette.worldToProjUv, 0u);
-    float4 lower = projParamVec(palette.worldToProjUv, 1u);
-    float4 sun = projParamVec(palette.worldToProjUv, 2u);
-    float4 accent = projParamVec(palette.worldToProjUv, 3u);
     float2 vertical;
     sincos(radians(accent.w), vertical.x, vertical.y);
     float height = (dot(pos.xy, vertical) - lower.w)/max(.001,sun.w) + .5;
@@ -172,20 +234,18 @@ void rpOSLBrush(uint first, float3 worldPos, inout float3 N, float3 rayDir, floa
         emits = true;
         return;
     }
-    float4x4 masks = gProjLayers[first + 4u].worldToProjUv;
-    float3 inputs = projParamVec(masks, 3u).xyz;
     [loop]
     for (uint mode = 0; mode < 2; ++mode) {
         float4 params = mode == 0u ? projParamVec(masks, 0u) : projParamVec(masks, 1u);
         if (params.x >= 0 && (inspect == 4u || (mode == 0u ? light.y : light.z) != 0)) {
-            float curvature = evalCurvatureDXR(worldPos, N, params.x, params.y, params.z, int(mode), params.w, rng);
+            float curvature = evalCurvatureDXR(worldPos, surfaceN, params.x, params.y, params.z, int(mode), params.w, rng);
             if (mode == 0u) inputs.x = curvature;
             else inputs.y = curvature;
         }
     }
     float4 ao = projParamVec(masks, 2u);
     if (ao.x >= 0 && (inspect == 4u || light.z != 0)) {
-        inputs.z = evalAmbientOcclusionDXR(worldPos, N, ao.x, ao.y, ao.z, ao.w > .5, rng);
+        inputs.z = evalAmbientOcclusionDXR(worldPos, surfaceN, ao.x, ao.y, ao.z, ao.w > .5, rng);
     }
     float convex = saturate(inputs.x * (1 + .77*lightNoise));
     float concave = saturate(max(inputs.y, 1-inputs.z) * (1 + .54*lightNoise));
@@ -217,7 +277,6 @@ void rpOSLBrush(uint first, float3 worldPos, inout float3 N, float3 rayDir, floa
     base = lerp(pigment, max(0, paint), amount);
     rough = saturate(material.x + amount*aa*finish.y*(tint.z + .25*ridge));
     metal = saturate(material.y + amount*aa*finish.z*tint.x);
-    N = brushN;
 }
 
 #endif

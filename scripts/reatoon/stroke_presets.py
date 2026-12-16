@@ -250,7 +250,10 @@ def cpu_segments(segments,camera,scale):
             continue
         flags=INTERSECTION_FLAG if 'intersection' in row['features'] else sum(1<<EDGE_FEATURES.index(v) for v in row['features'])
         for points,t,thin in expand([row['a'],row['b']],style,camera,scale,distances[i]):
-            child=cache.setdefault((id(style),thin),variant_style(style,thin))
+            key = (id(style), thin)
+            if key not in cache:
+                cache[key] = variant_style(style, thin)
+            child = cache[key]
             out._flush();part=dict(points=points,flags=np.full(len(points),flags,np.uint16),settings=child,mesh=row['mesh'],mesh_index=row['mesh_index'],line=row.get('line'),count=len(points))
             if '_profile_u' in row:
                 a,b=row['_profile_u'];part['profile_u']=a+t*(b-a)

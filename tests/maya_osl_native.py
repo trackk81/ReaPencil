@@ -57,6 +57,8 @@ def check():
     from mtoa.osl import OSLSceneModel
     from reatoon import osl_bake, osl_source, toon_viewport as tv
 
+    # Legacy CPU and Arnold texture evaluation now requires explicit opt-in.
+    cmds.optionVar(intValue=('reaPencilOslBakeCompatibility', 1))
     cmds.optionVar(intValue=('reaPencilOslResolution', 64))
 
     def create(code):

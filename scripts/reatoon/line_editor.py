@@ -259,9 +259,7 @@ def close():
 
 
 def _setting(node, key, value):
-    values = graph.get_settings(node)
-    values[key] = value
-    graph.set_settings(node, values)
+    _nested_setting(node,False,None,key,value)
 
 
 def _scene_setting(key, value):
@@ -315,35 +313,40 @@ def _set_changed(ctx):
                      changeCommand=lambda *_:_defer_rename_set(ctx,node,cmds.textFieldGrp(name_control,query=True,text=True)))
     cmds.checkBox(label=tr('On'), value=_active(node), changeCommand=lambda value: _safe(graph.set_active, node, value))
     _field(node,'lineset_id','Line Set ID (1–8)',values)
-    from . import preset_editor,i18n
-    cmds.button(label='Line / Brush presets' if i18n.language()=='en' else '선 형태 / 브러시 프리셋',command=lambda *_:preset_editor.show(node,lambda:_set_changed(ctx)))
     tabs = cmds.tabLayout(innerMarginWidth=6, innerMarginHeight=5)
     ctx['tabs']=tabs
     visible = cmds.columnLayout(adjustableColumn=True)
+    from . import preset_editor
+    detail_fields={}
+    def preset_changed():
+        if not cmds.objExists(node) or not cmds.columnLayout(visible,exists=True):return
+        if cmds.textScrollList(ctx['sets'],query=True,selectItem=True)!=[node]:return
+        refresh_dashes()
+        from . import brush_ui
+        current=brush_ui._resolved(node)
+        for key in ('dash_length','dash_gap'):
+            cmds.floatFieldGrp(detail_fields[key],edit=True,value1=current[key])
+    cmds.button(label=tr('Line / Brush presets'),command=lambda *_:preset_editor.show(node,preset_changed))
     _feature_fields(node, values)
-    _brush_fields(node, values)
+    refresh_dashes=_brush_fields(node, values)
     cmds.setParent(tabs)
     hidden = cmds.columnLayout(adjustableColumn=True)
     _field(node, 'hidden_lines', 'Draw hidden lines', values)
     if not values.get('hidden_style'):_field(node, 'hidden_color', 'Hidden color', values)
     def independent(enabled):
-        settings=graph.get_settings(node)
-        if enabled:
-            from .brush_channels import FILTER_KEYS
-            settings['hidden_style']={k:values[k] for k in FILTER_KEYS if k in values}
-            settings['hidden_style'].update(line_width=values['line_width'],line_color=values['hidden_color'])
-        else:settings.pop('hidden_style',None)
-        graph.set_settings(node,settings);_set_changed(ctx)
+        from . import brush_ui
+        brush_ui.set_independent_hidden(node,enabled)
+        _set_changed(ctx)
     cmds.checkBox(label=tr('Independent hidden settings (CPU)'),value=bool(values.get('hidden_style')),changeCommand=lambda v:_safe(independent,v))
     if values.get('hidden_style'):
         _hidden_fields(node,values)
-    cmds.text(label=tr('Independent filters and per-type brushes apply to CPU rendering. Viewport previews remain approximate.'),align='left',wordWrap=True,height=36)
+    cmds.text(label=tr('Use CPU line matching in Preview and Live Viewer to check hidden and specific brushes.'),align='left',wordWrap=True,height=36)
     cmds.setParent(tabs)
     detail = cmds.columnLayout(adjustableColumn=True)
     for key, label in [('distance_reduction','Legacy depth width reduction (CPU)'),('width_variation','Width variation'),
                        ('taper','Taper'),('dash_length','Dash length'),('dash_gap','Dash gap (-1 = length)'),
                        ('connect_collinear_dashes','Connect collinear dashes (CPU)')]:
-        _field(node, key, label, values)
+        detail_fields[key]=_field(node, key, label, values)
     cmds.button(label=tr('Camera depth reduction'),command=lambda *_:_edit_reduction(node))
     _field(node,'profile_direction','Stroke direction (degrees)',values)
     _field(node,'profile_split_angle','Stroke split angle (degrees)',values)
@@ -351,16 +354,17 @@ def _set_changed(ctx):
     _field(node,'pencil_profile_width','Match Pencil+ profile widths (CPU)',values)
     for key,label in [('width_profile','Width profile'),('alpha_profile','Alpha profile')]:
         cmds.button(label=tr(label),command=lambda *_,k=key:_edit_profile(node,k))
-    cmds.text(label=tr('Taper and variation apply to CPU rendering.\nStroke width and alpha profiles apply to normal preview and CPU rendering.'), align='left')
+    cmds.text(label=tr('Use CPU line matching to preview taper, variation and brush profiles.'), align='left')
     cmds.setParent(tabs)
     cmds.tabLayout(tabs, edit=True, tabLabel=tr([(visible,'Visible Lines'),(hidden,'Hidden Lines'),(detail,'Brush Details')]))
     cmds.tabLayout(tabs,edit=True,selectTabIndex=previous_tab)
 
 
 def _nested_setting(node,hidden,feature,key,value):
+    from . import brush_ui
     settings=graph.get_settings(node)
-    parent=settings.setdefault('hidden_style',{}) if hidden else settings
-    target=parent.setdefault('feature_brushes',{}).setdefault(feature,{}) if feature else parent
+    target=brush_ui._target(settings,hidden,feature)
+    if target.get(key)==value:return
     target[key]=value
     graph.set_settings(node,settings)
     from . import viewport
@@ -408,10 +412,7 @@ def _nested_field(node,hidden,feature,key,label,value):
 
 def _hidden_fields(node,values):
     from . import brush_ui
-    from .brush_channels import BRUSH_KEYS
-    hidden=dict(values);hidden.update({k:maya_scene.DEFAULT_SETTINGS[k] for k in BRUSH_KEYS})
-    hidden.update(line_color=values['hidden_color'],line_width=values['line_width'],feature_brushes={})
-    hidden.update(values['hidden_style'])
+    hidden=brush_ui.resolve_values(values,True)
     brush_ui.edge_fields(node,hidden,True)
     brush_ui.brush_fields(node,hidden,True)
 
@@ -434,6 +435,7 @@ def _field(node, key, label, values):
         control = cmds.floatFieldGrp(label=tr(label), numberOfFields=1, value1=value, precision=3)
         callback=lambda *_: _safe(_setting,node,key,cmds.floatFieldGrp(control,query=True,value1=True))
         cmds.floatFieldGrp(control, edit=True, changeCommand=callback,dragCommand=callback)
+        return control
 
 
 def _feature_fields(node, values):

@@ -10,6 +10,10 @@
 
 namespace reatoon_rtx {
 
+// GPU addressability guard. Buffer reservations are based on the scene's
+// actual element counts; keep the last page out of 32-bit shader offsets.
+inline constexpr uint64_t kMaxRtxBufferBytes = (1ull << 32) - 4096ull;
+
 inline uint32_t packOctNormal(float nx, float ny, float nz) {
     float l1 = std::fabs(nx) + std::fabs(ny) + std::fabs(nz);
     float ox = 0.0f, oy = 1.0f;
@@ -129,6 +133,7 @@ struct RtxWorldProjLayer {
     float pad[3];
 };
 static_assert(sizeof(RtxWorldProjLayer) == 112, "RtxWorldProjLayer size mismatch");
+inline constexpr uint32_t kMaxProjLayers = uint32_t(kMaxRtxBufferBytes / sizeof(RtxWorldProjLayer));
 
 // Per-material Arnold aiToon / layered aiLayerRgba / Maya Lambert / surfaceShader data (t13, 1:1 with gMaterials)
 struct RtxToonData {
@@ -543,8 +548,10 @@ public:
     bool uploadSkyEnv(int width, int height, const float* rgba32f);
     void uploadLightLinkMasks(const uint32_t* masks, uint32_t objCount);
     void uploadLightBlockers(const RtxLightBlocker* blockers, uint32_t count);
-    void uploadProjLayers(const RtxWorldProjLayer* layers, uint32_t count);
-    void uploadToonData(const RtxToonData* data, uint32_t count);
+    // Replace the complete table. Empty spans clear the binding; a failed
+    // allocation leaves the last table intact and reports the failure via lastError().
+    bool uploadProjLayers(const RtxWorldProjLayer* layers, size_t count);
+    bool uploadToonData(const RtxToonData* data, size_t count);
     void uploadMeshLightTris(const RtxMeshLightTri* tris, uint32_t count);
     void uploadUdimTables(const RtxUdimSet* sets, uint32_t setCount, const int32_t* tileMap, uint32_t tileMapCount);
     void resetAccumulation();

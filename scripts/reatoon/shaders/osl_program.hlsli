@@ -8,6 +8,21 @@ float3 rpProgramDiv(float3 a, float3 b) {
     return select(b == 0, 0.0f, a / select(b == 0, 1.0f, b));
 }
 
+float3 rpOslHsv(float3 rgb) {
+    float peak = max(rgb.x, max(rgb.y, rgb.z));
+    float range = peak - min(rgb.x, min(rgb.y, rgb.z));
+    if (range <= 0 || peak <= 0) return float3(0, 0, peak);
+    float hue = peak == rgb.x ? (rgb.y - rgb.z) / range :
+                peak == rgb.y ? 2.0f + (rgb.z - rgb.x) / range :
+                                4.0f + (rgb.x - rgb.y) / range;
+    return float3(frac(hue / 6.0f), range / peak, peak);
+}
+
+float3 rpOslRgb(float3 hsv) {
+    float3 hue = abs(frac(hsv.x + float3(0, 2.0f/3, 1.0f/3)) * 6 - 3);
+    return hsv.z * lerp(float3(1, 1, 1), saturate(hue - 1), max(0.0f, hsv.y));
+}
+
 float3 rpProgramPow(float3 a, float3 b) {
     // HLSL pow has undefined results for negative bases and zero to zero.
     float3 magnitude = pow(select(a == 0, 1.0f, abs(a)), b);
@@ -31,13 +46,11 @@ void rpOSLProgram(
     uint first, uint count, float3 P, inout float3 N, float3 I, float3 Ng,
     bool frontFace, float2 uv, inout float3 base, inout float rough,
     inout float metal, inout float specWeight, inout float3 emission,
-    inout bool emits, inout float3 specColor
+    inout bool emits, inout float3 specColor, RPSurfaceDerivs derivs, inout float4 regs[16]
 ) {
     uint start = first + 1u + (gProjLayers[first].flags & 1u);
-    // The compiler always assigns registers before use. Unused operands
-    // refer to register zero, including the first constant or input load.
-    float3 regs[16];
-    regs[0] = 0;
+    // Registers survive graph input reads and numeric block boundaries.
+    // Only the last block can contain surface output stores.
     float3 outputNormal = N;
     [loop]
     for (uint pc = 0; pc < min(count, 128u); ++pc) {
@@ -46,9 +59,9 @@ void rpOSLProgram(
         uint op = bits & 127u;
         uint dst = (bits >> 7u) & 15u;
         // The register allocator can reuse a dying input as the destination.
-        float3 a = regs[(bits >> 11u) & 15u];
-        float3 b = regs[(bits >> 15u) & 15u];
-        float3 c = regs[(bits >> 19u) & 15u];
+        float3 a = regs[(bits >> 11u) & 15u].xyz;
+        float3 b = regs[(bits >> 15u) & 15u].xyz;
+        float3 c = regs[(bits >> 19u) & 15u].xyz;
 
         if (op >= 100u) {
             // Output stores never clobber a register. All consumers of N
@@ -72,7 +85,9 @@ void rpOSLProgram(
         switch (op) {
             case 1u: result = word.yzw; break;
             case 2u: {
-                float4 texel = sampleMatTex(int(word.y), uv);
+                // A differential texture read offsets the original UV by
+                // one surface step instead of sampling a baked image.
+                float4 texel = sampleMatTex(int(word.y), word.w == 0 ? uv : uv + a.xy);
                 result = word.z < 0 ? texel.rgb : word.z == 0 ? texel.rrr :
                          word.z == 1 ? texel.ggg : word.z == 2 ? texel.bbb : texel.aaa;
                 break;
@@ -158,9 +173,46 @@ void rpOSLProgram(
             case 72u: result = exp2(a); break;
             case 73u: result = rpOSLCell3Color(a); break;
             case 74u: result = rpOSLCell3(a); break;
+            // OSL texture() arguments are coordinates at this shading point.
+            // The image is the original asset, never a sampled shading graph.
+            case 75u: {
+                float2 coord = float2(a.x, b.x);
+                if (word.z == 0 && (any(coord < 0) || any(coord > 1))) result = 0;
+                else {
+                    if (word.z == 1) coord = frac(coord);
+                    if (word.z == 2) coord = 1 - abs(frac(coord * 0.5f) * 2 - 1);
+                    if (word.z != 1) coord = clamp(coord, 0, 0.999999f);
+                    result = sampleMatTex(int(word.y), coord).rgb;
+                }
+                break;
+            }
+            case 76u: result = dot(c, b) > 0 ? -a : a; break;
+            case 77u: result = refract(a, b, c.x); break;
+            case 78u: result = rpOslRgb(a); break;
+            case 79u: result = rpOslHsv(a); break;
+            case 80u: result = log10(max(a, 1.17549435e-38f)); break;
+            case 81u: result = select(a > 0, rsqrt(max(a, 1.17549435e-38f)), 0.0f); break;
+            case 82u: result = sinh(a); break;
+            case 83u: result = cosh(a); break;
+            case 84u: result = tanh(a); break;
+            case 85u: result = a - b * trunc(rpProgramDiv(a, b)); break;
+            case 86u: result = isnan(a.x); break;
+            case 87u: result = isinf(a.x); break;
+            case 88u: result = isfinite(a.x); break;
+            case 89u: result = select(c != 0, b, a); break;
+            // The compiler expands the chain rule into ordinary bytecode.
+            // Only leaf derivatives require these per-hit register loads.
+            case 90u: result = derivs.dPdx; break;
+            case 91u: result = derivs.dPdy; break;
+            case 92u: result = derivs.dNdx; break;
+            case 93u: result = derivs.dNdy; break;
+            case 94u: result = derivs.dIdx; break;
+            case 95u: result = derivs.dIdy; break;
+            case 96u: result = float3(derivs.dUVdx, 0); break;
+            case 97u: result = float3(derivs.dUVdy, 0); break;
             default: return;
         }
-        regs[dst] = result;
+        regs[dst] = float4(result, 0);
     }
     N = outputNormal;
 }

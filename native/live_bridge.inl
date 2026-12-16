@@ -649,11 +649,11 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
             // only. Never traverse textures or rebuild light state per sample.
             if(phase==14)u.materials=sampleMaterials;
             else{
-                buildRtxMaterialsAndTextures(u.materials,u.textures);
+                if(!buildRtxMaterialsAndTextures(u.materials,u.textures))throw std::runtime_error(gLastError);
                 sampleMaterials=u.materials;
             }
             if(phase==12||phase==14){
-                if(u.materials.size()<gViewerMaterialCount || u.materials.size()>gViewerMaterialCount+128 ||
+                if(u.materials.size()<gViewerMaterialCount ||
                     (!gViewerExtra.empty() && u.materials.size()!=gViewerMaterialCount))
                     throw std::runtime_error("Material layout changed");
                 auto routes=phase==14?std::vector<int32_t>{}:gViewerLook.routing;
@@ -725,7 +725,6 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
                 // Maya keeps the existing slots, appending new SGs. Proxies
                 // with appended material blocks require a fresh base instead.
                 if(u.materials.size()<gViewerMaterialCount ||
-                   u.materials.size()>gViewerMaterialCount+128 ||
                    (!gViewerExtra.empty() && u.materials.size()!=gViewerMaterialCount))
                     throw std::runtime_error("Material layout changed");
                 auto routes=gViewerLook.routing;
@@ -738,7 +737,7 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
                 gViewerLook.routing.swap(routes);
             }
             if(u.materials.size()!=gViewerMaterialCount && (gViewerLook.routing.empty() ||
-                    u.materials.size()<gViewerMaterialCount || u.materials.size()>gViewerMaterialCount+128))
+                    u.materials.size()<gViewerMaterialCount))
                 throw std::runtime_error("Material layout changed. Rebuild viewer cache.");
             u.materials.insert(u.materials.end(),gViewerExtra.begin(),gViewerExtra.end());
             if(phase==10 || phase==11 || phase==12){

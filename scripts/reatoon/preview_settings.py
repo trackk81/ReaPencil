@@ -96,6 +96,12 @@ def _sync_line_controls_enabled(is_on):
 
 def set_option(name,enabled):
     from . import viewport_alpha,viewport_alpha_gpu,toon_viewport,viewport
+    from . import line_parity
+    if name == line_parity.OPTION:
+        cmds.optionVar(intValue=(name,int(bool(enabled))))
+        line_parity.invalidate_maps()
+        cmds.refresh(force=True)
+        return
     valid=(
         LINES_ENABLED,LINES_BEFORE_EFFECTS,SMOOTH,INTERSECTIONS,DEFER_DRAG_INTERSECTIONS,PROFILES,BRUSH_NAVIGATION,
         viewport_alpha.OPTION,viewport_alpha_gpu.OPTION,
@@ -229,6 +235,14 @@ def show():
     )
     cmds.separator(height=4,style='in')
     cmds.columnLayout('reaPencilPreviewLineSubCol',adjustableColumn=True,rowSpacing=6,enable=lines_on)
+    from . import line_parity
+    cmds.checkBox('reaPencilMatchCpuLinesControl',
+                  label=label('Match CPU lines in Preview and Live (Auto)',
+                              '프리뷰와 Live 자동 모드에서 CPU 렌더와 같은 선 사용'),
+                  value=line_parity.enabled(), changeCommand=lambda v:set_option(line_parity.OPTION, v))
+    cmds.text(align='left', wordWrap=True, label=label(
+        'After editing, use render settings for smoothing, intersections, profiles and maps. Turn this off for faster approximate lines.',
+        '편집이 끝나면 스무스, 교차선, 곡선과 맵에 CPU 렌더 설정을 사용합니다. 이 옵션을 끄면 아래의 빠른 프리뷰 설정을 사용합니다.'))
     cmds.checkBox(
         'reaPencilPreviewLinesBeforeFxControl',
         label=label('Composite lines before Fog / DOF / Post-Process / Frame Gen (Recommended)',

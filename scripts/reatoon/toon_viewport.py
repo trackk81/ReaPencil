@@ -11,6 +11,7 @@ import hashlib
 import math
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from functools import lru_cache
@@ -21,7 +22,8 @@ from maya.api import OpenMaya as om
 from maya.api import OpenMayaRender as omr
 
 from . import arnold_math
-from . import osl_source
+from . import osl_source, osl_objects
+from . import direct_settings, procedural_gpu
 from .texture_budget import estimate_texture, weighted_map, work_budget_bytes
 from .texture_cache import PixelCache
 
@@ -61,7 +63,15 @@ _sync_acescg = None    # ephemeral per-sync cached result of _is_acescg_workspac
 _active_sgs = set()    # shadingEngine names currently assigned to at least one mesh in the scene
 _geom_dirty = True     # True when mesh topology/membership/layers changed; False on pure shader-param edits
 _sg_order = []         # stable bucket slot ordering (prevents new SGs from shifting existing bucket IDs!)
-_sg_to_bucket_idx = {} # sg_name -> stable C++ bucket index
+_sg_to_bucket_idx = {} # renderer bucket key -> stable C++ index
+_object_layout = {}    # real SG -> ((bucket key, full mesh path), ...)
+_object_layout_revision = 0
+_object_space_sgs = set()
+_object_paths = {}
+_object_consumers = {}
+_object_callbacks = []
+_object_unwatched = set()
+_object_pending = set()
 _last_sg_uv1_nodes = {}
 _last_include_maya_std = False
 _mesh_uv1_cache = {}   # (fp_name, uv_names_tuple) -> tuple of uv1 linked texture node names
@@ -1532,6 +1542,13 @@ _curve_attrs = {'aiRampRgb': ('ramp',), 'aiRampFloat': ('ramp',),
 # Maya's attrFieldSliderGrp may only send kAttributeSet at release.
 # Poll local inputs during the gesture, without evaluating texture outputs.
 _drag_inputs = {
+    'checker': ('color1', 'color2', 'contrast', 'colorGain', 'colorOffset', 'invert'),
+    'grid': ('lineColor', 'fillerColor', 'uWidth', 'vWidth', 'contrast', 'colorGain', 'colorOffset'),
+    'cloth': ('uColor', 'vColor', 'gapColor', 'uWidth', 'vWidth', 'uWave', 'vWave',
+              'randomness', 'widthSpread', 'brightSpread', 'colorGain', 'colorOffset'),
+    'blendColors': ('blender', 'color1', 'color2'),
+    'place2dTexture': ('coverage', 'translateFrame', 'repeatUV', 'offset', 'rotateFrame',
+                       'rotateUV', 'stagger', 'mirrorU', 'mirrorV', 'wrapU', 'wrapV', 'noiseUV'),
     'aiClamp': ('min', 'max', 'mode'),
     'noise': ('amplitude', 'ratio', 'threshold', 'depthMax', 'frequency', 'frequencyRatio',
               'time', 'inflection', 'invert', 'colorGain', 'colorOffset', 'alphaGain', 'alphaOffset'),
@@ -1860,6 +1877,7 @@ def release_gpu(*_, keep_cpu_cache=False):
     _active_sgs.clear()
     _sg_order.clear()
     _sg_to_bucket_idx.clear()
+    _reset_object_spaces()
     _last_sg_uv1_nodes.clear()
     _mesh_uv1_cache.clear()
     _watched_node_keys.clear()
@@ -2492,6 +2510,9 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_set_last_bucket_displacement'):
         lib.rp_toon_set_last_bucket_displacement.argtypes = [c.c_int, c.c_float, c.c_int]
         lib.rp_toon_set_last_bucket_displacement.restype = None
+    if hasattr(lib, 'rp_toon_rtx_max_proj_layers'):
+        lib.rp_toon_rtx_max_proj_layers.argtypes = []
+        lib.rp_toon_rtx_max_proj_layers.restype = c.c_int
     if hasattr(lib, 'rp_toon_set_last_bucket_rtx_proj_extras'):
         lib.rp_toon_set_last_bucket_rtx_proj_extras.argtypes = [
             c.c_int, c.c_int, c.c_int,
@@ -2898,6 +2919,7 @@ def unregister():
     _stop_rtx_fg_timer()
     _remove_callbacks(_callbacks)
     _remove_callbacks(_node_callbacks)
+    _reset_object_spaces()
     _tex_cache.clear()
     _udim_cache.clear()
     _sync_udim_cache.clear()
@@ -4239,6 +4261,9 @@ def _extract_projection_2d(proj_node):
     m_p2d = np.eye(4, dtype=np.float64)
     img_src, _ = _source_node(proj_node, 'image')
     if img_src and cmds.objExists(img_src) and cmds.nodeType(img_src) == 'ramp':
+        if not direct_settings.allow_bake():
+            direct_settings.unsupported(img_src, 'Projected ramp requires legacy texture baking.')
+            return None
         # Bake raw ramp WITHOUT place2dTexture, and fold place2dTexture into projMatrix
         ru, rv, ou, ov, rot, rot_f, wu, wv = _get_place2d_params(img_src)
         # Step 1: scale & offset (row-vector)
@@ -4910,7 +4935,7 @@ def _preblend_layered_textures(used_sgs, warm=True):
     from concurrent.futures import ThreadPoolExecutor
     # RTX resolves its graph on demand. Prewarming all remaps here would run
     # the CPU graph even when the shader consumes only its leaf and a LUT.
-    if not used_sgs or rtx_enabled():
+    if not used_sgs or rtx_enabled() or not direct_settings.allow_bake():
         return
     try:
         hist = cmds.listHistory(list(used_sgs), pruneDagObjects=True) or []
@@ -5193,6 +5218,10 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
     if osl_source.is_osl_type(ntype):
         from . import osl_preview
         return osl_preview.sample(node, out_plug, depth)
+    if (ntype in procedural_gpu.TEXTURES or ntype in procedural_gpu.CURVES
+            or ntype in ('layeredTexture','aiNoise','aiCellNoise','aiCheckerboard','simplexNoise','aiFacingRatio')):
+        if not direct_settings.allow_bake():
+            return procedural_gpu.unavailable(sys.modules[__name__], node, ntype)
 
     # A rig's network node can distribute many independent color controls to
     # dozens of materials. Read each numeric plug once instead of asking Maya's
@@ -6956,6 +6985,8 @@ def _universal_sample_shading_node(node, out_plug=None, depth=0, res=128):
                     pass
         return (1.0, 1.0, 1.0), None, None
 
+    if not direct_settings.allow_bake():
+        return procedural_gpu.unavailable(sys.modules[__name__], node, ntype)
     # Determine output plug to sample
     plug_attr = None
     if out_plug:
@@ -8364,6 +8395,28 @@ def _watch_light_input(root):
             continue
 
 
+def _gobo_ramp(node, flt, sscale, tscale, offset, rotation):
+    """Pass raw ramp controls to the light shader. No UV grid is sampled."""
+    if not rtx_enabled() or _om_type(node) != 'ramp':
+        return -1
+    rows = _gpu_chain(node, 'outColor', 0, None)
+    if not rows or rows[0][6] >> 24 != 32 or rows[0][6] & 127 != 1 or len(rows) < 4:
+        return -1
+    params, placement, correction = (r[0] for r in rows[:3])
+    if params[0] > 5 or any(params[8:11]):
+        return -1
+    # A tiny parameter array, one float4 per knot after the controls.
+    angle = math.radians(rotation)
+    data = [(1. / max(abs(sscale), 1.e-4), 1. / max(abs(tscale), 1.e-4), *offset),
+            (math.cos(angle), math.sin(angle), len(rows)-3, correction[8]),
+            params[:4], params[4:8], correction[:4], correction[4:8],
+            (*rows[0][1], 1.)]
+    data.extend(placement[i:i+4] for i in range(0, 16, 4))
+    data.extend(row[0][:4] for row in rows[3:])
+    slot = _live_texture(('gobo-ramp', flt, node), np.asarray([data], dtype=np.float32))
+    return slot | 0x20000000 if slot >= 0 else -1
+
+
 def _sync_light_gobos():
     """Evaluate Arnold aiGobo slidemap filters attached to spotLights and upload as bindless textures."""
     if _library is None or not hasattr(_library, 'rp_toon_clear_light_gobos'):
@@ -8399,6 +8452,10 @@ def _sync_light_gobos():
             arr = None
             sig = None
             if src_n and cmds.objExists(src_n):
+                graph = _gobo_ramp(src_n, flt, sscale, tscale, off, rot_deg)
+                if graph >= 0:
+                    _library.rp_toon_set_light_gobo(sp.encode('utf-8'), graph, float(density))
+                    break
                 c_rgb, arr, sig = _evaluate_color_source(src_n, out_plug=src_plug)
                 if arr is None:
                     arr = np.empty((4, 4, 4), dtype=np.float32)
@@ -8847,6 +8904,37 @@ def _eval_normal_node_rgba(nc_src, depth=0):
         if chain_arr is not None:
             return chain_arr, chain_str, chain_sig
     return None, 1.0, None
+
+
+def _ray_program(layers):
+    # Candidates supply interpolated UVs and facing ratio, but no full BSDF.
+    return all((pl[6] >> 24) != 9 or pl[6] & 2049 == 2049 for pl in layers)
+
+
+def _surface_normal(shader, attr, uv1_nodes, layers):
+    """Keep height fields as graph programs. Their gradient belongs to the hit."""
+    def compile_height():
+        node, _ = _source_node(shader, attr)
+        nt = _om_type(node) if node else ''
+        if nt not in ('aiBump2d', 'aiBump3d', 'bump2d', 'bump3d'):
+            return ()
+        arnold = nt.startswith('ai')
+        if (not arnold and _get_float(node, 'bumpInterp', 0)) or _source_node(
+                node, 'normal' if arnold else 'normalCamera')[0]:
+            return ()
+        src, port = _source_node(node, 'bumpMap' if arnold else 'bumpValue')
+        program = _gpu_chain(src, port, 14, uv1_nodes)
+        if not program:
+            return ()
+        height = _get_float(node, 'bumpHeight' if arnold else 'bumpDepth', 1.)
+        header = _make_world_proj_layer_tuple(_IDENTITY_MAT16, (0.,)*3, height, -1, -1, -1,
+                                              blend_mode=0, dyn_flags=36 << 24)
+        return (header, *program)
+    graph = _material_channel(shader, (attr,), 'heightGraph', compile_height)
+    if graph:
+        layers.extend(graph)
+        return -1, 1.
+    return _extract_normal_map(shader, attr)
 
 
 def _extract_normal_map(shader, normal_attr='normalCamera'):
@@ -9387,7 +9475,7 @@ def _extract_world_proj_rgb_input(node, compound_attr, ch_suffixes, default_rgb,
     return res
 
 
-def _extract_world_proj_chain(node, depth=0, out_plug=None):
+def _extract_world_proj_chain(node, depth=0, out_plug=None, parameters_only=False):
     """Walk unary color/scalar wrappers (luminance/reverse/remapHsv/remapValue/remapColor/setRange/clamp),
     blendColors/aiMixRgba/condition, and layeredTexture(Multiply: proj * uv_mask) down to a 3D Maya projection node
     OR a real-time DXR dynamic node (samplerInfo.facingRatio/flippedNormal, aiFacingRatio, aiAmbientOcclusion,
@@ -9400,41 +9488,27 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
         return None
     nt = cmds.nodeType(node)
 
+    if not parameters_only and not direct_settings.allow_bake() and nt not in ('projection', 'aiTriplanar'):
+        return None
+
     if nt == 'samplerInfo':
         plug_s = str(out_plug or '')
-        if 'flippedNormal' in plug_s:
-            t = np.linspace(0.0, 1.0, RAMP_WIDTH, dtype=np.float32)
-            rgba = np.ones((1, RAMP_WIDTH, 4), dtype=np.float32)
-            rgba[0, :, 0] = t
-            rgba[0, :, 1] = t
-            rgba[0, :, 2] = t
+        flipped = 'flippedNormal' in plug_s
+        if flipped or not plug_s or 'facingRatio' in plug_s:
+            rgba = None
+            if not parameters_only:
+                rgba = np.ones((1, RAMP_WIDTH, 4), dtype=np.float32)
+                rgba[0, :, :3] = np.linspace(0.0, 1.0, RAMP_WIDTH, dtype=np.float32)[:, None]
             return dict(
                 mat16=_IDENTITY_MAT16,
                 arr=rgba,
-                sig=('fn_direct', 'samplerInfo'),
+                sig=('fn_direct' if flipped else 'fr_direct', 'samplerInfo'),
                 clamp_outside=False,
                 outside_rgb=(0.0, 0.0, 0.0),
                 uv_mask_tex=-1,
                 uv_mask_is_alpha=False,
-                is_facing_ratio=False,
-                dyn_flags=65536,
-            )
-        if not plug_s or 'facingRatio' in plug_s:
-            t = np.linspace(0.0, 1.0, RAMP_WIDTH, dtype=np.float32)
-            rgba = np.ones((1, RAMP_WIDTH, 4), dtype=np.float32)
-            rgba[0, :, 0] = t
-            rgba[0, :, 1] = t
-            rgba[0, :, 2] = t
-            return dict(
-                mat16=_IDENTITY_MAT16,
-                arr=rgba,
-                sig=('fr_direct', 'samplerInfo'),
-                clamp_outside=False,
-                outside_rgb=(0.0, 0.0, 0.0),
-                uv_mask_tex=-1,
-                uv_mask_is_alpha=False,
-                is_facing_ratio=True,
-                dyn_flags=0,
+                is_facing_ratio=not flipped,
+                dyn_flags=65536 if flipped else 0,
             )
         _coord_axes = {
             'pointWorldX': 0, 'pointWorldY': 1, 'pointWorldZ': 2,
@@ -9476,6 +9550,9 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
         inv_n = 1.0 if _get_bool(node, 'invertNormals', False) else 0.0
         white = _get_rgb(node, 'white', (1.0, 1.0, 1.0))
         black = _get_rgb(node, 'black', (0.0, 0.0, 0.0))
+        if parameters_only:
+            return dict(mat16=(far_clip,spread,falloff,inv_n,*white,0.,*black,0.,0.,0.,0.,1.),
+                        dyn_flags=4096,gradient=(black,white))
         t = np.linspace(0.0, 1.0, RAMP_WIDTH, dtype=np.float32)
         rgba = np.ones((1, RAMP_WIDTH, 4), dtype=np.float32)
         for ci in range(3):
@@ -9504,6 +9581,8 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
         mult = max(0.0, _get_float(node, 'multiply', 1.0))
         mode = int(_get_float(node, 'output', 0.0))  # 0=convex, 1=concave, 2=both
         thresh = max(0.0, _get_float(node, 'threshold', 0.0))
+        if parameters_only:
+            return dict(mat16=(radius,bias,mult,mode,thresh)+(0.,)*10+(1.,),dyn_flags=8192)
         t = np.linspace(0.0, 1.0, RAMP_WIDTH, dtype=np.float32)
         rgba = np.ones((1, RAMP_WIDTH, 4), dtype=np.float32)
         rgba[0, :, 0] = t
@@ -9571,6 +9650,9 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None):
         cspace = _get_float(node, 'coordSpace', 0.0) if _attr_exists(node, 'coordSpace') else _get_float(node, 'coord_space', 1.0 if is_cell else 0.0)
         c1 = _get_rgb(node, 'color1', (0.0, 0.0, 0.0)) if not is_cell else (0.0, 0.0, 0.0)
         c2 = _get_rgb(node, 'color2', (1.0, 1.0, 1.0)) if not is_cell else _get_rgb(node, 'palette', (1.0, 1.0, 1.0))
+        if parameters_only:
+            return dict(mat16=(*sc,octs,*off,lac,dist,float(is_cell),amp,mode_n,t_val,cspace,dens,1.),
+                        dyn_flags=32768,gradient=(c1,c2))
         t = np.linspace(0.0, 1.0, RAMP_WIDTH, dtype=np.float32)
         rgba = np.ones((1, RAMP_WIDTH, 4), dtype=np.float32)
         for ci in range(3):
@@ -10216,6 +10298,7 @@ _live_hashes = {}
 
 _ARNOLD_BINARY = {'aiAdd': 15, 'aiSubtract': 16, 'aiMultiply': 17, 'aiLayerRgba': 18}
 _graph_records = None
+_osl_input_blocks = None
 
 
 def _operand(node, attr, uv1_nodes, depth, stack):
@@ -10245,6 +10328,14 @@ def _gpu_chain(src, plug, dst, uv1_nodes, depth=0, stack=0):
     node = src
     while node and depth + len(chain) < 12:
         nt = cmds.nodeType(node)
+        if nt in procedural_gpu.SUPPORTED:
+            direct = procedural_gpu.compile_node(sys.modules[__name__], node, nt, plug,
+                                                0 if chain else dst, uv1_nodes, depth+len(chain), stack)
+            if direct is not None:
+                if not direct:
+                    return []
+                layers = direct
+                break
         output = (plug or '').split('.')[-1]
         sw = {'outColorR': 1, 'outColorG': 2, 'outColorB': 3,
               'outputX': 1, 'outputY': 2, 'outputZ': 3}.get(output, 0)
@@ -10346,6 +10437,8 @@ def _resident_file_texture(node):
 
 
 def _graph_instruction(node, nt, plug, op, flags):
+    if op in (4, 5, 6, 7, 10, 13) and not direct_settings.allow_bake():
+        return None
     params = ()
     color = (1., 1., 1.)
     tex = lut = -1
@@ -10419,6 +10512,9 @@ def _resolve_base_color_with_world_proj_impl(shader, uv1_nodes, attr='baseColor'
     if graph:
         return (1., 1., 1.), -1, int(_subgraph_uses_uv1(src, uv1_nodes)), -1, 0, 1, 1., graph
     if src and cmds.objExists(src) and cmds.nodeType(src) == 'layeredTexture':
+        if not direct_settings.allow_bake():
+            color, _, _ = procedural_gpu.unavailable(sys.modules[__name__], src, 'layeredTexture')
+            return color, -1, 0, -1, 0, 1, 1., []
         indices = sorted((cmds.getAttr(f'{src}.inputs', multiIndices=True) or []), reverse=True)
         layer_descs = []
         first_proj_k = -1
@@ -10723,9 +10819,17 @@ def _patch_material_channels(sg, spec, uv1_nodes):
     if not entries or not rtx_enabled() or spec.get('_direct_output'):
         return False
     owner = spec['_channel_owner']
-    changed = _changed_inputs(sg, owner)
-    if not changed:
-        return False
+    # A shared graph control (e.g. Brush Studio Sets) already identifies
+    # the affected SGs. Avoid tracing all its outputs once per SG. Refresh
+    # this SG's active channels, including the selected switch branch.
+    if any(len(_node_to_sgs.get(node, ())) > 1 and node in _osl_drag_drivers.get(sg, ())
+           for node in _channel_edits.get(sg, ())):
+        entries = {}
+        changed = set()
+    else:
+        changed = _changed_inputs(sg, owner)
+        if not changed:
+            return False
     # Match child plugs too (e.g. baseColorR, opacityG). Reassemble program
     # offsets from the resulting channel order, not from the old layer count.
     reusable = {}
@@ -10750,8 +10854,9 @@ def _patch_material_channels(sg, spec, uv1_nodes):
 
 
 def _compile_material(sg, shader, uv1_nodes, include_maya_standard, reusable, variants=None):
-    global _channel_context, _compiling_sg
-    previous = _channel_context, _compiling_sg
+    global _channel_context, _compiling_sg, _osl_input_blocks
+    previous = _channel_context, _compiling_sg, _osl_input_blocks
+    _osl_input_blocks = {}
     _compiling_sg = sg
     compiled = {}
     if variants is None:
@@ -10794,9 +10899,46 @@ def _compile_material(sg, shader, uv1_nodes, include_maya_standard, reusable, va
         spec['_channels'] = compiled
         spec['_variants'] = variants
         spec['_channel_owner'] = shader
+        if _osl_input_blocks:
+            by_node = {}
+            for index, row in enumerate(spec.get('rtx_proj_layers') or ()):
+                block = _osl_input_blocks.get(id(row))
+                if block:
+                    _, node, plug = block
+                    by_node.setdefault(node, []).append((index, plug, row[6]))
+            if by_node:
+                spec['_osl_input_blocks'] = by_node
         return spec
     finally:
-        _channel_context, _compiling_sg = previous
+        _channel_context, _compiling_sg, _osl_input_blocks = previous
+
+
+def _patch_osl_input_blocks(sg, spec, edits, uv1_nodes):
+    """Patch all uses of a simple edited OSL input or leave the spec untouched."""
+    blocks = spec.get('_osl_input_blocks')
+    if not blocks or not edits or not edits <= blocks.keys() or sg in _dirty_sgs_has_conn:
+        return False
+    if not rtx_enabled() or spec.get('_direct_output'):
+        return False
+    layers = list(spec['rtx_proj_layers'])
+    for node in edits:
+        # A shared upstream of a nested graph, displacement, or another
+        # channel can also affect data outside the recorded direct reads.
+        for dest in cmds.listConnections(node, s=False, d=True) or ():
+            if dest == sg or (sg in _node_to_sgs.get(dest, ()) and not osl_source.is_osl_type(_om_type(dest))):
+                return False
+        fresh = {}
+        for start, plug, flags in blocks[node]:
+            if plug not in fresh:
+                fresh[plug] = _gpu_chain(node, plug, 0, uv1_nodes)
+            rows = fresh[plug]
+            end = start + 1 + ((flags >> 12) & 255)
+            if (len(rows) != end - start or end >= len(layers) or layers[end][6] >> 24 != 37
+                    or layers[start][6] != flags or rows[0][6] != flags):
+                return False
+            layers[start:end] = rows
+    spec['rtx_proj_layers'] = tuple(layers)
+    return True
 
 
 def _patch_graph_inputs(sg, spec):
@@ -10810,7 +10952,7 @@ def _patch_graph_inputs(sg, spec):
         return False
     targets = ('', 'baseColor', 'specularRoughness', 'metalness', 'specular', 'subsurfaceColor',
                'coat', 'emissionColor', 'transmissionColor', 'specularColor', 'coatColor', 'coatRoughness',
-               'transmission', 'opacity')
+               'transmission', 'opacity', 'normalCamera')
     aliases = _ARNOLD_FIELDS.get(spec.get('source_kind'), {})
     outputs = {aliases.get(name, name) for name in (targets[((args[4] >> 8) & 7) | ((args[4] >> 4) & 8)] for _, args in records)}
     pending = list(edits)
@@ -11127,15 +11269,28 @@ def _packed_channels(met_src, met_plug, rough_src, rough_plug, spec_src, spec_pl
     return pbr_maps_tex, met_val, spec_rough, spec_weight, trans_weight
 
 
+def _scalar_projection(node, plug):
+    """A scalar identity transfer is native to the shadow and volume kernels."""
+    if _om_type(node) in ('aiNoise', 'aiCellNoise') and not direct_settings.allow_bake():
+        proc = _extract_world_proj_chain(node, out_plug=plug, parameters_only=True)
+        # A single-channel noise field already supplies its scalar value.
+        # Do not collapse a color palette or independent RGB fields into it.
+        if (proc and proc['gradient'] == ((0., 0., 0.), (1., 1., 1.))
+                and (proc['mat16'][9] or proc['mat16'][11] != 1)):
+            return dict(proc, uv_mask_tex=-1, outside_rgb=(0.,)*3, clamp_outside=False,
+                        uv_mask_is_alpha=False, is_facing_ratio=False, arr=None)
+    return _extract_world_proj_chain(node, out_plug=plug)
+
+
 def _transmission_channel(shader, field):
     global _active_udim_tile
     rtx_proj_layers = []
     trans_w_src, trans_w_plug = _source_node(shader, field('transmission'))
     trans_weight = max(0.0, min(1.0, _get_float(shader, field('transmission'), 0.0)))
     if trans_w_src:
-        t_proj = _extract_world_proj_chain(trans_w_src, out_plug=trans_w_plug)
+        t_proj = _scalar_projection(trans_w_src, trans_w_plug)
         if t_proj is not None:
-            tp_tex = _upload_texture_array(t_proj['arr'], ('wproj_trans', t_proj['sig']))
+            tp_tex = -1 if t_proj['arr'] is None else _upload_texture_array(t_proj['arr'], ('wproj_trans', t_proj['sig']))
             t_out_lum = float(0.2126 * t_proj['outside_rgb'][0] + 0.7152 * t_proj['outside_rgb'][1] + 0.0722 * t_proj['outside_rgb'][2])
             rtx_proj_layers.append(_make_world_proj_layer_tuple(
                 mat16=t_proj['mat16'], color3=(1.0, 1.0, 1.0), alpha=1.0,
@@ -11158,7 +11313,7 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
         return aliases.get(name, name)
     base_weight = _get_float(shader, field('base'), 1.0)
     from . import osl_gpu
-    programs, gpu_ports = ((), set()) if aliases else osl_gpu.material(shader, uv1_nodes)
+    programs, gpu_ports = osl_gpu.material(shader, uv1_nodes, aliases=aliases)
     if 0 in gpu_ports:
         base_col, base_tex, base_uv_set = (1., 1., 1.), -1, 0
         detail_tex, detail_uv_set, detail_bm, detail_alpha, rtx_proj_layers = -1, 0, 1, 1., []
@@ -11223,7 +11378,7 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
     # Ray candidates have UVs but no world projection context.
     def ray_graph(attr, dst):
         layers = gpu_input(attr, dst, *_source_node(shader, field(attr)))
-        return layers if all((pl[6] >> 24) != 9 for pl in layers) else []
+        return layers if _ray_program(layers) else []
 
     trans_w_src, trans_w_plug = scalar_map('transmission')
     trans_layers = ray_graph('transmission', 12) if trans_w_src else []
@@ -11312,7 +11467,13 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
         emis_col = osl_tint
     elif emis_weight > 0.:
         emis_col = (1., 1., 1.)
-        if not bind_graph('emissionColor', 7):
+        # Arnold rejects a shader feeding its own output back to emission.
+        # MtoA retains the evaluated input value when the self-link fails.
+        # Read the Maya plug once, without translating the source recursively.
+        if _source_node(shader, field('emissionColor'))[0] == shader:
+            emis_col = _get_rgb(shader, field('emissionColor'), _get_rgb(shader, field('baseColor'), emis_col))
+            direct_settings.unsupported(shader, 'Cyclic emissionColor connection. Using the evaluated Maya color.')
+        elif not bind_graph('emissionColor', 7):
             emis_col, emis_tex = _resolve_color_and_tex(shader, 'emissionColor', emis_col)
 
     # Opacity (RGB constant or connected texture; supports compound .opacity and per-channel .opacityR/G/B)
@@ -11329,7 +11490,7 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
             shader, (field('opacity'), 'opacity'), 'opacity', lambda: _opacity_channel(shader, field))
 
     normal_tex, normal_strength = ((-1, 1.) if 4 in gpu_ports else
-                                   _extract_normal_map(shader, field('normalCamera')))
+                                   _surface_normal(shader, field('normalCamera'), uv1_nodes, rtx_proj_layers))
 
     return dict(
         toon_mode=2,
@@ -11427,11 +11588,11 @@ def _extract_standard_volume(shader):
     rtx_proj_layers = []
     dens_src, dens_plug = _source_node(shader, 'density')
     if dens_src and cmds.objExists(dens_src):
-        d_proj = _extract_world_proj_chain(dens_src, out_plug=dens_plug)
+        d_proj = _scalar_projection(dens_src, dens_plug)
         if d_proj is not None:
             # In Arnold, a shader/noise plugged into density directly supplies the local density value!
             density = 1.0
-            p_tex = _upload_texture_array(d_proj['arr'], ('wproj_vol_dens', d_proj['sig'], dens_plug))
+            p_tex = -1 if d_proj['arr'] is None else _upload_texture_array(d_proj['arr'], ('wproj_vol_dens', d_proj['sig'], dens_plug))
             rtx_proj_layers.append(_make_world_proj_layer_tuple(
                 mat16=d_proj['mat16'],
                 color3=(1.0, 1.0, 1.0),
@@ -11576,8 +11737,16 @@ def _extract_maya_transparency_opacity(t_src, t_plug, cache_prefix):
     return -1, 0, 0, float(max(0.0, min(1.0, 1.0 - sum(t_const) / 3.0)))
 
 
-def _maya_transparency(node, attr):
+def _maya_transparency(node, attr, layers=None, uv1_nodes=None):
     source, plug = _source_node(node, attr)
+    if source and layers is not None:
+        program = _gpu_chain(source, plug, 13, uv1_nodes)
+        if program and _ray_program(program):
+            # Bit 30 identifies the graph. Bit 29 requests Maya transparency
+            # (one minus mean RGB), as distinct from Arnold opacity.
+            offset = len(layers)
+            layers.extend(program)
+            return 0x60000000 | offset, 3, 0, 1.
     if source:
         return _extract_maya_transparency_opacity(source, plug, 'maya_transp_op_r8')
     t = _get_rgb(node, attr)
@@ -11673,8 +11842,11 @@ def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
         return _extract_standard_surface(shader, uv1_nodes=uv1_nodes)
 
     if ntype == 'surfaceShader':
-        emis_col, emis_tex = _resolve_color_and_tex(shader, 'outColor', (0.0, 0.0, 0.0))
-        op_tex_id, op_source, alpha_cutout, scalar_opacity = _maya_transparency(shader, 'outTransparency')
+        layers = list(_gpu_chain(*_source_node(shader, 'outColor'), 7, uv1_nodes))
+        emis_col, emis_tex = (((1., 1., 1.), -1) if layers else
+                              _resolve_color_and_tex(shader, 'outColor', (0., 0., 0.)))
+        op_tex_id, op_source, alpha_cutout, scalar_opacity = _maya_transparency(
+            shader, 'outTransparency', layers, uv1_nodes)
         return dict(
             toon_mode=2,
             base_weight=0.0,
@@ -11736,6 +11908,7 @@ def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
             rtx_detail_uv_set=0,
             rtx_detail_bm=1,
             rtx_detail_alpha=1.0,
+            rtx_proj_layers=tuple(layers),
             source_kind='surfaceShader',
             source_node=shader,
         )
@@ -11784,9 +11957,10 @@ def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
         emis_col, emis_tex = _resolve_color_and_tex(shader, 'incandescence', (0.0, 0.0, 0.0))
         emis_weight = 1.0
 
-    op_tex_id, op_source, alpha_cutout, scalar_opacity = _maya_transparency(shader, 'transparency')
-
-    normal_tex, normal_strength = _extract_normal_map(shader)
+    rtx_proj_layers = list(rtx_proj_layers)
+    op_tex_id, op_source, alpha_cutout, scalar_opacity = _maya_transparency(
+        shader, 'transparency', rtx_proj_layers, uv1_nodes)
+    normal_tex, normal_strength = _surface_normal(shader, 'normalCamera', uv1_nodes, rtx_proj_layers)
 
     return dict(
         toon_mode=2,
@@ -11941,10 +12115,78 @@ def _extract_ai_flat(shader, uv1_nodes=None, attr='color'):
     )
 
 
+# Only nodes whose inputs can be checked for uniformity on Maya's DG.
+# A texture, samplerInfo or custom shader behind one of these is still spatial.
+_MIX_MATH = frozenset((
+    'unitConversion', 'multDoubleLinear', 'addDoubleLinear', 'multiplyDivide',
+    'condition', 'reverse', 'clamp', 'setRange', 'plusMinusAverage', 'blendTwoAttr',
+    'blendColors', 'choice', 'blendWeighted',
+))
+
+
+def _uniform_mix_driver(node, attr, stack=()):
+    """Prove a switch is uniform before asking Maya for the evaluated scalar."""
+    if not node:
+        return True
+    dep = _om_dep(node)
+    if dep is None or len(stack) >= 16 or (node, attr) in stack:
+        return False
+    nt = dep.typeName
+    if nt == 'time' or nt.startswith('animCurveT'):
+        return True
+    path = (*stack, (node, attr))
+    if nt in ('network', 'transform', 'joint'):
+        # A custom attribute can itself be a pass-through, including for a
+        # texture. Follow that plug only, not unrelated controller members.
+        return _uniform_mix_driver(*_source_node(node, attr), path)
+    if nt not in _MIX_MATH:
+        return False
+    for port in dep.getConnections():
+        if port.isDestination and not port.attribute().hasFn(om.MFn.kMessageAttribute):
+            source = port.source()
+            if (source.isNull or not _uniform_mix_driver(om.MFnDependencyNode(source.node()).name(),
+                                                       source.partialName(useLongNames=True), path)):
+                return False
+    return True
+
+
+def _mix_switch_chain(shader):
+    """Collapse endpoint switches without spending the spatial blend depth."""
+    seen = set()
+    while shader and _om_type(shader) == 'aiMixShader':
+        if shader in seen or len(seen) >= 64:
+            return None, None
+        seen.add(shader)
+        if _get_float(shader, 'mode'):
+            break  # Additive layers always retain both inputs.
+        src, port = _source_node(shader, 'mix')
+        if src and osl_source.is_osl_type(_om_type(src)):
+            from . import osl_gpu
+            weight = osl_gpu.mix_value(src, port)
+            if weight is None:
+                break
+        elif _uniform_mix_driver(src, port):
+            weight = _get_float(shader, 'mix', .5)
+        else:
+            break
+        if not (weight <= 0. or weight >= 1.):
+            # Preserve fractional mixing, even for a network/animation input
+            # the texture evaluator does not understand.
+            return shader, (weight, None, ('uniform-mix', shader, weight))
+        active, alternate = ('shader1', 'shader2') if weight <= 0. else ('shader2', 'shader1')
+        shader = _source_node(shader, active)[0] or _source_node(shader, alternate)[0]
+    return shader, None
+
+
 def _extract_ai_mix_shader(shader, uv1_nodes=None, depth=0):
     """Extract Arnold aiMixShader blending two surface shaders via scalar, 2D mask, or DXR dynamic node."""
     if depth > 4:
         return None
+    shader, uniform_mix = _mix_switch_chain(shader)
+    if not shader:
+        return None
+    if _om_type(shader) != 'aiMixShader':
+        return _extract_shader_node(shader, uv1_nodes=uv1_nodes, include_maya_standard=True, depth=depth)
     sh1, _ = _source_node(shader, 'shader1')
     sh2, _ = _source_node(shader, 'shader2')
 
@@ -11958,12 +12200,13 @@ def _extract_ai_mix_shader(shader, uv1_nodes=None, depth=0):
     mix_src, mix_plug = _source_node(shader, 'mix')
     # A uniform OSL switch often selects a diagnostic shader. Request the
     # weight first so the inactive branch doesn't enqueue its own UV bakes.
-    osl_mix = None
-    if mode == 0 and mix_src and osl_source.is_osl_type(_om_type(mix_src)):
+    osl_mix = uniform_mix
+    if osl_mix is None and mode == 0 and mix_src and osl_source.is_osl_type(_om_type(mix_src)):
         from . import osl_gpu
-        switch = osl_gpu.mix_value(mix_src, mix_plug)
-        osl_mix = (_eval_scalar_input(shader, 'mix', 0.5, depth=0) if switch is None else
-                   (switch, None, ('osl-switch', mix_src, mix_plug, switch)))
+        hatch = osl_gpu.hatch_mix(mix_src, mix_plug, sh1, sh2, extract)
+        if hatch is not None:
+            return hatch
+        osl_mix = _eval_scalar_input(shader, 'mix', 0.5, depth=0)
         value, mask, _ = osl_mix
         if mask is None and (value <= 0.001 or value >= 0.999):
             active, alternate = (sh1, sh2) if value <= 0.001 else (sh2, sh1)
@@ -11982,11 +12225,15 @@ def _extract_ai_mix_shader(shader, uv1_nodes=None, depth=0):
 
     # Case 1: Dynamic DXR mix driver (samplerInfo.flippedNormal/facingRatio, aiAO, aiCurvature, aiNoise, projection)
     if osl_mix is None and mix_src and cmds.objExists(mix_src):
-        m_proj = _extract_world_proj_chain(mix_src, out_plug=mix_plug)
+        # Facing and side tests are hit attributes. A negative LUT index
+        # uses their raw values, without generating an identity texture.
+        direct_mask = (_om_type(mix_src) == 'samplerInfo'
+                       and mix_plug in ('facingRatio', 'flippedNormal'))
+        m_proj = _extract_world_proj_chain(mix_src, out_plug=mix_plug, parameters_only=direct_mask)
         if m_proj is not None:
             out = dict(s1)
             layers = list(s1.get('rtx_proj_layers') or [])
-            p_tex = _upload_texture_array(m_proj['arr'], ('wproj_mixshd', m_proj['sig']))
+            p_tex = -1 if direct_mask else _upload_texture_array(m_proj['arr'], ('wproj_mixshd', m_proj['sig']))
             out_lum = float(0.2126 * m_proj['outside_rgb'][0] + 0.7152 * m_proj['outside_rgb'][1] + 0.0722 * m_proj['outside_rgb'][2])
             s2_col = s2.get('base_color', (0.8, 0.8, 0.8))
             s2_tex = int(s2.get('base_tex_id', -1))
@@ -12450,6 +12697,44 @@ _UNWATCHABLE_NODE_TYPES = frozenset((
 ))
 
 
+def _watch_hatch_driver(driver_fn, upstream, drivers, animated):
+    """Follow the light's worldMatrix through the controller's vectorProduct."""
+    control = driver_fn.name()
+    for name in ('InkColor', 'ShadowInkColor', 'CastDistance', 'CastNearRange', 'CastSpread', 'CastEdge'):
+        if driver_fn.hasAttribute(name):
+            drivers.setdefault(control, set()).add(name)
+    direction = driver_fn.findPlug('HatchDirection', False).source()
+    if direction.isNull:
+        return
+    relay = om.MFnDependencyNode(direction.node())
+    if relay.typeName != 'vectorProduct':
+        return
+    upstream.add(relay.name())
+    _watch_single_obj(relay.object())
+    matrix = relay.findPlug('matrix', False).source()
+    if matrix.isNull or not matrix.node().hasFn(om.MFn.kDagNode):
+        return
+    lamp = om.MFnDependencyNode(matrix.node())
+    upstream.add(lamp.name())
+    _watch_single_obj(matrix.node())
+    instance = matrix.logicalIndex() if matrix.isElement else 0
+    for path in om.MDagPath.getAllPathsTo(matrix.node()):
+        if path.instanceNumber() != instance:
+            continue
+        while path.length():
+            obj = path.node()
+            if obj.hasFn(om.MFn.kTransform):
+                name = om.MFnDependencyNode(obj).name()
+                upstream.add(name)
+                _watch_single_obj(obj)
+                drivers.setdefault(name, set()).update(('rotateX', 'rotateY', 'rotateZ'))
+                # Constraints and animation on a parent also move the light.
+                if cmds.listConnections(name, s=True, d=False, skipConversionNodes=True):
+                    animated.add((name, 'rotate'))
+            path.pop()
+        break
+
+
 def _register_sg_upstream(sg):
     """Replace this SG's dependencies only after a complete traversal."""
     upstream = set()
@@ -12483,11 +12768,19 @@ def _register_sg_upstream(sg):
             if un in upstream:
                 continue
             upstream.add(un)
-            # Artist controls wired into an OSL input may live on a transform.
-            # Watch just that driver, without traversing a whole DAG hierarchy.
-            if osl_source.is_osl_type(fn.typeName):
+            # Follow switch and numeric relay inputs too. An artist may key
+            # a controller on a transform, or insert a multDoubleLinear on
+            # the way to the OSL node. Neither is an image input.
+            # Maya's iterator need not cross dynamic MtoA ports. Continue
+            # the explicit walk through the graph behind an OSL input too
+            # (including placement nodes and connected ramp knots).
+            if (osl_source.is_osl_type(fn.typeName) or fn.typeName == 'aiMixShader'
+                    or fn.typeName in _MIX_MATH
+                    or (explicit and (fn.typeName in procedural_gpu.SUPPORTED
+                                      or fn.typeName in _LIVE_OPS or fn.typeName in _ARNOLD_BINARY
+                                      or fn.typeName in ('aiImage', 'place2dTexture')))):
                 for port in fn.getConnections():
-                    if not port.isDestination:
+                    if not port.isDestination or port.attribute().hasFn(om.MFn.kMessageAttribute):
                         continue
                     source = port.source()
                     if source.isNull:
@@ -12502,7 +12795,18 @@ def _register_sg_upstream(sg):
                         if (not source.isElement and
                                 (attr.hasFn(om.MFn.kNumericAttribute) or attr.hasFn(om.MFn.kEnumAttribute)
                                  or attr.hasFn(om.MFn.kUnitAttribute))):
-                            drivers.setdefault(control, set()).add(source.partialName(useLongNames=True))
+                            field = source.partialName(useLongNames=True)
+                            drivers.setdefault(control, set()).add(field)
+                            if source.isDestination and not source.source().isNull:
+                                src = om.MFnDependencyNode(source.source().node())
+                                if src.typeName.startswith('animCurveT'):
+                                    animated.add((control, field))
+                            if field == 'HatchDirection' and fn.hasAttribute('HatchInspect'):
+                                try:
+                                    _watch_hatch_driver(driver_fn, upstream, drivers, animated)
+                                except (RuntimeError, ValueError, TypeError):
+                                    # A light may be deleted during a graph edit.
+                                    pass
                     elif driver_fn.name() not in upstream:
                         pending.append(driver)
             if fn.typeName.startswith('animCurveT'):
@@ -12532,6 +12836,140 @@ def _register_sg_upstream(sg):
         _animated_sg_inputs[sg] = inputs
     else:
         _animated_sg_inputs.pop(sg, None)
+
+
+def _object_space_material(spec):
+    return osl_objects.required(spec)
+
+
+def _sg_bucket_indices(sg):
+    """All renderer slots for a real SG, including per-path material copies."""
+    rows = _object_layout.get(sg)
+    if rows:
+        return tuple(_sg_to_bucket_idx[k] for k, _ in rows if k in _sg_to_bucket_idx)
+    idx = _sg_to_bucket_idx.get(sg)
+    return () if idx is None else (idx,)
+
+
+def _invalidate_object_spaces(sgs):
+    global _async_look
+    if not sgs:
+        return
+    _dirty_sgs.update(sgs)
+    _dirty_sgs_full.update(sgs)
+    _async_look += 1
+    mark_dirty()
+    _schedule_vp_refresh(16)
+
+
+def _object_matrix_changed(_path, _flags, key):
+    # Never evaluate the DG inside a Maya transform callback. Evaluate the
+    # final DAG matrices when uploading the dirty material (also on undo).
+    if key not in _object_pending and key in _object_consumers:
+        _object_pending.add(key)
+        _invalidate_object_spaces(_object_consumers[key])
+
+
+def _refresh_object_spaces():
+    """Check transforms not covered by a Maya callback, e.g. standalone Live."""
+    for key in _object_unwatched:
+        if key in _object_pending:
+            continue
+        path, pair = _object_paths[key]
+        try:
+            if tuple(path.inclusiveMatrix()) != pair[1]:
+                _object_matrix_changed(path, None, key)
+        except (RuntimeError, TypeError):
+            # Membership changes are handled by the scene scan.
+            continue
+    return bool(_object_pending)
+
+
+def _reset_object_spaces():
+    _remove_callbacks(_object_callbacks)
+    _object_layout.clear()
+    _object_consumers.clear()
+    _object_unwatched.clear()
+    _object_paths.clear()
+    _object_pending.clear()
+    _object_space_sgs.clear()
+
+
+def _object_matrix(path):
+    matrix = path.inclusiveMatrix()
+    try:
+        return osl_objects.pair(matrix)
+    except ValueError:
+        # A zero scale has no unique inverse. Keep this path isolated until
+        # it becomes invertible again, even when a sibling remains visible.
+        return tuple(om.MMatrix()), tuple(matrix)
+
+
+def _bind_object_spaces(specs, targets, uv_sets, include_maya):
+    """Expand after face assignment so graph caches only contain Maya SGs."""
+    global _object_layout_revision
+    from . import osl_gpu
+    plans = {sg: osl_objects.split_targets(sg, targets[sg])
+             for sg, spec in specs.items() if targets.get(sg) and _object_space_material(spec)}
+    copies = {sg: len(plan) for sg, plan in plans.items()}
+    osl_gpu.enforce_budget(specs, uv_sets, include_maya, copies)
+    layout, paths, consumers = {}, {}, {}
+    for sg, plan in plans.items():
+        spec = specs.get(sg)
+        if not _object_space_material(spec):
+            continue  # Budget fallback removed the object-space program.
+        layout[sg] = tuple((key, path) for key, path, _ in plan)
+        for key, name, members in plan:
+            if name not in paths:
+                path = om.MSelectionList().add(name).getDagPath(0)
+                paths[name] = path, _object_matrix(path)
+            consumers.setdefault(name, set()).add(sg)
+            specs[key] = osl_objects.rebind(spec, paths[name][1])
+            targets[key] = members
+
+    def split_slots(entries):
+        return {sg: rows for sg, rows in entries.items() if len(rows) > 1}
+
+    if split_slots(layout) != split_slots(_object_layout):
+        _object_layout_revision += 1
+    _reset_object_spaces()
+    _object_layout.update(layout)
+    _object_paths.update(paths)
+    _object_consumers.update(consumers)
+    _object_space_sgs.update(layout)
+    for name, (path, _) in paths.items():
+        try:
+            cid = om.MDagMessage.addWorldMatrixModifiedCallback(path, _object_matrix_changed, name)
+            _object_callbacks.append(cid)
+        except (RuntimeError, TypeError):
+            # Some Maya providers do not expose DAG notifications.
+            _object_unwatched.add(name)
+
+
+def _expand_object_edits(updates):
+    """Patch every instance of a changed graph, keeping slot indices stable."""
+    result = []
+    matrices = {}
+    for sg, index, spec in updates:
+        rows = _object_layout.get(sg)
+        if not rows:
+            if _object_space_material(spec):
+                return None  # First activation needs the actual mesh targets.
+            result.append((sg, index, spec))
+            continue
+        for key, name in rows:
+            if key not in _sg_to_bucket_idx:
+                return None
+            if name not in matrices:
+                path, _ = _object_paths[name]
+                try:
+                    matrices[name] = _object_matrix(path)
+                except (TypeError, RuntimeError):
+                    return None  # Removed DAG path. Rescan assignments.
+                _object_paths[name] = path, matrices[name]
+            result.append((key, _sg_to_bucket_idx[key], osl_objects.rebind(spec, matrices[name])))
+    _object_pending.difference_update(matrices)
+    return result
 
 
 def _push_bucket_to_cpp(sg, spec, targets_str):
@@ -12801,6 +13239,8 @@ def _sync_scene(force=False):
     global _last_proxy_sig, _scene_extras_synced
     if _watchers_stale:
         _watch_toon_nodes()
+    if _object_unwatched and not force:
+        _refresh_object_spaces()
     if not force and not _dirty:
         return _last_summary
 
@@ -12854,7 +13294,8 @@ def _sync_scene(force=False):
                     ck = (sg, _last_include_maya_std, uv1_key)
                     cached_spec = _sg_spec_cache.get(ck)
                     if cached_spec is not None and (
-                            _patch_graph_inputs(sg, cached_spec)
+                            _patch_osl_input_blocks(sg, cached_spec, _channel_edits.get(sg), uv1_set)
+                            or _patch_graph_inputs(sg, cached_spec)
                             or _patch_material_channels(sg, cached_spec, uv1_set)
                             or (sg not in _dirty_sgs_full and not cached_spec.get('_channels')
                                 and _patch_pbr_scalar_spec(cached_spec))):
@@ -12880,8 +13321,12 @@ def _sync_scene(force=False):
                         updated_specs.append((sg, _sg_to_bucket_idx[sg], spec))
                 if mat_ok and updated_specs:
                     from . import osl_gpu
-                    if osl_gpu.exceeds_budget(osl_gpu.current_specs()):
+                    copies = {sg: len(rows) for sg, rows in _object_layout.items()}
+                    if osl_gpu.exceeds_budget(osl_gpu.current_specs(), copies):
                         mat_ok = False  # Rebalance the complete scene below.
+                    else:
+                        updated_specs = _expand_object_edits(updated_specs)
+                        mat_ok = updated_specs is not None
             finally:
                 _in_sync_eval = False
                 _sync_preblend_nodes.clear()
@@ -13066,8 +13511,6 @@ def _sync_scene(force=False):
                 _register_sg_upstream(sg)
             if spec is not None:
                 sg_specs[sg] = spec
-        from . import osl_gpu
-        osl_gpu.enforce_budget(sg_specs, sg_uv1_nodes, include_maya_std)
     finally:
         _in_sync_eval = False
         _sync_preblend_nodes.clear()
@@ -13160,6 +13603,8 @@ def _sync_scene(force=False):
             if has_non_toon_face:
                 non_toon_meshes.append(mesh_name)
 
+    _bind_object_spaces(sg_specs, bucket_targets, sg_uv1_nodes, include_maya_std)
+
     # Preserve stable bucket slot ordering across syncs (including empty tombstone slots for SGs
     # that temporarily lost all meshes after shader reassignment!) so existing bucket indices 0..N-1
     # NEVER shift — keeping single-mesh shader assignment at patches=1 with zero multi-shader retirement!
@@ -13222,7 +13667,7 @@ def _sync_scene(force=False):
             _sg_to_bucket_idx[sg] = bucket_slot_idx
             bucket_slot_idx += 1
         active_buckets.append(dict(
-            shading_engine=sg,
+            shading_engine=sg.partition('#')[0],
             kind=spec['source_kind'],
             source=spec['source_node'],
             targets=len(targets),

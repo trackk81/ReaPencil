@@ -62,7 +62,7 @@ static uint64_t loadLiveBase(const Path& path,RtxSceneUpload& scene){
     input.base(scene);
     return input.borrowedBytes;
 }
-static bool compareInk=false;
+static bool compareInk=false,compareExact=false;
 static bool playing=true,dirty=true,quit=false;
 static int current,first,last;
 static double limit=0,sceneRate;
@@ -328,9 +328,103 @@ static void interpolateInstances(const std::vector<RtxInstanceDesc>& a,const std
         out[i]=d;
     }
 }
-static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::ofstream& log){
+// A cached frame supplies its own Maya rigid transforms. Keep the material
+// program and maps from the current look, updating just the object matrices.
+struct RigidOsl {
+    struct Actor {
+        std::vector<std::pair<uint32_t,bool>> slots; // layer index, forward vs inverse
+        float previous[12]={};
+    };
+    std::map<uint32_t,Actor> actors;
+    std::map<uint32_t,uint32_t> meshByMaterial;
+    bool indexed=false;
+
+    static bool objectLayer(const RtxWorldProjLayer& layer){
+        const auto op=layer.flags>>24;
+        return op==31 || op==34 || (op==30 && (layer.flags&1u));
+    }
+    void bind(const Path& dir,const ObjectEdits& objects,const RtxSceneUpload& base,const Look& look){
+        actors.clear();
+        if(base.instanceMeshes.empty() || std::none_of(look.layers.begin(),look.layers.end(),objectLayer))return;
+        // Index triangle assignments once per layout, never per slider edit.
+        // Only Maya rigid meshes have a dedicated local-space prototype.
+        if(!indexed){
+            std::ifstream kinds(dir/"motionKinds");
+            uint32_t id,kind;
+            while(kinds>>id>>kind){
+                if(kind!=1)continue;
+                auto spans=objects.spans.find(id);
+                if(spans==objects.spans.end())continue;
+                for(const auto& r:spans->second){
+                    if(r.instance>=base.instanceMeshes.size())continue;
+                    uint32_t lastMat=~0u;
+                    for(uint32_t i=0;i<r.size;++i){
+                        auto mat=(*r.materials)[r.start+i]&0xffffu;
+                        if(mat==lastMat)continue;
+                        lastMat=mat;
+                        auto& owner=meshByMaterial.emplace(mat,r.instance).first->second;
+                        if(owner!=r.instance)owner=~0u; // Ambiguous older stream.
+                    }
+                }
+            }
+            indexed=true;
+        }
+        for(auto [mat,mesh]:meshByMaterial){
+            if(mesh==~0u || mat>=base.materials.size())continue;
+            const auto& m=base.materials[mat];
+            size_t end=size_t(m.projLayerStart)+m.projLayerCount;
+            if(end>look.layers.size())continue;
+            for(uint32_t i=m.projLayerStart;i<end;++i){
+                if(!objectLayer(look.layers[i]))continue;
+                bool pair=(look.layers[i].flags>>24)==30;
+                if(pair && i+1>=end)continue;
+                auto& slots=actors[mesh].slots;
+                slots.emplace_back(i,false);
+                if(pair)slots.emplace_back(++i,true);
+            }
+        }
+    }
+    bool apply(const std::vector<RtxInstanceDesc>& instances,Look& look){
+        bool changed=false;
+        for(auto& [mesh,actor]:actors){
+            // collectLiveInstances emits rigid prototypes first, in mesh order.
+            if(mesh>=instances.size())continue;
+            const auto& inst=instances[mesh];
+            if(inst.meshIdx!=mesh || !inst.instanceMask || inst.overrideMatIdx>=0)continue;
+            if(!std::memcmp(actor.previous,inst.transform,sizeof(actor.previous)))continue;
+            // Transpose the DXR affine transform back to Maya row-vector layout.
+            double world[16]={},inv[16];
+            world[15]=1;
+            for(int r=0;r<3;++r)for(int c=0;c<4;++c)world[c*4+r]=inst.transform[r*4+c];
+            if(!invert4x4d(world,inv))continue;
+            float rows[2][16];
+            bool valid=true;
+            for(int i=0;i<16;++i){
+                rows[0][i]=float(inv[i]);rows[1][i]=float(world[i]);
+                valid=valid && std::isfinite(rows[0][i]) && std::isfinite(rows[1][i]);
+            }
+            if(!valid)continue;
+            std::memcpy(actor.previous,inst.transform,sizeof(actor.previous));
+            for(auto [i,forward]:actor.slots){
+                auto& dst=look.layers[i].worldToProjUv;
+                if(!std::memcmp(dst,rows[forward],sizeof(dst)))continue;
+                std::memcpy(dst,rows[forward],sizeof(dst));
+                changed=true;
+            }
+        }
+        return changed;
+    }
+};
+static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,bool testNative,std::ofstream& log){
     sessionDir=dir;shown=current;renderAspect=double(w)/h;
     renderSettings=test?RenderSettings{}:loadRenderSettings();
+    if(testNative){
+        // Evaluate one OSL screen step at the output pixel pitch when
+        // comparing derivatives. Regular Live and test keep their defaults.
+        renderSettings.dlssMode=0;
+        renderSettings.denoiseMode=0;
+        log<<"Native comparison at "<<w<<"x"<<h<<std::endl;
+    }
     renderInfo=RenderRuntimeInfo{};
     renderSettingsReset=false;
     std::ifstream(dir/"aspect")>>renderAspect;
@@ -444,10 +538,12 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
     std::vector<RtxVertex> combined,verts;
     std::vector<RtxInstanceDesc> inst;
     ObjectEdits objects;
+    RigidOsl rigidOsl;
     bool staticEdgesRead=false,staticEdgesDirty=true;
     auto loadGeometry=[&](){
         layouts.clear();
         objects=ObjectEdits{};
+        rigidOsl=RigidOsl{};
         staticEdgesRead=false;
         staticEdgesDirty=true;
         if(display.gpuInk.hardEdges[0]){
@@ -513,9 +609,8 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         auto oldRoutes=look.routing;
         look.sync(sceneDir,revision,base);
         display.setImager(look.imager);
-        engine.uploadProjLayers(look.layers.data(),UINT(look.layers.size()));
         engine.uploadUdimTables(look.sets.data(),UINT(look.sets.size()),look.tiles.data(),UINT(look.tiles.size()));
-        engine.uploadToonData(look.toon.data(),UINT(look.toon.size()));
+        require(engine.uploadToonData(look.toon.data(),look.toon.size()));
         engine.uploadLightLinkMasks(look.masks.data(),look.params.lightLinkObjCount);
         engine.uploadLightBlockers(look.blockers.data(),UINT(look.blockers.size()));
         engine.uploadMeshLightTris(look.mesh.data(),UINT(look.mesh.size()));
@@ -556,6 +651,12 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                 if(test)log<<"material patches "<<changes.size()<<" topology "<<rebuild<<" objects "<<objects.edits.size()<<std::endl;
             }
         }
+        if(last>first){
+            if(edited)rigidOsl=RigidOsl{};
+            rigidOsl.bind(sceneDir,objects,base,look);
+            if(revision)rigidOsl.apply(inst,look);
+        }
+        require(engine.uploadProjLayers(look.layers.data(),look.layers.size()));
         if(engine.needsFullPipeline()){
             log<<"preparing transparent shadow pipeline"<<std::endl;
             prepare([&]{return engine.prepareFullPipeline();});
@@ -564,6 +665,11 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         dirty=true;
     };
     update();
+    auto updateInstances=[&](const std::vector<RtxInstanceDesc>& instances){
+        require(engine.updateInstances(instances));
+        if(rigidOsl.apply(instances,look))
+            require(engine.uploadProjLayers(look.layers.data(),look.layers.size()));
+    };
     // Object edits reference the original CPU triangle spans throughout playback.
 
     auto begin=Clock::now(),loop=begin;
@@ -597,7 +703,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
     int fxVersion=0,styleVersion=0,autoLineMode=-1;
     if(!display.gpuInk.load(dir/"styles1"))throw std::runtime_error("Missing line styles");
     std::vector<float> fx(size_t(last-first+1)*46,0);
-    // Python may share one vector packet only for static camera/geometry streams.
+    // Python shares a line packet only for verified static camera/geometry streams.
     if(!std::filesystem::exists(dir/"lineLayout"))
         std::ofstream(dir/"lineLayout")<<sizeof(RtxFrameParams);
     int initialFrame=first;
@@ -681,6 +787,8 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                 liveCameras.clear();liveLenses.clear();
                 requestedCamera=-2;
                 oldCamera=-1;
+                inkVersion=-1;
+                lineCount=0;
                 loadGeometry();
                 look=Look{};
                 revision=0;
@@ -703,7 +811,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                display.gpuInk.load(dir/("styles"+std::to_string(nextStyle)))){
                 styleVersion=nextStyle;dirty=true;
                 int mode=0;
-                if(!compareInk&&readState(dir/"lineMode")>>mode&&mode!=autoLineMode){
+                if(!compareInk&&!compareExact&&readState(dir/"lineMode")>>mode&&mode!=autoLineMode){
                     // Keep explicit choices across edits within the same feature set.
                     vectorLines=mode==1;
                     exactLines=mode==2;
@@ -725,9 +833,13 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             }
             int version,channel,count;
             auto inkState=readState(dir/"inkState");
-            if(inkState>>version>>channel>>count>>inkVector){
-                int shared=0;
+            int nextVector=0,shared=0,inkScene=sceneVersion;
+            if(inkState>>version>>channel>>count>>nextVector){
                 inkState>>shared;
+                if(!(inkState>>inkScene))inkScene=sceneVersion; // Older caches.
+            }else inkScene=-1;
+            if(inkScene==sceneVersion){
+                inkVector=nextVector;
                 sharedInk=shared!=0;
                 if(inkVersion!=version||inkCamera!=channel||lineCount!=count){
                     if(test)log<<"line cache "<<version<<" camera "<<channel<<" frames "<<count<<std::endl;
@@ -862,7 +974,10 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         if(poseMode&&current!=pose)poseMode=false;
         bool running=playing&&!poseMode&&!follow;
         int wanted=lines&&(exactLines||vectorLines)?selectedCamera:-1;
-        if((int(vectorLines)!=requestedVector||wanted!=requestedCamera||(lines&&(!running&&requestedFrame!=current||running!=wasRunning)))){
+        // A seek or an edit may invalidate the middle of a running range.
+        // Prioritize the missing frame over the worker's sequential prefetch.
+        if(int(vectorLines)!=requestedVector||wanted!=requestedCamera||
+           (lines&&(running!=wasRunning||((!running||(exactLines&&lineWaiting))&&requestedFrame!=current)))){
             requestedVector=vectorLines;requestedCamera=wanted;requestedFrame=current;wasRunning=running;
             std::ofstream message(dir/"pencil.tmp");
             message<<wanted<<" "<<current<<" "<<running<<" "<<vectorLines<<" "<<sceneVersion;
@@ -982,6 +1097,14 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                 }
             }
         }
+        // Keep processing edits, cancellation and the transport while a CPU
+        // frame is generated. Do not advance playback with substitute lines.
+        // Paused edits can still show the responsive GPU draft until settled.
+        if(!renderJobPending&&running&&exactLines&&lineWaiting&&lineCount>=0){
+            playClockValid=false;
+            Sleep(5);
+            continue;
+        }
         if(!renderJobPending&&!running&&pausedSamples>=int(renderSettings.pausedTargetSamples)){Sleep(16);continue;}
         if(running&&(!playClockValid||playClockRate!=limit)){
             playClockValid=true;
@@ -1045,7 +1168,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                 hardUploadedFrame=frameNum;
             }
             if(!s.stream.empty())require(engine.updateDynamicVertices(s.stream.data(),UINT(s.stream.size())));
-            if(!s.inst.empty())require(engine.updateInstances(s.inst));
+            if(!s.inst.empty())updateInstances(s.inst);
             previous=frameNum;
         };
         if(renderJobPending&&!test){
@@ -1062,6 +1185,9 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             const uint32_t outH=std::clamp(cfg.height,16u,8192u);
             uint32_t intW=outW,intH=outH;
             resolveRenderInternalSize(outW,outH,cfg.scalePct,intW,intH);
+            const bool exactJob=lines&&exactLines;
+            // Line anti-aliasing is already done by the CPU render settings.
+            if(exactJob&&!shading){intW=outW;intH=outH;}
             int rFirst=(cfg.outputMode==0u)?current:std::clamp(cfg.startFrame,first,last);
             int rLast=(cfg.outputMode==0u)?current:std::clamp(cfg.endFrame,first,last);
             if(rLast<rFirst)std::swap(rFirst,rLast);
@@ -1097,8 +1223,40 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             bool mp4Open=false;
             std::filesystem::path mp4Target;
             std::unique_ptr<LiveInk> customInk;
+            Path exportLayer;
+            auto clearLineRequest=[&](){
+                if(exportLayer.empty())return;
+                std::error_code ec;
+                std::filesystem::remove(dir/"lineRequest",ec);
+                std::filesystem::remove(exportLayer,ec);
+                std::filesystem::remove(Path(exportLayer.wstring()+L".error"),ec);
+                exportLayer.clear();
+            };
+            auto requestCpuLayer=[&](int frameNum)->Path{
+                clearLineRequest();
+                static uint64_t token=0;
+                ++token;
+                exportLayer=dir/("lineResult"+std::to_string(token));
+                const Path errorPath=Path(exportLayer.wstring()+L".error");
+                std::ofstream request(dir/"lineRequest.tmp");
+                request<<token<<" "<<sceneVersion<<" "<<selectedCamera<<" "<<frameNum<<" "<<outW<<" "<<outH;
+                request.close();
+                if(!request||!MoveFileExW((dir/"lineRequest.tmp").c_str(),(dir/"lineRequest").c_str(),MOVEFILE_REPLACE_EXISTING))
+                    throw std::runtime_error("Cannot request F9 lines from Maya");
+                rp.statusLine=L"Rendering CPU lines for frame "+std::to_wstring(frameNum);
+                renderWindow.refresh();
+                const auto deadline=Clock::now()+std::chrono::minutes(2);
+                while(!layerReady(exportLayer)){
+                    pumpUi();
+                    if(rp.cancelRequested||quit||layerReady(dir/"stop")){rp.cancelRequested=true;return {};}
+                    if(layerReady(errorPath))throw std::runtime_error("F9 CPU lines failed. See Maya Script Editor.");
+                    if(Clock::now()>=deadline)throw std::runtime_error("Timed out waiting for F9 CPU lines from Maya");
+                    Sleep(12);
+                }
+                return exportLayer;
+            };
             try{
-                if(lines&&(intW!=w||intH!=h)){
+                if(lines&&!exactJob&&(intW!=w||intH!=h)){
                     customInk=std::make_unique<LiveInk>();
                     customInk->init(display.dev.Get(),intW,intH);
                     auto sPath=dir/("styles"+std::to_string(std::max(1,styleVersion)));
@@ -1239,12 +1397,18 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
 
                     std::copy_n(fx.data()+size_t(std::clamp(f-first,0,last-first))*46,46,display.params);
                     Path frameLayer,frameVec;
-                    if(lines&&(exactLines||vectorLines)&&inkCamera==selectedCamera&&inkVector==int(vectorLines)&&inkVersion>=0){
+                    const bool sameCache=inkCamera==selectedCamera&&inkVector==int(vectorLines)&&inkVersion>=0;
+                    if(lines&&(exactJob||vectorLines)&&sameCache){
                         Path cand=dir/("ink"+std::to_string(inkVersion))/std::to_string(sharedInk?first:f);
                         if(layerReady(cand)){
                             if(vectorLines)frameVec=cand;
-                            else frameLayer=cand;
+                            else if(outW==w&&outH==h)frameLayer=cand;
                         }
+                    }
+                    if(exactJob&&frameLayer.empty()){
+                        if(sameCache&&sharedInk&&layerReady(exportLayer))frameLayer=exportLayer;
+                        else frameLayer=requestCpuLayer(f);
+                        if(rp.cancelRequested||quit)break;
                     }
                     if(customInk){
                         if(!frameVec.empty())customInk->loadVectors(display.dev.Get(),frameVec);
@@ -1267,12 +1431,26 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                     Display::CpuFrame rCpu{rColor,rcw,rch,rDepth,rdw,rdh,rVol,rvw,rvh};
                     const float ssaaScale=float(intW)/float(std::max(outW,1u));
                     const bool transparentBg=!shading&&(cfg.format!=2u);
-                    display.compositeOffscreenHdr(engine,rFrame,compCam,f,intW,intH,frameLayer,rCpu,customInk.get(),
+                    display.compositeOffscreenHdr(engine,rFrame,compCam,f,intW,intH,frameLayer,outW,outH,rCpu,customInk.get(),
                                                   cfg.format==1u,rawHdr16f,ssaaScale,transparentBg);
                     unpackAndResampleHdr(rawHdr16f.data(),intW,intH,outW,outH,hdrFloat);
 
                     const bool ppTonemapped=(display.params[0]>=0.5f&&display.params[9]>=0.5f&&display.params[10]>=0.5f);
                     const ViewLut* exportLut=(shading&&!ppTonemapped&&viewLut.enabled)?&viewLut:nullptr;
+                    auto exportBgra=[&](){
+                        if(!exactJob||shading){
+                            linearHdrToSrgbBgra8(hdrFloat.data(),outW,outH,acescg,bgra8,exportLut);
+                            return;
+                        }
+                        // Match the line-only viewer's CPU display values. PNG
+                        // keeps straight alpha while MP4 has a white background.
+                        bgra8.resize(hdrFloat.size());
+                        auto byte=[](float c){return uint8_t(std::clamp(c,0.0f,1.0f)*255.0f+0.5f);};
+                        for(size_t i=0;i<hdrFloat.size();i+=4){
+                            bgra8[i]=byte(hdrFloat[i+2]);bgra8[i+1]=byte(hdrFloat[i+1]);
+                            bgra8[i+2]=byte(hdrFloat[i]);bgra8[i+3]=byte(hdrFloat[i+3]);
+                        }
+                    };
                     if(cfg.format==1u){
                         auto outFile=buildFrameOutputPath(cfg.outputPath,f,cfg.padding,cfg.outputMode,cfg.format);
                         saveExrHalf(outFile,hdrFloat.data(),outW,outH,acescg);
@@ -1292,12 +1470,12 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                                 }
                             }
                         }
-                        linearHdrToSrgbBgra8(hdrFloat.data(),outW,outH,acescg,bgra8,exportLut);
+                        exportBgra();
                         auto outFile=buildFrameOutputPath(cfg.outputPath,f,cfg.padding,cfg.outputMode,cfg.format);
                         savePngWic(outFile,bgra8.data(),outW,outH);
                         rp.lastWrittenFile=outFile;
                     }else{
-                        linearHdrToSrgbBgra8(hdrFloat.data(),outW,outH,acescg,bgra8,exportLut);
+                        exportBgra();
                         mp4.writeFrame(bgra8.data(),outW,outH);
                         rp.lastWrittenFile=mp4Target;
                     }
@@ -1327,6 +1505,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                 rp.detailLine=utf8ToWideSettings(ex.what());
                 log<<"RENDER ERROR "<<ex.what()<<std::endl;
             }
+            clearLineRequest();
             display.releaseOffscreen();
             customInk.reset();
             rp.active=false;
@@ -1425,7 +1604,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                 }
                 if(!s0.inst.empty()){
                     interpolateInstances(s0.inst,s1.inst,subAlpha,interpInst);
-                    require(engine.updateInstances(interpInst));
+                    updateInstances(interpInst);
                 }
                 previous=first-1; // Ensure pausing immediately loads exact integer frame geometry
                 auto cameraSample=[&](auto& table,int f)->const RtxFrameParams&{
@@ -1495,7 +1674,10 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         fp.inInteraction=running;
         fp.fullPlaybackQuality=running?renderSettings.fullPlaybackQuality:true;
         // Post-Composite DLSS-G runs AFTER Display composites volFog + pencil lines + DOF + post-process!
-        const bool usePostCompositeDlssFg=wantDlssFgNow&&!test&&(renderSettings.denoiseMode!=2u)&&engine.isZeroCopyInteropSupported();
+        // A generated subframe has no CPU stroke sample of its own. Use
+        // the same per-frame ink for it and the real frame, without
+        // interpolating brush coverage through DLSS motion vectors.
+        const bool usePostCompositeDlssFg=wantDlssFgNow&&!test&&!(lines&&exactLines)&&(renderSettings.denoiseMode!=2u)&&engine.isZeroCopyInteropSupported();
         fp.dlssFgMultiplier=(wantDlssFgNow&&!usePostCompositeDlssFg)?fgMult:1u;
         fp.dlssFgReset=fgReset;
         const double estFgMs=emaCycleInit?emaCycleMs:((limit>0.0)?std::max(1000.0/limit,emaWorkMs):emaWorkMs);
@@ -1539,7 +1721,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             renderInfo.displayW=cw;renderInfo.displayH=ch;
             renderInfo.accumSamples=engine.sampleCount();
             renderInfo.usedCpuFallback=!frame.valid;
-            if(test && (current==first||current==180||current==last)){
+            if(test && (compareExact||current==first||current==180||current==last)){
                 auto path=dir/((vectorLines?std::string("vector_"):lines?std::string("lines_"):std::string())+(selectedCamera?"cam"+std::to_string(selectedCamera)+"_":std::string())+std::to_string(revision)+"_fx"+std::to_string(fxVersion)+"_"+std::to_string(current)+".rgba");
                 if(!std::filesystem::exists(path))image=path;
             }
@@ -1685,7 +1867,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         }
         dirty=false;
         if(running){
-            if(compareInk&&current==last)break;
+            if((compareInk||compareExact)&&current==last)break;
             if(smoothSubFrame){
                 const double subLoopSpan=double(std::max(1,span-1));
                 if(limit>0.0){
@@ -1756,17 +1938,32 @@ int WINAPI wWinMain(HINSTANCE app,HINSTANCE,PWSTR,int){
         UINT w=std::stoul(args[4]),h=std::stoul(args[5]);
         sceneRate=std::stod(args[6]);
         if(!w||!h||w>16384||h>16384||last<first||last>10000000)return 2;
-        bool test=false,acescg=false,english=false;
+        bool test=false,acescg=false,english=false,testNative=false;
         for(int i=7;i<n;++i){
             if(!wcscmp(args[i],L"compareInk"))compareInk=lines=test=true;
+            if(!wcscmp(args[i],L"compareExact")){
+                compareExact=exactLines=lines=test=true;
+                shading=false;
+            }
             if(!wcscmp(args[i],L"test"))test=true;
+            if(!wcscmp(args[i],L"testNative"))testNative=test=true;
             if(!wcscmp(args[i],L"acescg"))acescg=true;
             if(!wcscmp(args[i],L"en"))english=true;
         }
         LocalFree(args);
+        // Legacy comparison tools pass compareInk for every line mode.
+        // Explicit vectors always win over a stale cached exact pass.
+        if(compareInk&&!std::filesystem::exists(dir/("vectors"+std::to_string(first)))){
+            int mode=0;
+            if(readState(dir/"lineMode")>>mode&&mode==2&&std::filesystem::exists(dir/"inkState")){
+                compareInk=false;
+                compareExact=exactLines=true;
+                shading=false;
+            }
+        }
         ShaderProgress::configure(test ? ShaderProgress::Language::Off :
             english ? ShaderProgress::Language::English : ShaderProgress::Language::Korean);
-        run(app,dir,w,h,test,acescg,log);
+        run(app,dir,w,h,test,acescg,testNative,log);
         return 0;
     }catch(const std::exception& e){log<<"ERROR "<<e.what()<<std::endl;return 1;}
 }

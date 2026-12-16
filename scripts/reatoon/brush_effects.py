@@ -9,10 +9,11 @@ def leaves(style):
     return [s for channel in style['_brush_channels'] for s in [channel['settings'],*channel['brushes'].values()]]
 
 def required(styles):
-    from .brush_maps import active as mapped
+    from .brush_maps import active as mapped, varying_width
     independent=any('_brush_channels' in s for s in styles) or len(styles)>1
     return any(mapped(s) or s.get('alpha_depth_reduction') or s.get('width_depth_reduction') or s.get('blend_mode',0)!=0 or
-               (independent and (s.get('line_opacity',1.)!=1. or s.get('alpha_profile') or s.get('width_profile')))
+               (independent and s.get('line_opacity',1.)!=1.) or
+               ((independent or varying_width(s)) and (s.get('alpha_profile') or s.get('width_profile')))
                for parent in styles for s in leaves(parent))
 
 def _subset(parts):
@@ -152,13 +153,18 @@ def render(segments,camera,depth,planes,visible,hidden,ss,visibility=None,compil
             packed.parts.append(part);packed.count+=1
         segments=packed
     segments._flush();groups={};line_order={};identities={}
+    offset=0
     for part in segments.parts:
         if 'records' in part:raise ValueError('Independent brush effects require packed CPU geometry')
         style=part['settings'];line=part.get('line');order=line_order.setdefault(line,len(line_order))
+        if style.get('width_variation'):
+            part=dict(part,edge_ids=np.arange(offset,offset+part['count'],dtype=np.int64))
+        offset+=part['count']
         hide=style.get('_visibility_mode')==-1
         sid=id(style)
         if sid not in identities:
             keys=('brush_maps','line_color','line_width','line_opacity','blend_mode','width_profile','alpha_profile','alpha_depth_reduction','width_depth_reduction','alpha_reduction_origin','width_reduction_origin','profile_direction','profile_split_angle','profile_loop_direction','pencil_profile_width','dash_length','dash_gap','depth_bias','output_to_elements_only')
+            keys+=('seed','distance_reduction','width_variation','taper')
             identities[sid]=(style.get('brush_key') or sid,json.dumps({k:style.get(k) for k in keys},sort_keys=True))
         key=(order,hide,identities[sid])
         if key not in groups:groups[key]=[]
@@ -173,11 +179,9 @@ def render(segments,camera,depth,planes,visible,hidden,ss,visibility=None,compil
             if sid not in cache:cache[sid]=dict(style,output_to_elements_only=False)
             prepared.append(dict(part,settings=cache[sid]))
         packed=_subset(prepared);scratch.fill(0);hide=prepared[0]['settings'].get('_visibility_mode')==-1
-        if any(float(s.get(k,0))!=0 for s in packed.styles() for k in ('distance_reduction','width_variation','taper')):
-            raise ValueError('Independent brush effects with reduction/variation/taper are not implemented')
         curves=any(s.get('width_profile') or s.get('alpha_profile') or s.get('alpha_depth_reduction') or s.get('width_depth_reduction') for s in packed.styles());batch=None
         from . import brush_maps
-        if any(brush_maps.active(s) for s in packed.styles()):
+        if any(brush_maps.active(s) or brush_maps.varying_width(s) for s in packed.styles()):
             batch=brush_maps.render(packed,camera,depth,planes,scratch,ss,map_textures or {},visibility,group_image,mesh_groups,depth_range)
             stats['map_samples']=stats.get('map_samples',0)+batch['map_samples']
             stats['peak_map_batch']=max(stats.get('peak_map_batch',0),batch['peak_map_batch'])
@@ -206,7 +210,7 @@ def render(segments,camera,depth,planes,visible,hidden,ss,visibility=None,compil
             if not np.any(keep):continue
             if np.all(keep):selected.append(part);continue
             item=dict(part,count=int(keep.sum()))
-            for name in ('points','flags','vertex_ids','profile_u'):
+            for name in ('points','flags','vertex_ids','profile_u','edge_ids'):
                 if name in item:item[name]=item[name][keep]
             if 'map_uvs' in item:item['map_uvs']={k:v[keep] for k,v in item['map_uvs'].items()}
             selected.append(item)

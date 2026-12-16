@@ -17,9 +17,9 @@ def brush_parameters(style):
 
 
 def sample_map(node, cmds, interactive=False, compact=False):
-    from . import maya_brush_maps
-    tex = maya_brush_maps._sample(node, cmds, fast_preview=interactive, compact=compact)
-    pixels = np.ascontiguousarray(tex['pixels'], dtype='<f4')
+    from . import direct_maps, brush_program
+    tex = direct_maps.capture(node, cmds)
+    pixels = brush_program.packet_pixels(tex)
     if pixels.ndim != 3 or pixels.shape[-1] != 3 or not pixels.size or not np.isfinite(pixels).all():
         raise ValueError('Invalid brush map: '+node)
     return dict(tex, pixels=pixels)
@@ -86,13 +86,18 @@ class VectorLayout:
                 nodes = cmds.ls(identity,long=True) or []
                 if len(nodes) != 1:
                     return None
-                tex = sample_map(nodes[0], cmds, compact=1 in shape[:2])
+                try:
+                    tex = sample_map(nodes[0], cmds, compact=1 in shape[:2])
+                except ValueError:
+                    return None  # topology changed; rebuild the map binding
                 self.samples[identity] = tex
-                tile = compact_pixels(tex['pixels']) if 1 in shape[:2] and tex['pixels'].shape!=shape else tex['pixels']
+                tile = tex['pixels']
+                if 'graph' not in tex and 1 in shape[:2] and tile.shape != shape:
+                    tile = compact_pixels(tile)
                 if tile.shape != shape:
                     return None
                 pixels = tile.view(np.uint8).reshape(-1)
-                data.view('<u4').reshape(-1)[offset//4-2] = int(tex.get('repeat',True))
+                data.view('<u4').reshape(-1)[offset//4-2:offset//4] = (int(tex.get('repeat',True)), int('graph' in tex))
                 data.reshape(-1)[offset:offset+len(pixels)] = pixels
         if styles and self.ranges:
             if routing_key(graph, defaults) is None:
@@ -280,8 +285,9 @@ def _brush_packet(records, packed, textures, indices, clipping, camera, layout=N
                 tex_id = desc['texture_id']
                 if tex_id not in offsets:
                     tex = textures[tex_id]
-                    pixels = np.ascontiguousarray(tex['pixels'], dtype='<f4')
-                    if pixels.ndim==3 and pixels.size:
+                    from .brush_program import packet_pixels
+                    pixels = packet_pixels(tex)
+                    if 'graph' not in tex and pixels.ndim==3 and pixels.size:
                         pixels = compact_pixels(pixels)
                     h, w, channels = pixels.shape
                     if channels != 3 or not w or not h or not np.isfinite(pixels).all():
@@ -289,7 +295,7 @@ def _brush_packet(records, packed, textures, indices, clipping, camera, layout=N
                     offsets[tex_id] = cursor
                     if layout is not None:
                         layout.atlas[tex_id] = (cursor + 16, pixels.shape)
-                    header = np.array([w, h, int(tex.get('repeat', True)), 0], dtype='<u4')
+                    header = np.array([w, h, int(tex.get('repeat', True)), int('graph' in tex)], dtype='<u4')
                     atlas.extend((header, pixels))
                     cursor += 16 + pixels.nbytes
                 uv = part['map_uvs'][desc.get('uv_set', '')][indices[lo:hi] - start]

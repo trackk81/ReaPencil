@@ -144,6 +144,7 @@ GLSLShader RTGeometry {
     }
 }
 GLSLShader RTPixel {
+#include "brush_direct.ogsfh"
     float depthAt(ivec2 pixel,ivec2 size) {
         return texelFetch(sceneDepthSampler,clamp(pixel,ivec2(0),size-1),0).r;
     }
@@ -189,7 +190,7 @@ GLSLShader RTPixel {
             currentWidth*=mix(widthDepthReduction.z,widthDepthReduction.w,t);
             if(currentWidth<=0.0)discard;
         }
-        if(mapAmounts.y>0.0)currentWidth*=mix(1.0,dot(texture(widthMapSampler,PS_IN.brushUV.zw).rgb,vec3(1.0/3.0)),mapAmounts.y);
+        if(mapAmounts.y>0.0)currentWidth*=mix(1.0,dot(rpEvaluateBrush(widthMapSampler,PS_IN.brushUV.zw),vec3(1.0/3.0)),mapAmounts.y);
         if(currentWidth<=0.0)discard;
         float coverage=clamp((currentWidth+1.0)*.5-length(gl_FragCoord.xy-nearest),0.0,1.0);
         if(coverage<=0.0)discard;
@@ -237,7 +238,7 @@ GLSLShader RTPixel {
         }
         gl_FragDepth=z>0.0?uintBitsToFloat(floatBitsToUint(z)-1u):z;
         vec3 mappedColor=lineColor.rgb;
-        if(mapAmounts.x>0.0)mappedColor=mix(mappedColor,texture(colorMapSampler,PS_IN.brushUV.xy).rgb,mapAmounts.x);
+        if(mapAmounts.x>0.0)mappedColor=mix(mappedColor,rpEvaluateBrush(colorMapSampler,PS_IN.brushUV.xy),mapAmounts.x);
         outColor=vec4(mappedColor,lineColor.a*coverage*alphaFactor);
     }
 }

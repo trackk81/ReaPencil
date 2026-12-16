@@ -1111,6 +1111,7 @@ float4 evalWorldProjLayer(
 }
 
 // Arnold aiGobo projection onto SpotLight cone (dirFromLight is unit vector from light -> point)
+float3 rpGoboRamp(uint slot, float2 uv);
 float3 evalSpotGobo(RtxLight lt, float3 dirFromLight) {
     if (lt.goboTexIdx < 0) return float3(1.0f, 1.0f, 1.0f);
     float3 lDir = normalize(lt.dir);
@@ -1122,29 +1123,93 @@ float3 evalSpotGobo(RtxLight lt, float3 dirFromLight) {
     float u = dot(dirFromLight, lt.axisU) * invDen * 0.5f + 0.5f;
     float v = dot(dirFromLight, lt.axisV) * invDen * 0.5f + 0.5f;
     if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) return float3(0.0f, 0.0f, 0.0f);
-    float3 slide = sampleMatTex(lt.goboTexIdx, float2(u, v)).rgb;
+    float3 slide;
+    if (lt.goboTexIdx & 0x20000000)
+        slide = rpGoboRamp(lt.goboTexIdx & 0x1fffffff, float2(u,v));
+    else
+        slide = sampleMatTex(lt.goboTexIdx, float2(u, v)).rgb;
     return max(slide, float3(0.0f, 0.0f, 0.0f)) * saturate(1.0f - lt.goboDensity);
 }
 
 #include "osl_paint.hlsli"
+// OSL screen-space differentials shared by compiled expressions and
+// BrushStudio. The integrator invokes these only for materials that need them.
+struct RPSurfaceDerivs {
+    float3 dPdx, dPdy;
+    float3 dNdx, dNdy;
+    float3 dIdx, dIdy;
+    float2 dUVdx, dUVdy;
+};
+
 #include "osl_program.hlsli"
 #include "osl_brush.hlsli"
+#include "brush_hatch.hlsli"
+#include "procedural.hlsli"
+
+// Spot filters use the changing light projection, not a sampled image of
+// the pattern. Load authored parameters by integer index without filtering.
+float3 rpGoboRamp(uint slot, float2 uv) {
+    Texture2D<float4> params = gTextures[NonUniformResourceIndex(slot)];
+    float4 tr = params.Load(int3(0,0,0)), ctrl = params.Load(int3(1,0,0));
+    float4 a = params.Load(int3(2,0,0)), b = params.Load(int3(3,0,0));
+    float4x4 place = transpose(float4x4(params.Load(int3(7,0,0)), params.Load(int3(8,0,0)),
+                                         params.Load(int3(9,0,0)), params.Load(int3(10,0,0))));
+    bool outside;
+    float2 q = rpPlaceUv(rpRotateUv(uv * tr.xy + tr.zw, ctrl.xy), place, outside);
+    if (outside) return params.Load(int3(6,0,0)).rgb;
+    if (any(a.zw)) q = rpWrapUv(q - a.zw*sin(q.yx*TWO_PI));
+    float2 p = q-.5;
+    float t = a.x == 1 ? q.x : a.x == 2 ? (q.x+q.y)*.5 : q.y;
+    if (a.x == 3) t = dot(p,p)<1.e-16 ? 0 : frac(.5+atan2(p.x,p.y)/TWO_PI);
+    if (a.x == 4) t = length(p)*1.41421356;
+    if (a.x == 5) t = 2*max(abs(p.x),abs(p.y));
+    if (b.x != 0) t += b.x*gradNoise2D(q*(1+20*b.y));
+    t = saturate(t);
+    float4 left = params.Load(int3(11,0,0));
+    float3 col = left.yzw;
+    [loop] for (uint i=1; i<(uint)ctrl.z; ++i) {
+        float4 right = params.Load(int3(11+i,0,0));
+        if (t < right.x) {
+            float f = saturate((t-left.x)/max(1.e-8,right.x-left.x));
+            if (a.y == 0) f=0;
+            if (a.y == 2) f*=f;
+            if (a.y == 3) f*=2-f;
+            if (a.y == 4) f=.5-.5*cos(PI*f);
+            if (a.y == 5 || a.y == 6) f=((dot(right.yzw-left.yzw,1.0.xxx)>0)==(a.y==5)) ?
+                                           sin(.5*PI*f) : 1-cos(.5*PI*f);
+            col = lerp(left.yzw,right.yzw,f);
+            break;
+        }
+        left = right;
+        col = right.yzw;
+    }
+    if ((uint)ctrl.w & 1u) col = 1-col;
+    return col*params.Load(int3(4,0,0)).rgb + params.Load(int3(5,0,0)).rgb;
+}
 
 float3 liveGraphOp(RtxWorldProjLayer pl, uint op, float4 inputColor);
 
-void evalUvInstruction(RtxWorldProjLayer pl, uint op, float2 graphUv,
-                       inout float4 live, inout float4 top, inout float4 below) {
-    // Bounded postfix arithmetic. The graph compiler rejects nesting beyond two pushes.
-    if (op == 14u) {
-        below = top;
-        top = live;
+void evalUvInstruction(RtxWorldProjLayer pl, uint op, float2 graphUv, uint index, uint end,
+                       float facingRatio, inout float4 live, inout RPGraphStack stack) {
+    if (op == 32u) {
+        live = rpProcedure(pl,index,end,graphUv,live,stack);
+        if (pl.flags & 2048u) {
+            // Release exactly the child expressions referenced by connected knots.
+            uint n = min(4u,(uint)pl.alpha);
+            [unroll] for (uint k=0; k<4; ++k) if (k<n) rpPop(stack);
+        }
+    } else if (op == 9u && (pl.flags & 2049u) == 2049u) {
+        float ratio = saturate(facingRatio);
+        live = float4(((pl.flags & 64u) ? 1-ratio : ratio).xxx, 1);
+    } else if (op == 14u) {
+        rpPush(stack,live);
         return;
     } else if (op >= 15u && op <= 18u) {
+        float4 top = rpPop(stack);
         if (op == 15u) live = top + live;
         if (op == 16u) live = top - live;
         if (op == 17u) live = top * live;
         if (op == 18u) live = lerp(top, float4(pl.color,1), saturate(live.r));
-        top = below;
     } else if (op == 19u) {
         live.gb = pl.color.gb;
     } else if (op == 8u) {
@@ -1159,27 +1224,41 @@ void evalUvInstruction(RtxWorldProjLayer pl, uint op, float2 graphUv,
         live = float4(liveGraphOp(pl,op,op == 10u ? float4(graphUv,0,1) : live),1);
     }
     uint swizzle = (pl.flags >> 20u) & 7u;
-    if (swizzle == 5u) live = dot(live.rgb,float3(.2126,.7152,.0722)).xxxx;
+    if (swizzle == 6u) live = (1-live.a).xxxx;
+    else if (swizzle == 5u) live = dot(live.rgb,float3(.2126,.7152,.0722)).xxxx;
     else if (swizzle != 0u) live = live[min(swizzle-1u,3u)].xxxx;
 }
 
 // Candidate and committed hits must use the same UV program and swizzles.
-float evalScalarGraph(uint start, uint end, uint target, float2 uv, uint3 ids, float2 bary) {
-    float4 live = 1, top = 0, below = 0;
+float evalScalarGraph(uint start, uint end, uint target, float2 uv, uint3 ids, float2 bary, float facingRatio, bool transparency) {
+    float4 live = 1;
+    RPGraphStack stack = (RPGraphStack)0;
     [loop] for (uint i = start; i < end; ++i) {
         RtxWorldProjLayer pl = gProjLayers[i];
         float2 st = uv;
         if (pl.flags & 0x800000u)
             st = unpackHalf2(gVertices[ids.x].uv1Half2)*(1-bary.x-bary.y)
                + unpackHalf2(gVertices[ids.y].uv1Half2)*bary.x + unpackHalf2(gVertices[ids.z].uv1Half2)*bary.y;
-        evalUvInstruction(pl, pl.flags >> 24u, st, live, top, below);
+        uint op = pl.flags >> 24u;
+        if (op == 33u) continue;
+        evalUvInstruction(pl, op, st, i, end, facingRatio, live, stack);
+        if (op == 32u) i += (pl.flags >> 12u) & 255u;
         uint dst = ((pl.flags >> 8u) & 7u) | ((pl.flags >> 4u) & 8u);
-        if (dst == target) return saturate(live.r);
+        if (dst == target) return saturate(transparency ? 1-dot(live.rgb, (1.0/3.0).xxx) : live.r);
     }
     return 1;
 }
 
-float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary, float3 hitP) {
+float rpRayFacing(uint3 ids, float2 b, float3x4 w2o, float3 rayDir) {
+    float3 local = unpackOctNormal(gVertices[ids.x].octNormal) * (1-b.x-b.y)
+                 + unpackOctNormal(gVertices[ids.y].octNormal) * b.x
+                 + unpackOctNormal(gVertices[ids.z].octNormal) * b.y;
+    float3 n = mul(local, (float3x3)w2o);
+    return saturate(abs(dot(n, rayDir)) / max(length(n), 1.e-9));
+}
+
+float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary, float3 hitP,
+                     float3x4 w2o, float3 rayDir) {
     uint matId = (overrideMatPlus1 > 0u) ? (overrideMatPlus1 - 1u) : (gTriMat[triIdx] & 0xFFFFu);
     RtxMaterial m = gMaterials[matId];
     float op = m.opacity;
@@ -1189,14 +1268,17 @@ float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary, float3 hit
         uint i2 = gIndices[triIdx * 3u + 2u];
         float2 uv = gVertices[i0].uv * (1.0f - bary.x - bary.y) + gVertices[i1].uv * bary.x + gVertices[i2].uv * bary.y;
         if (m.opacityTexIdx & 0x40000000) {
-            uint localId = m.opacityTexIdx & 0x3fffffff;
+            uint localId = m.opacityTexIdx & 0x1fffffff;
             if (localId >= m.projLayerCount) return saturate(op);
             uint start = m.projLayerStart + localId;
             RtxWorldProjLayer first = gProjLayers[start];
             if ((first.flags >> 24u) == 29u)
                 op *= rpOSLCoverage(first, uv, hitP);
-            else
-                op *= evalScalarGraph(start, m.projLayerStart + m.projLayerCount, 13u, uv, uint3(i0,i1,i2), bary);
+            else {
+                uint3 ids = uint3(i0,i1,i2);
+                op *= evalScalarGraph(start, m.projLayerStart + m.projLayerCount, 13u, uv, ids, bary,
+                                      rpRayFacing(ids,bary,w2o,rayDir), (m.opacityTexIdx & 0x20000000) != 0);
+            }
         } else
             op *= saturate(sampleMatTex(m.opacityTexIdx, uv).r);
     }
@@ -1253,7 +1335,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
             if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
                 uint triIdx = gInstanceFirstTri[q.CandidateInstanceID()] + q.CandidatePrimitiveIndex();
                 float op = evalHitOpacity(triIdx, q.CandidateInstanceContributionToHitGroupIndex(),
-                    q.CandidateTriangleBarycentrics(), ray.Origin + ray.Direction * q.CandidateTriangleRayT());
+                    q.CandidateTriangleBarycentrics(), ray.Origin + ray.Direction * q.CandidateTriangleRayT(), q.CandidateWorldToObject3x4(), ray.Direction);
                 if (op >= 0.995f) {
                     q.CommitNonOpaqueTriangleHit();
                     return float3(0.0f, 0.0f, 0.0f);
@@ -1351,7 +1433,8 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
             float shdFr = saturate(abs(dot(shdN, dir)));
             uint shdRng = 0x9e3779b9u ^ triIdx ^ ((gTemporalSeed + gSampleIndex) * 1664525u);
             if (gProjLayers[m.transProjLayer].flags >> 24u)
-                pVal = evalScalarGraph(m.transProjLayer, m.projLayerStart+m.projLayerCount, 12u, hitUv, uint3(i0,i1,i2), b);
+                pVal = evalScalarGraph(m.transProjLayer, m.projLayerStart+m.projLayerCount, 12u, hitUv, uint3(i0,i1,i2), b,
+                                       rpRayFacing(uint3(i0,i1,i2),b,q.CommittedWorldToObject3x4(),dir), false);
             else
                 evalWorldProjLayer(gProjLayers[m.transProjLayer], hitPos, shdN, isFront, hitUv, shdFr, shdRng, pVal);
             trW *= pVal;
@@ -1470,8 +1553,10 @@ SssBoundaryHit traceSssBoundary(float3 origin, float3 dir, float tMax) {
 
 // --- Surface Hit Structure ---
 struct SurfaceHit {
-    float3 barycentric;
+    float2 bary;   // third weight is 1 - bary.x - bary.y
     float edgeDistance;
+    uint2 uvSteps, uv1Steps;
+    uint2 normalSteps;
     bool valid;
     float t;
     float3 pos;
@@ -1484,6 +1569,47 @@ struct SurfaceHit {
     uint objId;
     bool frontFace;
 };
+
+// One pixel on the film, projected to the actual triangle plane. The camera
+// origin and clip plane need not coincide. Use a local ray cone for bounces.
+void rpScreenSteps(float3 P, float3 Ng, float3 I, float dist,
+                   out float3 dx, out float3 dy, out float3 ix, out float3 iy) {
+    bool perspective = abs(gInvViewProj[3][2]) > 1.e-6;
+    float3 eye = P - gCamPos;
+    float depth = dot(eye, I);
+    if (depth <= 0 || dot(eye,eye) - depth*depth > .00001*depth*depth)
+        depth = max(dist, .0001);
+    float w = perspective ? depth * max(.05, abs(dot(I, gCamFwd))) : 1;
+    dx = mul(gInvViewProj, float4(2*w / max(1u,gWidth), 0, 0, 0)).xyz;
+    dy = mul(gInvViewProj, float4(0, 2*w / max(1u,gHeight), 0, 0)).xyz;
+    float invDist = perspective ? rcp(max(.0001, depth)) : 0;
+    ix = (dx - I*dot(I,dx)) * invDist;
+    iy = (dy - I*dot(I,dy)) * invDist;
+    float facing = dot(I,Ng);
+    float3 slope = I / (facing < 0 ? min(-.001, facing) : max(.001, facing));
+    dx -= slope * dot(Ng,dx);
+    dy -= slope * dot(Ng,dy);
+}
+
+// d(normalize(n)) lies in the tangent plane. Storing the two tangent
+// coefficients avoids a third component and keeps the hit within 120 bytes.
+uint2 rpPackSteps(float2 dx, float2 dy) {
+    return f32tof16(clamp(dx, -65504, 65504)) | (f32tof16(clamp(dy, -65504, 65504)) << 16u);
+}
+
+RPSurfaceDerivs rpReadSteps(SurfaceHit surface, float3 rayDir) {
+    RPSurfaceDerivs d;
+    rpScreenSteps(surface.pos, surface.geomN, rayDir, surface.t, d.dPdx, d.dPdy, d.dIdx, d.dIdy);
+    d.dUVdx = f16tof32(surface.uvSteps);
+    d.dUVdy = f16tof32(surface.uvSteps >> 16u);
+    float3 T, B;
+    buildOrthonormalBasis(surface.shadN, T, B);
+    float2 nx = f16tof32(surface.normalSteps);
+    float2 ny = f16tof32(surface.normalSteps >> 16u);
+    d.dNdx = nx.x*T + nx.y*B;
+    d.dNdy = ny.x*T + ny.y*B;
+    return d;
+}
 
 float3 getPrevLocalPos(uint vi, float3 curLocalPos) {
     if (vi >= gDynVertStart) {
@@ -1509,6 +1635,10 @@ float2 computeScreenMotionVec(float4 clipP, float3 prevWorldPos) {
 SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
     SurfaceHit hit;
     hit.valid = false;
+    hit.uvSteps = hit.uv1Steps = 0;
+    hit.normalSteps = 0;
+    hit.bary = 0;
+    hit.edgeDistance = 0;
     hit.t = 1e20f;
     hit.pos = float3(0, 0, 0);
     hit.prevPos = float3(0, 0, 0);
@@ -1564,7 +1694,7 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
                     }
                 } else {
                     float op = evalHitOpacity(cTriIdx, cOvr, q.CandidateTriangleBarycentrics(),
-                        ray.Origin + ray.Direction * q.CandidateTriangleRayT());
+                        ray.Origin + ray.Direction * q.CandidateTriangleRayT(), q.CandidateWorldToObject3x4(), ray.Direction);
                     if (op >= 0.995f || (op > 0.005f && rand01(rng) < op)) {
                         q.CommitNonOpaqueTriangleHit();
                     }
@@ -1595,9 +1725,9 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
         hit.valid = true;
         hit.t = q.CommittedRayT();
         hit.pos = p0 * b0 + p1 * bary.x + p2 * bary.y;
-        hit.barycentric = float3(b0, bary);
+        hit.bary = bary;
         float twiceArea = length(cross(p1-p0, p2-p0));
-        float3 edgeDist = hit.barycentric * twiceArea / max(float3(length(p2-p1),length(p2-p0),length(p1-p0)),1e-8);
+        float3 edgeDist = float3(b0, bary) * twiceArea / max(float3(length(p2-p1),length(p2-p0),length(p1-p0)),1e-8);
         hit.edgeDistance = min(edgeDist.x,min(edgeDist.y,edgeDist.z));
         if (mask == 0x01u && gUseDlss != 0u) {
             float3 pv0 = getPrevLocalPos(i0, v0.pos);
@@ -1645,6 +1775,50 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
         }
         // Tangent-space normal map perturbation (with mirrored-UV bitangent handedness)
         RtxMaterial m = gMaterials[hit.matId];
+        // Camera differentials are needed for general OSL programs,
+        // procedural height maps, automatic BrushStudio radius and UV hatching. Compute them
+        // before losing the per-instance transform and vertex attributes.
+        if (m.projLayerCount >= 2u && gLen > 1.e-10) {
+            uint tail = m.projLayerStart + m.projLayerCount - 1u;
+            if (m.projLayerCount >= 3u && (gProjLayers[tail].flags >> 24u) == 27u) --tail;
+            bool uvHatch = gProjLayers[tail].flags == (35u << 24u);
+            bool needD = false;
+            [loop]
+            for (uint layer = m.projLayerStart; layer < tail; ++layer) {
+                uint header = gProjLayers[layer].flags;
+                uint code = header >> 24u;
+                if (code == 36u || (code == 30u && (header & 2u)) || (code == 31u && (header & 8u))) {
+                    needD = true;
+                    break;
+                }
+                if (code == 30u) layer += (header & 1u) + ((((header >> 8u) & 255u) + 3u) >> 2u);
+                if (code == 31u) layer += 4u + ((header >> 4u) & 1u);
+            }
+            if (needD || uvHatch) {
+                float3 dx, dy, ix, iy;
+                rpScreenSteps(hit.pos, hit.geomN, dir, hit.t, dx, dy, ix, iy);
+                float3 g1 = cross(e2, gN) / (gLen*gLen);
+                float3 g2 = cross(gN, e1) / (gLen*gLen);
+                float2 bx = float2(dot(g1,dx), dot(g2,dx));
+                float2 by = float2(dot(g1,dy), dot(g2,dy));
+                float2 u = v1.uv - v0.uv, v = v2.uv - v0.uv;
+                hit.uvSteps = rpPackSteps(u*bx.x + v*bx.y, u*by.x + v*by.y);
+                float2 uv1a = unpackHalf2(v0.uv1Half2);
+                u = unpackHalf2(v1.uv1Half2) - uv1a;
+                v = unpackHalf2(v2.uv1Half2) - uv1a;
+                hit.uv1Steps = rpPackSteps(u*bx.x + v*bx.y, u*by.x + v*by.y);
+                if (needD && nLen > 1.e-6 && dot(interpN,gN) >= 0) {
+                    float3 T, B;
+                    buildOrthonormalBasis(hit.shadN, T, B);
+                    float3 dn1 = mul(n1-n0, (float3x3)w2o);
+                    float3 dn2 = mul(n2-n0, (float3x3)w2o);
+                    float factor = (hit.frontFace ? 1 : -1) / nLen;
+                    float2 coeff1 = float2(dot(T,dn1), dot(B,dn1)) * factor;
+                    float2 coeff2 = float2(dot(T,dn2), dot(B,dn2)) * factor;
+                    hit.normalSteps = rpPackSteps(coeff1*bx.x + coeff2*bx.y, coeff1*by.x + coeff2*by.y);
+                }
+            }
+        }
         if (m.normalTexIdx >= 0 && m.normalStrength > 1e-4f) {
             float3 mapN = sampleMatTex(m.normalTexIdx, hit.uv).xyz * 2.0f - 1.0f;
             mapN.xy *= m.normalStrength;
@@ -1824,9 +1998,12 @@ float matteVisibility(float3 p, float3 n, uint objectId) {
 
 EvalMat evaluateMaterial(
     RtxMaterial m, float3 worldPos, inout float3 N, bool frontFace,
-    float2 uv0, float2 uv1, float facingRatio, SurfaceHit surface, float3 rayDir, inout uint rng
+    float2 uv0, float2 uv1, float facingRatio, SurfaceHit surface, float3 rayDir, inout uint rng,
+    out float inkKeep, out float3 inkLight
 ) {
     EvalMat em;
+    inkKeep = 1;
+    inkLight = 0;
     float2 baseUv = ((m.flags & 16u) != 0u) ? uv1 : uv0;
     float3 bCol = m.baseColor;
     if (m.baseTexIdx >= 0) {
@@ -1861,7 +2038,18 @@ EvalMat evaluateMaterial(
     bool graphEmits = false;
     bool oslSurface = false;
     if (m.projLayerCount > 0u) {
-        float4 live = 0, top = 0, below = 0;
+        float4 live = 0;
+        RPGraphStack stack = (RPGraphStack)0;
+        // Stream the variable-length material program into the arithmetic
+        // registers. Do not size a second per-ray array to the largest shader.
+        float4 oslRegs[16];
+        [unroll] for (uint r = 0; r < 16u; ++r) oslRegs[r] = 0;
+        float3 inputBase = 0;
+        // Height maps and differentiated OSL inputs can replay a subgraph
+        // at neighbouring samples using the same samplers and parameter rows.
+        uint heightStart = 0u, heightPass = 0u;
+        float heightScale = 0, h0 = 0, hx = 0;
+        float3 stepX = 0, stepY = 0;
         const uint kDynMask = (2048u | 4096u | 8192u | 16384u | 32768u | 65536u | 131072u | 262144u | 524288u);
         [loop]
         for (uint pi = 0u; pi < m.projLayerCount; ++pi) {
@@ -1874,21 +2062,62 @@ EvalMat evaluateMaterial(
                 uint count = (pl.flags >> 8u) & 255u;
                 uint size = 1u + (pl.flags & 1u) + ((count + 3u) >> 2u);
                 if (count == 0u || count > 128u || size > m.projLayerCount - pi) break;
+                RPSurfaceDerivs derivs = (RPSurfaceDerivs)0;
+                if (pl.flags & 2u) derivs = rpReadSteps(surface, rayDir);
                 rpOSLProgram(m.projLayerStart + pi, count, worldPos, N, rayDir,
                              surface.geomN, frontFace, uv0, bCol, rough, met, sW,
-                             graphEmission, graphEmits, graphSpec);
+                             graphEmission, graphEmits, graphSpec, derivs, oslRegs);
                 pi += size - 1u;
                 continue;
             }
             if (op == 31u) {
                 oslSurface = true;
-                if (m.projLayerCount - pi < 5u) break;
+                uint size = 5u + ((pl.flags >> 4u) & 1u);
+                if (m.projLayerCount - pi < size) break;
+                RPSurfaceDerivs derivs = (RPSurfaceDerivs)0;
+                if (pl.flags & 8u) derivs = rpReadSteps(surface, rayDir);
                 rpOSLBrush(m.projLayerStart + pi, worldPos, N, rayDir, uv0, surface.t,
-                           rng, bCol, rough, met, graphEmission, graphEmits);
-                pi += 4u;
+                           rng, bCol, rough, met, graphEmission, graphEmits, derivs, oslRegs);
+                pi += size - 1u;
                 continue;
             }
-            if (op == 27u || op == 29u) continue;
+            if (op == 34u) {
+                // The first branch is the painted surface, the second is
+                // emissive ink. Evaluate after BrushStudio has written N.
+                if (m.projLayerCount - pi < 2u) break;
+                RtxWorldProjLayer params = gProjLayers[m.projLayerStart + pi + 1u];
+                float4 A = projParamVec(params.worldToProjUv, 0u);
+                float4 B = projParamVec(params.worldToProjUv, 1u);
+                float4 C = projParamVec(params.worldToProjUv, 2u);
+                float4 D = projParamVec(params.worldToProjUv, 3u);
+                int space = int(pl.flags & 3u);
+                int inspect = int((pl.flags >> 2u) & 7u);
+                int mode = int((pl.flags >> 7u) & 3u);
+                float4 masks = 0;
+                if (mode > 0) {
+                    if (m.projLayerCount - pi < 3u) break;
+                    float4x4 castParams = gProjLayers[m.projLayerStart + pi + 2u].worldToProjUv;
+                    masks = rpHatchCast(worldPos, surface.geomN, A.xyz, castParams, rng);
+                    ++pi;
+                }
+                float3x3 local = (float3x3)pl.worldToProjUv;
+                float3 pos = mul(pl.worldToProjUv, float4(worldPos, 1)).xyz;
+                float3 ex = mul(local, gCamRight), ey = mul(local, gCamUp);
+                float3 dx, dy;
+                rpSurfaceSteps(surface.geomN, rayDir, surface.t, dx, dy);
+                float2 sx = rpHatchCoord(mul(local, dx), ex, ey, f16tof32(surface.uvSteps), B.y, space);
+                float2 sy = rpHatchCoord(mul(local, dy), ex, ey, f16tof32(surface.uvSteps >> 16u), B.y, space);
+                float coverage = rpHatchCoverage(surface.shadN, (pl.flags & 64u) ? N : 0,
+                    rayDir, pos, ex, ey, uv0, sx, sy, A, B, C, D, space, inspect, mode, masks);
+                bool paper = (pl.flags & 32u) != 0u;
+                // Sets may stack a directional hatch and a shadow hatch.
+                // Composite ink in shader order while attenuating the BSDF.
+                inkKeep = paper ? 0 : inkKeep * (1 - coverage);
+                inkLight = lerp(paper ? params.color : inkLight, pl.color, coverage);
+                ++pi;
+                continue;
+            }
+            if (op == 27u || op == 29u || op == 33u) continue;
             if (op == 28u) {
                 bCol = rpOSLPaint(pl, bCol, worldPos, N, rayDir, baseUv, rng);
                 // One sample for diffuse and emission, including the emission-only tint.
@@ -1929,7 +2158,7 @@ EvalMat evaluateMaterial(
                 } else if (op==25u) { // utility
                     if (a.x==1) bCol=surface.geomN*.5+.5;
                     if (a.x==2 || a.x==3) bCol=N*.5+.5;
-                    if (a.x==4) bCol=surface.barycentric;
+                    if (a.x==4) bCol=float3(1-surface.bary.x-surface.bary.y, surface.bary);
                     if (a.x==5) bCol=float3(frac(baseUv),0);
                     if (a.x==6) bCol=frac(baseUv.x).xxx;
                     if (a.x==7) bCol=frac(baseUv.y).xxx;
@@ -1940,18 +2169,88 @@ EvalMat evaluateMaterial(
                 }
                 continue;
             }
+            if (op == 37u) {
+                // A graph read writes its consumer's register directly.
+                // Brush reads can fan out into several masked fields without
+                // evaluating the source again. The RGB accumulator survives
+                // until the last destination has consumed it.
+                uint dst = pl.flags & 15u;
+                if (pl.flags & 64u) {
+                    uint mask = (pl.flags >> 12u) & 15u;
+                    float4 value = dst == 5u ? luminance(live.rgb).xxxx :
+                                   mask == 7u ? float4(live.rgb,0) : live.rrrr;
+                    oslRegs[dst] = rpBrushMerge(value, oslRegs[dst], mask);
+                    if (!(pl.flags & 32u)) live = 0;
+                } else {
+                    bool dx = (pl.flags & 16u) != 0u, dy = (pl.flags & 32u) != 0u;
+                    if (heightPass == 0u) {
+                        if (dx || dy) inputBase = live.rgb;
+                        if (!(pl.flags & 0x100000u)) oslRegs[dst] = float4(live.rgb,0);
+                    } else {
+                        uint shift = heightPass == 1u ? 12u : 16u;
+                        oslRegs[(pl.flags >> shift) & 15u] = float4(live.rgb - inputBase,0);
+                    }
+                    uint nextPass = heightPass == 0u && dx ? 1u : (heightPass < 2u && dy ? 2u : 0u);
+                    if (nextPass != 0u && heightStart < pi) pi = heightStart;
+                    heightPass = nextPass;
+                    live = 0;
+                }
+                stack = (RPGraphStack)0;
+                continue;
+            }
+            if (op == 36u) {
+                heightStart = pi;
+                heightPass = 0u;
+                heightScale = pl.alpha;
+                float3 ix, iy;
+                rpScreenSteps(worldPos, surface.geomN, rayDir, surface.t, stepX, stepY, ix, iy);
+                stack = (RPGraphStack)0;
+                live = 0;
+                continue;
+            }
             if (op != 0u) {
-                float2 graphUv = (pl.flags & 0x800000u) ? uv1 : uv0;
+                bool useUV1 = (pl.flags & 0x800000u) != 0u;
+                float2 graphUv = useUV1 ? uv1 : uv0;
+                float3 graphP = worldPos;
+                if (heightPass) {
+                    uint2 steps = useUV1 ? surface.uv1Steps : surface.uvSteps;
+                    graphUv += f16tof32(heightPass == 1u ? steps : (steps >> 16u));
+                    graphP += heightPass == 1u ? stepX : stepY;
+                }
                 if (op == 9u) {
                     float value;
-                    live = evalWorldProjLayer(pl,worldPos,N,frontFace,graphUv,facingRatio,rng,value);
+                    live = evalWorldProjLayer(pl,graphP,N,frontFace,graphUv,facingRatio,rng,value);
                     uint swizzle = (pl.flags >> 20u) & 7u;
                     if (swizzle == 5u) live = dot(live.rgb,float3(.2126,.7152,.0722)).xxxx;
                     else if (swizzle != 0u) live = live[min(swizzle-1u,3u)].xxxx;
                 } else {
-                    evalUvInstruction(pl, op, graphUv, live, top, below);
+                    evalUvInstruction(pl, op, graphUv, m.projLayerStart+pi,
+                                      m.projLayerStart+m.projLayerCount, facingRatio, live, stack);
+                    if (op == 32u) pi += (pl.flags >> 12u) & 255u;
                 }
                 uint dst = ((pl.flags >> 8u) & 7u) | ((pl.flags >> 4u) & 8u);
+                if (dst == 14u) {
+                    if (heightPass < 2u) {
+                        if (!heightPass) h0 = live.r; else hx = live.r;
+                        ++heightPass;
+                        pi = heightStart;
+                        stack = (RPGraphStack)0;
+                        live = 0;
+                        continue;
+                    }
+                    // Surface gradient from the two screen-space height
+                    // differences. Mirrored UVs and world-space noise follow
+                    // the hit's actual tangent frame, including nonuniform scale.
+                    float3 rx = cross(stepY,N), ry = cross(N,stepX);
+                    float det = dot(stepX,rx);
+                    if (abs(det) > 1.e-12) {
+                        float3 grad = heightScale * ((hx-h0)*rx + (live.r-h0)*ry) / det;
+                        float3 bumped = normalize(N-grad);
+                        if (all(isfinite(bumped))) N = bumped;
+                    }
+                    heightPass = 0u;
+                    continue;
+                }
                 if (dst == 12u) tWMap = saturate(live.r);
                 if (dst == 1u) bCol = live.rgb;
                 if (dst == 2u) rough = saturate(live.r);
@@ -2057,6 +2356,8 @@ EvalMat evaluateMaterial(
     if (!graphEmits && !oslSurface && em.unlit && m.projLayerCount > 0u && m.emissionTexIdx < 0 && m.emissionWeight > 0.0f) {
         em.emission *= bColClamped;
     }
+    em.emission = inkKeep * em.emission + inkLight;
+    if (inkKeep <= 0) em.unlit = true;
     return em;
 }
 
@@ -4110,7 +4411,7 @@ float traceToonShadowFast(float3 origin, float3 dir) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             uint cTriIdx = gInstanceFirstTri[q.CandidateInstanceID()] + q.CandidatePrimitiveIndex();
             float op = evalHitOpacity(cTriIdx, q.CandidateInstanceContributionToHitGroupIndex(),
-                q.CandidateTriangleBarycentrics(), ray.Origin + ray.Direction * q.CandidateTriangleRayT());
+                q.CandidateTriangleBarycentrics(), ray.Origin + ray.Direction * q.CandidateTriangleRayT(), q.CandidateWorldToObject3x4(), ray.Direction);
             if (op >= 0.35f) {
                 q.CommitNonOpaqueTriangleHit();
             }
@@ -4996,7 +5297,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
             float hitFacingRatio = saturate(abs(dot(hit.shadN, -rayDir)));
             float3 materialNormal = hit.shadN;
-            EvalMat em = evaluateMaterial(mat, hit.pos, materialNormal, hit.frontFace, hit.uv, hit.uv1, hitFacingRatio, hit, rayDir, rng);
+            float inkKeep;
+            float3 inkLight;
+            EvalMat em = evaluateMaterial(mat, hit.pos, materialNormal, hit.frontFace, hit.uv, hit.uv1, hitFacingRatio, hit, rayDir, rng, inkKeep, inkLight);
             hit.shadN = materialNormal;
 
             // Exiting a transmissive dielectric back-face (refract out to air OR Total Internal Reflection!)
@@ -5096,7 +5399,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     // Effective surface guide albedo for OIDN / A-Trous / DLSS-RR (includes SSS, Transmission & front toon alpha!)
                     float3 guideAlb = em.diffAlbedo + em.sssCol * em.sssWeight + em.transColor * em.transmission;
                     if (em.metalness > 0.5f) guideAlb = lerp(guideAlb, em.baseCol, em.metalness);
-                    float3 pbrAlb = em.unlit ? em.emission : guideAlb;
+                    float3 pbrAlb = em.unlit ? em.emission : guideAlb * inkKeep + inkLight;
                     firstAlbedo = max(foldedToonColor + pbrAlb * foldedToonTrans, float3(0.05f, 0.05f, 0.05f));
                     firstRoughness = (foldedToonTrans < 0.999f) ? lerp(1.0f, guideRough, foldedToonTrans) : guideRough;
                     if (!hasToonDepth) {
@@ -5128,6 +5431,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
                             float3 coatAlb = envBRDFApprox(em.coatCol * em.coatF0, sqrt(em.coatAlpha), ndotvRr) * em.coatWeight;
                             specAlb = saturate(specAlb * (1.0f - em.coatWeight * 0.5f) + coatAlb);
                         }
+                        diffBase = diffBase * inkKeep + inkLight;
+                        specAlb *= inkKeep;
                         if (bounce > 0u && pathIsPrimarySpec) {
                             // Background surface seen through clear/thin-walled glass feeds radSpec -> match DLSS-RR spec albedo!
                             firstRrDiffAlbedo = saturate(foldedToonColor);
@@ -5161,6 +5466,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 else radDiff += emContrib;
             }
             if (em.unlit) break;
+            // Attenuate all lobes and future bounces once, after the ink's own light.
+            throughput *= inkKeep;
 
             float3 V = -rayDir;
             float3 N = hit.shadN;

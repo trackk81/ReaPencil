@@ -146,10 +146,20 @@ def check():
             cmds.setAttr(relay + '.input2', .5, 1, 1, type='float3')
             assert osl_gpu.material(shader)[1] == set(OUTPUTS) - {4}
             cmds.setAttr(relay + '.input2', 1, 1, 1, type='float3')
-            # A single world-to-object transform cannot represent this material.
+            # One shared program gets both directions of the transform per path.
             second = cmds.polyCube(constructionHistory=False)[0]
             cmds.sets(second, edit=True, forceElement=sg)
-            assert osl_gpu.material(shader) == ((), set())
+            layers, handled = osl_gpu.material(shader)
+            assert handled == set(OUTPUTS)
+            template = {'rtx_proj_layers': layers}
+            assert tv._object_space_material(template)
+            for transform in (mesh, second):
+                dag = om.MSelectionList().add(transform).getDagPath(0)
+                rebound = tv.osl_objects.rebind(template, tv._object_matrix(dag))['rtx_proj_layers']
+                world = np.asarray(cmds.xform(transform, q=True, ws=True, matrix=True)).reshape(4, 4)
+                np.testing.assert_allclose(rebound[0][0], np.linalg.inv(world).ravel(), atol=1e-6)
+                np.testing.assert_allclose(rebound[1][0], world.ravel(), atol=1e-6)
+                assert rebound[2:] == layers[2:]
 
         flat = cmds.createNode('aiFlat')
         flat_sg = assign(flat)
@@ -160,6 +170,8 @@ def check():
         specs = {flat_sg: {'rtx_proj_layers': layers},
                  'reserved': {'rtx_proj_layers': [((0,)*16, (), 1, -1, -1, -1, 0, 0)] * 511}}
         assert osl_gpu.exceeds_budget(specs)
+        assert not osl_gpu.exceeds_budget({flat_sg: specs[flat_sg]})
+        assert osl_gpu.exceeds_budget({flat_sg: specs[flat_sg]}, {flat_sg: 512})
         with patch.object(tv, '_sg_spec_cache', {}), patch.object(osl_preview, '_notice'), \
                 patch.object(osl_preview, 'sample', wraps=osl_preview.sample) as cpu:
             osl_gpu.enforce_budget(specs, {}, True)
@@ -174,6 +186,8 @@ def check():
             assert not osl_gpu.available()
         with patch.object(tv, 'rtx_enabled', return_value=False):
             assert not osl_gpu.available()
+        # Legacy CPU and Arnold texture evaluation now requires explicit opt-in.
+        cmds.optionVar(intValue=('reaPencilOslBakeCompatibility', 1))
         cmds.optionVar(intValue=('reaPencilOslGpu', 0))
         with patch.object(osl_preview, 'sample', wraps=osl_preview.sample) as cpu:
             spec = tv.extract_shading_engine(flat_sg)
@@ -181,17 +195,27 @@ def check():
             assert not spec['rtx_proj_layers']
         cmds.optionVar(intValue=('reaPencilOslGpu', 1))
 
-        # The compiler must decline screen derivatives and leave the shader
-        # connected. Verify the exact port passed on to Arnold.
-        derivative = create('shader ReaGpuDx(output color Tone=0) { Tone=color(Dx(u)); }')
+        # First-order expressions use on-hit derivatives even when Arnold
+        # compatibility is enabled and the output is driven by a flat shader.
+        derivative = create("""shader ReaGpuDx(output color Tone=0) {
+            Tone = color(Dx(u*u), Dy(sin(v)), filterwidth(dot(I, N)));
+        }""")
         cmds.connectAttr(derivative + '.Tone', flat + '.color', force=True)
+        with patch.object(osl_preview, '_native', side_effect=AssertionError('unexpected bake')):
+            layers = tv.extract_shading_engine(flat_sg)['rtx_proj_layers']
+            assert (layers[0][6] & 3) == 2
+            assert {92, 93, 94, 95, 96, 97} <= {row[0] for row in unpack(layers)}
+        # Nested derivatives need higher-order geometry. Leave this port
+        # connected and preserve the explicit compatibility fallback.
+        nested = create('shader ReaNested(output color Tone=0) { Tone=color(Dx(Dy(u))); }')
+        cmds.connectAttr(nested + '.Tone', flat + '.color', force=True)
         value = np.array([[[.25, .5, .75]]], np.float32)
         with patch.object(osl_preview, '_native', return_value=value) as native:
             spec = tv.extract_shading_engine(flat_sg)
-            assert native.call_args.args[0] == derivative and native.call_args.args[1].output == 'Tone'
+            assert native.call_args.args[0] == nested and native.call_args.args[1].output == 'Tone'
             assert not spec['rtx_proj_layers']
             np.testing.assert_allclose(spec['emission_color'], value[0, 0])
-            assert cmds.isConnected(derivative + '.Tone', flat + '.color')
+            assert cmds.isConnected(nested + '.Tone', flat + '.color')
     print('PASS RTX OSL packed graph, seven outputs, live controls, no-UV object, normal and fallback')
 
 

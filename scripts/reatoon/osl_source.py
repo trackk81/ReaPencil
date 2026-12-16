@@ -7,6 +7,7 @@ loads plugins. It must run on the Maya thread.
 """
 import os
 import re
+from functools import lru_cache
 from typing import NamedTuple
 
 try:
@@ -53,6 +54,57 @@ def resolve_path(raw):
         if os.path.isfile(candidate):
             return os.path.abspath(candidate)
     return ''
+
+
+@lru_cache(maxsize=48)
+def _gpu_file(path, stamp, size):
+    """Read the bounded OSL text only. Never invoke a preprocessor or shader."""
+    if not 0 < size <= 131072:
+        raise ValueError('OSL source size')
+    with open(path, 'rb') as stream:
+        code = stream.read(size+1).decode('utf-8-sig')
+    if '\0' in code or len(code) > 32768:
+        raise ValueError('OSL source size or encoding')
+    return code
+
+
+def gpu_source(source):
+    """Resolve a source-backed OSL node for the numeric RTX compiler only.
+
+    Keep discover() unchanged for Arnold: native .oso loads still refer to the
+    original file and retain its registered aliases. A sibling .osl can be used
+    for a registered binary if its shader name and requested output agree.
+    """
+    if source.code:
+        code = source.code
+    else:
+        stem, ext = os.path.splitext(source.path)
+        if ext.lower() not in ('.osl', '.oso'):
+            raise ValueError('No OSL source file')
+        path = stem + '.osl' if ext.lower() == '.oso' else source.path
+        if not os.path.isfile(path):
+            raise ValueError('A compiled OSO needs matching .osl source for GPU execution')
+        stat = os.stat(path)
+        code = _gpu_file(path, stat.st_mtime_ns, stat.st_size)
+    # Built-ins used below are part of our compiler. Other preprocessor
+    # statements are deliberately not expanded and fail lexical validation.
+    if '#' in code:
+        code = re.sub(r'^[ \t]*#[ \t]*include[ \t]*(?:<stdosl\.h>|"stdosl\.h")[ \t]*\r?$',
+                      '', code, flags=re.M)
+    if source.code:
+        return source._replace(code=code)
+    cleaned = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', ' ', code, flags=re.S)
+    shader = re.search(r'\b(?:shader|surface)\s+(\w+)', cleaned)
+    if not shader or (ext.lower() == '.oso' and source.shader and shader[1] != source.shader):
+        raise ValueError('Source shader name does not match the registered shader')
+    declared = {name: kind for kind, name in re.findall(
+        r'\boutput\s+(int|float|color|point|vector|normal)\s+(\w+)\s*=', cleaned[shader.end():])}
+    output = source.output
+    if output not in declared and output in ('', 'outValue', 'outColor') and declared:
+        output = next(iter(declared))
+    if output not in declared:
+        raise ValueError('Missing numeric OSL output')
+    return source._replace(code=code, output=output, outputs=declared)
 
 
 _external = None

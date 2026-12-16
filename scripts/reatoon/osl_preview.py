@@ -1,7 +1,7 @@
 """Translate MtoA aiOslShader ports into ReaPencil colors, maps and RTX programs.
 
-The host only evaluates bounded expressions. General OSL compilation and
-rendering take place in a separate mayapy process, never on Maya's universe.
+Direct mode never schedules an Arnold worker or evaluates a UV grid.
+Optional legacy baking runs in a separate mayapy process.
 """
 import hashlib
 import os
@@ -29,12 +29,13 @@ _watch = {}
 _timer = None
 _delivery = None
 _QUALITY = 'reaPencilOslResolution'
-_ENABLED = 'reaPencilOslAutoBake'
+_ENABLED = 'reaPencilOslBakeCompatibility'
 _CONTEXT = re.compile(r'\b(?:P|I|N|Ng|Ps|dPdu|dPdv|dPdt|surfacearea|trace|getattribute|raytype|transform|transformu|backfacing|calculatenormal|displace|filterwidth|Dx|Dy|Dz|aastep)\b')
 
 
 def enabled():
-    return not cmds.optionVar(exists=_ENABLED) or bool(cmds.optionVar(q=_ENABLED))
+    """Explicit compatibility opt-in, independent of the old auto-bake default."""
+    return bool(cmds.optionVar(exists=_ENABLED) and cmds.optionVar(q=_ENABLED))
 
 
 def resolution():
@@ -61,6 +62,7 @@ def clear():
     _drafts.clear()
     _baker.clear()
     _reported.clear()
+    osl_source._gpu_file.cache_clear()
 
 
 def _snapshot(paths, eye):
@@ -440,6 +442,9 @@ def normal(node, plug):
                     break
         if not scale or not osl_source.is_osl_type(tv._om_type(node)):
             return None
+        if not enabled():
+            _notice(node, 'Unsupported OSL normal connection in direct mode · ' + str(plug))
+            return None
         source = _source(node, plug)
         if source.channel is not None or source.output_type not in ('color', 'vector'):
             return None
@@ -500,14 +505,21 @@ def sample(node, output, depth):
     port = (output or 'outColor').rsplit('.', 1)[-1]
     text = _code(node) if tv._om_type(node) == 'aiOslShader' else ''
     key = _fingerprint(text)
+    source = None
     if key not in (_PAINT, _LEAF):
         rgb = None
-        source = None
         try:
             source = _source(node, port, code=text)
-            rgb = osl_expression.evaluate(text, source.output, lambda name: _value(node, name, depth))
-            if rgb is None:
-                rgb = _native(node, source, depth)
+            if enabled():
+                rgb = osl_expression.evaluate(text, source.output, lambda name: _value(node, name, depth))
+                if rgb is None:
+                    rgb = _native(node, source, depth)
+            else:
+                from . import osl_gpu
+                col = osl_gpu.uniform(node, source)
+                if col is not None:
+                    return col, None, ('osl-constant', key, port, col)
+                _notice(node, 'OSL direct mode · using material input for ' + port + ' · Arnold IPR for full shading')
             if rgb is not None and source.channel is not None:
                 rgb = np.repeat(rgb[..., source.channel:source.channel+1], 3, axis=2)
         except (OSError, RuntimeError, ValueError, AttributeError, TypeError, ImportError) as exc:
@@ -539,12 +551,20 @@ def sample(node, output, depth):
         'Tint', 'InputColor', 'Input', 'Kd', 'Cs')
     attrs = {a.lower(): a for a in (cmds.listAttr(node, userDefined=True) or [])}
     outputs = set(re.findall(r'\boutput\s+\w+\s+(\w+)', text))
+    if source:
+        outputs.update(source.output_plug(name) for name in source.outputs)
     for name in names:
         attr = attrs.get(name.lower())
         if not attr or attr == port or attr in outputs:
             continue
         upstream, plug = tv._source_node(node, attr)
         if upstream:
+            # Only the recognized Paint/Leaf programs need their source
+            # image here. Unsupported shaders must not indirectly request
+            # a texture resize, procedural map or UV evaluation.
+            if not enabled() and (key not in (_PAINT, _LEAF) or
+                                  tv._om_type(upstream) not in ('file', 'aiImage')):
+                continue
             return tv._evaluate_color_source(upstream, depth+1, plug)
         val = _value(node, attr, depth)
         if isinstance(val, (int, float)):

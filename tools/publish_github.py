@@ -65,6 +65,19 @@ def prepare():
         'docs/release_1131.md', 'docs/release_1132.md', 'tests/maya_osl_mix.py',
         'docs/release_1133.md', 'tests/maya_osl_drag.py',
         'docs/release_1134.md', 'tests/maya_osl_gpu.py', 'tests/test_osl_compiler.py',
+        'docs/release_1135.md', 'tests/maya_line_parity.py', 'tests/maya_line_map_edits.py',
+        'tests/maya_preview_gl.py', 'tests/native_live_line_parity.py', 'tests/test_line_parity.py',
+        'tests/test_line_map_edits.py', 'tests/test_live_line_parity.py', 'tests/test_preview_line_parity.py',
+        'docs/release_1136.md', 'tests/test_osl_direct.py', 'tests/maya_osl_direct.py',
+        'tests/maya_procedural_gpu.py', 'tests/test_procedural_gpu.py', 'tests/test_uv_graph.py',
+        'tests/maya_uv_graph.py', 'tests/maya_direct_probes.py', 'tests/maya_direct_brush_gl.py',
+        'tests/test_direct_brush.py',
+        'docs/release_1139.md', 'tests/maya_shared_osl.py', 'tests/test_osl_objects.py',
+        'docs/release_1138.md', 'tests/maya_brush_sets.py', 'tests/maya_material_switch.py',
+        'docs/release_1137.md', 'tests/maya_brush_hatch.py',
+        'docs/release_1140.md', 'tests/maya_dynamic_materials.py', 'tests/maya_direct_graph_connections.py',
+        'docs/release_1141.md', 'tests/maya_osl_graph_inputs.py',
+        'docs/release_1142.md',
     ))
     entries.extend(p for p in (ROOT/'native/fsr_sdk').rglob('*.h') if p.is_file())
     entries.extend(p for p in (ROOT/'THIRD_PARTY_LICENSES').rglob('*')

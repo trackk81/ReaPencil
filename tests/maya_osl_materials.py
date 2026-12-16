@@ -51,6 +51,8 @@ def check():
     from reatoon import toon_viewport as tv
 
     # This suite verifies the CPU texture upload path, including RTX fallback.
+    # Legacy CPU and Arnold texture evaluation now requires explicit opt-in.
+    cmds.optionVar(intValue=('reaPencilOslBakeCompatibility', 1))
     cmds.optionVar(intValue=('reaPencilOslGpu', 0))
 
     def constant(node, plug, expected):

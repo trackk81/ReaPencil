@@ -32,6 +32,8 @@ def check():
     from reatoon import toon_viewport as tv, osl_preview
 
     # Exercise the CPU branch sampler, including its pending-worker behavior.
+    # Legacy CPU and Arnold texture evaluation now requires explicit opt-in.
+    cmds.optionVar(intValue=('reaPencilOslBakeCompatibility', 1))
     cmds.optionVar(intValue=('reaPencilOslGpu', 0))
     osl = cmds.createNode('aiOslShader')
     cmds.setAttr(osl + '.code', SWITCH, type='string')

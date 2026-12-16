@@ -77,10 +77,10 @@ namespace {
 constexpr uint32_t kMaxBindlessTextures = 2048;
 constexpr uint32_t kMaxLights = 256;
 constexpr uint32_t kMaxLightLinkObjs = 32768;
-constexpr uint32_t kMaxToonData = 4096;
+// Packed triangle records reserve 16 low bits for material IDs 0..65535.
+constexpr uint32_t kMaxRtxMaterials = 1u << 16;
 constexpr uint32_t kLightLinkWordsPerObj = kMaxLights / 32u; // 8 uint32s = 256 bits per object
 constexpr uint32_t kMaxLightBlockers = 64;
-constexpr uint32_t kMaxProjLayers = 512;
 // Descriptor layout inside shader-visible CBV/SRV/UAV heap:
 //   [0]  SRV: TLAS (t0)
 //   [1]  SRV: gVertices (t1)
@@ -3195,7 +3195,8 @@ struct RtxEngine::Impl {
             mem.CurrentUsage + uint64_t(pixels)*1536 + (2048ull<<20) > mem.Budget) return false;
         // Six single-entry queues + up to nine direct-light rays per
         // pixel. ShadowWork is 44 bytes. Keep the ten-word header separate.
-        constexpr uint64_t bytes[] = {496,112,208,15*4,256,9*44};
+        // Buffer 1 is SurfaceHit, including secondary-UV differentials.
+        constexpr uint64_t bytes[] = {496,120,208,15*4,256,9*44};
         auto heap=makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
         for (unsigned i=0;i<6;++i) {
             auto desc=makeBufferDesc(bytes[i]*pixels+64,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -3373,10 +3374,20 @@ struct RtxEngine::Impl {
     uint8_t* lightLinkBufPtr = nullptr;
     ComPtr<ID3D12Resource> lightBlockerBuf;
     uint8_t* lightBlockerBufPtr = nullptr;
-    ComPtr<ID3D12Resource> projLayerBuf;
-    uint8_t* projLayerBufPtr = nullptr;
-    ComPtr<ID3D12Resource> toonDataBuf;
-    uint8_t* toonDataBufPtr = nullptr;
+    struct MaterialTable {
+        ComPtr<ID3D12Resource> buffer;
+        uint8_t* mapped = nullptr;
+        uint32_t capacity = 0;
+        uint32_t rows = 0;
+
+        void reset() {
+            if (mapped) buffer->Unmap(0, nullptr);
+            buffer.Reset();
+            mapped = nullptr;
+            capacity = rows = 0;
+        }
+    };
+    MaterialTable projLayers, toonData;
     ComPtr<ID3D12Resource> meshLightTriBuf;
     uint8_t* meshLightTriBufPtr = nullptr;
     uint32_t meshLightTriCap = 0;
@@ -4022,7 +4033,7 @@ struct RtxEngine::Impl {
     // DX12 resource widths and CopyBufferRegion offsets are 64 bit. Our
     // shader address math is unsigned 32 bit. Leave the last page unused,
     // and let the adapter decide whether a large committed buffer fits.
-    static constexpr uint64_t kMaxBufBytes = (1ull << 32) - 4096ull;
+    static constexpr uint64_t kMaxBufBytes = kMaxRtxBufferBytes;
 
     void writeBufferSrv(uint32_t slot, ID3D12Resource* res, uint32_t count, uint32_t stride) {
         D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
@@ -4033,6 +4044,71 @@ struct RtxEngine::Impl {
         d.Buffer.NumElements = std::max(count, 1u);
         d.Buffer.StructureByteStride = stride;
         device->CreateShaderResourceView(res, &d, cpuHandle(slot));
+    }
+
+    bool mapUpload(size_t bytes, ComPtr<ID3D12Resource>& buffer, uint8_t*& mapped) {
+        D3D12_RANGE noRead = {0, 0};
+        void* ptr = nullptr;
+        if (!createUploadBuffer(nullptr, bytes, buffer) ||
+            FAILED(buffer->Map(0, &noRead, &ptr)) || !ptr) return false;
+        mapped = static_cast<uint8_t*>(ptr);
+        return true;
+    }
+
+    // Grow geometrically during interactive edits. If the optional room for
+    // future edits does not fit, retry once with the exact requested size.
+    template<class Allocate>
+    static bool growTable(uint32_t rows, uint32_t oldCapacity, uint32_t limit,
+                          uint32_t& capacity, Allocate allocate) {
+        capacity = std::min(limit, std::max({rows, 256u, oldCapacity + oldCapacity / 2u}));
+        if (allocate(capacity)) return true;
+        if (capacity == rows) return false;
+        capacity = rows;
+        return allocate(capacity);
+    }
+
+    // Both the direct and wavefront paths read these persistent upload SRVs.
+    // Wait before touching a live mapping or descriptor. Advertise only the
+    // submitted range, so removing rows cannot reveal stale data to the GPU.
+    template<class T>
+    bool setMaterialTable(MaterialTable& table, uint32_t slot, const char* name,
+                          const T* data, size_t count) {
+        constexpr uint32_t limit = std::is_same_v<T, RtxToonData> ? kMaxRtxMaterials
+                                                                : uint32_t(kMaxBufBytes / sizeof(T));
+        if (count > limit || (count && !data)) {
+            err = std::string("Invalid RTX ") + name + " upload (" +
+                  std::to_string(count) + " rows, limit " + std::to_string(limit) + ")";
+            return false;
+        }
+        if (!count && !table.rows && table.mapped) return true;
+        const uint32_t rows = static_cast<uint32_t>(count);
+        const bool replace = !table.mapped || rows > table.capacity;
+        if (dx12InFlight) waitGpu();
+        if (replace) {
+            ComPtr<ID3D12Resource> buffer;
+            uint8_t* mapped = nullptr;
+            uint32_t capacity;
+            if (!growTable(std::max(rows, 1u), table.capacity, limit, capacity, [&](uint32_t n) {
+                    buffer.Reset();
+                    return mapUpload(size_t(n) * sizeof(T), buffer, mapped);
+                })) {
+                err = std::string("Cannot allocate or map RTX ") + name +
+                      " buffer for " + std::to_string(count) + " rows";
+                return false;
+            }
+            table.reset();
+            table.buffer = std::move(buffer);
+            table.mapped = mapped;
+            table.capacity = capacity;
+        }
+        if (rows) std::memcpy(table.mapped, data, count * sizeof(T));
+        else std::memset(table.mapped, 0, sizeof(T)); // valid, neutral one-row SRV
+        if (replace || table.rows != rows)
+            writeBufferSrv(slot, table.buffer.Get(), rows, sizeof(T));
+        table.rows = rows;
+        playbackImages.clear();
+        playbackImageBytes = 0;
+        return true;
     }
 
     void writeTexture2DSrv(uint32_t slot, ID3D12Resource* res, DXGI_FORMAT fmt) {
@@ -4195,7 +4271,7 @@ struct RtxEngine::Impl {
         return true;
     }
 
-    bool init(const std::string& shaderDir, ShaderProgress& progress, bool live = false) {
+    bool init(const std::string& shaderDir, ShaderProgress& progress) {
         if (available) return true;
         err.clear();
 
@@ -4293,9 +4369,10 @@ struct RtxEngine::Impl {
         std::vector<uint8_t> ptDxil, dnDxil;
         std::string ptPath = shaderDir + "\\rtx_pathtracer.dxil";
         std::string dnPath = shaderDir + "\\rtx_denoise.dxil";
-        // The Live viewer can prepare a larger pipeline on demand. Maya's
-        // in-process renderer continues to initialize the full pipeline.
-        opaquePipeline = live && readBinaryFile(shaderDir + "/rtx_opaque.dxil", ptDxil);
+        // Start both viewers with the compact pipeline. Scene uploads and
+        // material edits set hasAnyNonOpaqueOrTrans. Before dispatch, render()
+        // upgrades to the full pipeline for opacity, transmission or volume.
+        opaquePipeline = readBinaryFile(shaderDir + "/rtx_opaque.dxil", ptDxil);
         if (!opaquePipeline && !readBinaryFile(ptPath, ptDxil)) { err = "Missing shader: " + ptPath; return false; }
         if (!readBinaryFile(dnPath, dnDxil)) { err = "Missing shader: " + dnPath; return false; }
 
@@ -4515,27 +4592,22 @@ struct RtxEngine::Impl {
         if (!createUploadBuffer(nullptr, llBytes, lightLinkBuf)) return false;
         const size_t blkBytes = static_cast<size_t>(kMaxLightBlockers) * sizeof(RtxLightBlocker);
         if (!createUploadBuffer(nullptr, blkBytes, lightBlockerBuf)) return false;
-        const size_t plBytes = static_cast<size_t>(kMaxProjLayers) * sizeof(RtxWorldProjLayer);
-        if (!createUploadBuffer(nullptr, plBytes, projLayerBuf)) return false;
-        const size_t tdBytes = static_cast<size_t>(kMaxToonData) * sizeof(RtxToonData);
-        if (!createUploadBuffer(nullptr, tdBytes, toonDataBuf)) return false;
+        // An initialization retry creates a fresh device and descriptor heap.
+        projLayers.reset();
+        toonData.reset();
+        if (!setMaterialTable<RtxWorldProjLayer>(projLayers, kDescProjLayers, "projection", nullptr, 0) ||
+            !setMaterialTable<RtxToonData>(toonData, kDescToonData, "toon", nullptr, 0)) return false;
         D3D12_RANGE zeroRange = { 0, 0 };
         frameCbBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&frameCbPtr));
         denoiseCbBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&denoiseCbPtr));
         lightBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&lightBufPtr));
         lightLinkBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&lightLinkBufPtr));
         lightBlockerBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&lightBlockerBufPtr));
-        projLayerBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&projLayerBufPtr));
-        toonDataBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&toonDataBufPtr));
         if (lightLinkBufPtr) std::memset(lightLinkBufPtr, 0xFF, llBytes);
         if (lightBlockerBufPtr) std::memset(lightBlockerBufPtr, 0, blkBytes);
-        if (projLayerBufPtr) std::memset(projLayerBufPtr, 0, plBytes);
-        if (toonDataBufPtr) std::memset(toonDataBufPtr, 0, tdBytes);
         writeBufferSrv(kDescLights, lightBuf.Get(), kMaxLights, sizeof(RtxLight));
         writeBufferSrv(kDescLightLinkMasks, lightLinkBuf.Get(), kMaxLightLinkObjs * kLightLinkWordsPerObj, sizeof(uint32_t));
         writeBufferSrv(kDescLightBlockers, lightBlockerBuf.Get(), kMaxLightBlockers, sizeof(RtxLightBlocker));
-        writeBufferSrv(kDescProjLayers, projLayerBuf.Get(), kMaxProjLayers, sizeof(RtxWorldProjLayer));
-        writeBufferSrv(kDescToonData, toonDataBuf.Get(), kMaxToonData, sizeof(RtxToonData));
         // Pre-allocate initial meshLightTriBuf (4096 tris = 256 KB; grows dynamically on demand up to 262144 tris)
         meshLightTriCap = 4096u;
         if (createUploadBuffer(nullptr, static_cast<size_t>(meshLightTriCap) * sizeof(RtxMeshLightTri), meshLightTriBuf)) {
@@ -4662,8 +4734,8 @@ struct RtxEngine::Impl {
         if (lightBuf && lightBufPtr) { lightBuf->Unmap(0, nullptr); lightBufPtr = nullptr; }
         if (lightLinkBuf && lightLinkBufPtr) { lightLinkBuf->Unmap(0, nullptr); lightLinkBufPtr = nullptr; }
         if (lightBlockerBuf && lightBlockerBufPtr) { lightBlockerBuf->Unmap(0, nullptr); lightBlockerBufPtr = nullptr; }
-        if (projLayerBuf && projLayerBufPtr) { projLayerBuf->Unmap(0, nullptr); projLayerBufPtr = nullptr; }
-        if (toonDataBuf && toonDataBufPtr) { toonDataBuf->Unmap(0, nullptr); toonDataBufPtr = nullptr; }
+        projLayers.reset();
+        toonData.reset();
         if (meshLightTriBuf && meshLightTriBufPtr) { meshLightTriBuf->Unmap(0, nullptr); meshLightTriBufPtr = nullptr; }
         if (udimSetBuf && udimSetBufPtr) { udimSetBuf->Unmap(0, nullptr); udimSetBufPtr = nullptr; }
         if (udimTileMapBuf && udimTileMapBufPtr) { udimTileMapBuf->Unmap(0, nullptr); udimTileMapBufPtr = nullptr; }
@@ -4705,7 +4777,7 @@ struct RtxEngine::Impl {
         overlayTlasInstances.clear(); overlayTlasFirstTri.clear();
         vbBuf.Reset(); ibBuf.Reset(); triMatBuf.Reset(); matBuf.Reset();
         totalVertCount = staticVertCount = dynVertCount = 0;
-        frameCbBuf.Reset(); denoiseCbBuf.Reset(); lightBuf.Reset(); lightLinkBuf.Reset(); lightBlockerBuf.Reset(); projLayerBuf.Reset(); toonDataBuf.Reset();
+        frameCbBuf.Reset(); denoiseCbBuf.Reset(); lightBuf.Reset(); lightLinkBuf.Reset(); lightBlockerBuf.Reset();
         meshLightTriBuf.Reset(); meshLightTriCap = 0; lastMeshLightTriHash = 0;
         udimSetBuf.Reset(); udimTileMapBuf.Reset(); lastUdimTableHash = 0;
         wave=Wavefront{};
@@ -5215,6 +5287,11 @@ struct RtxEngine::Impl {
             return false;
         }
 
+        if (scene.materials.size() > kMaxRtxMaterials) {
+            err = "RTX material table exceeds the 16-bit material ID range (" +
+                  std::to_string(scene.materials.size()) + " rows)";
+            return false;
+        }
         std::vector<RtxMaterial> mats = scene.materials;
         if (mats.empty()) {
             RtxMaterial def = {};
@@ -5243,7 +5320,7 @@ struct RtxEngine::Impl {
         vbCapVerts = std::min(maxVerts, overlayVertStart + kOverlayVertReserve);
         ibCapIndices = std::min(maxWords, overlayIdxStart + kOverlayIdxReserve);
         tmCapTris = std::min(maxWords, overlayTriStart + kOverlayTriReserve);
-        matCapCount = std::max<uint32_t>(static_cast<uint32_t>(mats.size()) + 128u, 512u);
+        matCapCount = std::min(kMaxRtxMaterials, std::max(static_cast<uint32_t>(mats.size()) + 128u, 512u));
         overlayBlasList.clear();
         overlayTlasInstances.clear();
         overlayTlasFirstTri.clear();
@@ -5880,12 +5957,64 @@ struct RtxEngine::Impl {
         return false;
     }
 
+    // Each edit replaces the entire material table. All entry points have
+    // fenced prior GPU work before reaching this point. Allocate both sides
+    // before swapping either, then reuse the normal copy and SRV barriers.
+    bool stageMaterials(const std::vector<RtxMaterial>& materials) {
+        if (materials.empty() || materials.size() > kMaxRtxMaterials) {
+            err = "Invalid RTX material count (16-bit material IDs): " + std::to_string(materials.size());
+            return false;
+        }
+        const uint32_t count = static_cast<uint32_t>(materials.size());
+        if (count > matCapCount || count > matStagingCap || !matStagingPtr) {
+            ComPtr<ID3D12Resource> replacement, staging;
+            uint8_t* mapped = nullptr;
+            uint32_t capacity;
+            const bool growGpu = count > matCapCount;
+            // A full scene upload may already have provisioned a larger GPU
+            // buffer. When only staging is missing, size that separately.
+            const uint32_t limit = growGpu ? kMaxRtxMaterials : matCapCount;
+            const uint32_t oldCap = growGpu ? matCapCount : matStagingCap;
+            if (!growTable(count, oldCap, limit, capacity, [&](uint32_t n) {
+                    replacement.Reset();
+                    staging.Reset();
+                    const size_t bytes = size_t(n) * sizeof(RtxMaterial);
+                    if (growGpu) {
+                        auto hp = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+                        auto desc = makeBufferDesc(bytes);
+                        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                IID_PPV_ARGS(&replacement)))) return false;
+                    }
+                    return mapUpload(bytes, staging, mapped);
+                })) {
+                err = "Cannot allocate or map RTX material buffers for " + std::to_string(count) + " rows";
+                return false;
+            }
+            if (growGpu) {
+                matBuf = std::move(replacement);
+                matCapCount = capacity;
+                writeBufferSrv(kDescMaterials, matBuf.Get(), matCapCount, sizeof(RtxMaterial));
+            }
+            if (matStagingPtr) matStagingBuf->Unmap(0, nullptr);
+            matStagingBuf = std::move(staging);
+            matStagingPtr = mapped;
+            matStagingCap = capacity;
+        }
+        std::memcpy(matStagingPtr, materials.data(), materials.size() * sizeof(RtxMaterial));
+        pendingMatUpload = true;
+        pendingMatCount = count;
+        playbackImages.clear();
+        playbackImageBytes = 0;
+        return true;
+    }
+
     // Zero-stall (<0.02ms) material/texture-only GPU update:
     // - Scalar-only changes: memcpy into persistent staging buffer & fuse CopyBufferRegion into renderFrame() (ZERO waitGpu!)
     // - Texture changes: upload only dirty textures cleanly
     bool updateMaterials(const std::vector<RtxMaterial>& materials, const std::vector<RtxTextureUpload>& textures) {
         if (!available || !hasScene || !matBuf) return false;
-        if (materials.empty() || materials.size() > matCapCount) return false;
+        if (!stageMaterials(materials)) return false;
 
         hasAnyNonOpaqueOrTrans = false;
         hasAnyVolumeMesh = false;
@@ -5900,26 +6029,7 @@ struct RtxEngine::Impl {
             }
         }
 
-        const uint32_t matCount = static_cast<uint32_t>(materials.size());
-        const size_t matBytes = static_cast<size_t>(matCount) * sizeof(RtxMaterial);
         if (!anyTextureDirty(textures)) {
-            if (matCount > matStagingCap || !matStagingBuf || !matStagingPtr) {
-                if (matStagingBuf && matStagingPtr) { matStagingBuf->Unmap(0, nullptr); matStagingPtr = nullptr; }
-                matStagingBuf.Reset();
-                matStagingCap = std::max<uint32_t>(matCapCount, matCount);
-                if (!createUploadBuffer(nullptr, static_cast<size_t>(matStagingCap) * sizeof(RtxMaterial), matStagingBuf)) {
-                    return false;
-                }
-                D3D12_RANGE z = { 0, 0 };
-                if (FAILED(matStagingBuf->Map(0, &z, reinterpret_cast<void**>(&matStagingPtr)))) {
-                    matStagingBuf.Reset();
-                    matStagingPtr = nullptr;
-                    return false;
-                }
-            }
-            std::memcpy(matStagingPtr, materials.data(), matBytes);
-            pendingMatUpload = true;
-            pendingMatCount = matCount;
             sampleIdx = 0;
             oidnAuxDirty = true;
             nextCpuOidnTarget = 16u;
@@ -5936,25 +6046,7 @@ struct RtxEngine::Impl {
         if (pendingOvRefit) {
             recordPendingOvRefit(cmdList.Get(), true);
         }
-        if (matCount > matStagingCap || !matStagingBuf || !matStagingPtr) {
-            if (matStagingBuf && matStagingPtr) { matStagingBuf->Unmap(0, nullptr); matStagingPtr = nullptr; }
-            matStagingBuf.Reset();
-            matStagingCap = std::max<uint32_t>(matCapCount, matCount);
-            if (!createUploadBuffer(nullptr, static_cast<size_t>(matStagingCap) * sizeof(RtxMaterial), matStagingBuf)) {
-                cmdList->Close();
-                return false;
-            }
-            D3D12_RANGE z = { 0, 0 };
-            matStagingBuf->Map(0, &z, reinterpret_cast<void**>(&matStagingPtr));
-        }
-        std::memcpy(matStagingPtr, materials.data(), matBytes);
-        pendingMatUpload = false;
-        auto bToCopy = makeTransition(matBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-        cmdList->ResourceBarrier(1, &bToCopy);
-        cmdList->CopyBufferRegion(matBuf.Get(), 0, matStagingBuf.Get(), 0, matBytes);
-        auto bToSrv = makeTransition(matBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        cmdList->ResourceBarrier(1, &bToSrv);
-
+        recordPendingMatUpload(cmdList.Get());
         uploadDirtyTextures(textures, keepAlive);
 
         cmdList->Close();
@@ -6170,7 +6262,7 @@ struct RtxEngine::Impl {
         const std::vector<RtxInstanceDesc>& liveInstances
     ) {
         if (!available || !hasScene || !vbBuf || !ibBuf || !triMatBuf || !matBuf) return false;
-        if (materials.empty() || materials.size() > matCapCount) return false;
+        if (materials.empty()) return false;
 
         struct OvSub {
             uint32_t firstIndex;
@@ -6241,38 +6333,21 @@ struct RtxEngine::Impl {
                 return false;
             }
         }
+        bool grewMaterials = false;
         auto failAfterGrow = [&]() -> bool {
             cmdList->Close();
-            if (needGrowOv) hasScene = false;
+            if (needGrowOv || grewMaterials) hasScene = false;
             return false;
         };
         if (pendingDynRefit) {
             recordPendingDynRefit(cmdList.Get(), false);
         }
 
-        // 1. Upload materials (reuse persistent matStagingBuf -> zero Upload-heap alloc!)
-        {
-            const uint32_t matCount = static_cast<uint32_t>(materials.size());
-            const size_t matBytes = static_cast<size_t>(matCount) * sizeof(RtxMaterial);
-            if (matCount > matStagingCap || !matStagingBuf || !matStagingPtr) {
-                if (matStagingBuf && matStagingPtr) { matStagingBuf->Unmap(0, nullptr); matStagingPtr = nullptr; }
-                if (matStagingBuf) keepAlive.push_back(matStagingBuf);
-                matStagingBuf.Reset();
-                matStagingCap = std::max<uint32_t>(matCapCount, matCount);
-                if (!createUploadBuffer(nullptr, static_cast<size_t>(matStagingCap) * sizeof(RtxMaterial), matStagingBuf)) {
-                    return failAfterGrow();
-                }
-                D3D12_RANGE zMat = { 0, 0 };
-                matStagingBuf->Map(0, &zMat, reinterpret_cast<void**>(&matStagingPtr));
-            }
-            std::memcpy(matStagingPtr, materials.data(), matBytes);
-            pendingMatUpload = false;
-            auto b1 = makeTransition(matBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-            cmdList->ResourceBarrier(1, &b1);
-            cmdList->CopyBufferRegion(matBuf.Get(), 0, matStagingBuf.Get(), 0, matBytes);
-            auto b2 = makeTransition(matBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            cmdList->ResourceBarrier(1, &b2);
-        }
+        // 1. Upload the complete table, growing it independently of geometry.
+        const uint32_t oldMatCapacity = matCapCount;
+        if (!stageMaterials(materials)) return failAfterGrow();
+        grewMaterials = matCapCount != oldMatCapacity;
+        recordPendingMatUpload(cmdList.Get());
 
         // 2. Patch base triMat slices if any existing static mesh changed shader (same opacity class)
         if (!triMatPatches.empty()) {
@@ -6512,7 +6587,7 @@ struct RtxEngine::Impl {
         bool reuseExistingDyn = false
     ) {
         if (!available || !hasScene || !vbBuf || !ibBuf || !triMatBuf || !matBuf) return false;
-        if (materials.empty() || materials.size() > matCapCount) return false;
+        if (materials.empty()) return false;
 
         struct SubRec {
             uint32_t firstIndex;
@@ -6639,38 +6714,21 @@ struct RtxEngine::Impl {
                 return false;
             }
         }
+        bool grewMaterials = false;
         auto failAfterGrow = [&]() -> bool {
             cmdList->Close();
-            if (needGrowOv) hasScene = false;
+            if (needGrowOv || grewMaterials) hasScene = false;
             return false;
         };
         if (reuseExistingDyn && pendingDynRefit) {
             recordPendingDynRefit(cmdList.Get(), false);
         }
 
-        // 1. Upload materials (reuse persistent matStagingBuf -> zero Upload-heap alloc!)
-        {
-            const uint32_t matCount = static_cast<uint32_t>(materials.size());
-            const size_t matBytes = static_cast<size_t>(matCount) * sizeof(RtxMaterial);
-            if (matCount > matStagingCap || !matStagingBuf || !matStagingPtr) {
-                if (matStagingBuf && matStagingPtr) { matStagingBuf->Unmap(0, nullptr); matStagingPtr = nullptr; }
-                if (matStagingBuf) keepAlive.push_back(matStagingBuf);
-                matStagingBuf.Reset();
-                matStagingCap = std::max<uint32_t>(matCapCount, matCount);
-                if (!createUploadBuffer(nullptr, static_cast<size_t>(matStagingCap) * sizeof(RtxMaterial), matStagingBuf)) {
-                    return failAfterGrow();
-                }
-                D3D12_RANGE zMat = { 0, 0 };
-                matStagingBuf->Map(0, &zMat, reinterpret_cast<void**>(&matStagingPtr));
-            }
-            std::memcpy(matStagingPtr, materials.data(), matBytes);
-            pendingMatUpload = false;
-            auto b1 = makeTransition(matBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-            cmdList->ResourceBarrier(1, &b1);
-            cmdList->CopyBufferRegion(matBuf.Get(), 0, matStagingBuf.Get(), 0, matBytes);
-            auto b2 = makeTransition(matBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            cmdList->ResourceBarrier(1, &b2);
-        }
+        // 1. Upload the complete table, growing it independently of geometry.
+        const uint32_t oldMatCapacity = matCapCount;
+        if (!stageMaterials(materials)) return failAfterGrow();
+        grewMaterials = matCapCount != oldMatCapacity;
+        recordPendingMatUpload(cmdList.Get());
 
         // 2. Patch base triMat slices if any static mesh changed shader
         if (!triMatPatches.empty()) {
@@ -9325,7 +9383,7 @@ RtxEngine::~RtxEngine() {
 
 bool RtxEngine::initialize(const std::string& shaderDir, ShaderProgress* liveProgress) {
     if (m_impl->available) return true;
-    if (liveProgress) return m_impl->init(shaderDir, *liveProgress, true);
+    if (liveProgress) return m_impl->init(shaderDir, *liveProgress);
     ShaderProgress progress(ShaderProgress::Task::Preview);
     return m_impl->init(shaderDir, progress);
 }
@@ -9656,18 +9714,14 @@ void RtxEngine::uploadLightBlockers(const RtxLightBlocker* blockers, uint32_t co
     std::memcpy(m_impl->lightBlockerBufPtr, blockers, static_cast<size_t>(clamped) * sizeof(RtxLightBlocker));
 }
 
-void RtxEngine::uploadProjLayers(const RtxWorldProjLayer* layers, uint32_t count) {
-    if (!m_impl || !m_impl->available || !m_impl->projLayerBufPtr || !layers || count == 0u) return;
-    if (m_impl->dx12InFlight) m_impl->waitGpu();
-    uint32_t clamped = std::min(count, kMaxProjLayers);
-    std::memcpy(m_impl->projLayerBufPtr, layers, static_cast<size_t>(clamped) * sizeof(RtxWorldProjLayer));
+bool RtxEngine::uploadProjLayers(const RtxWorldProjLayer* layers, size_t count) {
+    return m_impl && m_impl->available &&
+           m_impl->setMaterialTable(m_impl->projLayers, kDescProjLayers, "projection", layers, count);
 }
 
-void RtxEngine::uploadToonData(const RtxToonData* data, uint32_t count) {
-    if (!m_impl || !m_impl->available || !m_impl->toonDataBufPtr || !data || count == 0u) return;
-    if (m_impl->dx12InFlight) m_impl->waitGpu();
-    uint32_t clamped = std::min(count, kMaxToonData);
-    std::memcpy(m_impl->toonDataBufPtr, data, static_cast<size_t>(clamped) * sizeof(RtxToonData));
+bool RtxEngine::uploadToonData(const RtxToonData* data, size_t count) {
+    return m_impl && m_impl->available &&
+           m_impl->setMaterialTable(m_impl->toonData, kDescToonData, "toon", data, count);
 }
 
 void RtxEngine::uploadMeshLightTris(const RtxMeshLightTri* tris, uint32_t count) {

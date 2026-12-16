@@ -5141,10 +5141,17 @@ public:
 class StandardScenePass : public MSceneRender {
 public:
     bool shadedOnly = false;
+    bool suppressPencil = false;
     bool forceDefaultMat = false;
     unsigned int cachedDispStyle = 0;
     explicit StandardScenePass(const MString& name, bool shaded = false, bool defaultMat = false)
         : MSceneRender(name), shadedOnly(shaded), forceDefaultMat(defaultMat) {}
+    void preRender() override {
+        if(suppressPencil)if(auto phase=resolveAlphaPhase())phase(2);
+    }
+    void postRender() override {
+        if(suppressPencil)if(auto phase=resolveAlphaPhase())phase(0);
+    }
     MSceneFilterOption renderFilterOverride() override {
         return shadedOnly ? kRenderShadedItems : kRenderAllItems;
     }
@@ -11207,7 +11214,7 @@ static std::vector<reatoon_rtx::RtxLight> resolvedRtxLights() {
 static std::vector<reatoon_rtx::RtxMaterial> gRtxExtraMaterials;
 static std::vector<reatoon_rtx::RtxToonData> gRtxExtraToon;
 static size_t gRtxExtraStart = 0;
-static void buildRtxMaterialsAndTextures(
+static bool buildRtxMaterialsAndTextures(
     std::vector<reatoon_rtx::RtxMaterial>& outMaterials,
     std::vector<reatoon_rtx::RtxTextureUpload>& outTextures,
     bool incremental = false
@@ -11217,7 +11224,24 @@ static void buildRtxMaterialsAndTextures(
     gRtxActiveToonData.clear();
     gRtxActiveToonData.reserve(gActiveBuckets.size() + 32);
     std::vector<reatoon_rtx::RtxWorldProjLayer> allProjLayers;
-    allProjLayers.reserve(64);
+    // Count entire per-object programs before narrowing offsets. A partial
+    // instruction stream is invalid even when only its final row is missing.
+    size_t totalLayers = 0;
+    for (const auto& bucket : gActiveBuckets) {
+        const auto& p = bucket->params;
+        if (p.toonMode != 1 && p.toonMode != 2) continue;
+        if (p.rtxProjLayers.size() > reatoon_rtx::kMaxProjLayers - totalLayers) {
+            gLastError = "RTX material programs exceed the addressable GPU buffer size";
+            return false;
+        }
+        totalLayers += p.rtxProjLayers.size();
+    }
+    try {
+        allProjLayers.reserve(totalLayers);
+    } catch (const std::bad_alloc&) {
+        gLastError = "Unable to allocate CPU storage for RTX material programs";
+        return false;
+    }
     for (size_t i = 0; i < gActiveBuckets.size(); ++i) {
         const auto& p = gActiveBuckets[i]->params;
         const bool isToonBucket = (p.toonMode != 2);
@@ -11277,18 +11301,11 @@ static void buildRtxMaterialsAndTextures(
         m.pad2 = 0.0f;
         m.pad3 = 0.0f;
         if ((p.toonMode == 2 || p.toonMode == 1) && !p.rtxProjLayers.empty()) {
-            uint32_t startIdx = static_cast<uint32_t>(allProjLayers.size());
-            uint32_t avail = (startIdx < 512u) ? (512u - startIdx) : 0u;
-            uint32_t cnt = std::min(static_cast<uint32_t>(p.rtxProjLayers.size()), avail);
-            if (cnt > 0u) {
-                m.projLayerStart = startIdx;
-                m.projLayerCount = cnt;
-                for (uint32_t k = 0; k < cnt; ++k) {
-                    allProjLayers.push_back(p.rtxProjLayers[k]);
-                }
-                if (p.pbrTransProjLocalIdx >= 0 && static_cast<uint32_t>(p.pbrTransProjLocalIdx) < cnt) {
-                    m.transProjLayer = static_cast<int32_t>(startIdx + static_cast<uint32_t>(p.pbrTransProjLocalIdx));
-                }
+            m.projLayerStart = static_cast<uint32_t>(allProjLayers.size());
+            m.projLayerCount = static_cast<uint32_t>(p.rtxProjLayers.size());
+            allProjLayers.insert(allProjLayers.end(), p.rtxProjLayers.begin(), p.rtxProjLayers.end());
+            if (p.pbrTransProjLocalIdx >= 0 && static_cast<uint32_t>(p.pbrTransProjLocalIdx) < m.projLayerCount) {
+                m.transProjLayer = static_cast<int32_t>(m.projLayerStart) + p.pbrTransProjLocalIdx;
             }
         }
         m.pad2 = 0.0f;
@@ -11330,14 +11347,16 @@ static void buildRtxMaterialsAndTextures(
         outMaterials.insert(outMaterials.end(), gRtxExtraMaterials.begin(), gRtxExtraMaterials.end());
         gRtxActiveToonData.insert(gRtxActiveToonData.end(), gRtxExtraToon.begin(), gRtxExtraToon.end());
     }
-    if(gLiveCapture) gViewerLook.layers=allProjLayers;
-    else if (!allProjLayers.empty()) {
+    if (gLiveCapture) {
+        gViewerLook.layers = std::move(allProjLayers);
+    } else {
         gRtxAsync.waitIdle();
-        gRtxEngine.uploadProjLayers(allProjLayers.data(), static_cast<uint32_t>(allProjLayers.size()));
-    }
-    if (!gLiveCapture && !gRtxActiveToonData.empty()) {
-        gRtxAsync.waitIdle();
-        gRtxEngine.uploadToonData(gRtxActiveToonData.data(), static_cast<uint32_t>(gRtxActiveToonData.size()));
+        // A full scene upload adds proxy and light slots later.
+        if (!gRtxEngine.uploadProjLayers(allProjLayers.data(), allProjLayers.size()) ||
+            (incremental && !gRtxEngine.uploadToonData(gRtxActiveToonData.data(), gRtxActiveToonData.size()))) {
+            gLastError = "RTX material upload failed: " + gRtxEngine.lastError();
+            return false;
+        }
     }
     {
         std::vector<reatoon_rtx::RtxUdimSet> udimSets;
@@ -11399,6 +11418,7 @@ static void buildRtxMaterialsAndTextures(
             tu.rgba8 = slot.rtxRgba8.data();
         }
     }
+    return true;
 }
 
 static void appendLiveMeshLightMaterials(std::vector<reatoon_rtx::RtxMaterial>& mats) {
@@ -11761,7 +11781,7 @@ static bool syncRtxSceneFromMaya(
         auto tMatStart = std::chrono::steady_clock::now();
         std::vector<reatoon_rtx::RtxMaterial> mats;
         std::vector<reatoon_rtx::RtxTextureUpload> texs;
-        buildRtxMaterialsAndTextures(mats, texs, true);
+        if (!buildRtxMaterialsAndTextures(mats, texs, true)) return false;
         appendLiveMeshLightMaterials(mats);
         if (gRtxEngine.updateMaterials(mats, texs)) {
             auto tMatEnd = std::chrono::steady_clock::now();
@@ -11937,7 +11957,7 @@ static bool syncRtxSceneFromMaya(
         auto tMatStart = std::chrono::steady_clock::now();
         std::vector<reatoon_rtx::RtxMaterial> mats;
         std::vector<reatoon_rtx::RtxTextureUpload> texs;
-        buildRtxMaterialsAndTextures(mats, texs, true);
+        if (!buildRtxMaterialsAndTextures(mats, texs, true)) return false;
         appendLiveMeshLightMaterials(mats);
         if (gRtxEngine.updateMaterials(mats, texs)) {
             auto tMatEnd = std::chrono::steady_clock::now();
@@ -12409,7 +12429,7 @@ static bool syncRtxSceneFromMaya(
         if (canUseFastBase) {
             std::vector<reatoon_rtx::RtxMaterial> mats;
             std::vector<reatoon_rtx::RtxTextureUpload> texs;
-            buildRtxMaterialsAndTextures(mats, texs, true);
+            if (!buildRtxMaterialsAndTextures(mats, texs, true)) return false;
             appendLiveMeshLightMaterials(mats);
 
             auto isBucketNonOpaque = [&](int bIdx) -> bool {
@@ -13003,7 +13023,7 @@ static bool syncRtxSceneFromMaya(
     }
 
     reatoon_rtx::RtxSceneUpload upload;
-    buildRtxMaterialsAndTextures(upload.materials, upload.textures);
+    if (!buildRtxMaterialsAndTextures(upload.materials, upload.textures)) return false;
     const size_t bucketCount = upload.materials.size();
     if(gLiveCapture) gViewerMaterialCount=bucketCount;
     // Pre-reserve static buffers to avoid repeated std::vector reallocations on large scenes
@@ -13983,10 +14003,8 @@ static bool syncRtxSceneFromMaya(
         saveViewerLook(upload,0);
         return true;
     }
-    if (!gRtxActiveToonData.empty()) {
-        gRtxEngine.uploadToonData(gRtxActiveToonData.data(), static_cast<uint32_t>(gRtxActiveToonData.size()));
-    }
-    if (!gRtxEngine.uploadScene(upload)) {
+    if (!gRtxEngine.uploadToonData(gRtxActiveToonData.data(), gRtxActiveToonData.size()) ||
+        !gRtxEngine.uploadScene(upload)) {
         gLastError = "RTX uploadScene failed: " + gRtxEngine.lastError();
         gRtxUploadedHasAnyMesh = false;
         gRtxHasBaseLayout = false;
@@ -17941,19 +17959,35 @@ public:
     MString uiName() const override { return kOverrideUiName; }
 
     bool startOperationIterator() override {
-        mayaInk().matched = mayaInk().w && mayaInk().panel==gTemporalPanel && mayaInk().matchesView();
-        if(mayaInk().active()&&std::find(ops.begin(),ops.end(),&rtxComposite)!=ops.end()
-                &&std::find(ops.begin(),ops.end(),&mayaInk())==ops.end()){
+        auto& ink=mayaInk();
+        auto has=[&](MRenderOperation* op){return std::find(ops.begin(),ops.end(),op)!=ops.end();};
+        // A settled line layer can replace retained geometry in both the
+        // RTX and standard shaded passes. Never draw it into picking passes
+        // or a generated sub-frame which has already been composited.
+        const bool wasMatched=ink.matched;
+        const bool eligible=ink.precise
+            ? ink.allowPrecise && ink.panel==ink.setupPanel &&
+                (has(&pencilLines)||has(&overlay)||has(&stdScene)||has(&stdDefaultMatScene)||has(&rtxComposite))
+            : ink.panel==gTemporalPanel && has(&rtxComposite);
+        ink.matched=ink.w && eligible && ink.matchesView();
+        if(wasMatched&&!ink.matched&&ink.precise){
+            if(auto dirty=resolveRetainedSetDirty())dirty(1);
+        }
+        if(ink.active()&&!has(&ink)){
             auto it=std::find(ops.begin(),ops.end(),&pencilLines);
             if(it!=ops.end())*it=&mayaInk();
-            else if(!gLinesBeforeEffects&&refreshPencilLineHelpersCache()){
+            else if((ink.precise||!gLinesBeforeEffects)&&refreshPencilLineHelpersCache()){
                 auto pos=std::find_if(ops.begin(),ops.end(),[&](MRenderOperation* p){
-                    return p==&fullViewportFg||p==&imagePlanePass||p==&rtxSelectionWire||p==&overlay||p==&hud||p==&present;
+                    return (gLinesBeforeEffects&&(p==&cameraDof||p==&postProcess||p==&rtxVolFog))
+                        ||p==&fullViewportFg||p==&imagePlanePass||p==&rtxSelectionWire
+                        ||p==&fastOverlay||p==&overlay||p==&hud||p==&present;
                 });
                 ops.insert(pos,&mayaInk());
                 gPencilLinesDrawnThisFrame=true;
             }
+            else ink.matched=false;
         }
+        stdScene.suppressPencil=stdDefaultMatScene.suppressPencil=ink.precise&&ink.active()&&has(&ink);
         cursor = 0;
         opTimingsBuf.clear();
         opStart = std::chrono::steady_clock::now();
@@ -18048,6 +18082,8 @@ public:
         const bool hasResolvedView = resolveM3dViewForDestination(
             destination, frameCtx, resolvedView, panelDest, resolvedIsModelPanel);
         const std::string panelStr(panelDest.asChar());
+        mayaInk().setupPanel=panelStr;
+        mayaInk().allowPrecise=resolvedIsModelPanel&&(!frameCtx||!frameCtx->getSelectionInfo());
         if (resolvedIsModelPanel && !panelStr.empty()) {
             watchPanelOverride(panelStr);
         }
@@ -19876,6 +19912,10 @@ extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_displacement(
     p.dispTexId = dispTexId;
     p.dispScale = dispScale;
     p.dispMode = dispMode;
+}
+
+extern "C" __declspec(dllexport) int rp_toon_rtx_max_proj_layers() {
+    return static_cast<int>(reatoon_rtx::kMaxProjLayers);
 }
 
 extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_rtx_proj_extras(

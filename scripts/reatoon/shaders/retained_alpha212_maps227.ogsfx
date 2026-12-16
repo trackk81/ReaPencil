@@ -34,6 +34,7 @@ GLSLShader AlphaVertex {
  void main(){gl_Position=viewProjection*vec4(inPosition,1);VS_OUT.worldPosition=inPosition;VS_OUT.brushUV=mapUV;VS_OUT.uv=normalA.xy;VS_OUT.objectId=normalA.z;VS_OUT.drawLines=normalA.w;}
 }
 GLSLShader AlphaPixel {
+#include "brush_direct.ogsfh"
  void main(){
   if(scopeEnabled){ivec2 s=textureSize(scopeSampler,0);int id=int(PS_IN.objectId+.5);if(texelFetch(scopeSampler,ivec2(id%s.x,id/s.x),0).r<.5)discard;}
   float maskDistance=texture(alphaSampler,PS_IN.uv).r;
@@ -43,7 +44,7 @@ GLSLShader AlphaPixel {
   float width=lineWidth,opacity=lineOpacity;
   if(widthDepthReduction.y>widthDepthReduction.x)width*=mix(widthDepthReduction.z,widthDepthReduction.w,clamp((depth-widthDepthReduction.x)/(widthDepthReduction.y-widthDepthReduction.x),0.,1.));
   if(alphaDepthReduction.y>alphaDepthReduction.x)opacity*=mix(alphaDepthReduction.z,alphaDepthReduction.w,clamp((depth-alphaDepthReduction.x)/(alphaDepthReduction.y-alphaDepthReduction.x),0.,1.));
-  if(mapAmounts.y>0.)width*=mix(1.,dot(texture(widthMapSampler,PS_IN.brushUV.zw).rgb,vec3(1./3.)),mapAmounts.y);
+  if(mapAmounts.y>0.)width*=mix(1.,dot(rpEvaluateBrush(widthMapSampler,PS_IN.brushUV.zw),vec3(1./3.)),mapAmounts.y);
   float distance=maskDistance;
   float gradient=length(vec2(dFdx(distance),dFdy(distance)));
   float pixelDistance=abs(distance)/max(gradient,1e-5);
@@ -57,7 +58,7 @@ GLSLShader AlphaPixel {
    if(gl_FragCoord.z>scene+guard)discard;
   }
   gl_FragDepth=uintBitsToFloat(floatBitsToUint(gl_FragCoord.z)-1u);
-  vec3 color=lineColor.rgb;if(mapAmounts.x>0.)color=mix(color,texture(colorMapSampler,PS_IN.brushUV.xy).rgb,mapAmounts.x);
+  vec3 color=lineColor.rgb;if(mapAmounts.x>0.)color=mix(color,rpEvaluateBrush(colorMapSampler,PS_IN.brushUV.xy),mapAmounts.x);
   outColor=vec4(color,coverage*opacity);
  }
 }

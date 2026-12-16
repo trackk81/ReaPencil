@@ -6,7 +6,10 @@ STRINGS = {'Open Line Window': '라인 창 열기',
  'No active OSL materials. Start the preview first.': '활성 OSL 재질이 없습니다. 프리뷰를 먼저 실행하세요.',
  'Expression / Arnold': '수식 계산 / Arnold',
  'GPU paths are shown per shading group. Other ports can also use expressions or Arnold.': '셰이딩 그룹별 GPU 실행 방식입니다. 같은 그룹의 다른 출력은 수식 계산이나 Arnold를 함께 사용할 수 있습니다.',
- 'Automatic Arnold OSL baking': 'Arnold로 OSL 자동 계산',
+ 'Automatic Arnold OSL baking': '미지원 OSL의 Arnold 베이킹 허용',
+ 'Allow legacy texture baking for unsupported Maya nodes': '미지원 Maya 노드의 텍스처 베이킹 허용',
+ 'Direct GPU mode · unavailable outputs use material inputs': 'GPU 직접 계산 · 미지원 출력은 재질 입력값 사용',
+ 'OSL outputs not handled on GPU use material inputs in direct mode.': '직접 계산 모드에서 GPU가 처리하지 못하는 OSL 출력은 재질 입력값을 사용합니다.',
  'OSL texture size': 'OSL 텍스처 크기',
  'Rebuild OSL textures': 'OSL 텍스처 다시 계산',
  'Full scene in Arnold IPR': '전체 장면 보기 (Arnold IPR)',
@@ -448,3 +451,15 @@ STRINGS.update({'Edge': '선 종류', 'Specific Brush Settings': '전용 브러�
 STRINGS.update({'Drop the texture node or its outColor output.': '텍스처 노드 또는 outColor 출력을 드롭하세요.', 'Drop one Maya 2D texture node.': 'Maya 2D 텍스처 노드를 하나 드롭하세요.', 'Brush maps support UV-based Maya 2D textures; 3D and projection maps are not supported.': '브러시 맵은 UV 기반 Maya 2D 텍스처를 지원합니다. 3D·투영 맵은 아직 지원하지 않습니다.', 'Brush editor was closed; the new texture was not connected.': '브러시 편집창이 닫혀 새 텍스처를 연결하지 않았습니다.', 'Middle-drag a Maya texture here': 'Maya 텍스처를 가운데 버튼으로 드롭', 'Middle-drag from Hypershade. Empty button: create a Maya map. Right-click: connection options.': '하이퍼셰이드에서 가운데 버튼으로 드롭하세요. 빈 버튼: Maya 맵 만들기 · 오른쪽 클릭: 연결 메뉴', 'Create Maya map': 'Maya 맵 만들기'})
 
 STRINGS['Maps: Normal Preview / CPU · 2D UV 0–1'] = '맵 적용: 일반 프리뷰 / CPU · 2D UV 0–1'
+
+STRINGS.update({
+    'Reload map': '맵 다시 불러오기',
+    'If the edited image still looks unchanged, right-click the brush map and choose Reload map.': '수정한 이미지가 그대로 보인다면 브러시 맵을 우클릭하고 맵 다시 불러오기를 선택하세요.',
+    'Current UV set': '현재 UV 세트',
+    'UDIM brush maps are not supported.': '브러시 맵은 UDIM을 지원하지 않습니다.',
+    'Line / Brush presets': '선 형태 / 브러시 프리셋',
+    'Enable independent hidden settings first.': '먼저 숨은선 개별 설정을 켜세요.',
+    '2D UV maps (0–1) · Right-click the map to reload an edited image.': '2D UV 맵 (0~1) · 수정한 이미지는 맵을 우클릭해 다시 불러오세요.',
+    'Use CPU line matching in Preview and Live Viewer to check hidden and specific brushes.': '프리뷰와 Live 자동 모드에서 CPU 렌더와 같은 선을 사용해 숨은선과 전용 브러시를 확인하세요.',
+    'Use CPU line matching to preview taper, variation and brush profiles.': 'CPU 렌더와 같은 선을 사용해 테이퍼, 선폭 변화와 브러시 곡선을 확인하세요.',
+})

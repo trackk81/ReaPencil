@@ -58,7 +58,10 @@ def install_menu(_attempt=0):
     cmds.menuItem(label=tr("Open Line Window"), command=lambda *_: show())
     from . import post_process, live_viewer
     cmds.menuItem(label="라이브 뷰어", command=lambda *_: _safe(live_viewer.show))
-    from . import osl_render, osl_preview, osl_gpu
+    from . import osl_render, osl_preview, osl_gpu, direct_settings
+    cmds.menuItem(label=tr("Allow legacy texture baking for unsupported Maya nodes"),
+                  checkBox=direct_settings.allow_bake(),
+                  command=lambda state, *_: _safe(lambda: direct_settings.configure(state)))
     cmds.menuItem(label=tr("OSL Materials"), subMenu=True)
     cmds.menuItem(label=tr("Run compatible OSL on GPU"), checkBox=osl_gpu.enabled(),
                   command=lambda state, *_: _safe(lambda: osl_gpu.configure(state)))
