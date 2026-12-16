@@ -58,6 +58,8 @@ def prepare():
         'tests/maya_arnold_materials.py', 'tests/test_brush_map_geometry.py', 'tests/test_brush_maps.py',
         'tests/maya_arnold_ramp_parity.py', 'tests/maya_live_graph.py', 'tests/test_decoupled_async_editing.py',
         'tests/test_directional_drag.py', 'docs/release_1129.md',
+        'tests/test_osl_expression.py', 'tests/maya_osl_materials.py',
+        'tests/maya_osl_scene.py', 'docs/release_1130.md',
     ))
     entries.extend(p for p in (ROOT/'native/fsr_sdk').rglob('*.h') if p.is_file())
     entries.extend(p for p in (ROOT/'THIRD_PARTY_LICENSES').rglob('*')

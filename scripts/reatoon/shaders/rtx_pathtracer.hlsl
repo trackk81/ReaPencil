@@ -1145,6 +1145,8 @@ float3 evalSpotGobo(RtxLight lt, float3 dirFromLight) {
     return max(slide, float3(0.0f, 0.0f, 0.0f)) * saturate(1.0f - lt.goboDensity);
 }
 
+#include "osl_paint.hlsli"
+
 float3 liveGraphOp(RtxWorldProjLayer pl, uint op, float4 inputColor);
 
 void evalUvInstruction(RtxWorldProjLayer pl, uint op, float2 graphUv,
@@ -1194,7 +1196,7 @@ float evalScalarGraph(uint start, uint end, uint target, float2 uv, uint3 ids, f
     return 1;
 }
 
-float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary) {
+float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary, float3 hitP) {
     uint matId = (overrideMatPlus1 > 0u) ? (overrideMatPlus1 - 1u) : (gTriMat[triIdx] & 0xFFFFu);
     RtxMaterial m = gMaterials[matId];
     float op = m.opacity;
@@ -1203,10 +1205,16 @@ float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary) {
         uint i1 = gIndices[triIdx * 3u + 1u];
         uint i2 = gIndices[triIdx * 3u + 2u];
         float2 uv = gVertices[i0].uv * (1.0f - bary.x - bary.y) + gVertices[i1].uv * bary.x + gVertices[i2].uv * bary.y;
-        if (m.opacityTexIdx & 0x40000000)
-            op *= evalScalarGraph(m.projLayerStart + (m.opacityTexIdx & 0x3fffffff), m.projLayerStart + m.projLayerCount,
-                                  13u, uv, uint3(i0,i1,i2), bary);
-        else
+        if (m.opacityTexIdx & 0x40000000) {
+            uint localId = m.opacityTexIdx & 0x3fffffff;
+            if (localId >= m.projLayerCount) return saturate(op);
+            uint start = m.projLayerStart + localId;
+            RtxWorldProjLayer first = gProjLayers[start];
+            if ((first.flags >> 24u) == 29u)
+                op *= rpOSLCoverage(first, uv, hitP);
+            else
+                op *= evalScalarGraph(start, m.projLayerStart + m.projLayerCount, 13u, uv, uint3(i0,i1,i2), bary);
+        } else
             op *= saturate(sampleMatTex(m.opacityTexIdx, uv).r);
     }
     return saturate(op);
@@ -1251,7 +1259,8 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
         while (q.Proceed()) {
             if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
                 uint triIdx = gInstanceFirstTri[q.CandidateInstanceID()] + q.CandidatePrimitiveIndex();
-                float op = evalHitOpacity(triIdx, q.CandidateInstanceContributionToHitGroupIndex(), q.CandidateTriangleBarycentrics());
+                float op = evalHitOpacity(triIdx, q.CandidateInstanceContributionToHitGroupIndex(),
+                    q.CandidateTriangleBarycentrics(), ray.Origin + ray.Direction * q.CandidateTriangleRayT());
                 if (op >= 0.995f) {
                     q.CommitNonOpaqueTriangleHit();
                     return float3(0.0f, 0.0f, 0.0f);
@@ -1561,7 +1570,8 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
                         q.CommitNonOpaqueTriangleHit();
                     }
                 } else {
-                    float op = evalHitOpacity(cTriIdx, cOvr, q.CandidateTriangleBarycentrics());
+                    float op = evalHitOpacity(cTriIdx, cOvr, q.CandidateTriangleBarycentrics(),
+                        ray.Origin + ray.Direction * q.CandidateTriangleRayT());
                     if (op >= 0.995f || (op > 0.005f && rand01(rng) < op)) {
                         q.CommitNonOpaqueTriangleHit();
                     }
@@ -1863,7 +1873,16 @@ EvalMat evaluateMaterial(
         for (uint pi = 0u; pi < m.projLayerCount; ++pi) {
             RtxWorldProjLayer pl = gProjLayers[m.projLayerStart + pi];
             uint op = pl.flags >> 24u;
-            if (op == 27u) continue;
+            if (op == 27u || op == 29u) continue;
+            if (op == 28u) {
+                bCol = rpOSLPaint(pl, bCol, worldPos, N, rayDir, baseUv, rng);
+                // One sample for diffuse and emission, including the emission-only tint.
+                if (pl.flags & 1u) {
+                    graphEmission = bCol * m.emissionColor;
+                    graphEmits = true;
+                }
+                continue;
+            }
             // Arnold material modifiers follow the ordinary texture graph.
             if (op >= 20u && op <= 26u) {
                 float4 a = projParamVec(pl.worldToProjUv,0u);
@@ -4075,7 +4094,8 @@ float traceToonShadowFast(float3 origin, float3 dir) {
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             uint cTriIdx = gInstanceFirstTri[q.CandidateInstanceID()] + q.CandidatePrimitiveIndex();
-            float op = evalHitOpacity(cTriIdx, q.CandidateInstanceContributionToHitGroupIndex(), q.CandidateTriangleBarycentrics());
+            float op = evalHitOpacity(cTriIdx, q.CandidateInstanceContributionToHitGroupIndex(),
+                q.CandidateTriangleBarycentrics(), ray.Origin + ray.Direction * q.CandidateTriangleRayT());
             if (op >= 0.35f) {
                 q.CommitNonOpaqueTriangleHit();
             }

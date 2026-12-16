@@ -12,10 +12,11 @@ v1.1.19 배포 이후 추가한 개발 기능이다. 프리뷰에서 재질의 �
 | aiMatte, aiShadowMatte | 매트와 직접광 그림자를 근사한다. AOV 합성은 지원하지 않는다. |
 | aiRaySwitch, aiSwitch, aiPassthrough | 카메라 입력 또는 선택한 입력을 표시한다. |
 | aiLayerShader | 일반 표면의 색과 마스크, 일부 물성을 혼합한다. |
+| aiOslShader | 이름이 있는 색상·스칼라 출력, UV와 기본 수식, 연결된 입력을 읽는다. RTX는 지원하는 Paint와 LeafBreak 코드에 전용 연산을 적용한다. [지원 범위](release_1130.md) |
 | aiMaterialXShader | 최상위 standard_surface와 open_pbr_surface의 일부 상수 및 직접 연결한 기본색 이미지에 한정한다. |
 | aiAxfShader | 별도 프로세스에서 MtoA 변환을 시도한다. 실제 AxF 파일로 검증하기 전까지 실험용이다. |
 
-임의의 OSL 프로그램과 MaterialX 그래프, aiClipGeo의 지오메트리 절단은 이번 범위에 포함되지 않는다.
+OSL 전체 문법과 외부 컴파일 파일, 임의의 MaterialX 그래프, aiClipGeo의 지오메트리 절단은 지원하지 않는다.
 
 ## RTX 재질 연결 편집
 

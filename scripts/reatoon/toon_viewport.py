@@ -159,7 +159,7 @@ _BEAUTY_INPUTS.update(aiTraceSet='passthrough', aiCache='input')
 
 _TOON_NODE_TYPES = _ARNOLD_EXTRA + _MAYA_SURFACES + _MAYA_VOLUMES + tuple(_BEAUTY_INPUTS) + (
     'aiToon', 'aiStandardSurface', 'aiStandardVolume', 'aiLayerRgba', 'aiLayerShader', 'aiLayerFloat', 'aiMatte',
-    'aiMixShader', 'aiFlat', 'aiRampRgb', 'aiRampFloat',
+    'aiMixShader', 'aiFlat', 'aiRampRgb', 'aiRampFloat', 'aiOslShader',
     'aiSkyDomeLight', 'aiAreaLight', 'aiMeshLight', 'aiPhotometricLight', 'spotLight', 'areaLight', 'aiGobo',
     'aiClipGeo', 'aiStateVector', 'aiStateFloat', 'aiCheckerboard', 'vectorProduct',
     'aiStandIn', 'gpuCache', 'mayaUsdProxyShape', 'instancer', 'MASH_Waiter', 'MASH_Repro',
@@ -4563,7 +4563,8 @@ def _extract_plug_scalar(arr, const_rgb, src_node, src_plug, depth=0):
     """Extract a 2D float32 scalar map (or float scalar if arr is None) from a connected plug."""
     plug = src_plug or ''
     nt = cmds.nodeType(src_node) if (src_node and cmds.objExists(src_node)) else ''
-    use_alpha = ('Alpha' in plug)
+    # Named OSL float outputs (including "Alpha") are replicated into RGB.
+    use_alpha = ('Alpha' in plug and nt != 'aiOslShader')
     if arr is None:
         if plug.endswith(('G', 'Y', '3Dy')) or 'outColorG' in plug:
             val = float(const_rgb[1])
@@ -4886,7 +4887,7 @@ def _preblend_layered_textures(used_sgs, warm=True):
             continue
         if nt == 'file':
             try:
-                if _detect_udim_tiles(node):
+                if _detect_udim_tiles(node) or _file_rgb_adjustment(node):
                     continue
                 path = cmds.getAttr(f'{node}.fileTextureName') or ''
                 cs = cmds.getAttr(f'{node}.colorSpace') or ''
@@ -5122,7 +5123,17 @@ def _evaluate_color_source(node, depth=0, out_plug=None):
     return res
 
 
+def _file_rgb_adjustment(node):
+    """Keep the fast cache key for neutral file nodes and isolate adjusted copies."""
+    gain = _get_rgb(node, 'colorGain', (1., 1., 1.))
+    offset = _get_rgb(node, 'colorOffset', (0., 0., 0.))
+    return () if gain == (1., 1., 1.) and offset == (0., 0., 0.) else (gain, offset)
+
+
 def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
+    if ntype == 'aiOslShader':
+        from . import osl_preview
+        return osl_preview.sample(node, out_plug, depth)
 
     # A rig's network node can distribute many independent color controls to
     # dozens of materials. Read each numeric plug once instead of asking Maya's
@@ -5156,7 +5167,8 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
                 return (0.0, 0.0, 0.0), None, ('file_missing_transp', raw_path, _active_udim_tile)
             c_def = _get_rgb(node, 'defaultColor', (0.5, 0.5, 0.5))
             return c_def, None, ('file_missing', raw_path, _active_udim_tile, c_def)
-        base_sig = ('file', eff_path, cs, p2d)
+        adjust = _file_rgb_adjustment(node)
+        base_sig = ('file', eff_path, cs, p2d) + adjust
         cached_base = _subgraph_cache.get(base_sig)
         if cached_base is not None:
             arr = cached_base[1]
@@ -5164,6 +5176,12 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
             arr = _read_image_path_rgba(eff_path, cs, _is_acescg_workspace())
             if arr is not None:
                 arr = _apply_place2d_sample(arr, p2d)
+                if adjust:
+                    # File Color Balance acts in linear space. The decoder can
+                    # return shared storage, also used by an unadjusted node.
+                    arr = arr.copy()
+                    arr[..., :3] *= np.asarray(adjust[0], dtype=np.float32)
+                    arr[..., :3] += np.asarray(adjust[1], dtype=np.float32)
                 _subgraph_cache[base_sig] = ((1.0, 1.0, 1.0), arr)
         if want_transp:
             if arr is None:
@@ -5475,12 +5493,15 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
         imax = _get_float(node, 'inputMax', 1.0)
         omin = _get_float(node, 'outputMin', 0.0)
         omax = _get_float(node, 'outputMax', 1.0)
-        sig = ('aiRange', sig_in, round(imin, 4), round(imax, 4), round(omin, 4), round(omax, 4))
+        smooth = _get_bool(node, 'smoothstep', False)
+        sig = ('aiRange', sig_in, round(imin, 4), round(imax, 4), round(omin, 4), round(omax, 4), smooth)
         cached = _subgraph_cache.get(sig)
         if cached is not None:
             return cached[0], cached[1], sig
         def _rng(x):
             t = np.clip((x - imin) / max(imax - imin, 1e-6), 0.0, 1.0)
+            if smooth:
+                t = t * t * (3.0 - 2.0 * t)
             return (omin + t * (omax - omin)).astype(np.float32)
         if arr_in is None:
             out_c = _rng(np.asarray(c_in, dtype=np.float32))
@@ -10243,13 +10264,14 @@ def _resident_file_texture(node):
     raw, cs, _ = _get_node_texture_path_and_cs(node)
     tiles = _detect_udim_tiles(node)
     placement = _get_place2d_params(node)
+    adjust = _file_rgb_adjustment(node)
     if not tiles:
         path = _resolve_node_tile_path(node, raw)
-        entry = _tex_cache.get(('tex2d', ('file', path, cs, placement)))
+        entry = _tex_cache.get(('tex2d', ('file', path, cs, placement) + adjust))
         return entry[0] if entry else -1
     ids = {}
     for tile, path in tiles.items():
-        entry = _tex_cache.get(('tex2d', ('file', path, cs, placement)))
+        entry = _tex_cache.get(('tex2d', ('file', path, cs, placement) + adjust))
         if not entry:
             return -1
         ids[tile] = entry[0]
@@ -11061,6 +11083,15 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
         _resolve_base_color_with_world_proj(shader, uv1_nodes, attr=field('baseColor'))
     )
     rtx_proj_layers = list(rtx_proj_layers)
+    osl_tint = None
+    paint, output = _source_node(shader, field('baseColor'))
+    osl_paint = paint and _om_type(paint) == 'aiOslShader'
+    if osl_paint:
+        from . import osl_preview
+        program = osl_preview.paint_layer(shader, paint, output) if rtx_enabled() else None
+        if program:
+            layer, osl_tint = program
+            rtx_proj_layers.append(layer)
     diff_rough = _get_float(shader, field('diffuseRoughness'), 0.0)
 
     met_val = _get_float(shader, field('metalness'), 0.0)
@@ -11180,13 +11211,18 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
     # Emission -> reuse emissionColor + highlightTexture slot when textured
     emis_weight = _get_float(shader, field('emission'), 0.0)
     emis_col, emis_tex = (0., 0., 0.), -1
-    if emis_weight > 0.:
+    if osl_tint is not None:
+        emis_col = osl_tint
+    elif emis_weight > 0.:
         emis_col = (1., 1., 1.)
         if not bind_graph('emissionColor', 7):
             emis_col, emis_tex = _resolve_color_and_tex(shader, 'emissionColor', emis_col)
 
     # Opacity (RGB constant or connected texture; supports compound .opacity and per-channel .opacityR/G/B)
-    opacity_graph = ray_graph('opacity', 13)
+    coverage = None
+    if osl_paint and rtx_enabled():
+        coverage = osl_preview.coverage_layer(shader, field('opacity'))
+    opacity_graph = [coverage] if coverage else ray_graph('opacity', 13)
     if opacity_graph:
         # Bit 30 tags a material-relative program offset for evalHitOpacity.
         op_tex_id, op_source, alpha_cutout, scalar_opacity = 0x40000000 | len(rtx_proj_layers), 3, 0, 1.
@@ -11540,10 +11576,6 @@ def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
 
     if ntype == 'surfaceShader':
         emis_col, emis_tex = _resolve_color_and_tex(shader, 'outColor', (0.0, 0.0, 0.0))
-        source, output = _source_node(shader, 'outColor')
-        if source and output == 'outColor' and emis_tex != -1 and cmds.nodeType(source) == 'file':
-            gain = _get_rgb(source, 'colorGain', (1., 1., 1.))
-            emis_col = tuple(c * g for c, g in zip(emis_col, gain))
         op_tex_id, op_source, alpha_cutout, scalar_opacity = _maya_transparency(shader, 'outTransparency')
         return dict(
             toon_mode=2,
@@ -12309,6 +12341,16 @@ def _register_sg_upstream(sg):
             fn = om.MFnDependencyNode(obj)
             un = fn.name()
             upstream.add(un)
+            # Artist controls wired into an OSL input may live on a transform.
+            # Watch just that driver, without traversing a whole DAG hierarchy.
+            if fn.typeName == 'aiOslShader':
+                for port in fn.getConnections():
+                    if not port.isDestination:
+                        continue
+                    driver = port.source().node()
+                    if driver.hasFn(om.MFn.kTransform):
+                        upstream.add(om.MFnDependencyNode(driver).name())
+                        _watch_single_obj(driver)
             if fn.typeName.startswith('animCurveT'):
                 for plug in fn.findPlug('output', False).destinations():
                     dest = om.MFnDependencyNode(plug.node()).name()
