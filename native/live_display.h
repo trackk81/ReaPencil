@@ -6,6 +6,7 @@
 #include <mutex>
 #include <thread>
 #include "gpu_ink.h"
+#include "shader_progress.h"
 #include "live_view_lut.h"
 namespace live {
 struct Display {
@@ -152,10 +153,12 @@ struct Display {
     float params[48]={};
     UINT w,h;
     bool acescg=false;
-    Display(HWND hwnd,RtxEngine& e,UINT width,UINT height):w(width),h(height){
+    Display(HWND hwnd,RtxEngine& e,UINT width,UINT height,ShaderProgress& progress):w(width),h(height){
+        progress.step(7);
         queue=(ID3D12CommandQueue*)e.viewerQueue();
         check(queue->GetDevice(IID_PPV_ARGS(&dev)));
         gpuInk.init(dev.Get(),w,h);
+        progress.step(8);
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
         qd.Priority=D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
@@ -525,6 +528,7 @@ struct Display {
                     c=max(0,c);
                     dst[id.xy]=float4(lerp(c*12.92,1.055*pow(c,1./2.4)-0.055,step(0.0031308,c)),1);
                 })";
+            progress.step(9);
             if(FAILED(D3DCompile(finSrc,strlen(finSrc),nullptr,nullptr,nullptr,"main","cs_5_1",0,0,fblob.ReleaseAndGetAddressOf(),ferr.ReleaseAndGetAddressOf())))
                 throw std::runtime_error(ferr?(const char*)ferr->GetBufferPointer():"Finalize shader compilation failed");
             D3D12_COMPUTE_PIPELINE_STATE_DESC fpd{};

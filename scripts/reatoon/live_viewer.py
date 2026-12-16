@@ -2985,6 +2985,9 @@ class Session:
         self.watch()
         rate = om.MTime(1, om.MTime.kSeconds).asUnits(om.MTime.uiUnit())
         args = [self.executable, self.folder, self.first, self.last, self.width, self.height, rate]
+        from . import i18n
+        if i18n.language() == 'en':
+            args.append('en')
         if vp._is_acescg_workspace():
             args.append('acescg')
         startup=subprocess.STARTUPINFO()

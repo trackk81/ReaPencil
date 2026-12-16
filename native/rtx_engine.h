@@ -443,12 +443,13 @@ struct RtxFgExtInteropTargets {
     uint64_t fenceGen = 0;
 };
 
+class ShaderProgress;
 class RtxEngine {
 public:
     RtxEngine();
     ~RtxEngine();
 
-    bool initialize(const std::string& shaderDir);
+    bool initialize(const std::string& shaderDir, ShaderProgress* liveProgress = nullptr);
     void shutdown();
     bool isAvailable() const;
     bool hasVolumeMesh() const;

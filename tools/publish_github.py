@@ -36,7 +36,7 @@ def prepare():
         'tests/test_retained_rigid_worker.py', 'tests/test_sheet_occlusion.py', 'tests/test_viewport_world_points.py',
         'docs/release_1117.md', 'docs/release_1118.md', 'docs/release_1119.md',
         'docs/release_1128.md', 'docs/release_1128_camera.md', 'docs/release_1128_shaders.md',
-        'native/proxy_mesh.h', 'tests/native_proxy_mesh.cpp', 'tests/native_live_packet.cpp',
+        'native/shader_progress.h', 'tests/native_shader_progress.cpp', 'native/proxy_mesh.h', 'tests/native_proxy_mesh.cpp', 'tests/native_live_packet.cpp',
         'tests/arnold_proxy_materials.py', 'tests/maya_live_hard_edges.py',
         'tests/maya_live_static_instances.py', 'tests/maya_shader_coverage.py',
         'tests/test_arnold_math.py', 'tests/test_live_edits.py',
@@ -57,6 +57,7 @@ def prepare():
         'docs/release_1120.md', 'docs/arnold_preview.md', 'tests/maya_post_animation.py',
         'tests/maya_arnold_materials.py', 'tests/test_brush_map_geometry.py', 'tests/test_brush_maps.py',
         'tests/maya_arnold_ramp_parity.py', 'tests/maya_live_graph.py', 'tests/test_decoupled_async_editing.py',
+        'tests/test_directional_drag.py', 'docs/release_1129.md',
     ))
     entries.extend(p for p in (ROOT/'native/fsr_sdk').rglob('*.h') if p.is_file())
     entries.extend(p for p in (ROOT/'THIRD_PARTY_LICENSES').rglob('*')

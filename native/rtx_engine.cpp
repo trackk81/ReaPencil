@@ -6,6 +6,7 @@
 #include "xess_upscaler.h"
 
 #include <windows.h>
+#include "shader_progress.h"
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -3165,11 +3166,13 @@ struct RtxEngine::Impl {
     bool prepareWave(uint32_t pixels) {
         if (!wave.root || wave.failed || !pixels || pixels>65535u*64u) return false;
         if (!wave.pso[0]) {
+            ShaderProgress progress(ShaderProgress::Task::Wavefront);
             std::vector<uint8_t> ptDxil;
             D3D12_COMPUTE_PIPELINE_STATE_DESC ptPsoDesc{};
             const char* stages[]={"Generate","Intersect","Shade","Light","Resolve","Schedule",
                                   "Volume","Shadow","Scatter","Subsurface","GroupPaths","VolumeUniform"};
             for(unsigned i=0;i<12 && !wave.failed;++i){
+                progress.step(i);
                 const bool optional=i==11;
                 if(!readBinaryFile(cachedShaderDir+"/wave"+stages[i]+".dxil",ptDxil)){
                     if(optional) continue;
@@ -3598,7 +3601,7 @@ struct RtxEngine::Impl {
     OidnBackend oidn;
     std::string cachedShaderDir;
     bool oidnInitTried = false;
-    bool oidnAuxDirty = true;
+    std::atomic<bool> oidnAuxDirty{true};
     uint32_t nextCpuOidnTarget = 16u;
 
     // Detected DXR GPU info (model name, vendor/device ID, RTX series, FG HW cap)
@@ -3640,7 +3643,9 @@ struct RtxEngine::Impl {
     float compDepthJitterY = 0.0f;
 
     // Accumulation state
-    uint32_t sampleIdx = 0;
+    // Maya polls the sample count and can invalidate accumulation while
+    // the background renderer is finishing a previous light state.
+    std::atomic<uint32_t> sampleIdx{0};
     float lastViewProj[16] = {};
     float lastSkyTint[3] = {};
     float lastSkyInt = -1.0f;
@@ -4189,7 +4194,7 @@ struct RtxEngine::Impl {
         return true;
     }
 
-    bool init(const std::string& shaderDir) {
+    bool init(const std::string& shaderDir, ShaderProgress& progress) {
         if (available) return true;
         err.clear();
 
@@ -4282,6 +4287,7 @@ struct RtxEngine::Impl {
         if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&descHeap)))) { err = "CreateDescriptorHeap failed"; return false; }
         descSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
+        progress.step(1);
         // Load precompiled DXIL shaders
         std::vector<uint8_t> ptDxil, dnDxil;
         std::string ptPath = shaderDir + "\\rtx_pathtracer.dxil";
@@ -4289,6 +4295,7 @@ struct RtxEngine::Impl {
         if (!readBinaryFile(ptPath, ptDxil)) { err = "Missing shader: " + ptPath; return false; }
         if (!readBinaryFile(dnPath, dnDxil)) { err = "Missing shader: " + dnPath; return false; }
 
+        progress.step(2);
         // Path tracer Root Signature:
         //   param 0: CBV b0 (FrameCB)
         //   param 1: DescriptorTable SRV t0..t8 (9)
@@ -4446,6 +4453,7 @@ struct RtxEngine::Impl {
                     D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&wave.probe));
             }
         }
+        progress.step(3);
         // Denoise Root Signature:
         //   param 0: CBV b0
         //   param 1: SRV t0 (input)
@@ -4494,6 +4502,7 @@ struct RtxEngine::Impl {
         dnPsoDesc.CS.BytecodeLength = dnDxil.size();
         if (FAILED(device->CreateComputePipelineState(&dnPsoDesc, IID_PPV_ARGS(&denoisePso)))) { err = "CreateComputePipelineState(DN) failed"; return false; }
 
+        progress.step(4);
         // Persistent upload buffers for CBs & Lights (10 denoise slots: up to 4 spec + 5 diffuse passes)
         if (!createUploadBuffer(nullptr, sizeof(FrameCBData), frameCbBuf)) return false;
         if (!createUploadBuffer(nullptr, sizeof(DenoiseCBData) * 16, denoiseCbBuf)) return false;
@@ -4612,8 +4621,10 @@ struct RtxEngine::Impl {
         oidnInitTried = false;
 
         // Optional: initialize NVIDIA DLSS 4.5+ Super Resolution & Ray Reconstruction (2nd-Gen Transformer)
+        progress.step(5);
         dlss.init(device.Get(), shaderDir);
         // Optional: query NVIDIA DLSS Frame Generation (DLSS 3 / DLSS 4 & 4.5 Multi Frame Generation) capabilities
+        progress.step(6);
         dlssFg.init(device.Get(), dlss.ngxInited, gpuInfo, shaderDir);
 
         available = true;
@@ -8229,6 +8240,15 @@ struct RtxEngine::Impl {
         SharedTexSlot* zcDepthSlot = nullptr;
         SharedTexSlot* zcVolSlot = nullptr;
         bool wantZeroCopy = (outInterop != nullptr) && !useOidn && ensureInteropFence();
+        if (wantZeroCopy && params.asyncZeroCopyPingPong) {
+            // A GL flush submits a release, but does not guarantee completion.
+            // Avoid a DX wait on Maya's display queue while the UI may be
+            // draining DX work. Use readback for this frame only.
+            const auto released = pendingGlInteropFenceVal.load(std::memory_order_acquire);
+            if (released && interopFence->GetCompletedValue() < released) {
+                wantZeroCopy = false;
+            }
+        }
         bool wantZeroCopyFg = false;
         uint32_t zcFgSlotCount = 0u;
         if (wantZeroCopy) {
@@ -9277,7 +9297,12 @@ RtxEngine::~RtxEngine() {
     m_impl = nullptr;
 }
 
-bool RtxEngine::initialize(const std::string& shaderDir) { return m_impl->init(shaderDir); }
+bool RtxEngine::initialize(const std::string& shaderDir, ShaderProgress* liveProgress) {
+    if (m_impl->available) return true;
+    if (liveProgress) return m_impl->init(shaderDir, *liveProgress);
+    ShaderProgress progress(ShaderProgress::Task::Preview);
+    return m_impl->init(shaderDir, progress);
+}
 void RtxEngine::shutdown() { if (m_impl) m_impl->shutdown(); }
 bool RtxEngine::isAvailable() const { return m_impl && m_impl->available; }
 const std::string& RtxEngine::lastError() const { return m_impl->err; }
@@ -10096,7 +10121,9 @@ bool RtxEngine::evaluateViewerCompositedFrameGen(
     }
     return true;
 }
-uint32_t RtxEngine::sampleCount() const { return m_impl ? m_impl->sampleIdx : 0u; }
+uint32_t RtxEngine::sampleCount() const {
+    return m_impl ? m_impl->sampleIdx.load(std::memory_order_relaxed) : 0u;
+}
 
 bool RtxEngine::isZeroCopyInteropSupported() const {
     return m_impl && m_impl->available && !m_impl->interopFailed && m_impl->ensureInteropFence();

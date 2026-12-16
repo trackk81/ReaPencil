@@ -377,8 +377,9 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
     log<<"starting DX12"<<std::endl;
     RtxEngine engine;
     auto require=[&](bool ok){if(!ok)throw std::runtime_error("Renderer: "+engine.lastError());};
+    ShaderProgress shaderProgress(ShaderProgress::Task::Live);
     auto pending=std::async(std::launch::async,[&]{
-        return engine.initialize(shaderDir);
+        return engine.initialize(shaderDir,&shaderProgress);
     });
     auto loading=Clock::now();
     while(pending.wait_for(std::chrono::milliseconds(80))!=std::future_status::ready){
@@ -425,7 +426,9 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         viewLutStamp=std::filesystem::last_write_time(dir/"viewLut",ec);
     }
     auto nextDefaultsCheck=Clock::now()+std::chrono::seconds(1);
-    Display display(viewport,engine,w,h);
+    Display display(viewport,engine,w,h,shaderProgress);
+    shaderProgress.close();
+    SetWindowTextW(hwnd,L"ReaPencil Live  |  Loading scene");
     display.acescg=acescg;
     ViewLut viewLut;
     if(loadViewLutFile(dir/"viewLut",viewLut)){
@@ -1747,13 +1750,16 @@ int WINAPI wWinMain(HINSTANCE app,HINSTANCE,PWSTR,int){
         UINT w=std::stoul(args[4]),h=std::stoul(args[5]);
         sceneRate=std::stod(args[6]);
         if(!w||!h||w>16384||h>16384||last<first||last>10000000)return 2;
-        bool test=false,acescg=false;
+        bool test=false,acescg=false,english=false;
         for(int i=7;i<n;++i){
             if(!wcscmp(args[i],L"compareInk"))compareInk=lines=test=true;
             if(!wcscmp(args[i],L"test"))test=true;
             if(!wcscmp(args[i],L"acescg"))acescg=true;
+            if(!wcscmp(args[i],L"en"))english=true;
         }
         LocalFree(args);
+        ShaderProgress::configure(test ? ShaderProgress::Language::Off :
+            english ? ShaderProgress::Language::English : ShaderProgress::Language::Korean);
         run(app,dir,w,h,test,acescg,log);
         return 0;
     }catch(const std::exception& e){log<<"ERROR "<<e.what()<<std::endl;return 1;}

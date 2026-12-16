@@ -1370,6 +1370,7 @@ def mark_dirty(*_):
 
 
 _last_proxy_sync_time = None
+_last_edit_time = None
 
 
 def _invalidate_shadows_playback():
@@ -1425,6 +1426,21 @@ def _on_playback_mode_changed(state=None, *_):
         _schedule_vp_refresh(16)
 
 
+def _same_time_light_edit(is_playing):
+    """Maya can emit timeChanged again at the same frame on manipulator release."""
+    global _last_edit_time
+    previous = _last_edit_time
+    _last_edit_time = None
+    if is_playing:
+        return False
+    try:
+        _last_edit_time = float(cmds.currentTime(q=True))
+    except (RuntimeError, TypeError, ValueError, AttributeError):
+        return False
+    return (previous == _last_edit_time and not _animated_sg_inputs
+            and not _last_proxy_sig and _directional_light_selection())
+
+
 def _on_time_changed(*_):
     # Only re-sync proxy assets when the timeline frame actually changed AND animated proxies exist
     global _last_proxy_sync_time
@@ -1438,6 +1454,9 @@ def _on_time_changed(*_):
         is_playing = bool(cmds.play(q=True, state=True))
     except Exception:
         is_playing = False
+    if _same_time_light_edit(is_playing):
+        _schedule_vp_refresh(16)
+        return
     try:
         # Maya does not send kAttributeSet for every evaluated animation key.
         # Reuse the graph traversal so static materials cost nothing per frame.
@@ -1688,9 +1707,44 @@ def _install_live_drag():
     app.installEventFilter(_drag_filter)
 
 
+def _directional_light_selection():
+    """Only skip the geometry reset for standalone directional light transforms."""
+    try:
+        selection = cmds.ls(selection=True, long=True) or ()
+        if not selection:
+            return False
+        for node in selection:
+            if cmds.nodeType(node) == 'directionalLight':
+                parents = cmds.listRelatives(node, parent=True, fullPath=True) or ()
+                if len(parents) != 1:
+                    return False
+                node = parents[0]
+            if cmds.nodeType(node) != 'transform':
+                return False
+            children = cmds.listRelatives(node, children=True, fullPath=True) or ()
+            if not children or any(cmds.nodeType(child) != 'directionalLight' for child in children):
+                return False
+            # An animated light can also drive a constraint, mesh or utility.
+            # Ignore only set membership and non-evaluating message links.
+            links = cmds.listConnections(node, source=False, destination=True,
+                                         connections=True, plugs=True) or ()
+            for plug in links[::2]:
+                attr = plug.partition('.')[2].split('[', 1)[0]
+                if attr not in ('instObjGroups', 'message'):
+                    return False
+        return True
+    except (RuntimeError, ValueError, TypeError):
+        return False
+
+
 def _on_drag_release_shadows(*_):
-    """Reset shadows/RTX on 3D viewport drag release, but ignore drags inside Hypershade / Node Editor."""
+    """Let the next frame sample light transforms without waiting for the GPU."""
     if _is_non_viewport_editor_focused():
+        return
+    if _directional_light_selection():
+        # Both the VP shadow direction and RTX light hash are evaluated each
+        # frame. Keep the scene generation and the displayed texture intact.
+        _schedule_vp_refresh(16)
         return
     _invalidate_shadows()
 
@@ -1729,6 +1783,8 @@ def release_idle_gpu(*, keep_cpu_cache=False):
 
 def release_gpu(*_, keep_cpu_cache=False):
     """Release all GPU textures, shadow map, shaders, and caches (e.g. renderer switch / scene change)."""
+    global _last_edit_time
+    _last_edit_time = None
     global _dirty, _watchers_stale, _next_tex_id, _next_udim_id, _tex_revision, _all_sgs_dirty, _geom_dirty, _last_include_maya_std, _sky_dirty
     global _last_proxy_sig, _scene_extras_synced, _active_udim_tile
     _stop_rtx_fg_timer()
@@ -2637,6 +2693,9 @@ def _bind_abi(lib):
             c.c_void_p, c.c_int, c.c_int,
         ]
         lib.rp_toon_decode_u8_rgba.restype = None
+    if hasattr(lib, 'rp_toon_shader_progress'):
+        lib.rp_toon_shader_progress.argtypes = [c.c_int]
+        lib.rp_toon_shader_progress.restype = None
     if hasattr(lib, 'rp_toon_preinit_rtx_async'):
         lib.rp_toon_preinit_rtx_async.argtypes = [c.c_char_p]
         lib.rp_toon_preinit_rtx_async.restype = None
@@ -2744,6 +2803,9 @@ def register():
         cmds.pluginInfo(_plugin, e=True, autoload=False)
         lib = c.CDLL(str(mll))
         _bind_abi(lib)
+        if hasattr(lib, 'rp_toon_shader_progress'):
+            from . import i18n
+            lib.rp_toon_shader_progress(0 if cmds.about(batch=True) else 2 if i18n.language() == 'en' else 1)
         lib.rp_toon_set_shader(str(shader).encode('utf-8'))
         lib.rp_toon_set_enabled(int(enabled()))
         lib.rp_toon_set_shadows_enabled(int(shadows_enabled()))
@@ -2769,6 +2831,8 @@ def register():
 
 
 def unregister():
+    global _last_edit_time
+    _last_edit_time = None
     from . import post_animation
     post_animation.uninstall()
     import sys
@@ -12563,7 +12627,9 @@ def _sync_scene(force=False):
 
     # Kick off DX12 + DXR PSO + DLSS-RR initialization on a background C++ thread immediately so it
     # overlaps with Python texture decoding and shader-graph extraction (~1.6s saved on initial switch!).
-    if _library is not None and rtx_enabled() and hasattr(_library, 'rp_toon_preinit_rtx_async'):
+    # A standalone Live capture exports data. Its EXE owns the GPU setup.
+    # An active Preview can still initialize on demand in its render override.
+    if _live_owner is None and _library is not None and rtx_enabled() and hasattr(_library, 'rp_toon_preinit_rtx_async'):
         _library.rp_toon_preinit_rtx_async(None)
 
     # ULTRA-FAST MATERIAL-ONLY PATH (<0.3ms scalar / <2ms ramp Python + zero-stall C++):

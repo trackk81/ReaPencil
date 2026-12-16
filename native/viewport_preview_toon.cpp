@@ -96,6 +96,7 @@
 
 #include "gpu_ink.h"
 #include "proxy_mesh.h"
+#include "shader_progress.h"
 
 using namespace MHWRender;
 
@@ -1005,6 +1006,7 @@ static unsigned gLastRtxSyncFrame = 0u;
 static uint64_t gLastRtxSyncSelHash = 0ull;
 static uint64_t gLastRtxSyncSelTransformHash = 0ull;
 static bool gSelJustChangedThisFrame = false;
+static bool gDirectionalLightSelected = false;
 static std::chrono::steady_clock::time_point gLastSelChangeTime;
 static std::chrono::steady_clock::time_point gPostProcessLastEditTime;
 static bool gInPostProcessEditThisFrame = false;
@@ -2204,23 +2206,41 @@ struct RtxAsyncCompleted {
 };
 
 class RtxAsyncRunner {
+    void ensureStartedLocked() {
+        if (m_started) return;
+        m_stop = false;
+        m_thread = std::thread([this]() { workerLoop(); });
+        m_started = true;
+    }
+
+    bool slotFreeLocked() const {
+        return !m_busy && !m_hasPending && !m_hasCompleted;
+    }
+
 public:
     void ensureStarted() {
         std::lock_guard<std::mutex> lk(m_mtx);
-        if (m_started) return;
-        m_stop = false;
-        m_started = true;
-        m_thread = std::thread([this]() { workerLoop(); });
+        ensureStartedLocked();
     }
 
-    void submitLatest(RtxAsyncJob&& job) {
-        ensureStarted();
+    // The displayed GL texture owns one interop slot. The worker owns
+    // the other one until the viewport consumes the finished frame.
+    bool canSubmit() {
+        std::unique_lock<std::mutex> lk(m_mtx, std::try_to_lock);
+        return lk && slotFreeLocked();
+    }
+
+    bool trySubmit(RtxAsyncJob&& job) {
         {
-            std::lock_guard<std::mutex> lk(m_mtx);
+            std::unique_lock<std::mutex> lk(m_mtx, std::try_to_lock);
+            if (!lk || !slotFreeLocked()) return false;
+            ensureStartedLocked();
+            if (m_stop) return false;
             m_pending = std::move(job);
             m_hasPending = true;
         }
         m_cv.notify_one();
+        return true;
     }
 
     bool tryConsumeCompleted(RtxAsyncCompleted& out) {
@@ -2593,7 +2613,8 @@ static void updateRtxLightLinkMasks() {
     uint64_t curLightsHash = static_cast<uint64_t>(gPbrLightCount) * 0x9e3779b97f4a7c15ULL;
     for (int li = 0; li < gPbrLightCount; ++li) {
         if (gPbrLights[li].dagPath.isValid()) {
-            const char* s = gPbrLights[li].dagPath.fullPathName().asChar();
+            const MString path = gPbrLights[li].dagPath.fullPathName();
+            const char* s = path.asChar();
             uint64_t h = 1469598103934665603ULL;
             for (; *s; ++s) { h ^= static_cast<unsigned char>(*s); h *= 1099511628211ULL; }
             curLightsHash ^= h + 0x9e3779b97f4a7c15ULL + (curLightsHash << 6) + (curLightsHash >> 2);
@@ -4671,6 +4692,8 @@ static bool syncBucketsToGpu() {
     if (!shaderMgr || gShaderPath.empty()) return false;
     MString shaderMPath = utf8ToMString(gShaderPath);
 
+    using reatoon_rtx::ShaderProgress;
+    ShaderProgress progress(ShaderProgress::Task::Viewport, !gToonShader);
     if (!gShadowShader) {
         gShadowShader = shaderMgr->getEffectsFileShader(
             shaderMPath, "ShadowDepth", nullptr, 0, true, shadowPreDraw, shadowPostDraw);
@@ -4701,6 +4724,7 @@ static bool syncBucketsToGpu() {
         }
         return true;
     }
+    progress.step(1);
     bool pendingAllPbr = !gPendingBuckets.empty();
     for (const auto& pb : gPendingBuckets) {
         if (pb && pb->params.toonMode != 2) { pendingAllPbr = false; break; }
@@ -4710,6 +4734,7 @@ static bool syncBucketsToGpu() {
         uploadTextures();
     }
 
+    progress.step(2);
     if (!gToonShader) {
         gToonShader = shaderMgr->getEffectsFileShader(
             shaderMPath, "Main", nullptr, 0, true, toonSinglePreDraw, toonPostDraw);
@@ -4722,6 +4747,7 @@ static bool syncBucketsToGpu() {
         gToonShader->setIsTransparent(false);
         bindAnisoSamplersOnce(gToonShader);
     }
+    progress.close();
 
     gActiveBuckets.clear();
     gActiveOpaqueToonObjects.clear();
@@ -11570,6 +11596,7 @@ static bool syncRtxSceneFromMaya(
     // and stationary idle refine: skips 8,500+ mesh visHash/staticHash/dynCpu loops whenever nothing moved!
     gRtxMatChangedThisFrame = false;
     gSelJustChangedThisFrame = false;
+    gDirectionalLightSelected = false;
     uint64_t curSelHash = 0ull;
     uint64_t curSelTransformHash = 0ull;
     bool selHasLargeGroup = false;
@@ -11623,12 +11650,14 @@ static bool syncRtxSceneFromMaya(
                 // Ignore pure camera/light/locator/curve selections on stationary frames
                 if (sp.node().hasFn(MFn::kCamera) || sp.node().hasFn(MFn::kLight) ||
                     sp.node().hasFn(MFn::kLocator) || sp.node().hasFn(MFn::kNurbsCurve)) {
+                    if (sp.node().hasFn(MFn::kDirectionalLight)) gDirectionalLightSelected = true;
                     continue;
                 }
                 if (sp.node().hasFn(MFn::kTransform)) {
                     MDagPath sh = sp;
                     if (sh.extendToShape() && (sh.node().hasFn(MFn::kCamera) || sh.node().hasFn(MFn::kLight) ||
                         sh.node().hasFn(MFn::kLocator) || sh.node().hasFn(MFn::kNurbsCurve))) {
+                        if (sh.node().hasFn(MFn::kDirectionalLight)) gDirectionalLightSelected = true;
                         continue;
                     }
                 }
@@ -14489,7 +14518,11 @@ public:
             // Stationary physical DOF and animated post DOF use different
             // depth/color layouts. Avoid GL imported textures on idle lens
             // updates, including background refinements after a camera switch.
-            const bool allowInterop = gGlInterop.isAvailable() && (isPlaying || !gFrameDof.enabled);
+            // Light manipulator repaints can reuse the displayed GL texture
+            // while a new DX frame is still being rendered. Keep the two
+            // queues independent through the drag, release and refinement.
+            const bool allowInterop = (isPlaying || (!gFrameDof.enabled && !gDirectionalLightSelected))
+                                      && gGlInterop.isAvailable();
             const bool wantHybridAsync = !purePostOrSelReuse
                                       && (gRtxOrbitBoostMode == 2u)
                                       && isInteractive
@@ -14571,7 +14604,7 @@ public:
                         break;
                     }
                 }
-                if (camMoved || !gRtxAsync.isBusy()) {
+                if (gRtxAsync.canSubmit()) {
                     RtxAsyncJob job;
                     job.fp = fp;
                     job.lights = std::move(rtxLights);
@@ -14673,10 +14706,14 @@ public:
                     }
                 }
 
-                const uint32_t curSppNow = consumedFresh ? asyncDone.sampleCount : gRtxEngine.sampleCount();
+                // Read worker-owned accumulation only while idle. While a job
+                // is outstanding the async poll redraws with the latest inputs.
+                const bool canSubmit = gRtxAsync.canSubmit();
+                const uint32_t curSppNow = consumedFresh ? asyncDone.sampleCount :
+                    (canSubmit ? gRtxEngine.sampleCount() : 0u);
                 const bool needAsyncWork = stateHashMismatch || gRtxLastFrameHalfRes || gRtxLastFrameReprojected ||
                                            (curSppNow < effTargetSamples);
-                if (needAsyncWork && !gRtxPendingMatUpload && (stateHashMismatch || !gRtxAsync.isBusy())) {
+                if (needAsyncWork && !gRtxPendingMatUpload && canSubmit) {
                     // Flush any pending GL->DX12 interop signal cleanly before launching background DX12 worker
                     gGlInterop.flushPendingSignal();
                     gGlInterop.flushFgHoldSignal();
@@ -14756,6 +14793,14 @@ public:
                     fp.asyncHoldVolGen = prev.textures.volFog.generation;
                 } else {
                     prev.textures.valid = false;
+                }
+                // A reset can move an edit from async to synchronous rendering.
+                // A cached repaint can still be sampling the last displayed slot.
+                if (!isPlaying && tryZeroCopy) {
+                    fp.asyncZeroCopyPingPong = true;
+                    fp.asyncHoldColorGen = gRtxActiveColorGen;
+                    fp.asyncHoldDepthGen = gRtxActiveDepthGen;
+                    fp.asyncHoldVolGen = gRtxActiveVolGen;
                 }
                 if (!gRtxEngine.renderFrame(
                         fp, rtxLights,
@@ -17935,7 +17980,16 @@ public:
         gGlInterop.flushPendingSignal();
         if (gHasPendingDecoupledJob) {
             gHasPendingDecoupledJob = false;
-            gRtxAsync.submitLatest(std::move(gPendingDecoupledJob));
+            gGlInterop.flushFgHoldSignal();
+            // Cleanup may run without a current GL context. In that case
+            // leave the signal pending for the next GL draw.
+            const bool glStillReading = gGlInterop.pendingGlSignalVal || gGlInterop.fgHoldNumTexs;
+            if (glStillReading || !gRtxAsync.trySubmit(std::move(gPendingDecoupledJob))) {
+                // The poll scheduled in the composite pass will retry with
+                // current lights, camera and GL generations on the next draw.
+                gRtxLastStateHashDirty = true;
+                gPendingDecoupledJob = {};
+            }
         }
         auto now = std::chrono::steady_clock::now();
         gFrameProf.overrideTotalMs = std::chrono::duration<double, std::milli>(now - gFrameProf.frameStart).count();
@@ -19445,6 +19499,13 @@ static ToonBucket* getEditableBucket() {
 
 static bool isMaterialParamsNonOpaque(const MaterialParams& p) {
     return (p.pbrScalarOpacity < 0.995f) || (p.opacityTexId >= 0);
+}
+
+// Called from the Maya UI thread only. Render threads read the snapshot.
+extern "C" __declspec(dllexport) void rp_toon_shader_progress(int language) {
+    using UI = reatoon_rtx::ShaderProgress;
+    UI::configure(language == 0 || MGlobal::mayaState()!=MGlobal::kInteractive
+        ? UI::Language::Off : language == 2 ? UI::Language::English : UI::Language::Korean);
 }
 
 extern "C" __declspec(dllexport) void rp_toon_preinit_rtx_async(const char* shaderDir) {

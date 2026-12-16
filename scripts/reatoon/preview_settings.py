@@ -473,8 +473,8 @@ def show():
                        changeCommand=lambda *_: toon_viewport.set_wave_playback(
                            cmds.optionMenuGrp(wave, query=True, select=True) - 1))
     cmds.text(label=label(
-        'Experimental, 1 sample per frame. First playback may pause for several minutes to compile. Extra VRAM required. ReSTIR may introduce ghosting or brightness shifts.',
-        'Wavefront는 프레임당 1샘플 재생용 실험 기능입니다. 첫 재생 시 컴파일로 수분간 멈출 수 있고 VRAM을 추가 사용합니다. ReSTIR에서 잔상이나 밝기 차이가 생길 수 있습니다.'),
+        'Experimental, 1 sample per frame. A popup tracks shader setup, which may take a few minutes. Extra VRAM required. ReSTIR may introduce ghosting or brightness shifts.',
+        'Wavefront는 프레임당 1샘플 재생용 실험 기능입니다. 추가 VRAM이 필요하며 첫 재생 시 셰이더 준비 창이 몇 분간 표시될 수 있습니다. ReSTIR에서 잔상이나 밝기 차이가 생길 수 있습니다.'),
         align='left', wordWrap=True, height=58)
     cmds.checkBox('reaPencilPlaybackOverlapControl',
                   label=label('Overlap RTX playback (1 frame delay)', 'RTX 병렬 재생 (화면 1프레임 지연)'),
