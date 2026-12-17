@@ -110,9 +110,56 @@ struct RtxMaterial {
     float thinFilmIOR;       // Arnold thinFilmIOR (default 1.5)
     float transDispersion;   // Arnold transmissionDispersion (Abbe number Vd; 0 = disabled)
     float pad2;
-    float pad3;
+    int32_t oslBindingIdx = -1;   // Index into gOslBindings (-1 = none)
 };
 static_assert(sizeof(RtxMaterial) == 256, "RtxMaterial size mismatch");
+
+// General Arnold OSL GPU VM bytecode / probe / stage / binding structs (must match rtx_osl_eval.hlsl)
+struct RtxOslInstr {
+    uint32_t opDst;
+    uint32_t a;
+    uint32_t b;
+    uint32_t c;
+};
+static_assert(sizeof(RtxOslInstr) == 16, "RtxOslInstr size mismatch");
+
+struct RtxOslProbe {
+    uint32_t type;             // 0=AO, 1=Curvature
+    uint32_t flags;            // AO: bit0=customN, bit1=invertN, bit2=selfOnly | Curv: bits0..1=out, bit2=selfOnly
+    uint32_t samples;
+    uint32_t targetParamSlot;
+    float param0[4];
+    float param1[4];
+    float colorWhite[4];
+    float colorBlack[4];
+};
+static_assert(sizeof(RtxOslProbe) == 80, "RtxOslProbe size mismatch");
+
+struct RtxOslStage {
+    uint32_t instrStart;
+    uint32_t instrCount;
+    uint32_t constStart;
+    uint32_t paramStart;
+    uint32_t probeStart;
+    uint32_t probeCount;
+    uint32_t mode;             // 0=channelDriver, 1=mixEmissiveOverlay, 2=mixLitOverlay
+    uint32_t flags;            // bit0=normalIsWorldSpace, bit1=mixUsesLum
+    uint32_t outRegs0;
+    uint32_t outRegs1;
+    uint32_t busInPacked0;
+    uint32_t busInPacked1;
+    float overlayColor[4];
+    float overlayPbr[4];
+};
+static_assert(sizeof(RtxOslStage) == 80, "RtxOslStage size mismatch");
+
+struct RtxOslBinding {
+    uint32_t stageStart;
+    uint32_t stageCount;
+    uint32_t flags;
+    uint32_t pad;
+};
+static_assert(sizeof(RtxOslBinding) == 16, "RtxOslBinding size mismatch");
 
 struct RtxWorldProjLayer {
     float worldToProjUv[16]; // row-major 4x4 (place3dTexture worldInverseMatrix * planar * optional p2d)
@@ -543,6 +590,16 @@ public:
     void uploadToonData(const RtxToonData* data, uint32_t count);
     void uploadMeshLightTris(const RtxMeshLightTri* tris, uint32_t count);
     void uploadUdimTables(const RtxUdimSet* sets, uint32_t setCount, const int32_t* tileMap, uint32_t tileMapCount);
+    void uploadOslData(
+        const RtxOslInstr* instrs, uint32_t instrCount,
+        const float* consts4, uint32_t constCount,
+        const float* params4, uint32_t paramCount,
+        const RtxOslProbe* probes, uint32_t probeCount,
+        const RtxOslStage* stages, uint32_t stageCount,
+        const RtxOslBinding* bindings, uint32_t bindingCount
+    );
+    void uploadObjectTransforms(const float* invWorld3x4, const float* toWorld3x4, uint32_t objCount);
+    void setOslJitDxil(const uint8_t* dxil, size_t dxilSize, uint64_t jitKey);
     void resetAccumulation();
     void resetSamplesOnly();
     void resetFrameGen();

@@ -152,10 +152,24 @@ constexpr uint32_t kDescUdimSets = 44;
 constexpr uint32_t kDescUdimTileMap = 45;
 constexpr uint32_t kDescPrevDynVertices = 46;
 constexpr uint32_t kDescPrevInstanceWorld = 47;
-constexpr uint32_t kDescSrvMotionVec = 48;
-constexpr uint32_t kDescSrvVolHistory = 49;
-constexpr uint32_t kDescSrvPrevNormDepth = 50;
-constexpr uint32_t kDescBindlessBase = 56;
+constexpr uint32_t kDescSrvOslBaseLit = 48;
+constexpr uint32_t kDescSrvOslNormRough = 49;
+constexpr uint32_t kDescSrvOslEmitMetal = 50;
+constexpr uint32_t kDescSrvMotionVec = 51;
+constexpr uint32_t kDescSrvVolHistory = 52;
+constexpr uint32_t kDescSrvPrevNormDepth = 53;
+constexpr uint32_t kDescOslInstrs = 56;
+constexpr uint32_t kDescOslConsts = 57;
+constexpr uint32_t kDescOslParams = 58;
+constexpr uint32_t kDescOslProbes = 59;
+constexpr uint32_t kDescOslStages = 60;
+constexpr uint32_t kDescOslBindings = 61;
+constexpr uint32_t kDescObjInvWorld = 62;
+constexpr uint32_t kDescObjToWorld = 63;
+constexpr uint32_t kDescOslUavBaseLit = 64;
+constexpr uint32_t kDescOslUavNormRough = 65;
+constexpr uint32_t kDescOslUavEmitMetal = 66;
+constexpr uint32_t kDescBindlessBase = 72;
 constexpr uint32_t kDescHeapSize = kDescBindlessBase + kMaxBindlessTextures;
 
 struct alignas(256) FrameCBData {
@@ -231,6 +245,8 @@ struct alignas(256) FrameCBData {
     float revDepthProjCoeffs[4];
     uint32_t hasRevDepthCoeffs;
     float camRayOrigin[3];
+    uint32_t displayWidth;
+    uint32_t displayHeight;
 };
 
 inline float haltonSeq(uint32_t index, uint32_t base) {
@@ -3594,6 +3610,10 @@ struct RtxEngine::Impl {
     }
     ComPtr<ID3D12RootSignature> denoiseRootSig;
     ComPtr<ID3D12PipelineState> denoisePso;
+    ComPtr<ID3D12RootSignature> oslRootSig;
+    ComPtr<ID3D12PipelineState> oslPso;
+    ComPtr<ID3D12PipelineState> oslJitPso;
+    uint64_t oslJitKey = 0ull;
 
     // Constant & Light buffers (UPLOAD heap, persistently mapped)
     ComPtr<ID3D12Resource> frameCbBuf;
@@ -3619,6 +3639,34 @@ struct RtxEngine::Impl {
     ComPtr<ID3D12Resource> udimTileMapBuf;
     uint8_t* udimTileMapBufPtr = nullptr;
     uint64_t lastUdimTableHash = 0;
+
+    // General GPU OSL VM & per-object transform buffers (UPLOAD heap, dynamically grown)
+    ComPtr<ID3D12Resource> oslInstrBuf;
+    uint8_t* oslInstrPtr = nullptr;
+    uint32_t oslInstrCap = 0;
+    ComPtr<ID3D12Resource> oslConstBuf;
+    uint8_t* oslConstPtr = nullptr;
+    uint32_t oslConstCap = 0;
+    ComPtr<ID3D12Resource> oslParamBuf;
+    uint8_t* oslParamPtr = nullptr;
+    uint32_t oslParamCap = 0;
+    ComPtr<ID3D12Resource> oslProbeBuf;
+    uint8_t* oslProbePtr = nullptr;
+    uint32_t oslProbeCap = 0;
+    ComPtr<ID3D12Resource> oslStageBuf;
+    uint8_t* oslStagePtr = nullptr;
+    uint32_t oslStageCap = 0;
+    ComPtr<ID3D12Resource> oslBindingBuf;
+    uint8_t* oslBindingPtr = nullptr;
+    uint32_t oslBindingCap = 0;
+    uint32_t oslBindingCount = 0;
+    uint64_t lastOslDataHash = 0;
+    ComPtr<ID3D12Resource> objInvWorldBuf;
+    float* objInvWorldPtr = nullptr;
+    ComPtr<ID3D12Resource> objToWorldBuf;
+    float* objToWorldPtr = nullptr;
+    uint32_t objTransformCap = 0;
+    uint64_t lastObjTransformHash = 0;
 
     // Scene geometry & BVH (Static + Dynamic ALLOW_UPDATE BLASes)
     struct DynBlasRecord {
@@ -3792,7 +3840,11 @@ struct RtxEngine::Impl {
         ComPtr<ID3D12Resource> volPongTex;       // RGBA16F
         ComPtr<ID3D12Resource> volHistoryTex;    // RGBA16F (previous-frame pre-spatial temporal volFog history, SRV at rest)
         ComPtr<ID3D12Resource> prevNormDepthTex; // RGBA32F (previous-frame normal + linearDepth for disocclusion, SRV at rest)
+        ComPtr<ID3D12Resource> oslBaseLitTex;    // RGBA16F (rgb=baseColor, a=litScale or <0 if non-OSL; UAV at rest)
+        ComPtr<ID3D12Resource> oslNormRoughTex;  // RGBA16F (xyz=shadingNormal, w=roughness; UAV at rest)
+        ComPtr<ID3D12Resource> oslEmitMetalTex;  // RGBA16F (rgb=emission, a=metalness; UAV at rest)
         bool hasVolHistory = false;
+        bool oslValid = false;
         ComPtr<ID3D12Resource> colorReadback;
         ComPtr<ID3D12Resource> depthReadback;
         ComPtr<ID3D12Resource> albedoReadback;
@@ -3817,6 +3869,8 @@ struct RtxEngine::Impl {
             pingTex.Reset(); pongTex.Reset(); specPingTex.Reset(); specPongTex.Reset();
             accumVolTex.Reset(); volPingTex.Reset(); volPongTex.Reset();
             volHistoryTex.Reset(); prevNormDepthTex.Reset(); hasVolHistory = false;
+            oslBaseLitTex.Reset(); oslNormRoughTex.Reset(); oslEmitMetalTex.Reset();
+            oslValid = false;
             colorReadback.Reset(); depthReadback.Reset();
             albedoReadback.Reset(); normDepthReadback.Reset(); volReadback.Reset();
             colorRowPitch = depthRowPitch = normDepthRowPitch = 0;
@@ -4342,6 +4396,12 @@ struct RtxEngine::Impl {
         writeTexture2DSrv(kDescSrvMotionVec, rt.motionVecTex.Get(), DXGI_FORMAT_R16G16_FLOAT);
         writeTexture2DSrv(kDescSrvVolHistory, rt.volHistoryTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         writeTexture2DSrv(kDescSrvPrevNormDepth, rt.prevNormDepthTex.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT);
+        writeTexture2DSrv(kDescSrvOslBaseLit, rt.oslBaseLitTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        writeTexture2DSrv(kDescSrvOslNormRough, rt.oslNormRoughTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        writeTexture2DSrv(kDescSrvOslEmitMetal, rt.oslEmitMetalTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        writeTexture2DUav(kDescOslUavBaseLit, rt.oslBaseLitTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        writeTexture2DUav(kDescOslUavNormRough, rt.oslNormRoughTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        writeTexture2DUav(kDescOslUavEmitMetal, rt.oslEmitMetalTex.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
     }
 
     bool ensureRenderTargets(uint32_t w, uint32_t h) {
@@ -4403,6 +4463,9 @@ struct RtxEngine::Impl {
         if (!makeRt(DXGI_FORMAT_R32G32B32A32_FLOAT, rt.accumVolTex)) return false;
         if (!makeRt(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.volPingTex)) return false;
         if (!makeRt(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.volPongTex)) return false;
+        if (!makeRt(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.oslBaseLitTex)) return false;
+        if (!makeRt(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.oslNormRoughTex)) return false;
+        if (!makeRt(DXGI_FORMAT_R16G16B16A16_FLOAT, rt.oslEmitMetalTex)) return false;
         auto makeHistoryTex = [&](DXGI_FORMAT fmt, ComPtr<ID3D12Resource>& out) -> bool {
             D3D12_RESOURCE_DESC d = {};
             d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -4585,7 +4648,7 @@ struct RtxEngine::Impl {
 
         D3D12_DESCRIPTOR_RANGE1 rLightLink = {};
         rLightLink.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        rLightLink.NumDescriptors = 10; // t9=gLightLinkMasks .. t16=gUdimTileMap, t17=gPrevDynVertices, t18=gPrevInstanceWorld
+        rLightLink.NumDescriptors = 13; // t9=gLightLinkMasks .. t18=gPrevInstanceWorld, t19..t21=gOsl*
         rLightLink.BaseShaderRegister = 9;
         rLightLink.RegisterSpace = 0;
         rLightLink.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
@@ -4744,6 +4807,63 @@ struct RtxEngine::Impl {
         if (FAILED(fnSerializeRS(&dnRsDesc, &rsBlob, &errBlob))) { err = "Denoise RS serialize failed"; return false; }
         if (FAILED(device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&denoiseRootSig)))) { err = "CreateRootSignature(DN) failed"; return false; }
 
+        // OSL VM Pre-Pass Root Signature (optional):
+        //   param 0: CBV b0 (FrameCB)
+        //   param 1: SRV t0..t4 (gScene, gVertices, gIndices, gTriMatIds, gMaterials)
+        //   param 2: SRV t8 (gInstanceFirstTri)
+        //   param 3: SRV t9..t16 (gOslInstrs..gObjToWorld)
+        //   param 4: SRV t0..space1 (bindless textures)
+        //   param 5: UAV u0..u2 (gOslOutBaseLit, gOslOutNormRough, gOslOutEmitMetal)
+        std::vector<uint8_t> oslDxil;
+        const bool hasOslDxil = readBinaryFile(shaderDir + "\\rtx_osl_eval.dxil", oslDxil) && !oslDxil.empty();
+        if (hasOslDxil) {
+            D3D12_DESCRIPTOR_RANGE1 rOslScene = {};
+            rOslScene.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            rOslScene.NumDescriptors = 5;
+            rOslScene.BaseShaderRegister = 0;
+            rOslScene.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+
+            D3D12_DESCRIPTOR_RANGE1 rOslInst = {};
+            rOslInst.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            rOslInst.NumDescriptors = 1;
+            rOslInst.BaseShaderRegister = 8;
+            rOslInst.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+
+            D3D12_DESCRIPTOR_RANGE1 rOslData = {};
+            rOslData.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            rOslData.NumDescriptors = 8;
+            rOslData.BaseShaderRegister = 9;
+            rOslData.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+
+            D3D12_DESCRIPTOR_RANGE1 rOslUav = {};
+            rOslUav.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            rOslUav.NumDescriptors = 3;
+            rOslUav.BaseShaderRegister = 0;
+            rOslUav.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+
+            D3D12_ROOT_PARAMETER1 oslParams[6] = {};
+            oslParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+            oslParams[0].Descriptor.ShaderRegister = 0;
+            oslParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            const D3D12_DESCRIPTOR_RANGE1* oslRanges[5] = { &rOslScene, &rOslInst, &rOslData, &rBindless, &rOslUav };
+            for (int i = 0; i < 5; ++i) {
+                oslParams[i + 1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                oslParams[i + 1].DescriptorTable.NumDescriptorRanges = 1;
+                oslParams[i + 1].DescriptorTable.pDescriptorRanges = oslRanges[i];
+                oslParams[i + 1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            }
+            D3D12_VERSIONED_ROOT_SIGNATURE_DESC oslRsDesc = {};
+            oslRsDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+            oslRsDesc.Desc_1_1.NumParameters = 6;
+            oslRsDesc.Desc_1_1.pParameters = oslParams;
+            oslRsDesc.Desc_1_1.NumStaticSamplers = 1;
+            oslRsDesc.Desc_1_1.pStaticSamplers = &samps[0];
+            rsBlob.Reset(); errBlob.Reset();
+            if (SUCCEEDED(fnSerializeRS(&oslRsDesc, &rsBlob, &errBlob))) {
+                device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&oslRootSig));
+            }
+        }
+
         // Compile all DX12 compute PSOs in parallel (heaviest megakernel first so all
         // wavefront & denoise shaders finish concurrently in its shadow).
         {
@@ -4797,6 +4917,15 @@ struct RtxEngine::Impl {
                 dnJob.preloadedDxil = std::move(dnDxil);
                 dnJob.optional = false;
                 jobs.push_back(std::move(dnJob));
+            }
+            if (hasOslDxil && oslRootSig) {
+                PsoCompileJob oslJob;
+                oslJob.label = "rtx_osl_eval";
+                oslJob.rootSig = oslRootSig.Get();
+                oslJob.dst = &oslPso;
+                oslJob.preloadedDxil = std::move(oslDxil);
+                oslJob.optional = true;
+                jobs.push_back(std::move(oslJob));
             }
             compilePsoBatch(jobs);
             if (!jobs[0].ok) {
@@ -4901,6 +5030,42 @@ struct RtxEngine::Impl {
         writeBufferSrv(kDescUdimSets, udimSetBuf.Get(), kMaxUdimSets, sizeof(RtxUdimSet));
         writeBufferSrv(kDescUdimTileMap, udimTileMapBuf.Get(), kMaxUdimTileEntries, sizeof(int32_t));
 
+        // Initial minimal OSL VM & per-object transform buffers so kDescOslInstrs..kDescObjToWorld SRVs are always valid
+        auto initOslBuf = [&](ComPtr<ID3D12Resource>& buf, uint8_t*& ptr, uint32_t& cap, uint32_t initCount, uint32_t elemSize, uint32_t descSlot) {
+            cap = initCount;
+            if (createUploadBuffer(nullptr, static_cast<size_t>(cap) * elemSize, buf)) {
+                D3D12_RANGE z = { 0, 0 };
+                if (SUCCEEDED(buf->Map(0, &z, reinterpret_cast<void**>(&ptr))) && ptr) {
+                    std::memset(ptr, 0, static_cast<size_t>(cap) * elemSize);
+                }
+                writeBufferSrv(descSlot, buf.Get(), cap, elemSize);
+            }
+        };
+        initOslBuf(oslInstrBuf, oslInstrPtr, oslInstrCap, 64u, sizeof(RtxOslInstr), kDescOslInstrs);
+        initOslBuf(oslConstBuf, oslConstPtr, oslConstCap, 64u, sizeof(float) * 4u, kDescOslConsts);
+        initOslBuf(oslParamBuf, oslParamPtr, oslParamCap, 128u, sizeof(float) * 4u, kDescOslParams);
+        initOslBuf(oslProbeBuf, oslProbePtr, oslProbeCap, 16u, sizeof(RtxOslProbe), kDescOslProbes);
+        initOslBuf(oslStageBuf, oslStagePtr, oslStageCap, 16u, sizeof(RtxOslStage), kDescOslStages);
+        initOslBuf(oslBindingBuf, oslBindingPtr, oslBindingCap, 16u, sizeof(RtxOslBinding), kDescOslBindings);
+        objTransformCap = 64u;
+        if (createUploadBuffer(nullptr, static_cast<size_t>(objTransformCap) * 12u * sizeof(float), objInvWorldBuf) &&
+            createUploadBuffer(nullptr, static_cast<size_t>(objTransformCap) * 12u * sizeof(float), objToWorldBuf)) {
+            D3D12_RANGE z = { 0, 0 };
+            objInvWorldBuf->Map(0, &z, reinterpret_cast<void**>(&objInvWorldPtr));
+            objToWorldBuf->Map(0, &z, reinterpret_cast<void**>(&objToWorldPtr));
+            if (objInvWorldPtr && objToWorldPtr) {
+                std::memset(objInvWorldPtr, 0, static_cast<size_t>(objTransformCap) * 12u * sizeof(float));
+                std::memset(objToWorldPtr, 0, static_cast<size_t>(objTransformCap) * 12u * sizeof(float));
+                for (uint32_t oi = 0; oi < objTransformCap; ++oi) {
+                    objInvWorldPtr[oi * 12u + 0u] = objToWorldPtr[oi * 12u + 0u] = 1.0f;
+                    objInvWorldPtr[oi * 12u + 5u] = objToWorldPtr[oi * 12u + 5u] = 1.0f;
+                    objInvWorldPtr[oi * 12u + 10u] = objToWorldPtr[oi * 12u + 10u] = 1.0f;
+                }
+            }
+            writeBufferSrv(kDescObjInvWorld, objInvWorldBuf.Get(), objTransformCap, sizeof(float) * 12u);
+            writeBufferSrv(kDescObjToWorld, objToWorldBuf.Get(), objTransformCap, sizeof(float) * 12u);
+        }
+
         // Create 1x1 white dummy texture & dummy sky buffers so all descriptors are valid immediately
         cmdAlloc->Reset();
         cmdList->Reset(cmdAlloc.Get(), nullptr);
@@ -4976,6 +5141,14 @@ struct RtxEngine::Impl {
         if (meshLightTriBuf && meshLightTriBufPtr) { meshLightTriBuf->Unmap(0, nullptr); meshLightTriBufPtr = nullptr; }
         if (udimSetBuf && udimSetBufPtr) { udimSetBuf->Unmap(0, nullptr); udimSetBufPtr = nullptr; }
         if (udimTileMapBuf && udimTileMapBufPtr) { udimTileMapBuf->Unmap(0, nullptr); udimTileMapBufPtr = nullptr; }
+        if (oslInstrBuf && oslInstrPtr) { oslInstrBuf->Unmap(0, nullptr); oslInstrPtr = nullptr; }
+        if (oslConstBuf && oslConstPtr) { oslConstBuf->Unmap(0, nullptr); oslConstPtr = nullptr; }
+        if (oslParamBuf && oslParamPtr) { oslParamBuf->Unmap(0, nullptr); oslParamPtr = nullptr; }
+        if (oslProbeBuf && oslProbePtr) { oslProbeBuf->Unmap(0, nullptr); oslProbePtr = nullptr; }
+        if (oslStageBuf && oslStagePtr) { oslStageBuf->Unmap(0, nullptr); oslStagePtr = nullptr; }
+        if (oslBindingBuf && oslBindingPtr) { oslBindingBuf->Unmap(0, nullptr); oslBindingPtr = nullptr; }
+        if (objInvWorldBuf && objInvWorldPtr) { objInvWorldBuf->Unmap(0, nullptr); objInvWorldPtr = nullptr; }
+        if (objToWorldBuf && objToWorldPtr) { objToWorldBuf->Unmap(0, nullptr); objToWorldPtr = nullptr; }
         if (dynVbStaging && dynVbStagingPtr) { dynVbStaging->Unmap(0, nullptr); dynVbStagingPtr = nullptr; }
         if (ovVbStaging && ovVbStagingPtr) { ovVbStaging->Unmap(0, nullptr); ovVbStagingPtr = nullptr; }
         if (ovIbStaging && ovIbStagingPtr) { ovIbStaging->Unmap(0, nullptr); ovIbStagingPtr = nullptr; }
@@ -5017,8 +5190,13 @@ struct RtxEngine::Impl {
         frameCbBuf.Reset(); denoiseCbBuf.Reset(); lightBuf.Reset(); lightLinkBuf.Reset(); lightBlockerBuf.Reset(); projLayerBuf.Reset(); toonDataBuf.Reset();
         meshLightTriBuf.Reset(); meshLightTriCap = 0; lastMeshLightTriHash = 0;
         udimSetBuf.Reset(); udimTileMapBuf.Reset(); lastUdimTableHash = 0;
+        oslInstrBuf.Reset(); oslConstBuf.Reset(); oslParamBuf.Reset(); oslProbeBuf.Reset();
+        oslStageBuf.Reset(); oslBindingBuf.Reset(); objInvWorldBuf.Reset(); objToWorldBuf.Reset();
+        oslInstrCap = oslConstCap = oslParamCap = oslProbeCap = oslStageCap = oslBindingCap = oslBindingCount = objTransformCap = 0;
+        lastOslDataHash = lastObjTransformHash = 0;
         wave=Wavefront{};
         ptPso.Reset(); ptRootSig.Reset(); denoisePso.Reset(); denoiseRootSig.Reset();
+        oslPso.Reset(); oslJitPso.Reset(); oslJitKey = 0ull; oslRootSig.Reset();
         descHeap.Reset();
         if (fenceEvent) { CloseHandle(fenceEvent); fenceEvent = nullptr; }
         fgCmdList.Reset(); fgCmdAlloc.Reset();
@@ -6216,6 +6394,8 @@ struct RtxEngine::Impl {
             sampleIdx = 0;
             oidnAuxDirty = true;
             nextCpuOidnTarget = 16u;
+            rtSlots[0].oslValid = false;
+            rtSlots[1].oslValid = false;
             return true;
         }
 
@@ -6258,6 +6438,8 @@ struct RtxEngine::Impl {
         sampleIdx = 0;
         oidnAuxDirty = true;
         nextCpuOidnTarget = 16u;
+        rtSlots[0].oslValid = false;
+        rtSlots[1].oslValid = false;
         return true;
     }
 
@@ -8379,7 +8561,10 @@ struct RtxEngine::Impl {
             std::memcpy(lightBufPtr, lights.data(), lCount * sizeof(RtxLight));
         }
 
-        uint32_t spp = std::max(params.sppThisFrame, 1u);
+        ID3D12PipelineState* activeOslPso = oslJitPso ? oslJitPso.Get() : oslPso.Get();
+        const bool runOslPass = (oslBindingCount > 0u) && (activeOslPso != nullptr) && (oslRootSig != nullptr);
+        const bool dispatchOsl = runOslPass && (sampleIdx < 8u || !rtSlots[activeRtSlot].oslValid);
+        uint32_t spp = dispatchOsl ? 1u : std::max(params.sppThisFrame, 1u);
 
         // Halton(2,3) sub-pixel camera jitter for single-sample interactive DLSS frames;
         // multi-spp static accumulation already jitters per-sample around pixel center!
@@ -8410,6 +8595,8 @@ struct RtxEngine::Impl {
         cb.width = width;
         std::memcpy(cb.skyColorTint, params.skyColorTint, sizeof(cb.skyColorTint));
         cb.height = height;
+        cb.displayWidth = displayWidth;
+        cb.displayHeight = displayHeight;
         cb.sampleIndex = sampleIdx;
         cb.sppThisFrame = spp;
         const bool reducedRays = params.inInteraction && !params.fullPlaybackQuality;
@@ -8466,7 +8653,8 @@ struct RtxEngine::Impl {
                       | (hasAnyVolumeMesh ? 8u : 0u)
                       | (frameHasPrevDyn ? 16u : 0u)
                       | (frameHasPrevOv ? 32u : 0u)
-                      | (frameHasPrevInst ? 64u : 0u);
+                      | (frameHasPrevInst ? 64u : 0u)
+                      | (runOslPass ? 128u : 0u);
         std::memcpy(cb.camRight, params.camRight, sizeof(cb.camRight));
         cb.dofApertureRadius = raytracedDofActive ? std::max(params.dofApertureRadius, 0.0f) : 0.0f;
         std::memcpy(cb.camUp, params.camUp, sizeof(cb.camUp));
@@ -8726,9 +8914,38 @@ struct RtxEngine::Impl {
             }
         }
 
+        RtSlot& rt = rtSlots[activeRtSlot];
+        uint32_t gx = (width + 7u) / 8u;
+        uint32_t gy = (height + 7u) / 8u;
+
+        // 0. Optional General GPU OSL VM Pre-Pass (evaluates arbitrary OSL bytecode + AO/Curvature probes + Dx/Dy into G-buffers)
+        // Refines probes/AA across samples 0..7, then skips oslPso at 0.00ms for all subsequent accumulation samples!
+        if (runOslPass) {
+            if (dispatchOsl) {
+                uint32_t gyOsl = (height + 3u) / 4u;
+                cmdList->SetPipelineState(activeOslPso);
+                cmdList->SetComputeRootSignature(oslRootSig.Get());
+                cmdList->SetComputeRootConstantBufferView(0, frameCbBuf->GetGPUVirtualAddress());
+                cmdList->SetComputeRootDescriptorTable(1, gpuHandle(kDescTlas));
+                cmdList->SetComputeRootDescriptorTable(2, gpuHandle(kDescInstanceFirstTri));
+                cmdList->SetComputeRootDescriptorTable(3, gpuHandle(kDescOslInstrs));
+                cmdList->SetComputeRootDescriptorTable(4, gpuHandle(kDescBindlessBase));
+                cmdList->SetComputeRootDescriptorTable(5, gpuHandle(kDescOslUavBaseLit));
+                cmdList->Dispatch(gx, gyOsl, 1);
+                rt.oslValid = true;
+            }
+
+            D3D12_RESOURCE_BARRIER bOslSrv[3] = {
+                makeTransition(rt.oslBaseLitTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                makeTransition(rt.oslNormRoughTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                makeTransition(rt.oslEmitMetalTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            };
+            cmdList->ResourceBarrier(3u, bOslSrv);
+        }
+
         // 1. Dispatch DXR 1.1 Path Tracer
         cmdList->SetPipelineState(ptPso.Get());
-        const bool useWave=params.waveMode && params.inPlayback && spp==1 && cb.sampleIndex==0 &&
+        const bool useWave = !runOslPass && params.waveMode && params.inPlayback && spp==1 && cb.sampleIndex==0 &&
             prepareWave(width*height);
         cmdList->SetComputeRootSignature(useWave ? wave.root.Get():ptRootSig.Get());
         cmdList->SetComputeRootConstantBufferView(0, frameCbBuf->GetGPUVirtualAddress());
@@ -8737,8 +8954,6 @@ struct RtxEngine::Impl {
         cmdList->SetComputeRootDescriptorTable(3, gpuHandle(kDescBindlessBase));
         cmdList->SetComputeRootDescriptorTable(4, gpuHandle(kDescLightLinkMasks));
 
-        uint32_t gx = (width + 7u) / 8u;
-        uint32_t gy = (height + 7u) / 8u;
         if(useWave) dispatchWave(params,cb,lights,gx,gy);
         else {
             wave.valid=false;
@@ -8749,8 +8964,16 @@ struct RtxEngine::Impl {
             cmdList->Dispatch(gx, gy, 1);
         }
 
+        if (runOslPass) {
+            D3D12_RESOURCE_BARRIER bOslUav[3] = {
+                makeTransition(rt.oslBaseLitTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                makeTransition(rt.oslNormRoughTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                makeTransition(rt.oslEmitMetalTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            };
+            cmdList->ResourceBarrier(3u, bOslUav);
+        }
+
         // Transition PT outputs to SRV for split diffuse/specular denoise (plus motionVecTex when volActive!)
-        RtSlot& rt = rtSlots[activeRtSlot];
         const bool mvAlreadySrv = volActive;
         D3D12_RESOURCE_BARRIER b1[6] = {
             makeTransition(rt.accumTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
@@ -10033,6 +10256,194 @@ void RtxEngine::uploadUdimTables(const RtxUdimSet* sets, uint32_t setCount, cons
     m_impl->oidnAuxDirty = true;
 }
 
+void RtxEngine::uploadOslData(
+    const RtxOslInstr* instrs, uint32_t instrCount,
+    const float* consts4, uint32_t constCount,
+    const float* params4, uint32_t paramCount,
+    const RtxOslProbe* probes, uint32_t probeCount,
+    const RtxOslStage* stages, uint32_t stageCount,
+    const RtxOslBinding* bindings, uint32_t bindingCount
+) {
+    if (!m_impl || !m_impl->available) return;
+    if (!bindings || bindingCount == 0u || !stages || stageCount == 0u) {
+        if (m_impl->oslBindingCount != 0u) {
+            if (m_impl->dx12InFlight) m_impl->waitGpu();
+            m_impl->oslBindingCount = 0u;
+            m_impl->lastOslDataHash = 0ull;
+            m_impl->sampleIdx = 0u;
+            m_impl->oidnAuxDirty = true;
+            m_impl->rtSlots[0].oslValid = false;
+            m_impl->rtSlots[1].oslValid = false;
+        }
+        return;
+    }
+
+    auto hashBytes = [](uint64_t h, const void* data, size_t nBytes) -> uint64_t {
+        if (!data || nBytes == 0) return h;
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
+        size_t i = 0;
+        for (; i + 8 <= nBytes; i += 8) {
+            uint64_t v = 0;
+            std::memcpy(&v, p + i, 8);
+            h ^= v;
+            h *= 1099511628211ULL;
+        }
+        for (; i < nBytes; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
+    uint64_t h = 14695981039346656037ULL;
+    const uint32_t counts[6] = { instrCount, constCount, paramCount, probeCount, stageCount, bindingCount };
+    h = hashBytes(h, counts, sizeof(counts));
+    h = hashBytes(h, instrs, static_cast<size_t>(instrCount) * sizeof(RtxOslInstr));
+    h = hashBytes(h, consts4, static_cast<size_t>(constCount) * sizeof(float) * 4u);
+    h = hashBytes(h, params4, static_cast<size_t>(paramCount) * sizeof(float) * 4u);
+    h = hashBytes(h, probes, static_cast<size_t>(probeCount) * sizeof(RtxOslProbe));
+    h = hashBytes(h, stages, static_cast<size_t>(stageCount) * sizeof(RtxOslStage));
+    h = hashBytes(h, bindings, static_cast<size_t>(bindingCount) * sizeof(RtxOslBinding));
+    if (h == m_impl->lastOslDataHash && m_impl->oslBindingCount == bindingCount) return;
+
+    if (m_impl->dx12InFlight) m_impl->waitGpu();
+
+    auto ensureAndCopy = [&](ComPtr<ID3D12Resource>& buf, uint8_t*& ptr, uint32_t& cap,
+                             const void* src, uint32_t count, uint32_t padExtra, uint32_t elemSize, uint32_t descSlot) -> bool {
+        uint32_t need = std::max(count + padExtra, 1u);
+        if (need > cap || !buf || !ptr) {
+            uint32_t newCap = std::max(need, cap * 2u);
+            if (buf && ptr) {
+                D3D12_RANGE z = { 0, 0 };
+                buf->Unmap(0, &z);
+                ptr = nullptr;
+            }
+            buf.Reset();
+            if (!m_impl->createUploadBuffer(nullptr, static_cast<size_t>(newCap) * elemSize, buf)) {
+                cap = 0;
+                return false;
+            }
+            D3D12_RANGE z = { 0, 0 };
+            if (FAILED(buf->Map(0, &z, reinterpret_cast<void**>(&ptr))) || !ptr) {
+                ptr = nullptr;
+                cap = 0;
+                return false;
+            }
+            cap = newCap;
+            m_impl->writeBufferSrv(descSlot, buf.Get(), cap, elemSize);
+        }
+        if (src && count > 0u) {
+            std::memcpy(ptr, src, static_cast<size_t>(count) * elemSize);
+        }
+        if (padExtra > 0u) {
+            std::memset(ptr + static_cast<size_t>(count) * elemSize, 0, static_cast<size_t>(padExtra) * elemSize);
+        }
+        return true;
+    };
+
+    bool ok = true;
+    ok &= ensureAndCopy(m_impl->oslInstrBuf, m_impl->oslInstrPtr, m_impl->oslInstrCap, instrs, instrCount, 1u, sizeof(RtxOslInstr), kDescOslInstrs);
+    ok &= ensureAndCopy(m_impl->oslConstBuf, m_impl->oslConstPtr, m_impl->oslConstCap, consts4, constCount, 1u, sizeof(float) * 4u, kDescOslConsts);
+    ok &= ensureAndCopy(m_impl->oslParamBuf, m_impl->oslParamPtr, m_impl->oslParamCap, params4, paramCount, 64u, sizeof(float) * 4u, kDescOslParams);
+    ok &= ensureAndCopy(m_impl->oslProbeBuf, m_impl->oslProbePtr, m_impl->oslProbeCap, probes, probeCount, 1u, sizeof(RtxOslProbe), kDescOslProbes);
+    ok &= ensureAndCopy(m_impl->oslStageBuf, m_impl->oslStagePtr, m_impl->oslStageCap, stages, stageCount, 1u, sizeof(RtxOslStage), kDescOslStages);
+    ok &= ensureAndCopy(m_impl->oslBindingBuf, m_impl->oslBindingPtr, m_impl->oslBindingCap, bindings, bindingCount, 1u, sizeof(RtxOslBinding), kDescOslBindings);
+    if (!ok) {
+        m_impl->oslBindingCount = 0u;
+        return;
+    }
+    m_impl->oslBindingCount = bindingCount;
+    m_impl->lastOslDataHash = h;
+    m_impl->sampleIdx = 0u;
+    m_impl->oidnAuxDirty = true;
+    m_impl->rtSlots[0].oslValid = false;
+    m_impl->rtSlots[1].oslValid = false;
+}
+
+void RtxEngine::uploadObjectTransforms(const float* invWorld3x4, const float* toWorld3x4, uint32_t objCount) {
+    if (!m_impl || !m_impl->available || !invWorld3x4 || !toWorld3x4 || objCount == 0u) return;
+    const uint32_t clamped = std::min(objCount, kMaxLightLinkObjs);
+    const size_t nFloats = static_cast<size_t>(clamped) * 12u;
+    const size_t nBytes = nFloats * sizeof(float);
+    uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(clamped);
+    const uint64_t* pA = reinterpret_cast<const uint64_t*>(invWorld3x4);
+    const uint64_t* pB = reinterpret_cast<const uint64_t*>(toWorld3x4);
+    const size_t nWords = nBytes / sizeof(uint64_t);
+    for (size_t i = 0; i < nWords; ++i) {
+        h ^= pA[i]; h *= 1099511628211ULL;
+        h ^= pB[i]; h *= 1099511628211ULL;
+    }
+    if (h == m_impl->lastObjTransformHash) return;
+    if (m_impl->dx12InFlight) m_impl->waitGpu();
+    if (clamped > m_impl->objTransformCap || !m_impl->objInvWorldBuf || !m_impl->objToWorldBuf) {
+        uint32_t newCap = std::min(std::max(clamped, m_impl->objTransformCap * 2u), kMaxLightLinkObjs);
+        if (m_impl->objInvWorldBuf && m_impl->objInvWorldPtr) {
+            D3D12_RANGE z = { 0, 0 }; m_impl->objInvWorldBuf->Unmap(0, &z); m_impl->objInvWorldPtr = nullptr;
+        }
+        if (m_impl->objToWorldBuf && m_impl->objToWorldPtr) {
+            D3D12_RANGE z = { 0, 0 }; m_impl->objToWorldBuf->Unmap(0, &z); m_impl->objToWorldPtr = nullptr;
+        }
+        m_impl->objInvWorldBuf.Reset();
+        m_impl->objToWorldBuf.Reset();
+        if (!m_impl->createUploadBuffer(nullptr, static_cast<size_t>(newCap) * 12u * sizeof(float), m_impl->objInvWorldBuf) ||
+            !m_impl->createUploadBuffer(nullptr, static_cast<size_t>(newCap) * 12u * sizeof(float), m_impl->objToWorldBuf)) {
+            m_impl->objTransformCap = 0;
+            return;
+        }
+        D3D12_RANGE z = { 0, 0 };
+        if (FAILED(m_impl->objInvWorldBuf->Map(0, &z, reinterpret_cast<void**>(&m_impl->objInvWorldPtr))) ||
+            FAILED(m_impl->objToWorldBuf->Map(0, &z, reinterpret_cast<void**>(&m_impl->objToWorldPtr)))) {
+            m_impl->objInvWorldPtr = m_impl->objToWorldPtr = nullptr;
+            m_impl->objTransformCap = 0;
+            return;
+        }
+        m_impl->objTransformCap = newCap;
+        m_impl->writeBufferSrv(kDescObjInvWorld, m_impl->objInvWorldBuf.Get(), newCap, sizeof(float) * 12u);
+        m_impl->writeBufferSrv(kDescObjToWorld, m_impl->objToWorldBuf.Get(), newCap, sizeof(float) * 12u);
+    }
+    if (m_impl->objInvWorldPtr && m_impl->objToWorldPtr) {
+        std::memcpy(m_impl->objInvWorldPtr, invWorld3x4, nBytes);
+        std::memcpy(m_impl->objToWorldPtr, toWorld3x4, nBytes);
+    }
+    m_impl->lastObjTransformHash = h;
+    if (m_impl->oslBindingCount > 0u) {
+        m_impl->sampleIdx = 0u;
+        m_impl->oidnAuxDirty = true;
+        m_impl->rtSlots[0].oslValid = false;
+        m_impl->rtSlots[1].oslValid = false;
+    }
+}
+
+void RtxEngine::setOslJitDxil(const uint8_t* dxil, size_t dxilSize, uint64_t jitKey) {
+    if (!m_impl || !m_impl->available || !m_impl->device || !m_impl->oslRootSig) return;
+    if (!dxil || dxilSize < 64u) {
+        if (m_impl->oslJitPso) {
+            if (m_impl->dx12InFlight) m_impl->waitGpu();
+            m_impl->oslJitPso.Reset();
+            m_impl->oslJitKey = 0ull;
+            m_impl->sampleIdx = 0u;
+            m_impl->oidnAuxDirty = true;
+            m_impl->rtSlots[0].oslValid = false;
+            m_impl->rtSlots[1].oslValid = false;
+        }
+        return;
+    }
+    if (m_impl->oslJitPso && m_impl->oslJitKey == jitKey) return;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc = {};
+    psoDesc.pRootSignature = m_impl->oslRootSig.Get();
+    psoDesc.CS = { dxil, dxilSize };
+    ComPtr<ID3D12PipelineState> newPso;
+    if (FAILED(m_impl->device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&newPso))) || !newPso) {
+        return;
+    }
+    if (m_impl->dx12InFlight) m_impl->waitGpu();
+    m_impl->oslJitPso = std::move(newPso);
+    m_impl->oslJitKey = jitKey;
+    m_impl->sampleIdx = 0u;
+    m_impl->oidnAuxDirty = true;
+    m_impl->rtSlots[0].oslValid = false;
+    m_impl->rtSlots[1].oslValid = false;
+}
+
 void RtxEngine::resetAccumulation() {
     if (m_impl) {
         m_impl->sampleIdx = 0;
@@ -10047,6 +10458,8 @@ void RtxEngine::resetAccumulation() {
         m_impl->lastRtxMvecValid = false;
         m_impl->rtSlots[0].hasVolHistory = false;
         m_impl->rtSlots[1].hasVolHistory = false;
+        m_impl->rtSlots[0].oslValid = false;
+        m_impl->rtSlots[1].oslValid = false;
         m_impl->dlssFg.resetHistory();
     }
 }

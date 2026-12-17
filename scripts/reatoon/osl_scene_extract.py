@@ -1,0 +1,1328 @@
+"""General Maya Arnold OSL shader-graph extractor and DX12 GPU VM buffer packer.
+
+Handles arbitrary `aiOslShader` graphs connected directly to a shadingEngine,
+driving `aiStandardSurface` channels (baseColor, normalCamera, specularRoughness,
+metalness, emissionColor), or layered through arbitrary `aiMixShader` / `aiSwitch` /
+`aiWriteFloat` / `aiWriteColor` chains with `aiAmbientOcclusion`, `aiCurvature`,
+and inter-stage OSL-to-OSL parameter buses.
+"""
+
+import os
+import struct
+
+from . import osl_vm
+
+try:
+    import maya.cmds as cmds
+except Exception:
+    cmds = None
+
+try:
+    import maya.api.OpenMaya as om2
+except Exception:
+    om2 = None
+
+
+_PASSTHROUGH_SHADER_TYPES = frozenset((
+    'aiWriteFloat', 'aiWriteColor', 'aiWriteInt', 'aiWriteVector', 'aiWriteRgba',
+    'aiPassthrough', 'aiRaySwitch',
+))
+
+_AO_NODE_TYPES = frozenset(('aiAmbientOcclusion',))
+_CURV_NODE_TYPES = frozenset(('aiCurvature',))
+
+# Pack formats matching native/rtx_engine.h & scripts/reatoon/shaders/rtx_osl_eval.hlsl
+_FMT_INSTR = struct.Struct('<4I')         # 16 B
+_FMT_FLOAT4 = struct.Struct('<4f')        # 16 B
+_FMT_PROBE = struct.Struct('<4I16f')      # 80 B
+_FMT_STAGE = struct.Struct('<12I8f')      # 80 B
+_FMT_BINDING = struct.Struct('<4I')       # 16 B
+
+
+def _node_type(node):
+    if not node or cmds is None:
+        return ''
+    try:
+        if not cmds.objExists(node):
+            return ''
+        return cmds.nodeType(node) or ''
+    except Exception:
+        return ''
+
+
+def _src_plug(node, *attrs):
+    """Return (src_node, src_attr_name, full_src_plug) for the first connected attribute."""
+    if not node or cmds is None:
+        return None, None, None
+    for attr in attrs:
+        plug = f'{node}.{attr}'
+        try:
+            if not cmds.objExists(plug):
+                continue
+            conns = cmds.listConnections(plug, s=True, d=False, plugs=True, skipConversionNodes=True)
+            if not conns:
+                conns = cmds.listConnections(plug, s=True, d=False, plugs=True)
+            if conns:
+                src = conns[0]
+                if '.' in src:
+                    sn, sa = src.split('.', 1)
+                    return sn, sa, src
+                return src, '', src
+        except Exception:
+            continue
+    return None, None, None
+
+
+def _get_float_raw(node, attr, default=0.0):
+    if not node or cmds is None:
+        return float(default)
+    plug = f'{node}.{attr}'
+    try:
+        if not cmds.objExists(plug):
+            return float(default)
+        v = cmds.getAttr(plug)
+        if isinstance(v, (list, tuple)):
+            while isinstance(v, (list, tuple)) and v:
+                v = v[0]
+        return float(v)
+    except Exception:
+        return float(default)
+
+
+def _get_vec3_raw(node, attr, default=(0.0, 0.0, 0.0)):
+    if not node or cmds is None:
+        return tuple(float(x) for x in default)
+    plug = f'{node}.{attr}'
+    try:
+        if not cmds.objExists(plug):
+            return tuple(float(x) for x in default)
+        v = cmds.getAttr(plug)
+        if isinstance(v, (list, tuple)) and len(v) == 1 and isinstance(v[0], (list, tuple)):
+            v = v[0]
+        if isinstance(v, (list, tuple)) and len(v) >= 3:
+            return (float(v[0]), float(v[1]), float(v[2]))
+        if isinstance(v, (int, float)):
+            f = float(v)
+            return (f, f, f)
+    except Exception:
+        pass
+    return tuple(float(x) for x in default)
+
+
+def _extract_channel(vec3, out_attr):
+    """Extract a single float channel if out_attr ends with R/G/B/X/Y/Z, else return vec3."""
+    if not out_attr:
+        return vec3
+    lo = out_attr.lower()
+    if lo in ('outr', 'r', 'outx', 'x', 'outcolorr', 'outvaluer', 'outputx', 'outputr'):
+        return float(vec3[0])
+    if lo in ('outg', 'g', 'outy', 'y', 'outcolorg', 'outvalueg', 'outputy', 'outputg'):
+        return float(vec3[1])
+    if lo in ('outb', 'b', 'outz', 'z', 'outcolorb', 'outvalueb', 'outputz', 'outputb'):
+        return float(vec3[2])
+    if lo.endswith('r') and lo not in ('outcolor', 'color', 'outvector', 'vector'):
+        return float(vec3[0])
+    if lo.endswith('g') and lo not in ('outcolor',):
+        return float(vec3[1])
+    if lo.endswith('b') and lo not in ('outcolor',):
+        return float(vec3[2])
+    if lo.endswith('x'):
+        return float(vec3[0])
+    if lo.endswith('y'):
+        return float(vec3[1])
+    if lo.endswith('z'):
+        return float(vec3[2])
+    return vec3
+
+
+def _eval_compare_op(a, b, op):
+    if op == 0:
+        return abs(a - b) < 1e-6
+    if op == 1:
+        return abs(a - b) >= 1e-6
+    if op == 2:
+        return a < b
+    if op == 3:
+        return a <= b
+    if op == 4:
+        return a > b
+    if op == 5:
+        return a >= b
+    return False
+
+
+def _eval_maya_condition_op(a, b, op):
+    # Maya condition.operation: 0=Equal, 1=NotEqual, 2=Greater, 3=GreaterOrEqual, 4=Less, 5=LessOrEqual
+    if op == 0:
+        return abs(a - b) < 1e-6
+    if op == 1:
+        return abs(a - b) >= 1e-6
+    if op == 2:
+        return a > b
+    if op == 3:
+        return a >= b
+    if op == 4:
+        return a < b
+    if op == 5:
+        return a <= b
+    return False
+
+
+def eval_static_value(node, attr, default=(0.0, 0.0, 0.0), depth=0):
+    """Evaluate a static/DG-computable Maya or Arnold utility plug.
+
+    Returns (is_static: bool, value: tuple[float, float, float]).
+    Returns (False, default) when the plug depends on a shading-time node
+    (`aiOslShader`, `aiAmbientOcclusion`, `aiCurvature`, `file`, `aiImage`, etc.).
+    """
+    if depth > 12 or not node or cmds is None:
+        return False, default
+    src_node, src_attr, src_plug = _src_plug(node, attr)
+    if not src_node:
+        # Check child component connections (e.g. .X/.Y/.Z or .R/.G/.B)
+        sub_sets = (('R', 'G', 'B'), ('X', 'Y', 'Z'))
+        for comps in sub_sets:
+            c0 = f'{node}.{attr}{comps[0]}'
+            if cmds.objExists(c0):
+                any_conn = False
+                vals = []
+                for idx, ch in enumerate(comps):
+                    cn, ca, _ = _src_plug(node, f'{attr}{ch}')
+                    if cn:
+                        any_conn = True
+                        ok, v = eval_static_value(node, f'{attr}{ch}', (default[idx],) * 3, depth + 1)
+                        if not ok:
+                            return False, default
+                        vals.append(float(v[0]))
+                    else:
+                        vals.append(_get_float_raw(node, f'{attr}{ch}', default[idx]))
+                if any_conn:
+                    return True, (vals[0], vals[1], vals[2])
+        return True, _get_vec3_raw(node, attr, default)
+
+    nt = _node_type(src_node)
+    # Shading-time nodes cannot be folded statically
+    if nt in ('aiOslShader', 'aiAmbientOcclusion', 'aiCurvature', 'file', 'aiImage',
+              'aiNoise', 'aiCellNoise', 'aiTriplanar', 'aiFacingRatio', 'samplerInfo',
+              'ramp', 'aiRampRgb', 'aiRampFloat', 'fractal', 'noise'):
+        return False, default
+
+    # Arnold utility nodes that Maya DG does NOT evaluate itself:
+    if nt == 'aiMixRgba':
+        ok_m, vm = eval_static_value(src_node, 'mix', (0.5, 0.5, 0.5), depth + 1)
+        ok_1, v1 = eval_static_value(src_node, 'input1', (0.0, 0.0, 0.0), depth + 1)
+        ok_2, v2 = eval_static_value(src_node, 'input2', (0.0, 0.0, 0.0), depth + 1)
+        if not (ok_m and ok_1 and ok_2):
+            return False, default
+        t = max(0.0, min(1.0, float(vm[0])))
+        res = tuple(v1[i] * (1.0 - t) + v2[i] * t for i in range(3))
+        ch = _extract_channel(res, src_attr)
+        return True, (ch, ch, ch) if isinstance(ch, float) else ch
+
+    if nt in ('aiMultiply', 'aiAdd', 'aiSubtract', 'aiDivide'):
+        ok_1, v1 = eval_static_value(src_node, 'input1', (1.0, 1.0, 1.0), depth + 1)
+        ok_2, v2 = eval_static_value(src_node, 'input2', (1.0, 1.0, 1.0), depth + 1)
+        if not (ok_1 and ok_2):
+            return False, default
+        if nt == 'aiMultiply':
+            res = tuple(v1[i] * v2[i] for i in range(3))
+        elif nt == 'aiAdd':
+            res = tuple(v1[i] + v2[i] for i in range(3))
+        elif nt == 'aiSubtract':
+            res = tuple(v1[i] - v2[i] for i in range(3))
+        else:
+            res = tuple(v1[i] / v2[i] if abs(v2[i]) > 1e-8 else 0.0 for i in range(3))
+        ch = _extract_channel(res, src_attr)
+        return True, (ch, ch, ch) if isinstance(ch, float) else ch
+
+    if nt == 'aiNegate':
+        ok_1, v1 = eval_static_value(src_node, 'input', (0.0, 0.0, 0.0), depth + 1)
+        if not ok_1:
+            return False, default
+        res = (-v1[0], -v1[1], -v1[2])
+        ch = _extract_channel(res, src_attr)
+        return True, (ch, ch, ch) if isinstance(ch, float) else ch
+
+    if nt == 'aiCompare':
+        ok_1, v1 = eval_static_value(src_node, 'input1', (0.0, 0.0, 0.0), depth + 1)
+        ok_2, v2 = eval_static_value(src_node, 'input2', (0.0, 0.0, 0.0), depth + 1)
+        if not (ok_1 and ok_2):
+            return False, default
+        op = int(_get_float_raw(src_node, 'test', 0))
+        r = 1.0 if _eval_compare_op(float(v1[0]), float(v2[0]), op) else 0.0
+        return True, (r, r, r)
+
+    if nt in ('aiSwitch', 'aiSwitchRgba'):
+        ok_i, vi = eval_static_value(src_node, 'index', (0.0, 0.0, 0.0), depth + 1)
+        if not ok_i:
+            return False, default
+        idx = int(round(float(vi[0])))
+        ok_v, vv = eval_static_value(src_node, f'input{idx}', default, depth + 1)
+        if not ok_v:
+            return False, default
+        ch = _extract_channel(vv, src_attr)
+        return True, (ch, ch, ch) if isinstance(ch, float) else ch
+
+    if nt == 'condition':
+        ok_1, v1 = eval_static_value(src_node, 'firstTerm', (0.0, 0.0, 0.0), depth + 1)
+        ok_2, v2 = eval_static_value(src_node, 'secondTerm', (0.0, 0.0, 0.0), depth + 1)
+        if not (ok_1 and ok_2):
+            return False, default
+        op = int(_get_float_raw(src_node, 'operation', 0))
+        cond = _eval_maya_condition_op(float(v1[0]), float(v2[0]), op)
+        ok_c, vc = eval_static_value(src_node, 'colorIfTrue' if cond else 'colorIfFalse', default, depth + 1)
+        if not ok_c:
+            return False, default
+        ch = _extract_channel(vc, src_attr)
+        return True, (ch, ch, ch) if isinstance(ch, float) else ch
+
+    # Native Maya DG nodes (vectorProduct, multiplyDivide, plusMinusAverage, transform, blendColors, etc.)
+    # Maya computes their exact live value via cmds.getAttr(src_plug)!
+    try:
+        raw = cmds.getAttr(src_plug)
+        if isinstance(raw, (list, tuple)) and len(raw) == 1 and isinstance(raw[0], (list, tuple)):
+            raw = raw[0]
+        if isinstance(raw, (list, tuple)) and len(raw) >= 3:
+            return True, (float(raw[0]), float(raw[1]), float(raw[2]))
+        if isinstance(raw, (int, float, bool)):
+            f = float(raw)
+            return True, (f, f, f)
+    except Exception:
+        pass
+    return False, default
+
+
+def eval_static_scalar(node, attr, default=0.0):
+    ok, v = eval_static_value(node, attr, (default, default, default))
+    return (ok, float(v[0])) if ok else (False, float(default))
+
+
+def unwrap_shader_node(node, depth=0, switch_checks=None):
+    """Unwrap passthrough AOV writers (`aiWriteFloat`, `aiWriteColor`, ...) and constant `aiMixShader` / `aiSwitch` switches."""
+    if not node or depth > 24:
+        return node
+    nt = _node_type(node)
+    if nt in _PASSTHROUGH_SHADER_TYPES:
+        if nt == 'aiRaySwitch':
+            sn, _, _ = _src_plug(node, 'camera', 'beauty')
+        else:
+            sn, _, _ = _src_plug(node, 'beauty', 'passthrough', 'input')
+        if sn:
+            return unwrap_shader_node(sn, depth + 1, switch_checks=switch_checks)
+        return node
+    if nt == 'aiSwitch':
+        ok, idx = eval_static_scalar(node, 'index', 0.0)
+        if ok:
+            ri = int(round(idx))
+            if switch_checks is not None:
+                switch_checks.append((node, 'index', 'int', ri))
+            sn, _, _ = _src_plug(node, f'input{ri}')
+            if sn:
+                return unwrap_shader_node(sn, depth + 1, switch_checks=switch_checks)
+        return node
+    if nt == 'aiMixShader':
+        ok, w = eval_static_scalar(node, 'mix', 0.5)
+        if ok:
+            if w <= 0.001:
+                if switch_checks is not None:
+                    switch_checks.append((node, 'mix', 'zero', 0.0))
+                sn, _, _ = _src_plug(node, 'shader1')
+                if sn:
+                    return unwrap_shader_node(sn, depth + 1, switch_checks=switch_checks)
+            elif w >= 0.999:
+                if switch_checks is not None:
+                    switch_checks.append((node, 'mix', 'one', 1.0))
+                sn, _, _ = _src_plug(node, 'shader2')
+                if sn:
+                    return unwrap_shader_node(sn, depth + 1, switch_checks=switch_checks)
+    return node
+
+
+def _resolve_osl_source_from_node(osl_node, include_dirs=None):
+    """Compile an `aiOslShader` Maya node into an `osl_vm.OslVmProgram` (disk-cached!)."""
+    if not osl_node or cmds is None:
+        return None
+    code = ''
+    shader_file = ''
+    try:
+        if cmds.attributeQuery('code', node=osl_node, exists=True):
+            code = cmds.getAttr(f'{osl_node}.code') or ''
+    except Exception:
+        code = ''
+    for fn_attr in ('filename', 'shader', 'oslPath', 'file'):
+        try:
+            if cmds.attributeQuery(fn_attr, node=osl_node, exists=True):
+                v = cmds.getAttr(f'{osl_node}.{fn_attr}') or ''
+                if isinstance(v, str) and v.strip():
+                    shader_file = v.strip()
+                    break
+        except Exception:
+            continue
+
+    inc = list(include_dirs or ())
+    try:
+        scene_path = cmds.file(q=True, sn=True) or ''
+        if scene_path:
+            sdir = os.path.dirname(scene_path)
+            if sdir and os.path.isdir(sdir):
+                inc.append(sdir)
+                parent = os.path.dirname(sdir)
+                for sub in ('src', 'osl', 'shaders'):
+                    cand = os.path.join(parent, sub)
+                    if os.path.isdir(cand):
+                        inc.append(cand)
+                    cand2 = os.path.join(sdir, sub)
+                    if os.path.isdir(cand2):
+                        inc.append(cand2)
+    except Exception:
+        pass
+
+    if code.strip():
+        return osl_vm.compile_osl_source(code, include_dirs=inc)
+    if shader_file and os.path.isfile(shader_file):
+        if shader_file.lower().endswith('.oso'):
+            with open(shader_file, 'r', encoding='utf-8', errors='replace') as f:
+                oso_txt = f.read()
+            return osl_vm.compile_oso_to_vm(oso_txt)
+        with open(shader_file, 'r', encoding='utf-8', errors='replace') as f:
+            return osl_vm.compile_osl_source(f.read(), include_dirs=inc + [os.path.dirname(shader_file)])
+    return None
+
+
+def _match_maya_osl_attr(osl_node, osl_param_name):
+    """Find the Maya attribute name on `aiOslShader` corresponding to an OSL parameter."""
+    candidates = (
+        osl_param_name,
+        f'param{osl_param_name}',
+        f'param_{osl_param_name}',
+    )
+    for cand in candidates:
+        try:
+            if cmds.attributeQuery(cand, node=osl_node, exists=True):
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+def _extract_probe_node(probe_node, target_param_slot):
+    """Extract an `aiAmbientOcclusion` or `aiCurvature` Maya node into a probe dict."""
+    nt = _node_type(probe_node)
+    if nt in _AO_NODE_TYPES:
+        samples = max(1, min(6, int(round(_get_float_raw(probe_node, 'samples', 3)))))
+        spread = max(0.0, min(1.0, _get_float_raw(probe_node, 'spread', 1.0)))
+        falloff = max(0.0, _get_float_raw(probe_node, 'falloff', 0.0))
+        near_clip = max(1e-4, _get_float_raw(probe_node, 'nearClip', 1e-4))
+        far_clip = max(near_clip + 1e-3, _get_float_raw(probe_node, 'farClip', 100.0))
+        inv_n = int(_get_float_raw(probe_node, 'invertNormals', 0.0) > 0.5)
+        self_only = int(_get_float_raw(probe_node, 'selfOnly', 0.0) > 0.5)
+
+        ok_w, white = eval_static_value(probe_node, 'white', (1.0, 1.0, 1.0))
+        if not ok_w:
+            white = (1.0, 1.0, 1.0)
+        ok_b, black = eval_static_value(probe_node, 'black', (0.0, 0.0, 0.0))
+        if not ok_b:
+            black = (0.0, 0.0, 0.0)
+
+        # Directional custom normal (e.g., Shadow_WorldDirection -> aiAmbientOcclusion.normalCamera / .n / .normal)
+        use_custom_n = 0
+        custom_n = (0.0, 1.0, 0.0)
+        n_attr = None
+        for cand_n in ('normal', 'normalCamera', 'n'):
+            nsrc, _, _ = _src_plug(probe_node, cand_n)
+            if nsrc:
+                n_attr = cand_n
+                break
+        if n_attr:
+            ok_n, nv = eval_static_value(probe_node, n_attr, (0.0, 1.0, 0.0))
+            if ok_n and (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]) > 1e-8:
+                use_custom_n = 1
+                custom_n = nv
+        else:
+            for cand_n in ('normal', 'normalCamera', 'n'):
+                nv = _get_vec3_raw(probe_node, cand_n, (0.0, 0.0, 0.0))
+                if (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]) > 1e-8:
+                    use_custom_n = 1
+                    custom_n = nv
+                    break
+
+        flags = (use_custom_n & 1) | ((inv_n & 1) << 1) | ((self_only & 1) << 2)
+        return {
+            'type': 0,
+            'flags': flags,
+            'samples': samples,
+            'target_param_slot': int(target_param_slot),
+            'param0': (near_clip, far_clip, spread, falloff),
+            'param1': (custom_n[0], custom_n[1], custom_n[2], 0.0),
+            'white': (white[0], white[1], white[2], 1.0),
+            'black': (black[0], black[1], black[2], 1.0),
+        }
+
+    if nt in _CURV_NODE_TYPES:
+        out_mode = int(_get_float_raw(probe_node, 'output', 0.0)) & 3  # 0=convex, 1=concave, 2=both
+        samples = max(1, min(4, int(round(_get_float_raw(probe_node, 'samples', 3)))))
+        radius = max(1e-3, _get_float_raw(probe_node, 'radius', 0.1))
+        spread = max(0.0, min(1.0, _get_float_raw(probe_node, 'spread', 1.0)))
+        threshold = _get_float_raw(probe_node, 'threshold', 0.0)
+        bias = max(0.001, min(0.999, _get_float_raw(probe_node, 'bias', 0.5)))
+        mult = _get_float_raw(probe_node, 'multiply', 1.0)
+        self_only = int(_get_float_raw(probe_node, 'selfOnly', 0.0) > 0.5)
+        flags = (out_mode & 3) | ((self_only & 1) << 2)
+        return {
+            'type': 1,
+            'flags': flags,
+            'samples': samples,
+            'target_param_slot': int(target_param_slot),
+            'param0': (radius, spread, threshold, bias),
+            'param1': (mult, 0.0, 0.0, 0.0),
+            'white': (1.0, 1.0, 1.0, 1.0),
+            'black': (0.0, 0.0, 0.0, 1.0),
+        }
+    return None
+
+
+def _unwrap_osl_source_plug(node, attr, depth=0):
+    """Follow simple pass-through relays (e.g. `aiMultiply(oslOut, 1)`) back to an `aiOslShader` output plug.
+
+    Returns (osl_node, osl_out_param_name) or (None, None).
+    """
+    if depth > 6 or not node:
+        return None, None
+    sn, sa, _ = _src_plug(node, attr)
+    if not sn:
+        return None, None
+    nt = _node_type(sn)
+    if nt == 'aiOslShader':
+        return sn, _normalize_osl_output_attr(sn, sa)
+    if nt == 'aiMultiply':
+        # Relay like BS_PaintedNormal = aiMultiply(BS_Dabs.paramBrushNormal, 1)
+        s1, a1, _ = _src_plug(sn, 'input1')
+        s2, a2, _ = _src_plug(sn, 'input2')
+        if s1 and _node_type(s1) == 'aiOslShader':
+            return s1, _normalize_osl_output_attr(s1, a1)
+        if s2 and _node_type(s2) == 'aiOslShader':
+            return s2, _normalize_osl_output_attr(s2, a2)
+        r1 = _unwrap_osl_source_plug(sn, 'input1', depth + 1)
+        if r1[0]:
+            return r1
+        return _unwrap_osl_source_plug(sn, 'input2', depth + 1)
+    if nt in ('aiClamp', 'aiRange', 'aiColorCorrect', 'aiRgbToFloat'):
+        return _unwrap_osl_source_plug(sn, 'input', depth + 1)
+    return None, None
+
+
+def _normalize_osl_output_attr(osl_node, attr_name):
+    """Strip Maya's `param` prefix or `.R`/`.X` suffix to recover the OSL output parameter name."""
+    if not attr_name:
+        return ''
+    name = attr_name.split('.')[0]
+    if cmds is not None and osl_node:
+        try:
+            long_name = cmds.attributeQuery(name, node=osl_node, longName=True)
+            if long_name:
+                name = long_name
+        except Exception:
+            pass
+    if name.startswith('param_'):
+        return name[6:]
+    if name.startswith('param') and len(name) > 5 and name[5].isupper():
+        return name[5:]
+    return name
+
+
+_ARNOLD_STATIC_EVAL_TYPES = frozenset((
+    'aiMixRgba', 'aiMultiply', 'aiAdd', 'aiSubtract', 'aiDivide', 'aiNegate',
+    'aiCompare', 'aiSwitch', 'aiSwitchRgba', 'condition',
+))
+
+
+def _find_om_plug(node, attr):
+    if om2 is None or not node or not attr:
+        return None
+    try:
+        sl = om2.MSelectionList()
+        sl.add(f'{node}.{attr}')
+        return sl.getPlug(0)
+    except Exception:
+        return None
+
+
+def _is_angle_plug(plug):
+    if om2 is None or plug is None:
+        return False
+    try:
+        a = plug.attribute()
+        if a.hasFn(om2.MFn.kUnitAttribute):
+            return om2.MFnUnitAttribute(a).unitType() == om2.MFnUnitAttribute.kAngle
+    except Exception:
+        pass
+    return False
+
+
+def _read_om_plug_scalar(plug, is_angle, default):
+    try:
+        if is_angle:
+            return float(plug.asMAngle().asDegrees())
+        return float(plug.asFloat())
+    except Exception:
+        return float(default)
+
+
+def _read_om_plug_vec3(plug, is_scalar, default, is_angle=False):
+    try:
+        if is_scalar or not plug.isCompound:
+            v = float(plug.asMAngle().asDegrees()) if is_angle else float(plug.asFloat())
+            return (v, v, v)
+        if plug.numChildren() >= 3:
+            return (
+                float(plug.child(0).asFloat()),
+                float(plug.child(1).asFloat()),
+                float(plug.child(2).asFloat()),
+            )
+    except Exception:
+        pass
+    return tuple(float(x) for x in default)
+
+
+def _compile_om_reader(node, attr, is_scalar, default_rgb):
+    """Compile a fast zero-cmds reader tuple `(kind, ref, is_scalar, is_angle, default_rgb)`."""
+    sn, sa, _ = _src_plug(node, attr)
+    if sn:
+        nt = _node_type(sn)
+        if nt in _ARNOLD_STATIC_EVAL_TYPES:
+            return ('eval', (node, attr), is_scalar, False, default_rgb)
+        mp = _find_om_plug(sn, sa) if sa else None
+        if mp is not None:
+            return ('om_plug', mp, is_scalar, _is_angle_plug(mp) if is_scalar else False, default_rgb)
+        return ('eval', (node, attr), is_scalar, False, default_rgb)
+    mp = _find_om_plug(node, attr)
+    if mp is not None:
+        return ('om_plug', mp, is_scalar, _is_angle_plug(mp) if is_scalar else False, default_rgb)
+    return ('raw', (node, attr), is_scalar, False, default_rgb)
+
+
+def _eval_compiled_reader(reader):
+    kind, ref, is_sc, is_angle, dflt = reader
+    if kind == 'om_plug':
+        return _read_om_plug_vec3(ref, is_sc, dflt, is_angle=is_angle)
+    if kind == 'eval':
+        ok, v3 = eval_static_value(ref[0], ref[1], dflt)
+        if ok:
+            return (float(v3[0]), float(v3[1]), float(v3[2]))
+        return tuple(float(x) for x in dflt)
+    if is_sc:
+        fv = _get_float_raw(ref[0], ref[1], dflt[0])
+        return (fv, fv, fv)
+    return _get_vec3_raw(ref[0], ref[1], dflt)
+
+
+def _compile_probe_patch(probe_node, target_param_slot):
+    """Pre-compile an AO or Curvature probe's plugs into OpenMaya MPlug readers (~5us eval)."""
+    nt = _node_type(probe_node)
+    if nt in _AO_NODE_TYPES:
+        n_reader = None
+        for cand_n in ('normal', 'normalCamera', 'n'):
+            nsrc, _, _ = _src_plug(probe_node, cand_n)
+            if nsrc:
+                n_reader = _compile_om_reader(probe_node, cand_n, False, (0.0, 0.0, 0.0))
+                break
+        if n_reader is None:
+            for cand_n in ('normal', 'normalCamera', 'n'):
+                mp = _find_om_plug(probe_node, cand_n)
+                if mp is not None:
+                    n_reader = ('om_plug', mp, False, False, (0.0, 0.0, 0.0))
+                    break
+        return (
+            0, int(target_param_slot),
+            _compile_om_reader(probe_node, 'samples', True, (3.0, 3.0, 3.0)),
+            _compile_om_reader(probe_node, 'spread', True, (1.0, 1.0, 1.0)),
+            _compile_om_reader(probe_node, 'falloff', True, (0.0, 0.0, 0.0)),
+            _compile_om_reader(probe_node, 'nearClip', True, (1e-4, 1e-4, 1e-4)),
+            _compile_om_reader(probe_node, 'farClip', True, (100.0, 100.0, 100.0)),
+            _compile_om_reader(probe_node, 'invertNormals', True, (0.0, 0.0, 0.0)),
+            _compile_om_reader(probe_node, 'selfOnly', True, (0.0, 0.0, 0.0)),
+            _compile_om_reader(probe_node, 'white', False, (1.0, 1.0, 1.0)),
+            _compile_om_reader(probe_node, 'black', False, (0.0, 0.0, 0.0)),
+            n_reader,
+        )
+    if nt in _CURV_NODE_TYPES:
+        return (
+            1, int(target_param_slot),
+            _compile_om_reader(probe_node, 'output', True, (0.0, 0.0, 0.0)),
+            _compile_om_reader(probe_node, 'samples', True, (3.0, 3.0, 3.0)),
+            _compile_om_reader(probe_node, 'radius', True, (0.1, 0.1, 0.1)),
+            _compile_om_reader(probe_node, 'spread', True, (1.0, 1.0, 1.0)),
+            _compile_om_reader(probe_node, 'threshold', True, (0.0, 0.0, 0.0)),
+            _compile_om_reader(probe_node, 'bias', True, (0.5, 0.5, 0.5)),
+            _compile_om_reader(probe_node, 'multiply', True, (1.0, 1.0, 1.0)),
+            _compile_om_reader(probe_node, 'selfOnly', True, (0.0, 0.0, 0.0)),
+        )
+    return None
+
+
+def _eval_compiled_probe(compiled):
+    ptype = compiled[0]
+    slot = compiled[1]
+    if ptype == 0:
+        _, _, r_samp, r_spr, r_fall, r_near, r_far, r_inv, r_self, r_w, r_b, r_n = compiled
+        samples = max(1, min(6, int(round(_eval_compiled_reader(r_samp)[0]))))
+        spread = max(0.0, min(1.0, _eval_compiled_reader(r_spr)[0]))
+        falloff = _eval_compiled_reader(r_fall)[0]
+        near_clip = max(1e-4, _eval_compiled_reader(r_near)[0])
+        far_clip = max(near_clip + 1e-3, _eval_compiled_reader(r_far)[0])
+        inv_n = int(_eval_compiled_reader(r_inv)[0] > 0.5)
+        self_only = int(_eval_compiled_reader(r_self)[0] > 0.5)
+        white = _eval_compiled_reader(r_w)
+        black = _eval_compiled_reader(r_b)
+        use_custom_n = 0
+        custom_n = (0.0, 1.0, 0.0)
+        if r_n is not None:
+            nv = _eval_compiled_reader(r_n)
+            if (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]) > 1e-8:
+                use_custom_n = 1
+                custom_n = nv
+        flags = (use_custom_n & 1) | ((inv_n & 1) << 1) | ((self_only & 1) << 2)
+        return {
+            'type': 0,
+            'flags': flags,
+            'samples': samples,
+            'target_param_slot': slot,
+            'param0': (near_clip, far_clip, spread, falloff),
+            'param1': (custom_n[0], custom_n[1], custom_n[2], 0.0),
+            'white': (white[0], white[1], white[2], 1.0),
+            'black': (black[0], black[1], black[2], 1.0),
+        }
+    _, _, r_out, r_samp, r_rad, r_spr, r_thr, r_bias, r_mul, r_self = compiled
+    out_mode = int(_eval_compiled_reader(r_out)[0]) & 3
+    samples = max(1, min(4, int(round(_eval_compiled_reader(r_samp)[0]))))
+    radius = max(1e-3, _eval_compiled_reader(r_rad)[0])
+    spread = max(0.0, min(1.0, _eval_compiled_reader(r_spr)[0]))
+    threshold = _eval_compiled_reader(r_thr)[0]
+    bias = max(0.001, min(0.999, _eval_compiled_reader(r_bias)[0]))
+    mult = _eval_compiled_reader(r_mul)[0]
+    self_only = int(_eval_compiled_reader(r_self)[0] > 0.5)
+    flags = (out_mode & 3) | ((self_only & 1) << 2)
+    return {
+        'type': 1,
+        'flags': flags,
+        'samples': samples,
+        'target_param_slot': slot,
+        'param0': (radius, spread, threshold, bias),
+        'param1': (mult, 0.0, 0.0, 0.0),
+        'white': (1.0, 1.0, 1.0, 1.0),
+        'black': (0.0, 0.0, 0.0, 1.0),
+    }
+
+
+def _compile_overlay_patch(sh2):
+    if not sh2:
+        return None
+    sh2 = unwrap_shader_node(sh2)
+    nt = _node_type(sh2)
+    if nt == 'aiStandardSurface':
+        return (
+            'std',
+            _compile_om_reader(sh2, 'base', True, (1.0, 1.0, 1.0)),
+            _compile_om_reader(sh2, 'specular', True, (1.0, 1.0, 1.0)),
+            _compile_om_reader(sh2, 'emission', True, (0.0, 0.0, 0.0)),
+            _compile_om_reader(sh2, 'emissionColor', False, (1.0, 1.0, 1.0)),
+            _compile_om_reader(sh2, 'baseColor', False, (0.8, 0.8, 0.8)),
+            _compile_om_reader(sh2, 'specularRoughness', True, (0.2, 0.2, 0.2)),
+            _compile_om_reader(sh2, 'metalness', True, (0.0, 0.0, 0.0)),
+        )
+    if nt == 'aiFlat':
+        return ('flat', _compile_om_reader(sh2, 'color', False, (1.0, 1.0, 1.0)))
+    return None
+
+
+def _eval_compiled_overlay(compiled):
+    kind = compiled[0]
+    if kind == 'std':
+        _, r_bw, r_sw, r_ew, r_ec, r_bc, r_rough, r_metal = compiled
+        bw = _eval_compiled_reader(r_bw)[0]
+        sw = _eval_compiled_reader(r_sw)[0]
+        ew = _eval_compiled_reader(r_ew)[0]
+        if bw <= 1e-4 and sw <= 1e-4 and ew > 1e-4:
+            ec = _eval_compiled_reader(r_ec)
+            return 1, (ec[0], ec[1], ec[2], ew), (0.0, 0.0, 0.0, 0.0)
+        bc = _eval_compiled_reader(r_bc)
+        rough = _eval_compiled_reader(r_rough)[0]
+        metal = _eval_compiled_reader(r_metal)[0]
+        return 2, (bc[0], bc[1], bc[2], bw), (rough, metal, 0.0, 0.0)
+    c3 = _eval_compiled_reader(compiled[1])
+    return 1, (c3[0], c3[1], c3[2], 1.0), (0.0, 0.0, 0.0, 0.0)
+
+
+def _extract_osl_stage_params(osl_node, prog, bus_lookup):
+    """Read all input params, connected AO/Curvature probes, and inter-stage bus links for one `aiOslShader`.
+
+    Also returns pre-compiled OpenMaya MPlug `_patch_entries` + `_probe_patches` for <0.2ms live slider patching!
+    """
+    param_vals = [list(p.default_rgb) for p in prog.params]
+    probes = []
+    bus_inputs = []   # list of (dst_param_slot, src_bus_slot)
+    patch_entries = []  # (slot, reader_tuple)
+    probe_patches = []  # compiled probe tuples
+
+    for p in prog.params:
+        maya_attr = _match_maya_osl_attr(osl_node, p.name)
+        if not maya_attr:
+            continue
+        is_sc = p.vtype in ('float', 'int')
+        sn, sa, _ = _src_plug(osl_node, maya_attr)
+        if sn:
+            nt = _node_type(sn)
+            # 1. Connected Arnold AO / Curvature probe?
+            if nt in _AO_NODE_TYPES or nt in _CURV_NODE_TYPES:
+                pr = _extract_probe_node(sn, p.slot)
+                if pr is not None and len(probes) < 6:
+                    probes.append(pr)
+                    cp = _compile_probe_patch(sn, p.slot)
+                    if cp is not None:
+                        probe_patches.append(cp)
+                    continue
+            # 2. Connected output from an earlier OSL stage (inter-stage bus, e.g. BrushNormal -> PaintedNormal)?
+            osl_src, osl_out = _unwrap_osl_source_plug(osl_node, maya_attr)
+            if osl_src and (osl_src, osl_out) in bus_lookup:
+                if len(bus_inputs) < 4:
+                    bus_inputs.append((p.slot, bus_lookup[(osl_src, osl_out)]))
+                continue
+            # 3. Connected static/DG utility node (vectorProduct, condition, aiMultiply, light matrix, etc.)?
+            ok, val3 = eval_static_value(osl_node, maya_attr, p.default_rgb)
+            if ok:
+                param_vals[p.slot] = [val3[0], val3[1], val3[2]]
+                patch_entries.append((p.slot, _compile_om_reader(osl_node, maya_attr, is_sc, p.default_rgb)))
+                continue
+        # Unconnected Maya attribute value (or fallback read)
+        if is_sc:
+            fv = _get_float_raw(osl_node, maya_attr, p.default_rgb[0])
+            param_vals[p.slot] = [fv, fv, fv]
+        else:
+            v3 = _get_vec3_raw(osl_node, maya_attr, p.default_rgb)
+            param_vals[p.slot] = [v3[0], v3[1], v3[2]]
+        patch_entries.append((p.slot, _compile_om_reader(osl_node, maya_attr, is_sc, p.default_rgb)))
+
+    return param_vals, probes, bus_inputs, patch_entries, probe_patches
+
+
+def _inspect_overlay_shader(sh2):
+    """Inspect the overlay branch (`shader2`) of an `aiMixShader` driven by an OSL mask.
+
+    Returns dict: mode (1=emissive ink, 2=lit surface), overlay_color (r,g,b,scale), overlay_pbr (rough,metal,0,0).
+    """
+    sh2 = unwrap_shader_node(sh2)
+    nt = _node_type(sh2)
+    if nt == 'aiStandardSurface':
+        bw = _get_float_raw(sh2, 'base', 1.0)
+        sw = _get_float_raw(sh2, 'specular', 1.0)
+        ew = _get_float_raw(sh2, 'emission', 0.0)
+        ok_ec, ec = eval_static_value(sh2, 'emissionColor', (1.0, 1.0, 1.0))
+        if not ok_ec:
+            ec = _get_vec3_raw(sh2, 'emissionColor', (1.0, 1.0, 1.0))
+        ok_bc, bc = eval_static_value(sh2, 'baseColor', (0.8, 0.8, 0.8))
+        if not ok_bc:
+            bc = _get_vec3_raw(sh2, 'baseColor', (0.8, 0.8, 0.8))
+        rough = _get_float_raw(sh2, 'specularRoughness', 0.2)
+        metal = _get_float_raw(sh2, 'metalness', 0.0)
+        if bw <= 1e-4 and sw <= 1e-4 and ew > 1e-4:
+            return {
+                'mode': 1,
+                'overlay_color': (float(ec[0]), float(ec[1]), float(ec[2]), float(ew)),
+                'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
+            }
+        return {
+            'mode': 2,
+            'overlay_color': (float(bc[0]), float(bc[1]), float(bc[2]), float(bw)),
+            'overlay_pbr': (float(rough), float(metal), 0.0, 0.0),
+        }
+    if nt == 'aiFlat':
+        ok_c, c3 = eval_static_value(sh2, 'color', (1.0, 1.0, 1.0))
+        if not ok_c:
+            c3 = _get_vec3_raw(sh2, 'color', (1.0, 1.0, 1.0))
+        return {
+            'mode': 1,
+            'overlay_color': (float(c3[0]), float(c3[1]), float(c3[2]), 1.0),
+            'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
+        }
+    return {
+        'mode': 1,
+        'overlay_color': (0.01, 0.01, 0.01, 1.0),
+        'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
+    }
+
+
+def _find_output_reg(prog, out_name):
+    """Resolve an OSL output parameter name to its VM register index (0..95), or 255 if missing."""
+    if not prog or not prog.output_regs:
+        return 255
+    if out_name and out_name in prog.output_regs:
+        return int(prog.output_regs[out_name][0])
+    # Try case-insensitive match or fallback to first output (e.g. `outValue` / `Coverage`)
+    if out_name:
+        lo = out_name.lower()
+        for k, (reg, _) in prog.output_regs.items():
+            if k.lower() == lo:
+                return int(reg)
+    # Single-output shader (e.g. BrushHatch / BrushPencil / BrushHighlight -> `outValue` maps to sole output!)
+    if len(prog.output_regs) == 1:
+        return int(next(iter(prog.output_regs.values()))[0])
+    return 255
+
+
+def _stage_out_reg_is_color(prog, out_name):
+    if not prog or not prog.output_regs:
+        return False
+    entry = prog.output_regs.get(out_name)
+    if entry is None and out_name:
+        lo = out_name.lower()
+        for k, v in prog.output_regs.items():
+            if k.lower() == lo:
+                entry = v
+                break
+    if entry is None and len(prog.output_regs) == 1:
+        entry = next(iter(prog.output_regs.values()))
+    return (entry is not None) and (entry[1] in ('color', 'vector', 'point', 'normal'))
+
+
+def extract_osl_chain(root_shader):
+    """Analyze a Maya shader graph rooted at `root_shader` for general GPU OSL execution.
+
+    Returns None if the active (unwrapped) shader chain does not use any `aiOslShader`.
+    Otherwise returns a dict:
+      {
+        'base_shader': str,        # resolved underlying aiStandardSurface (or aiOslShader)
+        'stages': [ ... ],         # ordered bottom-to-top list of stage dicts (max 6)
+        'signature': tuple,        # hashable change-detection key
+      }
+    """
+    if not root_shader or cmds is None:
+        return None
+
+    # Walk outermost -> innermost `aiMixShader` overlays driven by OSL masks
+    switch_checks = []
+    overlays_top_down = []  # list of (mix_osl_node, mix_out_name, overlay_info, overlay_shader)
+    cur = unwrap_shader_node(root_shader, switch_checks=switch_checks)
+    visited = set()
+    while cur and cur not in visited and len(overlays_top_down) < 12:
+        visited.add(cur)
+        nt = _node_type(cur)
+        if nt != 'aiMixShader':
+            break
+        mix_osl, mix_out = _unwrap_osl_source_plug(cur, 'mix')
+        sh1_raw, _, _ = _src_plug(cur, 'shader1')
+        sh2_raw, _, _ = _src_plug(cur, 'shader2')
+        sh1 = unwrap_shader_node(sh1_raw, switch_checks=switch_checks) if sh1_raw else None
+        sh2 = unwrap_shader_node(sh2_raw, switch_checks=switch_checks) if sh2_raw else None
+
+        if not mix_osl:
+            # Non-OSL mix node that wasn't constant-folded -> stop walking overlays
+            break
+
+        # Special case: BrushStudio `BS_Preview` mixes `BS_Painted` (shader1) and `BS_Inspect` (shader2)
+        # using `BS_Dabs.PreviewWeight` where `BS_Dabs` is ALSO driving `BS_Painted`.
+        if sh1 and _node_type(sh1) == 'aiStandardSurface':
+            sh1_bc_osl, _ = _unwrap_osl_source_plug(sh1, 'baseColor')
+            if sh1_bc_osl == mix_osl:
+                insp_attr = _match_maya_osl_attr(mix_osl, 'Inspect') or _match_maya_osl_attr(mix_osl, 'InspectMode')
+                insp_val = _get_float_raw(mix_osl, insp_attr, 0.0) if insp_attr else 0.0
+                if insp_attr:
+                    switch_checks.append((mix_osl, insp_attr, 'le_half' if insp_val <= 0.5 else 'gt_half', insp_val))
+                if insp_val <= 0.5:
+                    cur = sh1
+                    continue
+                elif sh2:
+                    cur = sh2
+                    continue
+
+        if sh2:
+            overlays_top_down.append((mix_osl, mix_out, _inspect_overlay_shader(sh2), sh2))
+        cur = sh1
+
+    # Inspect the base shader (`cur`) for direct or channel-connected `aiOslShader`
+    base_node = cur
+    base_nt = _node_type(base_node) if base_node else ''
+    base_stage_spec = None
+
+    if base_nt == 'aiOslShader':
+        prog = _resolve_osl_source_from_node(base_node)
+        if prog is not None:
+            r_out = _find_output_reg(prog, '')
+            base_stage_spec = {
+                'osl_node': base_node,
+                'prog': prog,
+                'mode': 0,
+                'out_base': 255,
+                'out_norm': 255,
+                'out_rough': 255,
+                'out_metal': 255,
+                'out_mix_emit': r_out,
+                'overlay_color': (0.0, 0.0, 0.0, 0.0),
+                'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
+                'flags': 1,
+                'bus_outputs': {},  # (osl_node, out_name) -> bus_slot
+            }
+    elif base_nt == 'aiStandardSurface':
+        chan_map = {}  # channel -> (osl_node, out_name)
+        for ch_key, attr_name in (
+            ('base', 'baseColor'),
+            ('norm', 'normalCamera'),
+            ('rough', 'specularRoughness'),
+            ('metal', 'metalness'),
+            ('emit', 'emissionColor'),
+        ):
+            onode, oattr = _unwrap_osl_source_plug(base_node, attr_name)
+            if onode:
+                chan_map[ch_key] = (onode, oattr)
+        if chan_map:
+            # Group by primary OSL driver node (typically one node like BS_Dabs drives base/norm/rough/metal)
+            primary_osl = chan_map.get('base', next(iter(chan_map.values())))[0]
+            prog = _resolve_osl_source_from_node(primary_osl)
+            if prog is not None:
+                def _reg_for(k):
+                    if k in chan_map and chan_map[k][0] == primary_osl:
+                        return _find_output_reg(prog, chan_map[k][1])
+                    return 255
+                base_stage_spec = {
+                    'osl_node': primary_osl,
+                    'prog': prog,
+                    'mode': 0,
+                    'out_base': _reg_for('base'),
+                    'out_norm': _reg_for('norm'),
+                    'out_rough': _reg_for('rough'),
+                    'out_metal': _reg_for('metal'),
+                    'out_mix_emit': _reg_for('emit'),
+                    'overlay_color': (0.0, 0.0, 0.0, 0.0),
+                    'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
+                    'flags': 1,  # bit0: normal is world-space
+                    'bus_outputs': {},
+                }
+
+    if base_stage_spec is None and not overlays_top_down:
+        return None
+
+    # Build ordered bottom-to-top stage list (base first, then overlays from innermost to outermost)
+    raw_stages = []
+    if base_stage_spec is not None:
+        raw_stages.append(base_stage_spec)
+
+    for mix_osl, mix_out, ov_info, ov_shader in reversed(overlays_top_down):
+        prog = _resolve_osl_source_from_node(mix_osl)
+        if prog is None:
+            continue
+        r_mix = _find_output_reg(prog, mix_out)
+        if r_mix >= 96:
+            continue
+        is_col = _stage_out_reg_is_color(prog, mix_out)
+        raw_stages.append({
+            'osl_node': mix_osl,
+            'prog': prog,
+            'mode': int(ov_info['mode']),
+            'out_base': 255,
+            'out_norm': 255,
+            'out_rough': 255,
+            'out_metal': 255,
+            'out_mix_emit': r_mix,
+            'overlay_color': ov_info['overlay_color'],
+            'overlay_pbr': ov_info['overlay_pbr'],
+            'overlay_shader': ov_shader,
+            'flags': (2 if is_col else 0),
+            'bus_outputs': {},
+        })
+
+    if not raw_stages:
+        return None
+
+    # Cap to GPU shader's 6-stage budget per material binding
+    raw_stages = raw_stages[:6]
+
+    # Discover inter-stage OSL-to-OSL bus dependencies (e.g. BS_Dabs.BrushNormal -> BS_Lines.PaintedNormal)
+    stage_by_node = {}
+    for si, st in enumerate(raw_stages):
+        stage_by_node[st['osl_node']] = si
+
+    bus_lookup = {}  # (producer_osl_node, out_param_name) -> bus_slot (0..7)
+    next_bus_slot = 0
+    for si, st in enumerate(raw_stages):
+        osl_node = st['osl_node']
+        prog = st['prog']
+        for p in prog.params:
+            maya_attr = _match_maya_osl_attr(osl_node, p.name)
+            if not maya_attr:
+                continue
+            prod_node, prod_out = _unwrap_osl_source_plug(osl_node, maya_attr)
+            if prod_node and prod_node in stage_by_node and stage_by_node[prod_node] < si:
+                key = (prod_node, prod_out)
+                if key not in bus_lookup and next_bus_slot < 8:
+                    prod_st = raw_stages[stage_by_node[prod_node]]
+                    if len(prod_st['bus_outputs']) < 2:
+                        reg = _find_output_reg(prod_st['prog'], prod_out)
+                        if reg < 96:
+                            bus_lookup[key] = next_bus_slot
+                            prod_st['bus_outputs'][prod_out] = (next_bus_slot, reg)
+                            next_bus_slot += 1
+
+    # Finalize stage params, probes, bus inputs, and compact signature
+    final_stages = []
+    sig_parts = [base_node or '']
+    for st in raw_stages:
+        param_vals, probes, bus_inputs, patch_entries, probe_patches = _extract_osl_stage_params(
+            st['osl_node'], st['prog'], bus_lookup
+        )
+        # Pack up to 2 bus outputs (must occupy consecutive bus slots busSlot0 and busSlot0+1)
+        bus_items = sorted(st['bus_outputs'].values(), key=lambda x: x[0])
+        r_bus0, r_bus1, bus_slot0 = 255, 255, 0
+        if len(bus_items) >= 1:
+            bus_slot0 = int(bus_items[0][0]) & 7
+            r_bus0 = int(bus_items[0][1]) & 0xFF
+        if len(bus_items) >= 2:
+            r_bus1 = int(bus_items[1][1]) & 0xFF
+
+        ov_patch = _compile_overlay_patch(st.get('overlay_shader')) if st['mode'] in (1, 2) else None
+        stage_out = {
+            'prog': st['prog'],
+            'mode': st['mode'],
+            'flags': (int(st['flags']) & 0xFF) | ((min(int(st['prog'].num_regs), 96) & 0xFF) << 8),
+            'out_regs': (
+                st['out_base'], st['out_norm'], st['out_rough'], st['out_metal'],
+                st['out_mix_emit'], r_bus0, r_bus1, bus_slot0,
+            ),
+            'bus_inputs': tuple(bus_inputs),
+            'param_vals': tuple(tuple(round(float(x), 6) for x in pv) for pv in param_vals),
+            'probes': tuple(probes),
+            'overlay_color': tuple(round(float(x), 6) for x in st['overlay_color']),
+            'overlay_pbr': tuple(round(float(x), 6) for x in st['overlay_pbr']),
+            '_patch_entries': tuple(patch_entries),
+            '_probe_patches': tuple(probe_patches),
+            '_overlay_patch': ov_patch,
+        }
+        final_stages.append(stage_out)
+        sig_parts.append((
+            st['prog'].code_hash,
+            st['mode'],
+            st['flags'],
+            stage_out['out_regs'],
+            stage_out['bus_inputs'],
+            stage_out['param_vals'],
+            tuple((pr['type'], pr['flags'], pr['samples'], pr['target_param_slot'],
+                   pr['param0'], pr['param1'], pr['white'], pr['black']) for pr in probes),
+            stage_out['overlay_color'],
+            stage_out['overlay_pbr'],
+        ))
+
+    # Cache OpenMaya MPlugs for switch_checks so live slider drags verify switch invariance in <20us
+    compiled_switches = []
+    for sw_node, sw_attr, sw_kind, sw_val in switch_checks:
+        sn, sa, _ = _src_plug(sw_node, sw_attr)
+        sw_mp = None
+        if sn and _node_type(sn) not in _ARNOLD_STATIC_EVAL_TYPES:
+            sw_mp = _find_om_plug(sn, sa) if sa else None
+        elif not sn:
+            sw_mp = _find_om_plug(sw_node, sw_attr)
+        compiled_switches.append((sw_node, sw_attr, sw_kind, sw_val, sw_mp))
+
+    return {
+        'base_shader': base_node,
+        'stages': final_stages,
+        'signature': tuple(sig_parts),
+        '_switch_checks': tuple(compiled_switches),
+    }
+
+
+def fast_patch_osl_chain(osl_chain):
+    """Sub-millisecond in-place parameter/probe/overlay refresh for an already extracted OSL chain.
+
+    Returns True if the shader graph topology & switch states are unchanged and all live values
+    were refreshed in-place (~0.2ms per SG via OpenMaya MPlug). Returns False when a switch
+    toggled (e.g. BrushEnabled / HatchEnabled / ShadowEnabled / HighlightEnabled / Inspect)
+    so the caller falls back to full `extract_osl_chain()`.
+    """
+    if not osl_chain or cmds is None:
+        return False
+    switches = osl_chain.get('_switch_checks')
+    if switches is None:
+        return False
+    for sw_node, sw_attr, sw_kind, sw_val, sw_mp in switches:
+        try:
+            if sw_mp is not None:
+                cur_v = float(sw_mp.asFloat())
+            else:
+                ok, cur_v = eval_static_scalar(sw_node, sw_attr, float(sw_val))
+                if not ok:
+                    return False
+        except Exception:
+            return False
+        if sw_kind == 'zero' and cur_v > 0.001:
+            return False
+        if sw_kind == 'one' and cur_v < 0.999:
+            return False
+        if sw_kind == 'int' and int(round(cur_v)) != int(sw_val):
+            return False
+        if sw_kind == 'le_half' and cur_v > 0.5:
+            return False
+        if sw_kind == 'gt_half' and cur_v <= 0.5:
+            return False
+
+    sig_parts = [osl_chain.get('base_shader') or '']
+    for st in osl_chain.get('stages') or ():
+        prog = st['prog']
+        pvals = [list(p.default_rgb) for p in prog.params]
+        for slot, reader in st.get('_patch_entries', ()):
+            v3 = _eval_compiled_reader(reader)
+            pvals[slot] = [v3[0], v3[1], v3[2]]
+
+        probes = [_eval_compiled_probe(cp) for cp in st.get('_probe_patches', ())]
+
+        ov_patch = st.get('_overlay_patch')
+        if ov_patch is not None and st.get('mode', 0) in (1, 2):
+            ov_mode, ov_col, ov_pbr = _eval_compiled_overlay(ov_patch)
+            st['mode'] = int(ov_mode)
+            st['overlay_color'] = tuple(round(float(x), 6) for x in ov_col)
+            st['overlay_pbr'] = tuple(round(float(x), 6) for x in ov_pbr)
+
+        st['param_vals'] = tuple(tuple(round(float(x), 6) for x in pv) for pv in pvals)
+        st['probes'] = tuple(probes)
+        sig_parts.append((
+            prog.code_hash,
+            st['mode'],
+            st['flags'] & 0xFF,
+            st['out_regs'],
+            st['bus_inputs'],
+            st['param_vals'],
+            tuple((pr['type'], pr['flags'], pr['samples'], pr['target_param_slot'],
+                   pr['param0'], pr['param1'], pr['white'], pr['black']) for pr in probes),
+            st['overlay_color'],
+            st['overlay_pbr'],
+        ))
+
+    osl_chain['signature'] = tuple(sig_parts)
+    return True
+
+
+def pack_osl_scene_buffers(bindings_list, jit_id_map=None):
+    """Pack a list of extracted OSL chains into contiguous binary buffers for `rp_toon_set_osl_data`.
+
+    Deduplicates bytecode (`instrs`) and constant pools (`consts`) by `prog.code_hash`,
+    so 100 shader instances sharing 4 OSL programs only upload those 4 bytecode blocks once!
+
+    Returns dict with:
+      instr_bytes, instr_count,
+      const_floats, const_count,
+      param_floats, param_count,
+      probe_bytes, probe_count,
+      stage_bytes, stage_count,
+      binding_bytes, binding_count
+    """
+    instr_chunks = []
+    instr_count = 0
+    const_floats = []
+    const_count = 0
+    param_floats = []
+    param_count = 0
+    probe_chunks = []
+    probe_count = 0
+    stage_chunks = []
+    stage_count = 0
+    binding_chunks = []
+    binding_count = 0
+
+    prog_offsets = {}  # code_hash -> (instr_start, instr_count, const_start)
+
+    for chain in bindings_list:
+        stages = chain.get('stages') or ()
+        b_stage_start = stage_count
+        b_stage_count = 0
+
+        for st in stages:
+            prog = st['prog']
+            po = prog_offsets.get(prog.code_hash)
+            if po is None:
+                i_start = instr_count
+                i_cnt = len(prog.instrs)
+                for ins in prog.instrs:
+                    instr_chunks.append(_FMT_INSTR.pack(
+                        int(ins[0]) & 0xFFFFFFFF,
+                        int(ins[1]) & 0xFFFFFFFF,
+                        int(ins[2]) & 0xFFFFFFFF,
+                        int(ins[3]) & 0xFFFFFFFF,
+                    ))
+                instr_count += i_cnt
+
+                c_start = const_count
+                for cv in prog.consts:
+                    const_floats.extend((float(cv[0]), float(cv[1]), float(cv[2]), float(cv[3]) if len(cv) > 3 else 0.0))
+                const_count += len(prog.consts)
+                po = (i_start, i_cnt, c_start)
+                prog_offsets[prog.code_hash] = po
+
+            i_start, i_cnt, c_start = po
+
+            # Per-stage instance params (pad to at least 64 float4s if fewer, or exact count if >64;
+            # C++ also pads +64 at tail so stageParams[0..63] load is always 100% in-bounds)
+            p_start = param_count
+            pvals = st['param_vals']
+            n_p = max(len(pvals), 64)
+            for pi in range(n_p):
+                if pi < len(pvals):
+                    pv = pvals[pi]
+                    param_floats.extend((float(pv[0]), float(pv[1]), float(pv[2]), 0.0))
+                else:
+                    param_floats.extend((0.0, 0.0, 0.0, 0.0))
+            param_count += n_p
+
+            # Probes
+            pr_start = probe_count
+            pr_list = st['probes']
+            for pr in pr_list:
+                probe_chunks.append(_FMT_PROBE.pack(
+                    int(pr['type']) & 0xFFFFFFFF,
+                    int(pr['flags']) & 0xFFFFFFFF,
+                    int(pr['samples']) & 0xFFFFFFFF,
+                    int(pr['target_param_slot']) & 0xFFFFFFFF,
+                    float(pr['param0'][0]), float(pr['param0'][1]), float(pr['param0'][2]), float(pr['param0'][3]),
+                    float(pr['param1'][0]), float(pr['param1'][1]), float(pr['param1'][2]), float(pr['param1'][3]),
+                    float(pr['white'][0]), float(pr['white'][1]), float(pr['white'][2]), float(pr['white'][3]),
+                    float(pr['black'][0]), float(pr['black'][1]), float(pr['black'][2]), float(pr['black'][3]),
+                ))
+            probe_count += len(pr_list)
+
+            r_base, r_norm, r_rough, r_metal, r_mix_em, r_bus0, r_bus1, bus_slot0 = st['out_regs']
+            out_regs0 = (r_base & 0xFF) | ((r_norm & 0xFF) << 8) | ((r_rough & 0xFF) << 16) | ((r_metal & 0xFF) << 24)
+            out_regs1 = (r_mix_em & 0xFF) | ((r_bus0 & 0xFF) << 8) | ((r_bus1 & 0xFF) << 16) | ((bus_slot0 & 7) << 24)
+
+            bi_entries = [0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF]
+            for bi_i, (dst_slot, src_bus) in enumerate(st['bus_inputs'][:4]):
+                bi_entries[bi_i] = ((int(dst_slot) & 63) << 8) | (int(src_bus) & 7)
+            bus_in_0 = (bi_entries[0] & 0xFFFF) | ((bi_entries[1] & 0xFFFF) << 16)
+            bus_in_1 = (bi_entries[2] & 0xFFFF) | ((bi_entries[3] & 0xFFFF) << 16)
+
+            oc = st['overlay_color']
+            op = st['overlay_pbr']
+            jit_id = int((jit_id_map or {}).get(prog.code_hash, 0)) & 0xFFFF
+            stage_flags = (int(st['flags']) & 0xFFFF) | (jit_id << 16)
+            stage_chunks.append(_FMT_STAGE.pack(
+                i_start, i_cnt, c_start, p_start,
+                pr_start, len(pr_list), int(st['mode']), stage_flags,
+                out_regs0, out_regs1, bus_in_0, bus_in_1,
+                float(oc[0]), float(oc[1]), float(oc[2]), float(oc[3]),
+                float(op[0]), float(op[1]), float(op[2]), float(op[3]),
+            ))
+            stage_count += 1
+            b_stage_count += 1
+
+        binding_chunks.append(_FMT_BINDING.pack(b_stage_start, b_stage_count, 0, 0))
+        binding_count += 1
+
+    return {
+        'instr_bytes': b''.join(instr_chunks),
+        'instr_count': instr_count,
+        'const_floats': const_floats,
+        'const_count': const_count,
+        'param_floats': param_floats,
+        'param_count': param_count,
+        'probe_bytes': b''.join(probe_chunks),
+        'probe_count': probe_count,
+        'stage_bytes': b''.join(stage_chunks),
+        'stage_count': stage_count,
+        'binding_bytes': b''.join(binding_chunks),
+        'binding_count': binding_count,
+    }

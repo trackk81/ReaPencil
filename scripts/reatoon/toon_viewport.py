@@ -92,6 +92,29 @@ _SCALAR_PBR_ATTRS = frozenset((
     'transparentDepth', 'emissionMode',
 ))
 _watched_node_keys = set()  # MObjectHandle hashCodes already watched
+_OSL_GI_FALLBACK_CACHE = {}  # (code_hash, param_vals) -> (base_color, rough, metal)
+_IGNORED_OBJECTSET_ATTRS = frozenset((
+    'dagSetMembers', 'dnSetMembers', 'groupNodes', 'partition', 'memberWireframeColor',
+    'annotation', 'usedBy', 'edgesOnlySet', 'editPointsOnlySet', 'facetsOnlySet',
+    'renderableOnlySet', 'verticesOnlySet', 'isHistoricallyInteresting', 'caching', 'nodeState',
+))
+_IGNORED_TRANSFORM_ATTRS = frozenset((
+    'translate', 'translateX', 'translateY', 'translateZ',
+    'rotate', 'rotateX', 'rotateY', 'rotateZ', 'rotateOrder',
+    'scale', 'scaleX', 'scaleY', 'scaleZ', 'shear', 'shearXY', 'shearXZ', 'shearYZ',
+    'rotatePivot', 'rotatePivotTranslate', 'scalePivot', 'scalePivotTranslate',
+    'rotateAxis', 'transMinusRotatePivot', 'minTransLimit', 'maxTransLimit',
+    'minRotLimit', 'maxRotLimit', 'minScaleLimit', 'maxScaleLimit',
+    'matrix', 'worldMatrix', 'inverseMatrix', 'worldInverseMatrix',
+    'parentMatrix', 'parentInverseMatrix', 'xformMatrix', 'offsetParentMatrix',
+    'boundingBoxMin', 'boundingBoxMax', 'boundingBoxSize', 'center',
+    'visibility', 'intermediateObject', 'template', 'ghosting', 'lodVisibility',
+    'overrideEnabled', 'overrideDisplayType', 'overrideLevelOfDetail', 'overrideShading',
+    'overrideTexturing', 'overridePlayback', 'overrideVisibility', 'overrideColor',
+    'overrideRGBColors', 'overrideColorRGB', 'drawOverride', 'instObjGroups',
+    'compInstObjGroups', 'caching', 'nodeState', 'isHistoricallyInteresting', 'message',
+))
+_osl_scene_has_bindings = False
 _next_tex_id = 0
 _next_udim_id = 0
 _tex_revision = 1
@@ -148,6 +171,7 @@ _ARNOLD_EXTRA = tuple(_ARNOLD_FIELDS) + ('aiShadowMatte', 'aiWireframe', 'aiTwoS
 _TOON_NODE_TYPES = _ARNOLD_EXTRA + (
     'aiToon', 'aiStandardSurface', 'aiStandardVolume', 'aiLayerRgba', 'aiLayerShader', 'aiLayerFloat', 'aiMatte',
     'aiMixShader', 'aiFlat', 'aiRampRgb', 'aiRampFloat',
+    'aiOslShader', 'aiWriteFloat', 'aiWriteColor', 'aiWriteInt', 'aiWriteVector', 'aiWriteRgba',
     'aiSkyDomeLight', 'aiAreaLight', 'aiMeshLight', 'aiPhotometricLight', 'spotLight', 'areaLight', 'aiGobo',
     'lambert', 'blinn', 'phong', 'phongE', 'standardSurface', 'surfaceShader',
     'aiStandIn', 'gpuCache', 'mayaUsdProxyShape', 'instancer', 'MASH_Waiter', 'MASH_Repro',
@@ -1886,9 +1910,15 @@ def release_idle_gpu(*, keep_cpu_cache=False):
 def release_gpu(*_, keep_cpu_cache=False):
     """Release all GPU textures, shadow map, shaders, and caches (e.g. renderer switch / scene change)."""
     global _dirty, _watchers_stale, _next_tex_id, _next_udim_id, _tex_revision, _all_sgs_dirty, _geom_dirty, _last_include_maya_std, _sky_dirty
-    global _last_proxy_sig, _scene_extras_synced, _active_udim_tile
+    global _last_proxy_sig, _scene_extras_synced, _active_udim_tile, _osl_scene_has_bindings
     _stop_rtx_fg_timer()
     _pause_rtx_refine(200)
+    _osl_scene_has_bindings = False
+    try:
+        from . import osl_jit as _osl_jit
+        _osl_jit.reset_active_jit()
+    except Exception:
+        pass
     _dirty = True
     _watchers_stale = True
     _all_sgs_dirty = True
@@ -1957,11 +1987,10 @@ def _watch_single_obj(obj):
         _node_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(obj, _attr_changed))
         if om.MFnDependencyNode(obj).typeName in _drag_types:
             _node_callbacks.append(om.MNodeMessage.addNodeDirtyCallback(obj, _drag_input_dirty))
-        if obj.hasFn(om.MFn.kSet):
-            if obj.hasFn(om.MFn.kShadingEngine):
-                snap = _sg_real_members(obj)
-                if snap is not None:
-                    _sg_snapshots[key] = snap
+        if obj.hasFn(om.MFn.kShadingEngine):
+            snap = _sg_real_members(obj)
+            if snap is not None:
+                _sg_snapshots[key] = snap
             _node_callbacks.append(om.MObjectSetMessage.addSetMembersModifiedCallback(obj, _on_sg_members_modified))
     except RuntimeError:
         pass
@@ -2243,6 +2272,16 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             # Hypershade UI/partition/materialInfo plugs on shadingEngines.
             if attr_name not in _SG_SHADER_PLUGS:
                 return
+        elif om.MFnDependencyNode(node_obj).typeName == 'objectSet':
+            # Allow custom shader-driving controller attributes on objectSets (e.g. BrushStudio Sets),
+            # while ignoring built-in set membership / UI attributes.
+            if attr_name in _IGNORED_OBJECTSET_ATTRS:
+                return
+        elif om.MFnDependencyNode(node_obj).typeName == 'transform':
+            # Allow custom shader-driving controller attributes on transform rigs (e.g. Post_CTRL),
+            # while ignoring standard DAG TRS/matrix/visibility edits.
+            if not is_conn and attr_name in _IGNORED_TRANSFORM_ATTRS:
+                return
     except Exception:
         pass
     global _watchers_stale, _geom_dirty, _sky_dirty
@@ -2263,7 +2302,9 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             mark_dirty()
             _schedule_vp_refresh(16)
         if (not is_conn and _drag_filter and _drag_filter.timer.isActive()
-                and ntype in _TOON_NODE_TYPES and ntype not in ('aiStandardSurface', 'standardSurface', 'aiStandardVolume')):
+                and ((ntype in _TOON_NODE_TYPES and ntype not in ('aiStandardSurface', 'standardSurface', 'aiStandardVolume'))
+                     or (ntype in ('network', 'objectSet', 'transform', 'aiOslShader', 'aiMixShader', 'aiSwitch', 'aiAmbientOcclusion', 'aiCurvature')
+                         and nname in _node_to_sgs))):
             _note_drag(nname)
         if ntype == 'mesh':
             if attr_name not in _MESH_DISP_ATTRS:
@@ -2288,7 +2329,10 @@ def _attr_changed(msg, plug, other_plug=None, *_):
                 # Unassigned shadingEngine (e.g. freshly created in Hypershade): skip viewport rebuild!
                 return
             mark_dirty()
-            _schedule_vp_refresh()
+            if ntype in ('network', 'objectSet', 'transform', 'aiOslShader', 'aiMixShader', 'aiSwitch'):
+                _schedule_vp_refresh(16)
+            else:
+                _schedule_vp_refresh()
             return
         if nname in _node_to_sgs:
             sgs = _node_to_sgs[nname]
@@ -2313,7 +2357,10 @@ def _attr_changed(msg, plug, other_plug=None, *_):
                 # Node only feeds unassigned shadingEngines: skip viewport rebuild!
                 return
             mark_dirty()
-            _schedule_vp_refresh()
+            if ntype in ('network', 'objectSet', 'transform', 'aiOslShader', 'aiMixShader', 'aiSwitch'):
+                _schedule_vp_refresh(16)
+            else:
+                _schedule_vp_refresh()
             return
         if ntype in _IMAGER_NODE_TYPES or (nname == 'defaultArnoldRenderOptions' and attr_name == 'imagers'):
             try:
@@ -2545,6 +2592,22 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_set_last_bucket_displacement'):
         lib.rp_toon_set_last_bucket_displacement.argtypes = [c.c_int, c.c_float, c.c_int]
         lib.rp_toon_set_last_bucket_displacement.restype = None
+    if hasattr(lib, 'rp_toon_set_last_bucket_osl'):
+        lib.rp_toon_set_last_bucket_osl.argtypes = [c.c_int]
+        lib.rp_toon_set_last_bucket_osl.restype = None
+    if hasattr(lib, 'rp_toon_set_osl_data'):
+        lib.rp_toon_set_osl_data.argtypes = [
+            c.c_void_p, c.c_int,
+            c.POINTER(c.c_float), c.c_int,
+            c.POINTER(c.c_float), c.c_int,
+            c.c_void_p, c.c_int,
+            c.c_void_p, c.c_int,
+            c.c_void_p, c.c_int,
+        ]
+        lib.rp_toon_set_osl_data.restype = None
+    if hasattr(lib, 'rp_toon_set_osl_jit_dxil'):
+        lib.rp_toon_set_osl_jit_dxil.argtypes = [c.c_void_p, c.c_int, c.c_uint64]
+        lib.rp_toon_set_osl_jit_dxil.restype = None
     if hasattr(lib, 'rp_toon_set_last_bucket_rtx_proj_extras'):
         lib.rp_toon_set_last_bucket_rtx_proj_extras.argtypes = [
             c.c_int, c.c_int, c.c_int,
@@ -4729,8 +4792,10 @@ def _collect_layered_texture(node, depth=0):
     for idx in vis_indices:
         culled_top_down.append(idx)
         bm_top = int(_get_float(node, f'inputs[{idx}].blendMode', 1.0))
+        if bm_top == 0:
+            break
         a_src_top, _ = _source_node(node, f'inputs[{idx}].alpha')
-        if bm_top in (0, 1) and not a_src_top and _get_float(node, f'inputs[{idx}].alpha', 1.0) >= 0.9999:
+        if bm_top == 1 and not a_src_top and _get_float(node, f'inputs[{idx}].alpha', 1.0) >= 0.9999:
             break
 
     for idx in reversed(culled_top_down):
@@ -4743,29 +4808,34 @@ def _collect_layered_texture(node, depth=0):
             c_const = _get_rgb(node, f'inputs[{idx}].color', (0.0, 0.0, 0.0))
             c_arr, c_sig = None, ('c', tuple(round(x, 5) for x in c_const))
 
-        a_src, a_plug = _source_node(node, f'inputs[{idx}].alpha')
-        if a_src:
-            a_const_rgb, a_arr_raw, a_sig = _evaluate_color_source(a_src, depth + 1, out_plug=a_plug)
-            # Zero-copy fast path: if alpha comes directly from a contiguous RGBA array's ch3
-            # (e.g. remapValue.outValue or plain file.outAlpha), pass it directly to rp_toon_blend_layer (alphaStride=4)!
-            a_fast = False
-            if a_arr_raw is not None and a_arr_raw.ndim == 3 and a_arr_raw.shape[2] == 4:
-                a_nt = _om_dep(a_src).typeName if _om_dep(a_src) is not None else (cmds.nodeType(a_src) if cmds.objExists(a_src) else '')
-                if a_nt == 'remapValue' and not (a_plug and 'outColor' in a_plug):
-                    a_const, a_arr, a_fast = 1.0, a_arr_raw, True
-                elif a_nt == 'file' and a_plug and 'Alpha' in a_plug:
-                    if (not _get_bool(a_src, 'alphaIsLuminance', False)
-                            and _source_node(a_src, 'alphaGain')[0] is None
-                            and abs(_get_float(a_src, 'alphaGain', 1.0) - 1.0) <= 1e-5
-                            and abs(_get_float(a_src, 'alphaOffset', 0.0)) <= 1e-5):
-                        a_const, a_arr, a_fast = 1.0, a_arr_raw, True
-            if not a_fast:
-                a_const, a_2d = _extract_plug_scalar(a_arr_raw, a_const_rgb, a_src, a_plug, depth + 1)
-                a_arr = np.clip(a_2d, 0.0, 1.0).astype(np.float32) if a_2d is not None else None
-            a_sig = ('ap', a_sig, a_plug)
+        if bm == 0:
+            # Blend mode 0 (None / overwrite) ignores layer alpha; skip expensive alpha-source evaluation.
+            a_const = 1.0
+            a_arr, a_sig = None, ('a', 1.0)
         else:
-            a_const = _get_float(node, f'inputs[{idx}].alpha', 1.0)
-            a_arr, a_sig = None, ('a', round(a_const, 5))
+            a_src, a_plug = _source_node(node, f'inputs[{idx}].alpha')
+            if a_src:
+                a_const_rgb, a_arr_raw, a_sig = _evaluate_color_source(a_src, depth + 1, out_plug=a_plug)
+                # Zero-copy fast path: if alpha comes directly from a contiguous RGBA array's ch3
+                # (e.g. remapValue.outValue or plain file.outAlpha), pass it directly to rp_toon_blend_layer (alphaStride=4)!
+                a_fast = False
+                if a_arr_raw is not None and a_arr_raw.ndim == 3 and a_arr_raw.shape[2] == 4:
+                    a_nt = _om_dep(a_src).typeName if _om_dep(a_src) is not None else (cmds.nodeType(a_src) if cmds.objExists(a_src) else '')
+                    if a_nt == 'remapValue' and not (a_plug and 'outColor' in a_plug):
+                        a_const, a_arr, a_fast = 1.0, a_arr_raw, True
+                    elif a_nt == 'file' and a_plug and 'Alpha' in a_plug:
+                        if (not _get_bool(a_src, 'alphaIsLuminance', False)
+                                and _source_node(a_src, 'alphaGain')[0] is None
+                                and abs(_get_float(a_src, 'alphaGain', 1.0) - 1.0) <= 1e-5
+                                and abs(_get_float(a_src, 'alphaOffset', 0.0)) <= 1e-5):
+                            a_const, a_arr, a_fast = 1.0, a_arr_raw, True
+                if not a_fast:
+                    a_const, a_2d = _extract_plug_scalar(a_arr_raw, a_const_rgb, a_src, a_plug, depth + 1)
+                    a_arr = np.clip(a_2d, 0.0, 1.0).astype(np.float32) if a_2d is not None else None
+                a_sig = ('ap', a_sig, a_plug)
+            else:
+                a_const = _get_float(node, f'inputs[{idx}].alpha', 1.0)
+                a_arr, a_sig = None, ('a', round(a_const, 5))
 
         if c_arr is not None:
             if not any_2d:
@@ -7582,8 +7652,82 @@ def _resolve_toon_term_b(node, plug, uv1_nodes):
         return dict(is_cell_noise=True, cell=cn, tex_id=cn['lut_tex_id'],
                     uses_uv1=cn['uses_uv1'], is_alpha=False, const_val=1.0, invert=False)
     uses_uv1 = _subgraph_uses_uv1(node, uv1_nodes) if uv1_nodes else False
-    const_rgb, tex_id = _resolve_source_color_and_tex(node, src_plug=plug, default=(1.0, 1.0, 1.0))
     is_alpha = bool(plug and 'alpha' in plug.lower())
+    nt = cmds.nodeType(node)
+    # Honor file.alphaIsLuminance / alphaGain / alphaOffset / invert and non-file .outAlpha luminance
+    # via _extract_plug_scalar so opaque-alpha PNG masks (A=1 everywhere, mask in RGB luminance) match Arnold!
+    need_scalar_alpha = False
+    if is_alpha:
+        if nt == 'file':
+            need_scalar_alpha = (
+                _get_bool(node, 'alphaIsLuminance', False)
+                or _get_bool(node, 'invert', False)
+                or _source_node(node, 'alphaGain')[0] is not None
+                or abs(_get_float(node, 'alphaGain', 1.0) - 1.0) > 1e-5
+                or abs(_get_float(node, 'alphaOffset', 0.0)) > 1e-5
+            )
+        else:
+            need_scalar_alpha = True
+    if need_scalar_alpha:
+        global _active_udim_tile
+        file_inv = (nt == 'file' and _get_bool(node, 'invert', False))
+
+        def _eval_scalar_tile():
+            c_rgb, arr_2d, sig = _evaluate_color_source(node, out_plug=plug)
+            sv, s2d = _extract_plug_scalar(arr_2d, c_rgb, node, plug)
+            if s2d is not None:
+                m2d = np.clip(s2d, 0.0, 1.0).astype(np.float32)
+                if file_inv:
+                    m2d = 1.0 - m2d
+                return 1.0, m2d, ('toon_tb_alpha', sig, plug, file_inv)
+            v = float(max(0.0, min(1.0, sv)))
+            if file_inv:
+                v = 1.0 - v
+            return v, None, ('toon_tb_alpha_c', sig, plug, round(v, 5))
+
+        udim_tiles = _collect_udim_tiles_in_subgraph(node)
+        if udim_tiles:
+            tile_ids = {}
+            tile_sigs = []
+            any_2d = False
+            prev_tile = _active_udim_tile
+            try:
+                for tile in udim_tiles:
+                    _active_udim_tile = tile
+                    sv, m2d, msig = _eval_scalar_tile()
+                    if m2d is not None:
+                        any_2d = True
+                        tid = _upload_mask_r8_array(m2d, msig)
+                    else:
+                        tid = _upload_mask_r8_array(np.array([[sv]], dtype=np.float32), msig)
+                    if tid >= 0:
+                        tile_ids[tile] = tid
+                        tile_sigs.append((tile, msig))
+            finally:
+                _active_udim_tile = prev_tile
+            if any_2d and tile_ids:
+                vid = _upload_udim_set(tile_ids, ('udim_tb_alpha', tuple(tile_sigs)))
+                if vid >= 0:
+                    return dict(
+                        is_cell_noise=False, cell=None, tex_id=vid,
+                        uses_uv1=uses_uv1, is_alpha=False,
+                        const_val=1.0, invert=False,
+                    )
+        sv, m2d, msig = _eval_scalar_tile()
+        if m2d is not None:
+            tex_id = _upload_mask_r8_array(m2d, msig)
+            return dict(
+                is_cell_noise=False, cell=None, tex_id=tex_id,
+                uses_uv1=uses_uv1, is_alpha=False,
+                const_val=1.0 if tex_id >= 0 else float(m2d.mean()), invert=False,
+            )
+        return dict(
+            is_cell_noise=False, cell=None, tex_id=-1,
+            uses_uv1=uses_uv1, is_alpha=False,
+            const_val=float(sv), invert=False,
+        )
+
+    const_rgb, tex_id = _resolve_source_color_and_tex(node, src_plug=plug, default=(1.0, 1.0, 1.0))
     return dict(
         is_cell_noise=False, cell=None, tex_id=tex_id,
         uses_uv1=uses_uv1, is_alpha=is_alpha,
@@ -8162,10 +8306,27 @@ def _extract_layer_shader(layer_shader_node):
     shd_rgba = np.ones((h, w, 4), dtype=np.float32)
     shd_rgba[..., :3] = shd_acc
 
+    key_tid = _upload_texture_array(key_rgba, ('layerShader_key', layer_shader_node, tuple(sigs)))
+    shd_tid = _upload_texture_array(shd_rgba, ('layerShader_shd', layer_shader_node, tuple(sigs)))
     base_spec['base_color'] = (1.0, 1.0, 1.0)
-    base_spec['base_tex_id'] = _upload_texture_array(key_rgba, ('layerShader_key', layer_shader_node, tuple(sigs)))
+    base_spec['base_tex_id'] = key_tid
     base_spec['shadow_color'] = (1.0, 1.0, 1.0)
-    base_spec['shadow_tex_id'] = _upload_texture_array(shd_rgba, ('layerShader_shd', layer_shader_node, tuple(sigs)))
+    base_spec['shadow_tex_id'] = shd_tid
+    # Keep layered RTX stack in sync with the blended shadow texture so hasLayeredStack
+    # does not override the blended aiLayerShader shadow with layers[0]'s unblended color.
+    if base_spec.get('rtx_proj_layers'):
+        updated_layers = []
+        patched_shd = False
+        for item in base_spec['rtx_proj_layers']:
+            mat16, col, alpha_w, c_tid, p_tid, u_tid, flg, out_v = item
+            mask_type_a = (int(flg) >> 4) & 15
+            blend_op = int(flg) & 15
+            if not patched_shd and mask_type_a == 1 and blend_op == 0:
+                updated_layers.append((mat16, (1.0, 1.0, 1.0), alpha_w, int(shd_tid), p_tid, u_tid, flg, out_v))
+                patched_shd = True
+            else:
+                updated_layers.append(item)
+        base_spec['rtx_proj_layers'] = tuple(updated_layers)
     base_spec['source_kind'] = 'layered_aiLayerShader'
     base_spec['source_node'] = layer_shader_node
     return base_spec
@@ -12128,6 +12289,100 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
     ntype = cmds.nodeType(shader)
     if depth > 5:
         return None
+    if ntype in ('aiWriteFloat', 'aiWriteColor', 'aiWriteInt', 'aiWriteVector', 'aiWriteRgba'):
+        from . import osl_scene_extract as _osl_ext
+        unwrapped = _osl_ext.unwrap_shader_node(shader)
+        if unwrapped and unwrapped != shader:
+            return _extract_shader_node(unwrapped, uv1_nodes=uv1_nodes, include_maya_standard=include_maya_standard, depth=depth)
+    if depth == 0 and ntype in ('aiMixShader', 'aiStandardSurface', 'aiOslShader', 'aiSwitch'):
+        try:
+            from . import osl_scene_extract as _osl_ext
+            osl_chain = _osl_ext.extract_osl_chain(shader)
+        except Exception:
+            osl_chain = None
+        if osl_chain is not None:
+            base_sh = osl_chain.get('base_shader')
+            base_spec = None
+            if base_sh and cmds.objExists(base_sh) and cmds.nodeType(base_sh) != 'aiOslShader':
+                base_spec = _extract_shader_node(base_sh, uv1_nodes=uv1_nodes, include_maya_standard=True, depth=depth + 1)
+            if base_spec is None:
+                base_spec = dict(
+                    toon_mode=2,
+                    base_weight=0.0,
+                    base_color=(0.0, 0.0, 0.0),
+                    indirect_diffuse=0.0,
+                    shadow_color=(0.0, 0.0, 0.0),
+                    shadow_mix=0.0,
+                    shadow_invert=0,
+                    spec_weight=0.0,
+                    spec_color=(1.0, 1.0, 1.0),
+                    spec_roughness=0.5,
+                    highlight_mix=0.0,
+                    rim_weight=0.0,
+                    rim_color=(1.0, 1.0, 1.0),
+                    rim_width=0.2,
+                    rim_tint=0.0,
+                    emission_weight=1.0,
+                    emission_color=(1.0, 1.0, 1.0),
+                    clamp_output=0,
+                    base_tex_id=-1,
+                    shadow_tex_id=-1,
+                    base_ramp_id=-1,
+                    spec_ramp_id=-1,
+                    pbr_scalar_opacity=1.0,
+                )
+            base_spec['toon_mode'] = 2
+            # Populate physically accurate fallback PBR albedo/roughness/metalness for secondary GI bounces
+            # (otherwise Maya connected OSL plugs default to white / metalness=1.0 in _extract_standard_surface!).
+            try:
+                _st0 = osl_chain['stages'][0] if osl_chain.get('stages') else None
+                if _st0 and _st0.get('mode') == 0:
+                    _p0 = _st0['prog']
+                    _pv0 = _st0['param_vals']
+                    _gk = (_p0.code_hash, _pv0)
+                    _cached_gi = _OSL_GI_FALLBACK_CACHE.get(_gk)
+                    if _cached_gi is None:
+                        _ov0 = {pd.name: _pv0[pd.slot] for pd in _p0.params if pd.slot < len(_pv0)}
+                        for _pr in _st0.get('probes', ()):
+                            _ps = _pr.get('target_param_slot', -1)
+                            if 0 <= _ps < len(_p0.params):
+                                _ov0[_p0.params[_ps].name] = _pr.get('white', (1.0, 1.0, 1.0))[:3] if _pr.get('type') == 0 else (0.0, 0.0, 0.0)
+                        from . import osl_vm as _osl_vm
+                        _ev0 = _osl_vm.eval_program_cpu(_p0, _ov0)
+                        _or0 = _st0['out_regs']
+                        _r2n = {r: nm for nm, (r, _) in _p0.output_regs.items()}
+                        _gi_bc = None
+                        _gi_rg = None
+                        _gi_mt = None
+                        if _or0[0] < 96 and _or0[0] in _r2n:
+                            _bc = _ev0.get(_r2n[_or0[0]])
+                            if _bc:
+                                _gi_bc = (max(0.0, float(_bc[0])), max(0.0, float(_bc[1])), max(0.0, float(_bc[2])))
+                        if _or0[2] < 96 and _or0[2] in _r2n:
+                            _rg = _ev0.get(_r2n[_or0[2]])
+                            if _rg:
+                                _gi_rg = max(0.02, min(1.0, float(_rg[0])))
+                        if _or0[3] < 96 and _or0[3] in _r2n:
+                            _mt = _ev0.get(_r2n[_or0[3]])
+                            if _mt:
+                                _gi_mt = max(0.0, min(1.0, float(_mt[0])))
+                        _cached_gi = (_gi_bc, _gi_rg, _gi_mt)
+                        if len(_OSL_GI_FALLBACK_CACHE) > 256:
+                            _OSL_GI_FALLBACK_CACHE.clear()
+                        _OSL_GI_FALLBACK_CACHE[_gk] = _cached_gi
+                    if _cached_gi[0] is not None:
+                        base_spec['base_color'] = _cached_gi[0]
+                    if _cached_gi[1] is not None:
+                        base_spec['spec_roughness'] = _cached_gi[1]
+                    if _cached_gi[2] is not None:
+                        base_spec['pbr_metalness'] = _cached_gi[2]
+            except Exception:
+                pass
+            base_spec['_osl_chain'] = osl_chain
+            base_spec['osl_sig'] = osl_chain['signature']
+            base_spec['source_kind'] = 'aiOslShader'
+            base_spec['source_node'] = shader
+            return base_spec
     if ntype in ('aiAxfShader','aiMaterialXShader'):
         return _external_surface(shader, ntype, uv1_nodes)
     if ntype in _ARNOLD_FIELDS:
@@ -12194,6 +12449,7 @@ def extract_shading_engine(sg, uv1_nodes=None, include_maya_standard=False):
         allowed = _ARNOLD_EXTRA + (
             'aiToon', 'aiStandardSurface', 'aiStandardVolume', 'aiFlat', 'aiMixShader',
             'aiMatte', 'aiLayerRgba', 'aiLayerShader',
+            'aiOslShader', 'aiWriteFloat', 'aiWriteColor', 'aiWriteInt', 'aiWriteVector', 'aiWriteRgba',
             'aiAmbientOcclusion', 'aiCurvature', 'aiTriplanar', 'aiNoise', 'aiCellNoise',
         )
         if include_maya_standard:
@@ -12215,11 +12471,12 @@ def _face_ranges(mesh_path, face_indices):
 
 
 _UNWATCHABLE_NODE_TYPES = frozenset((
-    'shadingEngine', 'materialInfo', 'lightLinker', 'objectSet', 'partition',
+    'shadingEngine', 'materialInfo', 'lightLinker', 'partition',
     'colorManagementGlobals', 'defaultColorMgtGlobals', 'defaultRenderGlobals',
     'defaultTextureList', 'defaultShaderList', 'nodeGraphEditorInfo',
     'uvChooser', 'time', 'hyperLayout', 'displayLayer', 'renderLayer',
 ))
+_UNWATCHABLE_SET_NAMES = frozenset(('defaultObjectSet', 'defaultLightSet'))
 
 
 def _register_sg_upstream(sg):
@@ -12238,7 +12495,7 @@ def _register_sg_upstream(sg):
         )
         while not it_dg.isDone():
             obj = it_dg.currentNode()
-            if obj.hasFn(om.MFn.kDagNode) and not obj.hasFn(om.MFn.kLight):
+            if obj.hasFn(om.MFn.kShape) and not obj.hasFn(om.MFn.kLight):
                 it_dg.prune()
                 it_dg.next()
                 continue
@@ -12250,7 +12507,10 @@ def _register_sg_upstream(sg):
                     dest = om.MFnDependencyNode(plug.node()).name()
                     attr = plug.partialName(useLongNames=True).split('[')[0]
                     animated.add((dest, attr))
-            if fn.typeName in _TOON_NODE_TYPES or fn.typeName not in _UNWATCHABLE_NODE_TYPES:
+            if fn.typeName in _TOON_NODE_TYPES or (
+                fn.typeName not in _UNWATCHABLE_NODE_TYPES
+                and not (fn.typeName == 'objectSet' and un in _UNWATCHABLE_SET_NAMES)
+            ):
                 _watch_single_obj(obj)
             it_dg.next()
     except Exception:
@@ -12365,6 +12625,8 @@ def _push_bucket_to_cpp(sg, spec, targets_str):
             float(spec.get('disp_scale', 0.0)),
             int(spec.get('disp_mode', 0)),
         )
+    if hasattr(_library, 'rp_toon_set_last_bucket_osl'):
+        _library.rp_toon_set_last_bucket_osl(int(spec.get('_osl_binding_idx', -1)))
     if int(spec['toon_mode']) in (1, 2) and hasattr(_library, 'rp_toon_set_last_bucket_rtx_proj_extras'):
         proj_layers = spec.get('rtx_proj_layers') or ()
         n_pl = len(proj_layers)
@@ -12514,6 +12776,67 @@ def _patch_pbr_scalar_spec(spec):
     return True
 
 
+def _sync_osl_bindings_to_cpp(ordered_sgs, sg_specs, bucket_targets=None):
+    """Assign contiguous _osl_binding_idx across active SGs, pack & upload GPU OSL buffers.
+
+    Returns list of (sg, spec) whose _osl_binding_idx changed (so material-only fast path can
+    also update shifted buckets in-place).
+    """
+    global _osl_scene_has_bindings
+    osl_chains = []
+    shifted = []
+    for sg in ordered_sgs:
+        if bucket_targets is not None and not (bucket_targets.get(sg) or ()):
+            continue
+        spec = sg_specs.get(sg)
+        if spec is None:
+            continue
+        prev_idx = spec.get('_osl_binding_idx', -1)
+        if spec.get('_osl_chain') is not None:
+            new_idx = len(osl_chains)
+            osl_chains.append(spec['_osl_chain'])
+        else:
+            new_idx = -1
+        spec['_osl_binding_idx'] = new_idx
+        if prev_idx != new_idx:
+            shifted.append((sg, spec))
+
+    _osl_scene_has_bindings = bool(osl_chains)
+    if _library is not None and hasattr(_library, 'rp_toon_set_osl_data'):
+        if osl_chains:
+            from . import osl_scene_extract as _osl_ext
+            jit_id_map = _maybe_dispatch_osl_jit(osl_chains)
+            packed = _osl_ext.pack_osl_scene_buffers(osl_chains, jit_id_map=jit_id_map)
+            c_consts = (c.c_float * len(packed['const_floats']))(*packed['const_floats']) if packed['const_floats'] else None
+            c_params = (c.c_float * len(packed['param_floats']))(*packed['param_floats']) if packed['param_floats'] else None
+            _library.rp_toon_set_osl_data(
+                c.c_char_p(packed['instr_bytes']) if packed['instr_count'] else None,
+                int(packed['instr_count']),
+                c_consts,
+                int(packed['const_count']),
+                c_params,
+                int(packed['param_count']),
+                c.c_char_p(packed['probe_bytes']) if packed['probe_count'] else None,
+                int(packed['probe_count']),
+                c.c_char_p(packed['stage_bytes']) if packed['stage_count'] else None,
+                int(packed['stage_count']),
+                c.c_char_p(packed['binding_bytes']) if packed['binding_count'] else None,
+                int(packed['binding_count']),
+            )
+        else:
+            _library.rp_toon_set_osl_data(None, 0, None, 0, None, 0, None, 0, None, 0, None, 0)
+    return shifted
+
+
+def _maybe_dispatch_osl_jit(osl_chains):
+    """Return `code_hash -> jit_id` and start/install native OSL-to-HLSL DXIL JIT."""
+    try:
+        from . import osl_jit as _osl_jit
+        return _osl_jit.ensure_jit_for_chains(osl_chains, _library)
+    except Exception:
+        return None
+
+
 def sync(force=False):
     global _preview_cpu, _subgraph_cache, DEFAULT_TEX_RES
     if force or not _drag_nodes or not rtx_enabled() or _geom_dirty or _all_sgs_dirty:
@@ -12582,14 +12905,31 @@ def _sync_scene(force=False):
             _in_sync_eval = True
             mat_ok = True
             updated_specs = []
+            osl_fast_only = True
             try:
                 full_sgs = set()
+                _osl_ext_mod = None
                 for sg in dirty_active:
                     uv1_set = _last_sg_uv1_nodes.get(sg)
                     uv1_key = tuple(sorted(uv1_set)) if uv1_set else ()
                     ck = (sg, _last_include_maya_std, uv1_key)
                     cached_spec = _sg_spec_cache.get(ck)
-                    if cached_spec is not None and (
+                    edited_for_sg = _channel_edits.get(sg)
+                    base_mat_node = cached_spec.get('source_node') if cached_spec is not None else None
+                    base_mat_edited = bool(base_mat_node and edited_for_sg and base_mat_node in edited_for_sg)
+                    if (cached_spec is not None
+                            and cached_spec.get('_osl_chain') is not None
+                            and not base_mat_edited
+                            and sg not in _dirty_sgs_has_conn
+                            and sg not in _dirty_sgs_has_file):
+                        if _osl_ext_mod is None:
+                            from . import osl_scene_extract as _osl_ext_mod
+                        if _osl_ext_mod.fast_patch_osl_chain(cached_spec['_osl_chain']):
+                            cached_spec['osl_sig'] = cached_spec['_osl_chain']['signature']
+                            updated_specs.append((sg, _sg_to_bucket_idx[sg], cached_spec))
+                            continue
+                    osl_fast_only = False
+                    if cached_spec is not None and cached_spec.get('_osl_chain') is None and (
                             _patch_graph_inputs(sg, cached_spec)
                             or _patch_material_channels(sg, cached_spec, uv1_set)
                             or (sg not in _dirty_sgs_full and not cached_spec.get('_channels')
@@ -12600,6 +12940,7 @@ def _sync_scene(force=False):
                     else:
                         full_sgs.add(sg)
                 if full_sgs:
+                    osl_fast_only = False
                     file_sgs = full_sgs & _dirty_sgs_has_file
                     warm = not file_sgs or _predecode_scene_textures(file_sgs)
                     _preblend_layered_textures(full_sgs, warm=warm)
@@ -12621,6 +12962,40 @@ def _sync_scene(force=False):
                 _sync_dep_cache.clear()
                 _sync_udim_cache.clear()
             if mat_ok and updated_specs:
+                # If any dirty SG involves OSL (or scene currently has OSL bindings), re-assign
+                # _osl_binding_idx and upload fresh OSL buffers before pushing buckets to C++!
+                has_osl_touch = _osl_scene_has_bindings or any(
+                    sp.get('_osl_chain') is not None for _, _, sp in updated_specs
+                )
+                shifted = []
+                if has_osl_touch:
+                    active_specs_map = {}
+                    for asg in _sg_order:
+                        if asg not in _active_sgs:
+                            continue
+                        auv = _last_sg_uv1_nodes.get(asg)
+                        auvk = tuple(sorted(auv)) if auv else ()
+                        asp = _sg_spec_cache.get((asg, _last_include_maya_std, auvk))
+                        if asp is not None:
+                            active_specs_map[asg] = asp
+                    shifted = _sync_osl_bindings_to_cpp(_sg_order, active_specs_map)
+                    if osl_fast_only and not shifted:
+                        # Pure OSL parameter/probe/overlay drag: GPU OSL params already uploaded
+                        # directly via rp_toon_set_osl_data with ZERO material-buffer stall!
+                        _dirty_sgs.difference_update(dirty_active)
+                        for sg in dirty_active:
+                            _channel_edits.pop(sg, None)
+                            _edited_plugs.pop(sg, None)
+                        _dirty_sgs_full.difference_update(dirty_active)
+                        _dirty_sgs_has_file.difference_update(dirty_active)
+                        _dirty_sgs_has_conn.difference_update(dirty_active)
+                        _dirty = False
+                        return _last_summary
+                    pushed_sgs = {sg for sg, _, _ in updated_specs}
+                    for s_sg, s_sp in shifted:
+                        if s_sg not in pushed_sgs and s_sg in _sg_to_bucket_idx:
+                            updated_specs.append((s_sg, _sg_to_bucket_idx[s_sg], s_sp))
+                            pushed_sgs.add(s_sg)
                 all_pushed = True
                 for sg, b_idx, spec in updated_specs:
                     if not _library.rp_toon_begin_material_update(int(b_idx)):
@@ -12754,7 +13129,7 @@ def _sync_scene(force=False):
     # so indoor/mixed scenes receive full Arnold area-light GI instead of falling back to unlit VP2.
     include_maya_std = False
     try:
-        if cmds.ls(type=['aiAreaLight', 'aiSkyDomeLight', 'aiMeshLight', 'aiPhotometricLight', 'aiStandardSurface', 'standardSurface', 'aiStandIn', 'instancer']):
+        if cmds.ls(type=['aiAreaLight', 'aiSkyDomeLight', 'aiMeshLight', 'aiPhotometricLight', 'aiStandardSurface', 'standardSurface', 'aiOslShader', 'aiStandIn', 'instancer']):
             include_maya_std = True
     except Exception:
         pass
@@ -12932,6 +13307,8 @@ def _sync_scene(force=False):
 
     active_buckets = []
     if _library is not None:
+        # Pack and upload general GPU OSL VM bytecode / params / probes / stages / bindings for active SGs
+        _sync_osl_bindings_to_cpp(ordered_sgs, sg_specs, bucket_targets=bucket_targets)
         _library.rp_toon_begin()
         _library.rp_toon_set_non_toon('\n'.join(non_toon_meshes).encode('utf-8'))
 

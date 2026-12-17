@@ -33,6 +33,8 @@ if (!$SkipShaderCompile -and $dxc -and (Test-Path (Join-Path $shaderDir 'rtx_pat
         if ($LASTEXITCODE -ne 0) { throw 'DXC failed on live_ink.hlsl' }
         & $dxc -T cs_6_5 -E main -O3 -Fo rtx_pathtracer.dxil rtx_pathtracer.hlsl
         if ($LASTEXITCODE -ne 0) { throw 'DXC failed on rtx_pathtracer.hlsl' }
+        & $dxc -T cs_6_5 -E main -O3 -Fo rtx_osl_eval.dxil rtx_osl_eval.hlsl
+        if ($LASTEXITCODE -ne 0) { throw 'DXC failed on rtx_osl_eval.hlsl' }
         & $dxc -T cs_6_5 -E main -O3 -Fo rtx_denoise.dxil rtx_denoise.hlsl
         if ($LASTEXITCODE -ne 0) { throw 'DXC failed on rtx_denoise.hlsl' }
         & (Join-Path $MayaRoot 'bin/mayapy.exe') -s ../../../tools/build_wavefront.py $dxc .

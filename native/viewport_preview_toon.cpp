@@ -198,6 +198,7 @@ struct MaterialParams {
     int dispTexId = -1;
     float dispScale = 0.0f;
     int dispMode = 0; // 0=none, 1=scalar normal, 2=object VDM, 3=tangent VDM, 4=world VDM
+    int oslBindingIdx = -1; // General GPU OSL VM binding index (-1 = none)
 };
 
 struct TextureSlot {
@@ -2620,6 +2621,94 @@ static bool checkMayaHasCustomLightLinking(uint64_t& outLinkerHash) {
 
 static bool isLegacyMeshLightNode(const MObject& node);
 
+// Cached general GPU OSL VM payload (persisted across lazy RTX init)
+static std::vector<reatoon_rtx::RtxOslInstr> gOslInstrs;
+static std::vector<float> gOslConsts4;
+static std::vector<float> gOslParams4;
+static std::vector<reatoon_rtx::RtxOslProbe> gOslProbes;
+static std::vector<reatoon_rtx::RtxOslStage> gOslStages;
+static std::vector<reatoon_rtx::RtxOslBinding> gOslBindings;
+static bool gOslDataDirty = false;
+static uint64_t gOslDataRevision = 0ull;
+static std::mutex gOslJitMutex;
+static std::vector<uint8_t> gOslJitDxil;
+static uint64_t gOslJitKey = 0ull;
+static bool gOslJitDirty = false;
+
+static void uploadPendingOslDataToRtx() {
+    if (!gRtxEngine.isAvailable()) return;
+    bool jitDirty = false;
+    std::vector<uint8_t> jitBytes;
+    uint64_t jitKey = 0ull;
+    {
+        std::lock_guard<std::mutex> lk(gOslJitMutex);
+        if (gOslJitDirty) {
+            jitDirty = true;
+            jitBytes = gOslJitDxil;
+            jitKey = gOslJitKey;
+            gOslJitDirty = false;
+        }
+    }
+    if (!gOslDataDirty && !jitDirty) return;
+    gRtxAsync.waitIdle();
+    if (jitDirty) {
+        gRtxEngine.setOslJitDxil(jitBytes.empty() ? nullptr : jitBytes.data(), jitBytes.size(), jitKey);
+    }
+    if (gOslDataDirty) {
+        gRtxEngine.uploadOslData(
+            gOslInstrs.empty() ? nullptr : gOslInstrs.data(),
+            static_cast<uint32_t>(gOslInstrs.size()),
+            gOslConsts4.empty() ? nullptr : gOslConsts4.data(),
+            static_cast<uint32_t>(gOslConsts4.size() / 4u),
+            gOslParams4.empty() ? nullptr : gOslParams4.data(),
+            static_cast<uint32_t>(gOslParams4.size() / 4u),
+            gOslProbes.empty() ? nullptr : gOslProbes.data(),
+            static_cast<uint32_t>(gOslProbes.size()),
+            gOslStages.empty() ? nullptr : gOslStages.data(),
+            static_cast<uint32_t>(gOslStages.size()),
+            gOslBindings.empty() ? nullptr : gOslBindings.data(),
+            static_cast<uint32_t>(gOslBindings.size())
+        );
+        gOslDataDirty = false;
+    }
+}
+
+static void updateRtxObjectTransforms() {
+    if (gOslBindings.empty() || !gRtxEngine.isAvailable()) return;
+    const uint32_t objCount = static_cast<uint32_t>(std::min<size_t>(gRtxLightLinkObjPaths.size(), kMaxRtxLightLinkObjs));
+    if (objCount == 0u) return;
+    static std::vector<float> invBuf;
+    static std::vector<float> toBuf;
+    invBuf.assign(static_cast<size_t>(objCount) * 12u, 0.0f);
+    toBuf.assign(static_cast<size_t>(objCount) * 12u, 0.0f);
+    auto writeRowMajor3x4 = [](float* dst, const MMatrix& m) {
+        // Maya transforms row vectors p' = p * M; HLSL mul(row_major float3x4, float4(p,1)) takes transpose of M's first 3 cols
+        dst[0]  = static_cast<float>(m(0, 0)); dst[1]  = static_cast<float>(m(1, 0)); dst[2]  = static_cast<float>(m(2, 0)); dst[3]  = static_cast<float>(m(3, 0));
+        dst[4]  = static_cast<float>(m(0, 1)); dst[5]  = static_cast<float>(m(1, 1)); dst[6]  = static_cast<float>(m(2, 1)); dst[7]  = static_cast<float>(m(3, 1));
+        dst[8]  = static_cast<float>(m(0, 2)); dst[9]  = static_cast<float>(m(1, 2)); dst[10] = static_cast<float>(m(2, 2)); dst[11] = static_cast<float>(m(3, 2));
+    };
+    MMatrix ident;
+    ident.setToIdentity();
+    writeRowMajor3x4(invBuf.data(), ident);
+    writeRowMajor3x4(toBuf.data(), ident);
+    for (uint32_t oi = 1u; oi < objCount; ++oi) {
+        MStatus st;
+        const MDagPath& dp = gRtxLightLinkObjPaths[oi];
+        if (dp.isValid()) {
+            MMatrix w = dp.inclusiveMatrix(&st);
+            if (st) {
+                MMatrix iw = w.inverse();
+                writeRowMajor3x4(toBuf.data() + static_cast<size_t>(oi) * 12u, w);
+                writeRowMajor3x4(invBuf.data() + static_cast<size_t>(oi) * 12u, iw);
+                continue;
+            }
+        }
+        writeRowMajor3x4(toBuf.data() + static_cast<size_t>(oi) * 12u, ident);
+        writeRowMajor3x4(invBuf.data() + static_cast<size_t>(oi) * 12u, ident);
+    }
+    gRtxEngine.uploadObjectTransforms(invBuf.data(), toBuf.data(), objCount);
+}
+
 static void updateRtxLightLinkMasks() {
     const uint32_t objCount = static_cast<uint32_t>(std::min<size_t>(gRtxLightLinkObjPaths.size(), kMaxRtxLightLinkObjs));
     if (objCount <= 1u || gPbrLightCount <= 0) {
@@ -3822,6 +3911,13 @@ static void updatePbrLightsAndSky() {
             float area = static_cast<float>(4.0 * halfW * halfH);
             slot.quadRoundness = std::clamp(readFloatPlug(fnDep, "aiRoundness", 0.0f), 0.0f, 1.0f);
             slot.quadSoftEdge = std::clamp(readFloatPlug(fnDep, "aiSoftEdge", 0.0f), 0.0f, 1.0f);
+            if (isAiArea) {
+                MStatus trSt;
+                MPlug trPlug = fnDep.findPlug("aiTranslator", true, &trSt);
+                if (trSt && trPlug.asString() == "disk") {
+                    slot.quadRoundness = 1.0f;
+                }
+            }
 
             slot.type = 3;
             slot.posType[0] = static_cast<float>(wPos.x);
@@ -6558,6 +6654,7 @@ static void releaseRtxGlResources() {
     gRtxGlStateHash = 0ull;
     gRtxLastStateHashDirty = false;
     gRtxVolFogDirty = false;
+    gOslDataDirty = true;
     gRtxPendingMatUpload = false;
     gHasPendingDecoupledJob = false;
     gRtxGlDisplayW = gRtxGlDisplayH = 0;
@@ -11285,7 +11382,7 @@ static void buildRtxMaterialsAndTextures(
         m.thinFilmIOR = (p.pbrThinFilmIOR >= 1.0f) ? p.pbrThinFilmIOR : 1.5f;
         m.transDispersion = std::max(0.0f, p.pbrTransDispersion);
         m.pad2 = 0.0f;
-        m.pad3 = 0.0f;
+        m.oslBindingIdx = p.oslBindingIdx;
         if ((p.toonMode == 2 || p.toonMode == 1) && !p.rtxProjLayers.empty()) {
             uint32_t startIdx = static_cast<uint32_t>(allProjLayers.size());
             uint32_t avail = (startIdx < 512u) ? (512u - startIdx) : 0u;
@@ -11344,6 +11441,9 @@ static void buildRtxMaterialsAndTextures(
     if (!gLiveCapture && !gRtxActiveToonData.empty()) {
         gRtxAsync.waitIdle();
         gRtxEngine.uploadToonData(gRtxActiveToonData.data(), static_cast<uint32_t>(gRtxActiveToonData.size()));
+    }
+    if (!gLiveCapture) {
+        uploadPendingOslDataToRtx();
     }
     {
         std::vector<reatoon_rtx::RtxUdimSet> udimSets;
@@ -14386,12 +14486,15 @@ public:
             fp.volFogSamples = gVolFogResolved.samples;
             fp.skyVolumeScale = gSkyVolumeScale;
             updateRtxLightLinkMasks();
+            uploadPendingOslDataToRtx();
+            updateRtxObjectTransforms();
             fp.lightLinkObjCount = gRtxLightLinkActiveObjCount;
             fp.lightBlockerCount = static_cast<uint32_t>(std::min<size_t>(gRtxLightBlockers.size(), 64u));
 
             const uint64_t curSceneGen = (static_cast<uint64_t>(gBucketRevision) << 32)
                                        ^ (static_cast<uint64_t>(gSceneGeomGeneration) << 16)
-                                       ^ static_cast<uint64_t>(gMaterialRevision);
+                                       ^ static_cast<uint64_t>(gMaterialRevision)
+                                       ^ (gOslDataRevision * 0x9e3779b97f4a7c15ULL);
 
             // Compute fast 64-bit state hash of ALL 3D RTX inputs (camera, scene, materials, lights, sky, fog, DOF, quality)
             // so pure 2D Post-Processing edits, mesh selection clicks, and converged idle repaints cost 0.00ms DXR!
@@ -19377,6 +19480,7 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gRtxGlStateHash = 0ull;
     gRtxLastStateHashDirty = false;
     gRtxVolFogDirty = false;
+    gOslDataDirty = true;
     gArnoldOptsResolved = false;
     gArnoldOptsHandle = MObjectHandle();
     gRtxBaseStaticMeshes.clear();
@@ -19865,6 +19969,70 @@ extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_displacement(
     p.dispTexId = dispTexId;
     p.dispScale = dispScale;
     p.dispMode = dispMode;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_osl(int oslBindingIdx) {
+    auto* tb = getEditableBucket();
+    if (!tb) return;
+    tb->params.oslBindingIdx = oslBindingIdx;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_osl_data(
+    const void* instrs, int instrCount,
+    const float* consts4, int constCount,
+    const float* params4, int paramCount,
+    const void* probes, int probeCount,
+    const void* stages, int stageCount,
+    const void* bindings, int bindingCount
+) {
+    gOslInstrs.clear();
+    gOslConsts4.clear();
+    gOslParams4.clear();
+    gOslProbes.clear();
+    gOslStages.clear();
+    gOslBindings.clear();
+    if (instrs && instrCount > 0) {
+        gOslInstrs.resize(static_cast<size_t>(instrCount));
+        std::memcpy(gOslInstrs.data(), instrs, static_cast<size_t>(instrCount) * sizeof(reatoon_rtx::RtxOslInstr));
+    }
+    if (consts4 && constCount > 0) {
+        gOslConsts4.assign(consts4, consts4 + static_cast<size_t>(constCount) * 4u);
+    }
+    if (params4 && paramCount > 0) {
+        gOslParams4.assign(params4, params4 + static_cast<size_t>(paramCount) * 4u);
+    }
+    if (probes && probeCount > 0) {
+        gOslProbes.resize(static_cast<size_t>(probeCount));
+        std::memcpy(gOslProbes.data(), probes, static_cast<size_t>(probeCount) * sizeof(reatoon_rtx::RtxOslProbe));
+    }
+    if (stages && stageCount > 0) {
+        gOslStages.resize(static_cast<size_t>(stageCount));
+        std::memcpy(gOslStages.data(), stages, static_cast<size_t>(stageCount) * sizeof(reatoon_rtx::RtxOslStage));
+    }
+    if (bindings && bindingCount > 0) {
+        gOslBindings.resize(static_cast<size_t>(bindingCount));
+        std::memcpy(gOslBindings.data(), bindings, static_cast<size_t>(bindingCount) * sizeof(reatoon_rtx::RtxOslBinding));
+    }
+    gOslDataDirty = true;
+    ++gOslDataRevision;
+    uploadPendingOslDataToRtx();
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_osl_jit_dxil(
+    const void* dxilBytes,
+    int byteCount,
+    unsigned long long jitKey
+) {
+    std::lock_guard<std::mutex> lk(gOslJitMutex);
+    gOslJitDxil.clear();
+    if (dxilBytes && byteCount > 0) {
+        gOslJitDxil.resize(static_cast<size_t>(byteCount));
+        std::memcpy(gOslJitDxil.data(), dxilBytes, static_cast<size_t>(byteCount));
+        gOslJitKey = static_cast<uint64_t>(jitKey);
+    } else {
+        gOslJitKey = 0ull;
+    }
+    gOslJitDirty = true;
 }
 
 extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_rtx_proj_extras(

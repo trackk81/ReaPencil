@@ -38,6 +38,9 @@ def install(modules_dir=None, install_dir=None):
     files += list((ROOT / 'scripts').rglob('*.ogsfx'))
     files += list((ROOT / 'scripts').rglob('*.ogsfh'))
     files += list((ROOT / 'scripts').rglob('*.dxil'))
+    osl_tpl = ROOT / 'scripts' / 'reatoon' / 'shaders' / 'rtx_osl_eval.hlsl'
+    if osl_tpl.is_file():
+        files.append(osl_tpl)
     if (ROOT / 'THIRD_PARTY_NOTICES.txt').is_file():
         files.append(ROOT / 'THIRD_PARTY_NOTICES.txt')
     files += [p for p in (ROOT / 'THIRD_PARTY_LICENSES').rglob('*') if p.is_file()]
