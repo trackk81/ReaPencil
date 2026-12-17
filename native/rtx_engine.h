@@ -189,6 +189,16 @@ struct RtxLight {
 };
 static_assert(sizeof(RtxLight) == 144, "RtxLight size mismatch");
 
+// Only these light features change which path shader can be used.
+// Recheck on every dispatch, including light-only edits.
+struct PathLighting {
+    bool fog=false, sky=false, mesh=false;
+    static PathLighting from(bool fog, float sky, const std::vector<RtxLight>& lights) {
+        return {fog, sky!=0, std::any_of(lights.begin(),lights.end(),
+            [](const RtxLight& light){return light.type==4u;})};
+    }
+};
+
 struct RtxLightBlocker {
     float worldToLocal[16]; // Maya worldMatrix.inverse() (row-major in memory -> column-major mul in HLSL)
     uint32_t geomType;      // 0=box, 1=sphere, 2=plane, 3=cylinder
@@ -455,8 +465,10 @@ public:
     ~RtxEngine();
 
     bool initialize(const std::string& shaderDir, ShaderProgress* liveProgress = nullptr);
-    bool needsFullPipeline() const;
-    bool prepareFullPipeline();
+    void requestScenePipeline(const std::vector<RtxMaterial>& materials,const std::vector<RtxWorldProjLayer>& layers,PathLighting lighting);
+    bool needsScenePipeline() const;
+    bool prepareScenePipeline();
+    const std::string& pipelineInfo() const;
     void shutdown();
     bool isAvailable() const;
     bool hasVolumeMesh() const;

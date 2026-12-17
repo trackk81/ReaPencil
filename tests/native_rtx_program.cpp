@@ -1,0 +1,115 @@
+#define NOMINMAX
+#include "rtx_pipeline.h"
+#include <cassert>
+#include <iostream>
+using namespace reatoon_rtx;
+int main() {
+    using P=PathProgram;
+    PathFeatures f;
+    RtxMaterial m{};
+    m.opacityTexIdx=m.transProjLayer=-1;
+    m.opacity=1;
+    f.materials({m});
+    f.layers(nullptr,0);
+    const PathLighting fog{true}, sky{false,true}, mesh{false,false,true};
+    RtxLight area{};
+    area.type=3;
+    assert(!PathLighting::from(false,0,{area}).mesh);
+    area.type=4;
+    assert(PathLighting::from(false,0,{area}).mesh);
+    assert(PathLighting::from(false,0.001f,{}).sky);
+    assert(f.select(false)==P::Surface && f.select(true)==P::Surface);
+    assert(f.select(false,mesh)==P::Solid && f.select(true,mesh)==P::Alpha);
+    assert(f.select(false,sky)==P::Uv);
+    m.flags=512; f.materials({m});
+    assert(f.select(true)==P::Alpha); // mesh slot and light table arrive separately
+    m.flags=0; f.materials({m});
+    RtxWorldProjLayer rows[5]{};
+    for (unsigned op: {28,29,30,31,34,35,37}) {
+        rows[0].flags=op<<24;
+        f.layers(rows,1);
+        assert(f.select(false)==P::Opaque && f.select(true)==P::AlphaOsl);
+    }
+    m.opacityTexIdx=0x60000000;
+    m.projLayerCount=4;
+    f.materials({m});
+    assert(f.select(true)==P::Full);
+    rows[0].flags=(9u<<24)|2049;
+    rows[1].flags=(32u<<24)|(2u<<12)|0x580|1;
+    rows[2].flags=rows[3].flags=33u<<24;
+    f.layers(rows,4);
+    assert(f.select(true)==P::Uv && f.select(true,mesh)==P::Ramp);
+    // A layer edit alone can require the original interpreter.
+    for(auto mode:{6,7,8}) {
+        rows[1].worldToProjUv[0]=float(mode);
+        f.layers(rows,4);assert(f.select(true)==P::Ramp);
+    }
+    rows[1].worldToProjUv[0]=0;
+    for(auto invalid:{0u,(33u<<24)|1u,(33u<<24)|4u}) {
+        rows[3].flags=invalid;
+        f.layers(rows,4);assert(f.select(true)==P::Ramp);
+    }
+    rows[3].flags=33u<<24;
+    f.layers(rows,4);assert(f.select(true)==P::Uv);
+    m.sssWeight=1;f.materials({m});assert(f.select(true)==P::Ramp);
+    rows[1].flags+=5; // image-driven opacity supports SSS, sky, thin film
+    f.layers(rows,4);
+    assert(f.select(true,sky)==P::Image && f.select(true,fog)==P::Ramp);
+    m.flags=256;f.materials({m});assert(f.select(true)==P::Ramp);
+    m.flags=0;m.sssWeight=0;f.materials({m});assert(f.select(true)==P::Uv);
+    rows[1].flags+=5;
+    f.layers(rows,4);
+    assert(f.select(true)==P::Direct && f.select(true,fog)==P::Mapped);
+    rows[1].flags-=5;
+    f.layers(rows,3);
+    assert(f.select(true)==P::Full);
+    f.layers(rows,4);
+    m.flags=128; f.materials({m});
+    assert(f.select(true)==P::Uniform && f.select(true,sky)==P::Direct);
+    assert(f.select(true,fog)==P::Mapped);
+    m.opacityTexIdx=-1;m.transProjLayer=0;f.materials({m});
+    assert(f.select(true)==P::Volume);
+    m.flags=0; f.materials({m});
+    assert(f.select(true)==P::Graph && f.select(true,mesh)==P::Direct);
+    assert(f.select(true,fog)==P::Mapped);
+    m.flags=256;f.materials({m});assert(f.select(true)==P::Direct);
+    m.flags=0;
+    m.thinFilmThickness=1;f.materials({m});assert(f.select(true)==P::Direct);
+    m.thinFilmThickness=0;m.transDispersion=2;f.materials({m});assert(f.select(true)==P::Direct);
+    m.transDispersion=0;
+    m.sssWeight=0.5f;f.materials({m});assert(f.select(true)==P::Mapped);
+    m.sssWeight=0;m.transScatter[1]=1;f.materials({m});assert(f.select(true)==P::Mapped);
+    m.transScatter[1]=0;f.materials({m});assert(f.select(true)==P::Graph);
+    for(auto flag:{0u,16384u,32768u,524288u, (9u<<24)|524288u}) {
+        rows[0].flags=flag;f.layers(rows,4);assert(f.select(true)==P::Direct);
+    }
+    rows[0].flags=21u<<24;f.layers(rows,4);assert(f.select(true)==P::Mapped);
+    rows[0].flags=30u<<24;f.layers(rows,4);
+    assert(f.select(true)==P::Full);
+    m.transProjLayer=-1;
+    f.materials({m});
+    assert(f.select(false)==P::Opaque);
+    f.layers(nullptr,0);
+    assert(f.select(false)==P::Surface);
+    m.opacityTexIdx=0x40000000;m.projLayerStart=UINT32_MAX;f.materials({m});
+    assert(f.select(true)==P::Full);
+    // Corrupt, short and stale cache entries must not be handed to a driver.
+    namespace fs=std::filesystem;
+    auto tmp=fs::temp_directory_path()/("rp-test-"+std::to_string(GetCurrentProcessId()));
+    assert(fs::create_directory(tmp));
+    pipeline::Cache c;c.dir=tmp;c.prefix="driver-a";
+    pipeline::Bytes bytes={1,2,3,4};
+    auto path=c.file(bytes,"solid");
+    assert(!path.empty() && pipeline::Cache::read(path).empty());
+    c.prefix="driver-b";
+    assert(c.file(bytes,"solid")!=path);
+    c.prefix="driver-a";
+    assert(c.file({1,2,3,5},"solid")!=path);
+    auto key=pipeline::digest(bytes.data(),bytes.size());
+    {std::ofstream out(path,std::ios::binary);out.write((char*)key.data(),key.size());out.write((char*)bytes.data(),bytes.size());}
+    assert(pipeline::Cache::read(path)==bytes);
+    {std::ofstream out(path,std::ios::binary|std::ios::app);out.put('x');}
+    assert(pipeline::Cache::read(path).empty());
+    fs::remove(path);fs::remove(tmp);
+    std::cout<<"program selection, edits and disk cache checks passed\n";
+}

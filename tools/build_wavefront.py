@@ -15,6 +15,10 @@ SH = ROOT / 'scripts/reatoon/shaders'
 
 def generate():
     source = (SH / 'rtx_pathtracer.hlsl').read_text(encoding='utf8')
+    # Playback has its own lobe routing. Keep the generic branch for
+    # the scene-specific mesh integrator below.
+    source = re.sub(r'(?ms)^#if defined\(RP_GRAPH_DIRECT\)\n.*?^#else\n(.*?)^#endif // RP_GRAPH_DIRECT\n',
+                    r'\1', source)
     def split(text, marker):
         if text.count(marker) != 1:
             raise ValueError('Review wavefront split at ' + marker)

@@ -29,9 +29,11 @@ float4 rpPop(inout RPGraphStack s) {
 float4 rpKnot(uint index, RPGraphStack s) {
     RtxWorldProjLayer knot = gProjLayers[index];
     float4 p = projParamVec(knot.worldToProjUv, 0u);
+#if !defined(RP_COMPACT)
     uint slot = knot.flags & 7u;
     if (slot) p.yzw = slot == 1 ? s.top.rgb : slot == 2 ? s.second.rgb :
                       slot == 3 ? s.third.rgb : s.fourth.rgb;
+#endif
     return p;
 }
 
@@ -176,9 +178,20 @@ float4 rpProcedure(RtxWorldProjLayer pl, uint index, uint end, float2 uv, float4
         }
         if (kind==11u) t.xy=v.xy;
         uint nr=min(count,(uint)b.x), ng=min(count-nr,(uint)b.y);
+#if defined(RP_COMPACT)
+        // Share one curve search for the three independent channel ranges.
+        uint3 lengths=uint3(nr,ng,count-nr-ng);
+        uint first=index+1u;
+        float3 value=0;
+        [loop] for (uint ch=0;ch<3u;++ch) {
+            value[ch]=rpCurve(first,lengths[ch],t[ch],false,stack).r;
+            first+=lengths[ch];
+        }
+#else
         float3 value=float3(rpCurve(index+1,nr,t.r,false,stack).r,
                             rpCurve(index+1+nr,ng,t.g,false,stack).r,
                             rpCurve(index+1+nr+ng,count-nr-ng,t.b,false,stack).r);
+#endif
         if (kind==11u) return float4(rpHsvToRgb(float3(value.xy,lerp(a.z,a.w,value.z))),1);
         return float4(lerp(a.z,a.w,value),1);
     }
@@ -206,6 +219,7 @@ float4 rpProcedure(RtxWorldProjLayer pl, uint index, uint end, float2 uv, float4
         if (a.x==5) t=max(abs(p.x),abs(p.y))*2;
         if (b.x!=0) t+=b.x*gradNoise2D(q*(1+20*b.y));
         float3 col=rpCurve(index+3,count-2,saturate(t),true,stack);
+#if !defined(RP_COMPACT)
         if (a.x==6 || a.x==8) {
             float3 x=rpCurve(index+3,count-2,abs(p.x)*2,true,stack);
             float3 y=rpCurve(index+3,count-2,abs(p.y)*2,true,stack);
@@ -218,6 +232,7 @@ float4 rpProcedure(RtxWorldProjLayer pl, uint index, uint end, float2 uv, float4
             float3 v3=rpKnot(index+6,stack).yzw;
             col=lerp(lerp(v0,v1,q.x),lerp(v2,v3,q.x),q.y);
         }
+#endif
         if (any(c.xyz)) col=rpHsvToRgb(rpRgbToHsv(col)+c.xyz*float3(
             gradNoise2D(q*(1+20*d.x)),gradNoise2D(q*(1+20*d.y)+17),gradNoise2D(q*(1+20*d.z)+43)));
         result=float4(col,dot(col,float3(.3,.59,.11)));

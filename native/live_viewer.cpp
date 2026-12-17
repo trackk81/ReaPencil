@@ -486,6 +486,13 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,bool 
         require(pending.get());
     };
     auto loading=Clock::now();
+    // Load the first look once. The driver can build the correct shader
+    // while the host initializes display resources and loads geometry.
+    Look look;
+    RtxSceneUpload base;
+    bool initialLook=true;
+    look.sync(dir,0,base);
+    engine.requestScenePipeline(base.materials,look.layers,reatoon_rtx::PathLighting::from(look.params.volFogMode!=0,look.params.skyIntensity,look.lights));
     prepare([&]{return engine.initialize(shaderDir,&shaderProgress);});
     log<<"engine initialized ms "<<std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-loading).count()<<std::endl;
     renderInfo.displayW=w;
@@ -530,7 +537,6 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,bool 
     if(loadViewLutFile(dir/"viewLut",viewLut)){
         display.setViewLut(viewLut);
     }
-    RtxSceneUpload base;
     Path sceneDir=dir;
     int sceneVersion=0;
     std::map<int,Layout> layouts;
@@ -551,7 +557,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,bool 
             display.gpuInk.hardEdges[0].Reset();
             display.gpuInk.edgeCounts[0]=0;
         }
-        base=RtxSceneUpload{};
+        if(!initialLook)base=RtxSceneUpload{};
         const auto borrowed=loadLiveBase(sceneDir/"base",base);
         if(test)log<<"mapped static vertex bytes "<<borrowed<<std::endl;
         layouts[first].append(base,nullptr);
@@ -573,7 +579,6 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,bool 
         combined.resize(counts[0]+counts[1]+counts[2]);
     };
     loadGeometry();
-    Look look;
     int revision=0;
     int presentedRevision=-1;
     auto routed=[&](uint32_t packed){
@@ -607,7 +612,11 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,bool 
     bool edited=false;
     auto update=[&](){
         auto oldRoutes=look.routing;
-        look.sync(sceneDir,revision,base);
+        if(!initialLook) {
+            look.sync(sceneDir,revision,base);
+            engine.requestScenePipeline(base.materials,look.layers,reatoon_rtx::PathLighting::from(look.params.volFogMode!=0,look.params.skyIntensity,look.lights));
+        }
+        initialLook=false;
         display.setImager(look.imager);
         engine.uploadUdimTables(look.sets.data(),UINT(look.sets.size()),look.tiles.data(),UINT(look.tiles.size()));
         require(engine.uploadToonData(look.toon.data(),look.toon.size()));
@@ -657,9 +666,9 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,bool 
             if(revision)rigidOsl.apply(inst,look);
         }
         require(engine.uploadProjLayers(look.layers.data(),look.layers.size()));
-        if(engine.needsFullPipeline()){
-            log<<"preparing transparent shadow pipeline"<<std::endl;
-            prepare([&]{return engine.prepareFullPipeline();});
+        if(engine.needsScenePipeline()){
+            prepare([&]{return engine.prepareScenePipeline();});
+            log<<"path pipeline "<<engine.pipelineInfo()<<std::endl;
         }
         log<<"look "<<revision<<" mats "<<base.materials.size()<<" tex "<<base.textures.size()<<" lights "<<look.lights.size()<<" toon "<<look.params.toonLightCount<<" sky "<<look.width<<"x"<<look.height<<" intensity "<<look.params.skyIntensity<<std::endl;
         dirty=true;

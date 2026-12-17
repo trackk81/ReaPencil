@@ -1,4 +1,4 @@
-# ReaPencil 1.1.42 설치 및 점검
+# ReaPencil 1.1.44 설치 및 점검
 
 Maya와 Live를 다시 시작하면 새 셰이더가 적용됩니다. [OSL 입력 처리와 검증 범위](docs/release_1142.md)를 참고하세요.
 

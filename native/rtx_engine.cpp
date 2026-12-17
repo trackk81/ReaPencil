@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 #include "rtx_engine.h"
+#include "rtx_pipeline.h"
 #include "fsr_backend.h"
 #include "xess_upscaler.h"
 
@@ -3142,7 +3143,83 @@ struct RtxEngine::Impl {
 
     ComPtr<ID3D12RootSignature> ptRootSig;
     ComPtr<ID3D12PipelineState> ptPso;
-    bool opaquePipeline = false;
+    PathFeatures features;
+    pipeline::Cache pipelineCache;
+    using Program=PathProgram;
+    Program current=Program::Count, queued=Program::Count;
+    std::array<pipeline::Result,size_t(Program::Count)> programs{};
+    std::future<pipeline::Result> compiling;
+    std::string pipelineStatus;
+    // Worker owns all its inputs. No scene, command list, or mutable engine
+    // state is touched by the driver compilation thread.
+    void queueProgram(Program program) {
+        if(!ptRootSig) {queued=program;return;}
+        if(programs[size_t(program)].state || compiling.valid())return;
+        auto job=[dev=device,root=ptRootSig,cache=pipelineCache,dir=cachedShaderDir,program]() {
+            using Clock=std::chrono::steady_clock;
+            auto start=Clock::now();
+            pipeline::Result result;
+            for(auto p:{program,Program::Full}) {
+                std::vector<uint8_t> bytes;
+                const auto name=programName(p);
+                if(readBinaryFile(dir+"/rtx_"+name+".dxil",bytes)) {
+                    result=pipeline::make(dev.Get(),root.Get(),bytes,cache,name);
+                    if(result.state) {
+                        auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start).count();
+                        result.status=std::string(name)+" "+result.status+" "+std::to_string(ms)+"ms";
+                        break;
+                    }
+                }
+                if(p==Program::Full)break;
+            }
+            return result;
+        };
+        queued=program;
+        try { compiling=std::async(std::launch::async,job); }
+        catch(const std::system_error&) { programs[size_t(program)]=job(); queued=Program::Count; }
+    }
+    PathLighting lighting;
+    void anticipate(const std::vector<RtxMaterial>& mats,const std::vector<RtxWorldProjLayer>& layers,PathLighting lights) {
+        lighting=lights;
+        PathFeatures plan;
+        plan.materials(mats);
+        plan.layers(layers.data(),layers.size());
+        bool transparent=false;
+        for(auto& m:mats)if(m.opacity<.995f || m.opacityTexIdx>=0 || m.transmission>.02f) {
+            transparent=true;break;
+        }
+        queueProgram(plan.select(transparent,lighting));
+    }
+    Program requiredProgram() const {return features.select(hasAnyNonOpaqueOrTrans,lighting);}
+    bool activateProgram() {
+        auto desired=requiredProgram();
+        if(desired==current && ptPso)return true;
+        auto& slot=programs[size_t(desired)];
+        auto finish=[&]() {
+            auto key=queued;
+            queued=Program::Count;
+            if(key!=Program::Count) programs[size_t(key)]=compiling.get();
+        };
+        try {
+            bool resident=bool(slot.state);
+            if(!resident) {
+                if(compiling.valid() && queued!=desired)finish();
+                queueProgram(desired);
+                if(compiling.valid())finish();
+            }
+            if(!slot.state) {
+                err=std::string("Path tracer unavailable: ")+programName(desired);
+                return false;
+            }
+            if(dx12InFlight)waitGpu();
+            ptPso=slot.state;
+            current=desired;
+            pipelineStatus=resident?std::string(programName(desired))+" resident":slot.status;
+            return true;
+        } catch(const std::exception& e) {
+            err=std::string("Path tracer initialization: ")+e.what();return false;
+        }
+    }
     // Optional single-sample GPU wavefront path. The normal PT root
     // signature and progressive editor pipeline remain independent.
     struct Wavefront {
@@ -4366,14 +4443,8 @@ struct RtxEngine::Impl {
 
         progress.step(1);
         // Load precompiled DXIL shaders
-        std::vector<uint8_t> ptDxil, dnDxil;
-        std::string ptPath = shaderDir + "\\rtx_pathtracer.dxil";
-        std::string dnPath = shaderDir + "\\rtx_denoise.dxil";
-        // Start both viewers with the compact pipeline. Scene uploads and
-        // material edits set hasAnyNonOpaqueOrTrans. Before dispatch, render()
-        // upgrades to the full pipeline for opacity, transmission or volume.
-        opaquePipeline = readBinaryFile(shaderDir + "/rtx_opaque.dxil", ptDxil);
-        if (!opaquePipeline && !readBinaryFile(ptPath, ptDxil)) { err = "Missing shader: " + ptPath; return false; }
+        std::vector<uint8_t> dnDxil;
+        std::string dnPath = shaderDir + "/rtx_denoise.dxil";
         if (!readBinaryFile(dnPath, dnDxil)) { err = "Missing shader: " + dnPath; return false; }
 
         progress.step(2);
@@ -4477,14 +4548,9 @@ struct RtxEngine::Impl {
             return false;
         }
 
-        D3D12_COMPUTE_PIPELINE_STATE_DESC ptPsoDesc = {};
-        ptPsoDesc.pRootSignature = ptRootSig.Get();
-        ptPsoDesc.CS.pShaderBytecode = ptDxil.data();
-        ptPsoDesc.CS.BytecodeLength = ptDxil.size();
-        if (FAILED(device->CreateComputePipelineState(&ptPsoDesc, IID_PPV_ARGS(&ptPso)))) {
-            err = "CreateComputePipelineState(PT) failed";
-            return false;
-        }
+        cachedShaderDir=shaderDir;
+        pipelineCache.init(chosen.Get(),rsBlob.Get());
+        if(queued!=Program::Count)queueProgram(queued);
 
         // Create the layout here. Delay the expensive driver compilation
         // until the artist actually requests wavefront playback.
@@ -4686,7 +4752,7 @@ struct RtxEngine::Impl {
         }
 
         // Defer Intel OIDN initialization until Hybrid OIDN mode is actually needed (saves 1-3s on DLSS-RR startup!)
-        cachedShaderDir = shaderDir;
+
         HMODULE self = nullptr;
         wchar_t modulePath[MAX_PATH] = {};
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -4781,6 +4847,8 @@ struct RtxEngine::Impl {
         meshLightTriBuf.Reset(); meshLightTriCap = 0; lastMeshLightTriHash = 0;
         udimSetBuf.Reset(); udimTileMapBuf.Reset(); lastUdimTableHash = 0;
         wave=Wavefront{};
+        if(compiling.valid()){compiling.wait();compiling={};}
+        programs={};current=queued=Program::Count;features={};pipelineStatus.clear();
         ptPso.Reset(); ptRootSig.Reset(); denoisePso.Reset(); denoiseRootSig.Reset();
         descHeap.Reset();
         if (fenceEvent) { CloseHandle(fenceEvent); fenceEvent = nullptr; }
@@ -5925,6 +5993,7 @@ struct RtxEngine::Impl {
         hasAnyNonOpaqueOrTrans = false;
         hasAnyVolumeMesh = false;
         hasMappedVolume = false;
+        features.materials(mats);
         for (const auto& m : mats) {
             if ((m.flags & 128u) != 0u) {
                 hasAnyVolumeMesh = true;
@@ -6019,6 +6088,7 @@ struct RtxEngine::Impl {
         hasAnyNonOpaqueOrTrans = false;
         hasAnyVolumeMesh = false;
         hasMappedVolume = false;
+        features.materials(materials);
         for (const auto& m : materials) {
             if ((m.flags & 128u) != 0u) {
                 hasAnyVolumeMesh = true;
@@ -6550,6 +6620,7 @@ struct RtxEngine::Impl {
         hasAnyNonOpaqueOrTrans = false;
         hasAnyVolumeMesh = false;
         hasMappedVolume = false;
+        features.materials(materials);
         for (const auto& m : materials) {
             if ((m.flags & 128u) != 0u) {
                 hasAnyVolumeMesh = true;
@@ -7167,6 +7238,7 @@ struct RtxEngine::Impl {
         hasAnyNonOpaqueOrTrans = false;
         hasAnyVolumeMesh = false;
         hasMappedVolume = false;
+        features.materials(materials);
         for (const auto& m : materials) {
             if ((m.flags & 128u) != 0u) {
                 hasAnyVolumeMesh = true;
@@ -7845,27 +7917,6 @@ struct RtxEngine::Impl {
         return done;
     }
 
-    bool prepareFullPipeline() {
-        if (!opaquePipeline || !hasAnyNonOpaqueOrTrans) return true;
-        std::vector<uint8_t> dxil;
-        if (!readBinaryFile(cachedShaderDir + "/rtx_pathtracer.dxil", dxil)) {
-            err = "Missing full path tracer";
-            return false;
-        }
-        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-        desc.pRootSignature = ptRootSig.Get();
-        desc.CS = {dxil.data(), dxil.size()};
-        ComPtr<ID3D12PipelineState> full;
-        if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&full)))) {
-            err = "CreateComputePipelineState(full PT) failed";
-            return false;
-        }
-        if (dx12InFlight) waitGpu();
-        ptPso = std::move(full);
-        opaquePipeline = false;
-        return true;
-    }
-
     bool renderFrame(
         const RtxFrameParams& params,
         const std::vector<RtxLight>& lights,
@@ -7890,7 +7941,8 @@ struct RtxEngine::Impl {
         if (outVolH) *outVolH = 0u;
         dlssFg.lastGeneratedCount = 0u;
         if (!available || !hasScene || displayWidth == 0 || displayHeight == 0) return false;
-        if (opaquePipeline && hasAnyNonOpaqueOrTrans && !prepareFullPipeline()) return false;
+        lighting=PathLighting::from(params.volFogMode!=0,params.skyIntensity,lights);
+        if (!activateProgram()) return false;
         if (dx12InFlight) {
             waitGpu();
         }
@@ -9387,10 +9439,14 @@ bool RtxEngine::initialize(const std::string& shaderDir, ShaderProgress* livePro
     ShaderProgress progress(ShaderProgress::Task::Preview);
     return m_impl->init(shaderDir, progress);
 }
-bool RtxEngine::needsFullPipeline() const {
-    return m_impl && m_impl->opaquePipeline && m_impl->hasAnyNonOpaqueOrTrans;
+void RtxEngine::requestScenePipeline(const std::vector<RtxMaterial>& materials,const std::vector<RtxWorldProjLayer>& layers,PathLighting lights) {
+    m_impl->anticipate(materials,layers,lights);
 }
-bool RtxEngine::prepareFullPipeline() { return m_impl && m_impl->available && m_impl->prepareFullPipeline(); }
+bool RtxEngine::needsScenePipeline() const {
+    return m_impl && m_impl->current!=m_impl->requiredProgram();
+}
+bool RtxEngine::prepareScenePipeline() { return m_impl && m_impl->available && m_impl->activateProgram(); }
+const std::string& RtxEngine::pipelineInfo() const { return m_impl->pipelineStatus; }
 void RtxEngine::shutdown() { if (m_impl) m_impl->shutdown(); }
 bool RtxEngine::isAvailable() const { return m_impl && m_impl->available; }
 const std::string& RtxEngine::lastError() const { return m_impl->err; }
@@ -9715,8 +9771,10 @@ void RtxEngine::uploadLightBlockers(const RtxLightBlocker* blockers, uint32_t co
 }
 
 bool RtxEngine::uploadProjLayers(const RtxWorldProjLayer* layers, size_t count) {
-    return m_impl && m_impl->available &&
-           m_impl->setMaterialTable(m_impl->projLayers, kDescProjLayers, "projection", layers, count);
+    if(!m_impl || !m_impl->available ||
+       !m_impl->setMaterialTable(m_impl->projLayers,kDescProjLayers,"projection",layers,count))return false;
+    m_impl->features.layers(layers,count);
+    return true;
 }
 
 bool RtxEngine::uploadToonData(const RtxToonData* data, size_t count) {

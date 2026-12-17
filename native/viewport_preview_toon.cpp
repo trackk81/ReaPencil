@@ -11351,6 +11351,11 @@ static bool buildRtxMaterialsAndTextures(
         gViewerLook.layers = std::move(allProjLayers);
     } else {
         gRtxAsync.waitIdle();
+        // Prefetch only. The final table including any extra proxy and
+        // light slots is checked again before dispatch.
+        reatoon_rtx::PathLighting lighting{gVolFogResolved.mode!=0,gSkyDomeActive && gSkyParams[2]!=0};
+        for (int i=0;i<gPbrLightCount;++i) lighting.mesh |= gPbrLights[i].type==4;
+        gRtxEngine.requestScenePipeline(outMaterials,allProjLayers,lighting);
         // A full scene upload adds proxy and light slots later.
         if (!gRtxEngine.uploadProjLayers(allProjLayers.data(), allProjLayers.size()) ||
             (incremental && !gRtxEngine.uploadToonData(gRtxActiveToonData.data(), gRtxActiveToonData.size()))) {

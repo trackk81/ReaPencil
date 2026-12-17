@@ -284,6 +284,15 @@ StructuredBuffer<int> gUdimTileMap : register(t16);
 StructuredBuffer<RtxVertex> gPrevDynVertices : register(t17);
 StructuredBuffer<float3x4> gPrevInstanceWorld : register(t18);
 
+// PathFeatures proves these invariants from the bound tables. Keep the
+// resource layout and the generic shader unchanged for interactive edits.
+#if defined(RP_COMPACT)
+#define gVolFogMode 0u
+#endif
+#if defined(RP_LOCAL_LIGHTS)
+#define gSkyIntensity 0.0f
+#endif
+
 bool isLightLinked(uint objId, uint lightIdx) {
     if (gLightLinkObjCount == 0u || objId >= gLightLinkObjCount) return true;
     uint wordIdx = objId * 8u + (lightIdx >> 5u);
@@ -1030,6 +1039,7 @@ float4 evalWorldProjLayer(
         float fn = frontFace ? 0.0f : 1.0f;
         pCol = sampleLut1D(pl.projTexIdx, fn);
         pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+#if !defined(RP_FLAT)
     } else if ((pl.flags & 4096u) != 0u) {
         // Real-time Hardware RT aiAmbientOcclusion
         float4 v0 = projParamVec(pl.worldToProjUv, 0u);
@@ -1043,6 +1053,7 @@ float4 evalWorldProjLayer(
         float curv = evalCurvatureDXR(worldPos, N, v0.x, v0.y, v0.z, (int)round(v0.w), v1.x, rng);
         pCol = sampleLut1D(pl.projTexIdx, curv);
         pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+#if !defined(RP_COMPACT)
     } else if ((pl.flags & 16384u) != 0u) {
         // Seamless 3D aiTriplanar box projection
         float4 v0 = projParamVec(pl.worldToProjUv, 0u);
@@ -1081,6 +1092,8 @@ float4 evalWorldProjLayer(
             pCol.b = sampleLut1D(pl.projTexIdx,evalNoise3D(np+43.7,(int)v0.w,v1.w,v2.x,v2.z)).b;
         }
         pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+#endif
+#endif
     } else if ((pl.flags & 2048u) != 0u) {
         // Real-time samplerInfo.facingRatio / aiFacingRatio
         pCol = sampleLut1D(pl.projTexIdx, saturate(facingRatio));
@@ -1241,7 +1254,18 @@ float evalScalarGraph(uint start, uint end, uint target, float2 uv, uint3 ids, f
                + unpackHalf2(gVertices[ids.y].uv1Half2)*bary.x + unpackHalf2(gVertices[ids.z].uv1Half2)*bary.y;
         uint op = pl.flags >> 24u;
         if (op == 33u) continue;
+#if defined(RP_RAMP_SHADOW)
+        // Host validated the opacity instructions and variable knot counts.
+        if (op == 9u) pl.flags |= 2049u;
+#if defined(RP_FILE_SHADOW)
+        else pl.flags = (pl.flags & ~127u) | 6u;
+#else
+        else pl.flags = (pl.flags & ~127u) | ((pl.flags & 127u) == 6u ? 6u : 1u);
+#endif
+        evalUvInstruction(pl, op == 9u ? 9u : 32u, st, i, end, facingRatio, live, stack);
+#else
         evalUvInstruction(pl, op, st, i, end, facingRatio, live, stack);
+#endif
         if (op == 32u) i += (pl.flags >> 12u) & 255u;
         uint dst = ((pl.flags >> 8u) & 7u) | ((pl.flags >> 4u) & 8u);
         if (dst == target) return saturate(transparency ? 1-dot(live.rgb, (1.0/3.0).xxx) : live.r);
@@ -1267,19 +1291,24 @@ float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary, float3 hit
         uint i1 = gIndices[triIdx * 3u + 1u];
         uint i2 = gIndices[triIdx * 3u + 2u];
         float2 uv = gVertices[i0].uv * (1.0f - bary.x - bary.y) + gVertices[i1].uv * bary.x + gVertices[i2].uv * bary.y;
+#if !defined(RP_SIMPLE_SHADOW)
         if (m.opacityTexIdx & 0x40000000) {
             uint localId = m.opacityTexIdx & 0x1fffffff;
             if (localId >= m.projLayerCount) return saturate(op);
             uint start = m.projLayerStart + localId;
             RtxWorldProjLayer first = gProjLayers[start];
+#if !defined(RP_NO_OSL)
             if ((first.flags >> 24u) == 29u)
                 op *= rpOSLCoverage(first, uv, hitP);
-            else {
+            else
+#endif
+            {
                 uint3 ids = uint3(i0,i1,i2);
                 op *= evalScalarGraph(start, m.projLayerStart + m.projLayerCount, 13u, uv, ids, bary,
                                       rpRayFacing(ids,bary,w2o,rayDir), (m.opacityTexIdx & 0x20000000) != 0);
             }
         } else
+#endif
             op *= saturate(sampleMatTex(m.opacityTexIdx, uv).r);
     }
     return saturate(op);
@@ -1368,6 +1397,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
         uint matId = (contrib > 0u) ? (contrib - 1u) : (gTriMat[triIdx] & 0xFFFFu);
         RtxMaterial m = gMaterials[matId];
         float hitT = q.CommittedRayT();
+#if !defined(RP_NO_MESH_VOLUME)
         if ((m.flags & 128u) != 0u) {
             uint i0v = gIndices[triIdx * 3u + 0u];
             uint i1v = gIndices[triIdx * 3u + 1u];
@@ -1385,6 +1415,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
             } else {
                 float seg = inShdVol ? max(absHitT - shdVolEntryT, 0.0f) : absHitT;
                 float d = max(m.baseWeight, 0.0f);
+#if !defined(RP_UNIFORM_VOLUME)
                 if (m.transProjLayer >= 0 && d > 1e-6f) {
                     float3 midP = origin + dir * (absHitT - seg * 0.5f);
                     float pVal;
@@ -1392,6 +1423,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
                     evalWorldProjLayer(gProjLayers[m.transProjLayer], midP, float3(0, 1, 0), true, float2(0.5f, 0.5f), 1.0f, shdRngV, pVal);
                     d *= saturate(pVal);
                 }
+#endif
                 float3 tColV = clamp(m.transColor, float3(1e-4f, 1e-4f, 1e-4f), float3(1.0f, 1.0f, 1.0f));
                 float3 sigT = (-log(tColV) / max(m.transDepth, 1e-4f)) * d;
                 float3 sigS = max(m.baseColor * m.specWeight, float3(0, 0, 0)) * d;
@@ -1407,6 +1439,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
             remT -= (hitT + 2e-3f);
             continue;
         }
+#endif
         float trW = saturate(m.transmission) * (1.0f - saturate(m.metalness));
         if (trW <= 0.02f) {
             return float3(0.0f, 0.0f, 0.0f);
@@ -1424,6 +1457,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
         float3 p2 = mul(o2w, float4(gVertices[i2].pos, 1.0f));
         float3 gN = cross(p1 - p0, p2 - p0);
         bool isFront = (dot(gN, dir) < 0.0f);
+#if !defined(RP_SIMPLE_SHADOW) && !defined(RP_RAMP_SHADOW)
         if (m.transProjLayer >= 0) {
             float2 b = q.CommittedTriangleBarycentrics();
             float2 hitUv = gVertices[i0].uv * (1.0f - b.x - b.y) + gVertices[i1].uv * b.x + gVertices[i2].uv * b.y;
@@ -1432,13 +1466,19 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
             float3 shdN = normalize(gN);
             float shdFr = saturate(abs(dot(shdN, dir)));
             uint shdRng = 0x9e3779b9u ^ triIdx ^ ((gTemporalSeed + gSampleIndex) * 1664525u);
+#if !defined(RP_UV_TRANSMISSION)
             if (gProjLayers[m.transProjLayer].flags >> 24u)
+#endif
                 pVal = evalScalarGraph(m.transProjLayer, m.projLayerStart+m.projLayerCount, 12u, hitUv, uint3(i0,i1,i2), b,
                                        rpRayFacing(uint3(i0,i1,i2),b,q.CommittedWorldToObject3x4(),dir), false);
+#if !defined(RP_UV_TRANSMISSION)
             else
                 evalWorldProjLayer(gProjLayers[m.transProjLayer], hitPos, shdN, isFront, hitUv, shdFr, shdRng, pVal);
+#endif
             trW *= pVal;
-        } else if (m.pbrTexIdx >= 0) {
+        } else
+#endif
+        if (m.pbrTexIdx >= 0) {
             float2 b = q.CommittedTriangleBarycentrics();
             float2 hitUv = gVertices[i0].uv * (1.0f - b.x - b.y) + gVertices[i1].uv * b.x + gVertices[i2].uv * b.y;
             trW *= sampleMatTex(m.pbrTexIdx, hitUv).a;
@@ -1670,7 +1710,11 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
                 uint cOvr = q.CandidateInstanceContributionToHitGroupIndex();
                 uint cMatId = (cOvr > 0u) ? (cOvr - 1u) : (gTriMat[cTriIdx] & 0xFFFFu);
                 RtxMaterial cMat = gMaterials[cMatId];
+#if defined(RP_NO_TOON)
+                if (false) {
+#else
                 if (mask == 0x01u && ((cMat.flags & 256u) != 0u)) {
+#endif
                     // Deterministic alpha test for unified DX12 aiToon / Lambert / surfaceShader primary rays
                     // (front-to-back Over blending happens in CSMain -> zero stochastic stipple noise!)
                     RtxToonData cTd = gToonData[cMatId];
@@ -2054,7 +2098,12 @@ EvalMat evaluateMaterial(
         [loop]
         for (uint pi = 0u; pi < m.projLayerCount; ++pi) {
             RtxWorldProjLayer pl = gProjLayers[m.projLayerStart + pi];
+#if defined(RP_FLAT)
+            const uint op = 0u;
+#else
             uint op = pl.flags >> 24u;
+#endif
+#if !defined(RP_NO_OSL)
             if (op == 30u) {
                 oslSurface = true;
                 // OSL instructions are grouped in fours, after one or two
@@ -2117,7 +2166,9 @@ EvalMat evaluateMaterial(
                 ++pi;
                 continue;
             }
+#endif
             if (op == 27u || op == 29u || op == 33u) continue;
+#if !defined(RP_NO_OSL)
             if (op == 28u) {
                 bCol = rpOSLPaint(pl, bCol, worldPos, N, rayDir, baseUv, rng);
                 // One sample for diffuse and emission, including the emission-only tint.
@@ -2127,6 +2178,7 @@ EvalMat evaluateMaterial(
                 }
                 continue;
             }
+#endif
             // Arnold material modifiers follow the ordinary texture graph.
             if (op >= 20u && op <= 26u) {
                 float4 a = projParamVec(pl.worldToProjUv,0u);
@@ -2141,11 +2193,13 @@ EvalMat evaluateMaterial(
                     bCol=lerp(bCol,tint,amount);
                     rough=lerp(rough,saturate(a.z),amount);
                     met=lerp(met,1,amount);
+#if !defined(RP_GRAPH_DIRECT)
                 } else if (op==21u) { // shadow matte
                     float pdf;
                     float3 bg = a.w==0 ? evalSkyRadiance(rayDir,pdf) : a.xyz;
                     if (pl.projTexIdx>=0) bg = sampleMatTex(pl.projTexIdx,baseUv).rgb;
                     bCol=lerp(bg,tint,saturate(pl.alpha)*(1-matteVisibility(worldPos,surface.geomN,surface.objId)));
+#endif
                 } else if (op==22u) { // wireframe
                     float width = a.w>0 ? px*b.x : b.x;
                     float wire = 1-smoothstep(width*.5,width*.5+px*.65,surface.edgeDistance);
@@ -2169,6 +2223,7 @@ EvalMat evaluateMaterial(
                 }
                 continue;
             }
+#if !defined(RP_NO_OSL)
             if (op == 37u) {
                 // A graph read writes its consumer's register directly.
                 // Brush reads can fan out into several masked fields without
@@ -2198,6 +2253,7 @@ EvalMat evaluateMaterial(
                 stack = (RPGraphStack)0;
                 continue;
             }
+#endif
             if (op == 36u) {
                 heightStart = pi;
                 heightPass = 0u;
@@ -2311,8 +2367,12 @@ EvalMat evaluateMaterial(
     em.transDepth = em.thinWalled ? 0.0f : max(m.transDepth, 0.0f);
     em.transScatter = em.thinWalled ? float3(0, 0, 0) : max(m.transScatter, float3(0, 0, 0));
     em.transScatterAniso = clamp(m.transScatterAniso, -0.95f, 0.95f);
+#if defined(RP_NO_FILM)
+    em.transDispersion = em.thinFilmThickness = 0.0f;
+#else
     em.transDispersion = em.thinWalled ? 0.0f : max(m.transDispersion, 0.0f);
     em.thinFilmThickness = max(m.thinFilmThickness, 0.0f);
+#endif
     em.thinFilmIOR = max(m.thinFilmIOR, 1.0f);
 
     // Subsurface Scattering (exact Arnold aiStandardSurface blending: (1-trans)*((1-sss)*base + sss*SSS))
@@ -3146,7 +3206,11 @@ void evalAnalyticalLightsSplit(
         float3 Li = lt.colorInt * (evalAllPrimary ? 1.0f : lt.indirectScale);
         float quadLightPdf = 0.0f;
 
+#if defined(RP_COMPACT)
+        if (false) {
+#else
         if (lt.type == 4u) {
+#endif
             if (lt.decay.w > lt.decay.z + 1e-5f) {
                 float3 dPosC = pos - lt.pos;
                 float farBound = lt.decay.w + lt.radius;
@@ -3753,7 +3817,11 @@ void integrateMeshVolumeSegment(
     float baseD = max(vm.baseWeight, 0.0f);
     if (baseD <= 1e-7f || segLen <= 1e-4f) return;
     float clampedLen = min(segLen, 50000.0f);
+#if defined(RP_UNIFORM_VOLUME)
+    const bool hasNoise = false;
+#else
     bool hasNoise = (vm.transProjLayer >= 0);
+#endif
     bool fastMode = ((gSceneFlags & 2u) != 0u);
     uint steps = hasNoise ? (fastMode ? 6u : 12u) : (fastMode ? 6u : 8u);
     if (bounce > 0u) steps = min(steps, 2u);
@@ -4911,7 +4979,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
         uint toonTransLayers = 0u;
         const uint maxToonTransLayers = ((gSceneFlags & 2u) != 0u) ? 4u : 8u;
         if ((gSceneFlags & 8u) != 0u) {
+#if !defined(RP_NO_MESH_VOLUME)
             inVolMesh = detectInitialMeshVolume(rayOrig, volMeshMatId);
+#endif
         }
 
         for (uint pathIter = 0u; pathIter < gMaxBounces + 10u; ++pathIter) {
@@ -4925,15 +4995,23 @@ void main(uint3 tid : SV_DispatchThreadID) {
             uint mask = (bounce == 0u) ? 0x01u : 0x04u;
             SurfaceHit hit = traceClosest(rayOrig, rayDir, mask, rng);
 
+#if !defined(RP_NO_MESH_VOLUME)
             // Real-time Arnold aiStandardVolume mesh volume integration along [rayOrig, hit]
             if (inVolMesh) {
                 if (bounce == 0u) crossedPrimaryVolMesh = true;
                 float volSegLen = hit.valid ? hit.t : 50000.0f;
+#if defined(RP_GRAPH_DIRECT)
+                float3 radiance = pathIsPrimarySpec ? radSpec : radDiff;
+                    integrateMeshVolumeSegment(rayOrig, rayDir, volSegLen, gMaterials[volMeshMatId], bounce, qmcVolU, rng, throughput, radiance, hitAlpha, sampleAlpha);
+                if (pathIsPrimarySpec) radSpec = radiance;
+                else radDiff = radiance;
+#else
                 if (pathIsPrimarySpec) {
                     integrateMeshVolumeSegment(rayOrig, rayDir, volSegLen, gMaterials[volMeshMatId], bounce, qmcVolU, rng, throughput, radSpec, hitAlpha, sampleAlpha);
                 } else {
                     integrateMeshVolumeSegment(rayOrig, rayDir, volSegLen, gMaterials[volMeshMatId], bounce, qmcVolU, rng, throughput, radDiff, hitAlpha, sampleAlpha);
                 }
+#endif // RP_GRAPH_DIRECT
             }
 
             // Crossing an aiStandardVolume mesh boundary (flags bit 7 = 128u): enter/exit volume seamlessly with zero solid wall!
@@ -4953,7 +5031,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 break;
             }
 
+#endif
             // Real-time Atmospheric Volumetric Fog along primary camera ray [0, hitDistFromCam] (covers Arnold + Toon + Sky!)
+#if !defined(RP_GRAPH_DIRECT)
             if (!didAtmoVol && bounce == 0u && gVolFogMode != 0u) {
                 didAtmoVol = true;
                 float tVolGeom = hit.valid ? length(hit.pos - camRayOrig) : ((gVolFogMode == 1u) ? 1e6f : max(gVolFogMaxDist, 1.0f));
@@ -4964,6 +5044,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 sampleDidVolFog = true;
             }
 
+#endif
             // Effective indirect firefly clamp (preserves crisp mirror reflections on rough < 0.04 while
             // eliminating glossy white speckle fireflies on rough >= 0.04 during orbit/playback!)
             float baseIndClamp = ((gSceneFlags & 2u) != 0u) ? 6.0f : 10.0f;
@@ -4972,6 +5053,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             // Interior homogeneous medium tracking: Beer-Lambert absorption & volume scattering (e.g. Honey!)
             if (inMedium && hit.valid && medDepth > 1e-5f) {
                 float3 sigmaT = medSigmaA + medSigmaS;
+#if !defined(RP_GRAPH_DIRECT)
                 if (any(medSigmaS > 1e-5f)) {
                     float3 wCh = abs(throughput * max(medSigmaS, float3(1e-4f, 1e-4f, 1e-4f)));
                     float wSum = wCh.r + wCh.g + wCh.b;
@@ -5013,7 +5095,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
                         float pdfPass = max(dot(wCh, tr), 1e-8f);
                         throughput *= tr / pdfPass;
                     }
-                } else {
+                } else
+#endif
+                {
                     throughput *= exp(-medSigmaA * hit.t);
                 }
             }
@@ -5129,7 +5213,11 @@ void main(uint3 tid : SV_DispatchThreadID) {
             // Arnold aiMeshLight / mesh_light emissive surface (flags bit 9 = 512u):
             //   - bounce == 0 (camera ray, mask 0x01 only when lightVisible=True): glowing light surface!
             //   - bounce > 0  (glossy/mirror/glass/GI ray, mask 0x04): exact MIS contribution with zero double counting!
+#if defined(RP_COMPACT)
+            if (false) {
+#else
             if ((mat.flags & 512u) != 0u) {
+#endif
                 uint mlIdx = (uint)(mat.pad2 + 0.5f);
                 if (mlIdx < gLightCount) {
                     RtxLight lt = gLights[mlIdx];
@@ -5235,7 +5323,11 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
             // Unified DX12 primary-ray shading for aiToon / layered aiLayerRgba / Lambert / surfaceShader
             // (eliminates VP2 BaseNonToonPass + ToonSinglePass + MultiShaderToonPass + ShadowDepthPass!)
+#if defined(RP_NO_TOON)
+            if (false) {
+#else
             if (bounce == 0u && ((mat.flags & 256u) != 0u)) {
+#endif
                 RtxToonData td = gToonData[hit.matId];
                 float hitDistFromCam = length(hit.pos - camRayOrig);
                 float4 toonRes = evalToonSurface(mat, td, hit.pos, hit.shadN, hit.geomN, hit.uv, hit.uv1, -rayDir, hitDistFromCam);
@@ -5543,6 +5635,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             if (!sampleBSDF(em, N, V, rng, rayLambda, qmcWlU, (bounce == 0u), qmcBsdfU, qmcBsdfXi, nextDir, bsdfWeight, bsdfPdf, lobeType, sampledIor)) break;
 
             if (lobeType == 3u) {
+#if !defined(RP_GRAPH_DIRECT)
                 // --- 3D Hardware Single-Channel Random-Walk SSS (Exact Arnold Chiang-Kutz-Burley 2016) ---
                 // Single-channel spectral walk guarantees strictly bounded weights (<= 3.0) with ZERO MIS clamp bias
                 // even across extreme 10:1 RGB mean-free-path ratios (e.g. skin/wax R=1.0, G=0.3, B=0.1)!
@@ -5627,6 +5720,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 rayOrig = exitHit.pos + exitHit.outGeomN * 2e-3f;
                 rayDir = outDir;
                 continue;
+#endif
             }
 
             if (lobeType == 2u) {
