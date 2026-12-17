@@ -10564,7 +10564,6 @@ def _resolve_base_color_with_world_proj_impl(shader, uv1_nodes, attr='baseColor'
     if src and cmds.objExists(src) and cmds.nodeType(src) == 'layeredTexture':
         indices = sorted((cmds.getAttr(f'{src}.inputs', multiIndices=True) or []), reverse=True)
         layer_descs = []
-        first_proj_k = -1
         for idx in indices:
             if not _get_bool(src, f'inputs[{idx}].isVisible', True):
                 continue
@@ -10573,19 +10572,52 @@ def _resolve_base_color_with_world_proj_impl(shader, uv1_nodes, attr='baseColor'
             a_src, a_plug = _source_node(src, f'inputs[{idx}].alpha')
             c_proj = _extract_world_proj_chain(c_src, out_plug=c_plug) if c_src else None
             a_proj = _extract_world_proj_chain(a_src, out_plug=a_plug) if a_src else None
-            if (c_proj is not None or a_proj is not None) and first_proj_k < 0:
-                first_proj_k = len(layer_descs)
-            layer_descs.append((idx, bm, c_src, c_plug, a_src, a_plug, c_proj, a_proj))
+            c_uv = (1 if (uv1_nodes and _subgraph_uses_uv1(c_src, uv1_nodes)) else 0) if (c_src and c_proj is None) else -1
+            a_uv = (1 if (uv1_nodes and _subgraph_uses_uv1(a_src, uv1_nodes)) else 0) if (a_src and a_proj is None) else -1
+            layer_descs.append((idx, bm, c_src, c_plug, a_src, a_plug, c_proj, a_proj, c_uv, a_uv))
 
-        if first_proj_k >= 0:
-            # Bake bottom pure-UV layers [0 .. first_proj_k - 1] cleanly into base_col / base_tex
+        # Drop bottom layers completely replaced by an opaque Over (bm=1, a>=0.999) or None (bm=0) layer above
+        start_pos = 0
+        for pos_k, desc in enumerate(layer_descs):
+            idx, bm, _, _, a_src, _, _, a_proj, _, _ = desc
+            if not a_src and a_proj is None:
+                a_val = _get_float(src, f'inputs[{idx}].alpha', 1.0)
+                if bm == 0 or (bm == 1 and a_val >= 0.999):
+                    start_pos = pos_k
+        eff_descs = layer_descs[start_pos:]
+
+        first_proj_k = next((k for k, d in enumerate(eff_descs) if d[6] is not None or d[7] is not None), -1)
+        all_uvs = {u for d in eff_descs for u in (d[8], d[9]) if u >= 0}
+        has_mixed_uv = (len(all_uvs) > 1)
+        base_uv = 0
+        first_split_k = first_proj_k
+        if has_mixed_uv:
+            # Find the UV set of the bottom-most UV-bearing layer(s), then split at the earliest
+            # layer that introduces a different UV set, mixed color/alpha UV, or 3D projection.
+            for d in eff_descs:
+                if d[8] >= 0:
+                    base_uv = d[8]
+                    break
+                if d[9] >= 0:
+                    base_uv = d[9]
+                    break
+            first_uv_split = -1
+            for k, d in enumerate(eff_descs):
+                if (d[8] >= 0 and d[8] != base_uv) or (d[9] >= 0 and d[9] != base_uv):
+                    first_uv_split = k
+                    break
+            if first_uv_split >= 0:
+                first_split_k = first_uv_split if first_split_k < 0 else min(first_split_k, first_uv_split)
+
+        if first_split_k >= 0:
+            # Bake bottom contiguous same-UV layers [0 .. first_split_k - 1] cleanly into base_col / base_tex
             base_col = (1.0, 1.0, 1.0)
             base_tex = -1
-            if first_proj_k > 0:
+            if first_split_k > 0:
                 pre_layers = []
                 any_2d = False
                 th = tw = 1
-                for idx, bm, c_src, c_plug, a_src, a_plug, _, _ in layer_descs[:first_proj_k]:
+                for idx, bm, c_src, c_plug, a_src, a_plug, _, _, _, _ in eff_descs[:first_split_k]:
                     if c_src:
                         c_c, c_a, c_s = _evaluate_color_source(c_src, out_plug=c_plug)
                     else:
@@ -10650,7 +10682,8 @@ def _resolve_base_color_with_world_proj_impl(shader, uv1_nodes, attr='baseColor'
                 base_col = (0.0, 0.0, 0.0)
 
             proj_layers = []
-            for idx, bm, c_src, c_plug, a_src, a_plug, c_proj, a_proj in layer_descs[first_proj_k:]:
+            for idx, bm, c_src, c_plug, a_src, a_plug, c_proj, a_proj, c_uv, a_uv in eff_descs[first_split_k:]:
+                uv_flags = (0x200000 | (0x800000 if c_uv == 1 else 0) | (0x400000 if a_uv == 1 else 0)) if has_mixed_uv else 0
                 if a_proj is not None:
                     p_tex = _upload_texture_array(a_proj['arr'], ('wproj_tex', a_proj['sig']))
                     out_lum = float(0.2126 * a_proj['outside_rgb'][0] + 0.7152 * a_proj['outside_rgb'][1] + 0.0722 * a_proj['outside_rgb'][2])
@@ -10669,7 +10702,7 @@ def _resolve_base_color_with_world_proj_impl(shader, uv1_nodes, attr='baseColor'
                         clamp_outside=a_proj['clamp_outside'], invert_proj=False,
                         target_channel=0, uv_mask_is_alpha=a_proj['uv_mask_is_alpha'],
                         outside_val=out_lum, is_facing_ratio=bool(a_proj.get('is_facing_ratio', False)),
-                        dyn_flags=int(a_proj.get('dyn_flags', 0)),
+                        dyn_flags=int(a_proj.get('dyn_flags', 0)) | uv_flags,
                     ))
                 elif c_proj is not None:
                     p_tex = _upload_texture_array(c_proj['arr'], ('wproj_tex', c_proj['sig']))
@@ -10699,10 +10732,10 @@ def _resolve_base_color_with_world_proj_impl(shader, uv1_nodes, attr='baseColor'
                         clamp_outside=c_proj['clamp_outside'], invert_proj=False,
                         target_channel=0, uv_mask_is_alpha=c_proj['uv_mask_is_alpha'],
                         outside_val=out_lum, is_facing_ratio=bool(c_proj.get('is_facing_ratio', False)),
-                        dyn_flags=int(c_proj.get('dyn_flags', 0)),
+                        dyn_flags=int(c_proj.get('dyn_flags', 0)) | uv_flags,
                     ))
                 else:
-                    # Pure UV/constant layer stacked ABOVE a projection layer (preserves exact Arnold order!)
+                    # Pure 2D UV/constant layer stacked ABOVE a projection or opposite-UV layer (exact Arnold order!)
                     if c_src:
                         c_c, c_a, c_s = _evaluate_color_source(c_src, out_plug=c_plug)
                         c_tex = _upload_texture_array(c_a, ('tex2d', c_s)) if c_a is not None else -1
@@ -10735,8 +10768,9 @@ def _resolve_base_color_with_world_proj_impl(shader, uv1_nodes, attr='baseColor'
                         blend_mode=bm, proj_is_alpha=proj_is_a,
                         clamp_outside=False, invert_proj=False,
                         target_channel=0, uv_mask_is_alpha=False, outside_val=0.0,
+                        dyn_flags=uv_flags,
                     ))
-            return base_col, base_tex, 0, -1, 0, 1, 1.0, proj_layers
+            return base_col, base_tex, int(base_uv), -1, 0, 1, 1.0, proj_layers
 
     if src and cmds.objExists(src):
         direct_proj = _extract_world_proj_chain(src, out_plug=src_plug)

@@ -1751,7 +1751,7 @@ float3 liveGraphOp(RtxWorldProjLayer pl, uint op, float4 inputColor) {
         float2 d = q-.5;
         float u = c.x == 0 ? q.y : c.x == 1 ? q.x : c.x == 2 ? (q.x+q.y)*.5 :
                   c.x == 3 ? frac(atan2(d.y,d.x)/6.2831853) :
-                  c.x == 5 ? 2*max(abs(d.x),abs(d.y)) : 2*length(d);
+                  c.x == 5 ? 2*max(abs(d.x),abs(d.y)) : 1.41421356f*length(d);
         return sampleLut1D(pl.projTexIdx,(saturate(u)*511+.5)/512).rgb;
     }
     float3 x = inputColor.rgb;
@@ -1937,14 +1937,17 @@ EvalMat evaluateMaterial(
             }
             uint targetCh = (pl.flags >> 8u) & 3u;
             bool isDyn = ((pl.flags & kDynMask) != 0u);
+            bool explicitUv = ((pl.flags & 0x200000u) != 0u);
+            float2 colUv = explicitUv ? (((pl.flags & 0x800000u) != 0u) ? uv1 : uv0) : baseUv;
+            float2 maskUv = explicitUv ? (((pl.flags & 0x400000u) != 0u) ? uv1 : uv0) : baseUv;
             float pScalar = 1.0f;
             float4 pSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
             if (pl.projTexIdx >= 0 || pl.uvMaskTexIdx >= 0 || isDyn) {
-                pSample = evalWorldProjLayer(pl, worldPos, N, frontFace, baseUv, facingRatio, rng, pScalar);
+                pSample = evalWorldProjLayer(pl, worldPos, N, frontFace, maskUv, facingRatio, rng, pScalar);
             }
             if (targetCh == 0u) {
                 bool projIsAlpha = ((pl.flags & 16u) != 0u);
-                float3 topCol = (pl.colorTexIdx >= 0) ? sampleMatTex(pl.colorTexIdx, baseUv).rgb
+                float3 topCol = (pl.colorTexIdx >= 0) ? sampleMatTex(pl.colorTexIdx, colUv).rgb
                               : ((!projIsAlpha && (pl.projTexIdx >= 0 || isDyn)) ? (pl.color * pSample.rgb) : pl.color);
                 float topAlpha = projIsAlpha ? (pl.alpha * pScalar) : pl.alpha;
                 bCol = applyMayaBlend(bCol, topCol, topAlpha, pl.flags & 15u);

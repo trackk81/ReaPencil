@@ -149,6 +149,20 @@ class TestUdimHelpers(unittest.TestCase):
         # Positive slope along +X -> nx < 0 -> nmap.r < 0.5 EVERYWHERE including left/right borders!
         self.assertTrue(np.all(nmap[..., 0] < 0.5))
 
+    def test_multi_uv_layered_texture_and_circular_ramp_contract(self):
+        root = Path(__file__).resolve().parents[1]
+        hlsl = (root / 'scripts' / 'reatoon' / 'shaders' / 'rtx_pathtracer.hlsl').read_text(encoding='utf-8')
+        tv_src = (root / 'scripts' / 'reatoon' / 'toon_viewport.py').read_text(encoding='utf-8')
+        # Per-layer explicit UV0/UV1 color & mask sampling in GPU layeredTexture compositor
+        self.assertIn('bool explicitUv = ((pl.flags & 0x200000u) != 0u);', hlsl)
+        self.assertIn('float2 colUv = explicitUv ?', hlsl)
+        self.assertIn('float2 maskUv = explicitUv ?', hlsl)
+        # Exact Arnold MayaRamp Circular Ramp radius (sqrt(2) * length(d))
+        self.assertIn('1.41421356f*length(d)', hlsl)
+        # Multi-layer mixed-UV splitting in Python layeredTexture resolver
+        self.assertIn('has_mixed_uv = (len(all_uvs) > 1)', tv_src)
+        self.assertIn('0x200000 | (0x800000 if c_uv == 1 else 0) | (0x400000 if a_uv == 1 else 0)', tv_src)
+
 
 if __name__ == '__main__':
     unittest.main()
