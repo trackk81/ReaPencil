@@ -491,11 +491,7 @@ def line_style_passes(scene, settings=None):
         if raw.get('alpha_depth_reduction'):
             from .depth_reduction import validate
             raw['alpha_depth_reduction']=validate(raw['alpha_depth_reduction'])
-        split_hidden = raw.get('hidden_lines') and (
-            cfg.get('_split_hidden_brushes') or raw.get('brush_maps') or raw.get('line_opacity',1.)!=1.
-            or raw.get('width_profile') or raw.get('alpha_profile') or raw.get('width_depth_reduction')
-            or raw.get('alpha_depth_reduction'))
-        if cfg.get('_cpu_brush_channels') and (raw.get('feature_brushes') or raw.get('hidden_style') or raw.get('blend_mode',0)!=0 or split_hidden):
+        if cfg.get('_cpu_brush_channels') and (raw.get('feature_brushes') or raw.get('hidden_style') or raw.get('blend_mode',0)!=0 or raw.get('hidden_lines') and (raw.get('brush_maps') or raw.get('line_opacity',1.)!=1. or raw.get('width_profile') or raw.get('alpha_profile'))):
             from .brush_channels import prepare
             return prepare(raw,resolve_basic)
         return resolve_basic(overrides)
@@ -860,26 +856,6 @@ def _white_matte_rgba(layer):
     return result
 
 
-def _preview_line_packet(beauty, scale):
-    """Encode a premultiplied layer that reconstructs the CPU PNG on white.
-
-    Independently rounding RGB and alpha before compositing loses a code
-    value at many anti-aliased boundaries. Quantize the CPU matte once and
-    remove its white contribution using that same quantized alpha.
-    """
-    from .stream_image import scaled_rows
-    height, width = (n // scale for n in beauty.shape[:2])
-    result = np.empty((height, width, 4), np.uint8)
-    start = 0
-    for rows in scaled_rows(beauty, scale, _down, _white_matte_rgba, _filter_line_samples):
-        encoded = np.clip(np.rint(rows * 255), 0, 255).astype(np.int16)
-        encoded[..., :3] -= 255 - encoded[..., 3:4]
-        end = start + len(rows)
-        result[start:end] = np.maximum(0, encoded)
-        start = end
-    return result
-
-
 def render(scene, output_prefix, settings=None, depth_prepass=None, progress=None):
     """Render scene to six image/vector passes and a JSON manifest.
 
@@ -899,12 +875,6 @@ def render(scene, output_prefix, settings=None, depth_prepass=None, progress=Non
     complex_profiles=any(s.get('width_profile') or s.get('alpha_profile') or s.get('line_opacity',1.)!=1. for parent in all_styles for s in brush_effects.leaves(parent))
     if complex_profiles and (scene.get('merge_groups') or any(e.get('active',True) and e.get('kind','line') in ('line','eps') for e in scene.get('render_elements',[]))):effect_layers=True
     if any(m.get('_surface_strokes') for m in scene.get('meshes',[])) and len(all_styles)>1 and any(s.get('line_opacity',1.)!=1. for s in all_styles):effect_layers=True
-    if effect_layers and any(s.get('hidden_lines') and '_brush_channels' not in s for s in all_styles):
-        # Even a plain sibling of a mapped Line Set now goes through draw(),
-        # where hidden and visible passes must use separate scratch layers.
-        cfg['_split_hidden_brushes']=True
-        styles=line_style_passes(scene,cfg)
-        all_styles=[s for item in styles for s in item['styles']]
     opacities=[float(s.get('line_opacity',1.)) for s in all_styles]
     if any(not math.isfinite(v) or not 0<=v<=1 for v in opacities):
         raise ValueError('Brush opacity must be finite and in 0..1')
@@ -922,6 +892,8 @@ def render(scene, output_prefix, settings=None, depth_prepass=None, progress=Non
         from .brush_profiles import profile_table
         for style in all_styles:
             profile_table(style.get('width_profile',[]));profile_table(style.get('alpha_profile',[]))
+            if any(float(style.get(k,0))!=0 for k in ('distance_reduction','width_variation','taper')):
+                raise ValueError('Varying profiles with distance reduction, variation or taper are not implemented')
     width, height, ss = int(cfg["width"]), int(cfg["height"]), int(cfg["supersample"])
     if not (width >= 1 and height >= 1 and ss in (1, 2, 3, 4)):
         raise ValueError("Resolution must be positive and supersample 1..4")
@@ -1390,8 +1362,6 @@ def render(scene, output_prefix, settings=None, depth_prepass=None, progress=Non
         beauty = visible[..., :3] + beauty * (1 - visible[..., 3, None])
     auxiliary=cfg.get('auxiliary_outputs',True)
     if output_prefix is None and line_only and not auxiliary:
-        if cfg.get('_match_line_png'):
-            return _preview_line_packet(beauty, ss)
         # Return the exact premultiplied line pass before the PNG white matte.
         samples = _filter_line_samples(_down(beauty, ss))
         return np.clip(np.rint(samples * 255), 0, 255).astype(np.uint8)

@@ -95,23 +95,6 @@ class RtxMotionVectorAndDenoiseContractTests(unittest.TestCase):
                 f'{dxil.name} is older than {hlsl.name}',
             )
 
-    def test_path_program_binaries_and_build_rules(self):
-        # Runtime fallback is deliberately silent. Catch a missing or stale
-        # specialized kernel here, before a package ships with slow startup.
-        header = (ROOT / 'native/rtx_program.h').read_text(encoding='utf8')
-        build = (ROOT / 'tools/build_toon.ps1').read_text(encoding='utf8')
-        names = set(re.findall(r'return "([a-z_]+)";', header))
-        variants = build.split('$variants = [ordered]@{', 1)[1].split('}', 1)[0]
-        rules = set(re.findall(r'^\s+(\w+)\s*=\s*@\(', variants, re.MULTILINE))
-        self.assertEqual(names, rules | {'opaque', 'pathtracer'})
-        newest = max(PT_HLSL.stat().st_mtime, (PT_HLSL.parent/'procedural.hlsli').stat().st_mtime)
-        for name in sorted(names):
-            with self.subTest(name=name):
-                blob = PT_HLSL.with_name('rtx_' + name + '.dxil')
-                with blob.open('rb') as stream:
-                    self.assertEqual(stream.read(4), b'DXBC')
-                self.assertGreaterEqual(blob.stat().st_mtime + 1.0, newest)
-
     def test_descriptor_heap_and_shader_register_contract(self):
         engine = RTX_ENGINE_CPP.read_text(encoding='utf-8')
         pt = PT_HLSL.read_text(encoding='utf-8')

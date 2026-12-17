@@ -5,7 +5,6 @@ open those values; they do not pretend to be shared Pencil brush nodes.
 """
 import copy
 import json
-import time
 from maya import cmds
 from .i18n import tr
 from . import line_graph as graph, maya_scene, maya_brush_maps
@@ -27,112 +26,37 @@ def _editor():
 
 
 def _target(settings,hidden,feature=None):
-    """Do not resurrect disabled brushes from a stale dialog or deferred drop."""
-    if hidden and not settings.get('hidden_style'):
-        raise ValueError(tr('Enable independent hidden settings first.'))
-    parent=settings['hidden_style'] if hidden else settings
-    if feature:
-        if feature not in parent.get('feature_brushes',{}):
-            raise ValueError(tr('Enable Specific Brush Settings first.'))
-        return parent['feature_brushes'][feature]
-    return parent
+    parent=settings.setdefault('hidden_style',{}) if hidden else settings
+    return parent.setdefault('feature_brushes',{}).setdefault(feature,{}) if feature else parent
 
 
 def _set(node,hidden,feature,key,value):
+    if feature and feature not in _target(graph.get_settings(node),hidden).get('feature_brushes',{}):
+        raise ValueError(tr('Enable Specific Brush Settings first.'))
     return _editor()._nested_setting(node,hidden,feature,key,value)
 
 
-def resolve_values(values,hidden=False,feature=None):
-    """Honor the same inherited presets, maps and curve resets as the CPU."""
-    from .brush_channels import prepare
-    if not (hidden or feature):
-        return values
-    _target(values,hidden,feature)
-    channel=prepare(dict(values,hidden_lines=hidden),dict)['_brush_channels'][-1]
-    if feature:
-        return channel['brushes'][feature]
-    return dict(channel['settings'],feature_brushes=channel['brushes'])
-
-
 def _resolved(node,hidden=False,feature=None):
+    from .brush_channels import BRUSH_KEYS
     values=maya_scene.load_settings()
     for line in cmds.listConnections(node+'.message',source=False,destination=True,type='revToonLine') or []:
         values.update(graph.get_settings(line));break
     values.update(graph.resolved_settings(node))
-    return resolve_values(values,hidden,feature)
+    if hidden:
+        source=values.get('hidden_style',{})
+        base=dict(values);base.update({k:maya_scene.DEFAULT_SETTINGS[k] for k in BRUSH_KEYS})
+        base.update(line_color=values['hidden_color'],line_width=values['line_width'],feature_brushes={});base.update(source)
+        values=base
+    if feature:
+        source=values.get('feature_brushes',{}).get(feature,{})
+        base=dict(values);base.update({k:maya_scene.DEFAULT_SETTINGS[k] for k in BRUSH_KEYS})
+        base.update(line_color=values['line_color'],line_width=values['line_width']);base.update(source)
+        values=base
+    return values
 
 
 def _stored(node):
     return json.loads(cmds.getAttr(node+'.'+STATE) or '{}') if cmds.attributeQuery(STATE,node=node,exists=True) else {}
-
-
-def _restore_links(node,slot,brush):
-    for channel,desc in brush.get('brush_maps',{}).items():
-        attr='reaPencilSavedMap_'+slot+'_'+channel
-        if cmds.attributeQuery(attr,node=node,exists=True):
-            linked=cmds.listConnections(node+'.'+attr,source=True,destination=False) or []
-            if linked and cmds.attributeQuery('outColor',node=linked[0],exists=True):
-                desc.update(node=linked[0],uuid=(cmds.ls(linked[0],uuid=True) or [''])[0])
-            elif desc.get('uuid') or desc.get('node'):desc['uuid']='unconnected:'+node+'.'+attr
-        if desc.get('uuid') or desc.get('node'):
-            try:
-                texture=maya_brush_maps.resolve_node(desc,cmds)
-                desc.update(node=texture,uuid=(cmds.ls(texture,uuid=True) or [''])[0])
-            except ValueError as error:
-                cmds.warning('ReaPencil: '+str(error))
-                desc.update(enabled=False,node='',uuid='')
-        elif desc.get('enabled'):
-            desc['enabled']=False
-
-
-def _store_links(node,slot,brush):
-    for channel in ('color','width'):
-        desc=brush.get('brush_maps',{}).get(channel,{})
-        attr='reaPencilSavedMap_'+slot+'_'+channel
-        if not cmds.attributeQuery(attr,node=node,exists=True):
-            if not desc:continue
-            cmds.addAttr(node,longName=attr,attributeType='message',hidden=True)
-        plug=node+'.'+attr
-        for source in cmds.listConnections(plug,source=True,destination=False,plugs=True) or []:cmds.disconnectAttr(source,plug)
-        if desc.get('node') or desc.get('uuid'):
-            try:texture=maya_brush_maps.resolve_node(desc,cmds)
-            except ValueError:continue
-            cmds.connectAttr(texture+'.message',plug,force=True)
-
-
-def _store_state(node,saved):
-    if not cmds.attributeQuery(STATE,node=node,exists=True):cmds.addAttr(node,longName=STATE,dataType='string',hidden=True)
-    cmds.setAttr(node+'.'+STATE,json.dumps(saved),type='string')
-
-
-def set_independent_hidden(node,enabled):
-    """Preserve hidden overrides and DG bindings while sharing the visible brush."""
-    from . import viewport,preset_editor
-    from .brush_channels import FILTER_KEYS
-    settings=graph.get_settings(node)
-    if bool(settings.get('hidden_style'))==bool(enabled):return
-    saved=_stored(node)
-    if enabled:
-        hidden=saved.get('hidden_style')
-        if hidden:
-            _restore_links(node,'hidden',hidden)
-            for feature,brush in hidden.get('feature_brushes',{}).items():
-                _restore_links(node,'hidden_'+feature,brush)
-        else:
-            values=_resolved(node)
-            hidden={k:values[k] for k in FILTER_KEYS if k in values}
-            hidden.update(line_width=values['line_width'],line_color=values['hidden_color'])
-        settings['hidden_style']=hidden
-    else:
-        preset_editor.close_target(node,True)
-        if _current and _current[:2]==(node,True) and cmds.window(WINDOW,exists=True):cmds.deleteUI(WINDOW)
-        hidden=saved['hidden_style']=settings.pop('hidden_style')
-        _store_links(node,'hidden',hidden)
-        for feature,brush in hidden.get('feature_brushes',{}).items():
-            _store_links(node,'hidden_'+feature,brush)
-        _store_state(node,saved)
-    graph.set_settings(node,settings)
-    viewport.request_refresh(style_changed=True)
 
 
 def set_specific(node,hidden,feature,enabled,values):
@@ -144,16 +68,41 @@ def set_specific(node,hidden,feature,enabled,values):
         if feature in brushes:return
         values=_resolved(node,hidden)
         brush=copy.deepcopy(saved.get(slot,dict(line_color=values['line_color'],line_width=values['line_width'])))
-        _restore_links(node,slot,brush)
+        for channel,desc in brush.get('brush_maps',{}).items():
+            attr='reaPencilSavedMap_'+slot+'_'+channel
+            if cmds.attributeQuery(attr,node=node,exists=True):
+                linked=cmds.listConnections(node+'.'+attr,source=True,destination=False) or []
+                if linked and cmds.attributeQuery('outColor',node=linked[0],exists=True):
+                    desc.update(node=linked[0],uuid=(cmds.ls(linked[0],uuid=True) or [''])[0])
+                elif desc.get('uuid') or desc.get('node'):desc['uuid']='unconnected:'+node+'.'+attr
+            if desc.get('uuid') or desc.get('node'):
+                try:
+                    texture=maya_brush_maps.resolve_node(desc,cmds)
+                    desc.update(node=texture,uuid=(cmds.ls(texture,uuid=True) or [''])[0])
+                except ValueError as error:
+                    cmds.warning('ReaPencil: '+str(error))
+                    desc.update(enabled=False,node='',uuid='')
+            elif desc.get('enabled'):
+                desc['enabled']=False
         brushes[feature]=brush
     else:
         if feature not in brushes:return
-        from . import preset_editor
-        preset_editor.close_target(node,hidden,feature)
         if _current==(node,hidden,feature) and cmds.window(WINDOW,exists=True):cmds.deleteUI(WINDOW)
         saved[slot]=copy.deepcopy(brushes.pop(feature))
-        _store_links(node,slot,saved[slot])
-        _store_state(node,saved)
+        for channel in ('color','width'):
+            desc=saved[slot].get('brush_maps',{}).get(channel,{})
+            attr='reaPencilSavedMap_'+slot+'_'+channel
+            if not cmds.attributeQuery(attr,node=node,exists=True):
+                if not desc:continue
+                cmds.addAttr(node,longName=attr,attributeType='message',hidden=True)
+            plug=node+'.'+attr
+            for source in cmds.listConnections(plug,source=True,destination=False,plugs=True) or []:cmds.disconnectAttr(source,plug)
+            if desc.get('node') or desc.get('uuid'):
+                try:texture=maya_brush_maps.resolve_node(desc,cmds)
+                except ValueError:continue
+                cmds.connectAttr(texture+'.message',plug,force=True)
+        if not cmds.attributeQuery(STATE,node=node,exists=True):cmds.addAttr(node,longName=STATE,dataType='string',hidden=True)
+        cmds.setAttr(node+'.'+STATE,json.dumps(saved),type='string')
     graph.set_settings(node,settings)
     from . import viewport
     viewport.request_refresh(style_changed=True)
@@ -200,58 +149,14 @@ def edge_fields(node,values,hidden=False,refresh=None):
     cmds.setParent(frame);cmds.setParent('..')
 
 
-def _live_slider(control,apply,color=False):
-    """Group a Maya drag as one undo and always commit the release value."""
-    command=cmds.colorSliderGrp if color else cmds.floatSliderGrp
-    dragging=False
-    last=0.
-    def finish(*_):
-        nonlocal dragging
-        if dragging:
-            dragging=False
-            cmds.undoInfo(closeChunk=True)
-    def update():
-        value=command(control,q=True,rgbValue=True) if color else command(control,q=True,value=True)
-        _editor()._safe(apply,value)
-    def check_release():
-        if not dragging:return
-        from PySide6 import QtCore,QtWidgets
-        if QtWidgets.QApplication.mouseButtons()==QtCore.Qt.NoButton:
-            finish()
-        else:
-            QtCore.QTimer.singleShot(150,check_release)
-    def drag(*_):
-        nonlocal dragging,last
-        now=time.monotonic()
-        if dragging and now-last<1./60.:return
-        if not dragging:
-            # Maya can omit changeCommand when an interaction is interrupted.
-            if not cmds.about(batch=True):
-                from PySide6 import QtCore
-                QtCore.QTimer.singleShot(150,check_release)
-            cmds.undoInfo(openChunk=True,chunkName='ReaPencil brush slider')
-            dragging=True
-        last=now
-        try:update()
-        except Exception:
-            finish()
-            raise
-    def change(*_):
-        try:update()
-        finally:finish()
-    command(control,e=True,dragCommand=drag,changeCommand=change)
-    if not cmds.about(batch=True):cmds.scriptJob(uiDeleted=[control,finish],runOnce=True)
-    return control
-
-
 def _number(node,hidden,feature,key,label,value,low=0.,high=10.):
     bounds={'line_width':(.1,64.),'brush_size_scale':(0.,1.),'line_opacity':(0.,1.),
             'crease_angle':(0.,180.),'crease_angle_max':(0.,180.)}
     field_low,field_high=bounds.get(key,(low,10000.))
-    control=cmds.floatSliderGrp(label=tr(label),field=True,value=value,precision=3,
+    return cmds.floatSliderGrp(label=tr(label),field=True,value=value,precision=3,
         minValue=field_low,maxValue=max(high,min(float(value),field_high)),fieldMinValue=field_low,fieldMaxValue=field_high,
-        adjustableColumn=3,columnWidth3=(LABEL_WIDTH,64,180))
-    return _live_slider(control,lambda v:_set(node,hidden,feature,key,v))
+        adjustableColumn=3,columnWidth3=(LABEL_WIDTH,64,180),
+        changeCommand=lambda v:_editor()._safe(_set,node,hidden,feature,key,v))
 
 
 def _maps(node,hidden,feature):
@@ -288,8 +193,7 @@ def map_fields(node,values,hidden,feature,channel):
         cmds.checkBox(controls['on'],e=True,value=on)
         # Maya creates the native field lazily when the window is shown and
         # keeps its text synchronized with the message connection itself.
-        cmds.floatSliderGrp(controls['amount'],e=True,value=value.get('amount',1.),enable=on,
-                            annotation=tr('UV set')+' · '+(value.get('uv_set') or tr('Current UV set')))
+        cmds.floatSliderGrp(controls['amount'],e=True,value=value.get('amount',1.),enable=on)
     def attach(texture):
         if syncing[0]:return
         syncing[0]=True
@@ -388,21 +292,13 @@ def map_fields(node,values,hidden,feature,channel):
     def uv_set(*_):
         current=_maps(node,hidden,feature).get(channel,{})
         answer=cmds.promptDialog(title=tr('UV set'),message=tr('UV set (blank = current)'),text=current.get('uv_set',''),button=[tr('Apply'),tr('Cancel')],defaultButton=tr('Apply'),cancelButton=tr('Cancel'),dismissString=tr('Cancel'))
-        if answer==tr('Apply'):
-            _save_map(node,hidden,feature,channel,{'uv_set':cmds.promptDialog(q=True,text=True).strip()})
-            refresh()
-    def reload_map(*_):
-        from . import line_parity,preview_maps
-        current=_maps(node,hidden,feature).get(channel,{})
-        identity=maya_brush_maps.reload_map(current,cmds)
-        preview_maps._invalidate(identity)
-        line_parity.invalidate_maps({identity})
-    for title,callback in [('Create Maya map',create),('Connect selected texture',connect),('Load image',load),('Reload map',reload_map),('Open map',navigate),('Show in Hypershade',hypershade),('Disconnect map',disconnect),('UV set',uv_set)]:
+        if answer==tr('Apply'):_save_map(node,hidden,feature,channel,{'uv_set':cmds.promptDialog(q=True,text=True).strip()})
+    for title,callback in [('Create Maya map',create),('Connect selected texture',connect),('Load image',load),('Open map',navigate),('Show in Hypershade',hypershade),('Disconnect map',disconnect),('UV set',uv_set)]:
         cmds.menuItem(parent=menu,label=tr(title),command=lambda *_,fn=callback:_editor()._safe(fn))
     controls['amount']=cmds.floatSliderGrp(label=tr('Map opacity' if channel=='color' else 'Map amount'),field=True,minValue=0,maxValue=1,
         fieldMinValue=0,fieldMaxValue=1,value=descriptor.get('amount',1.),precision=3,enable=enabled,
-        adjustableColumn=3,columnWidth3=(LABEL_WIDTH,64,180))
-    _live_slider(controls['amount'],lambda v:_save_map(node,hidden,feature,channel,{'amount':v}))
+        adjustableColumn=3,columnWidth3=(LABEL_WIDTH,64,180),
+        changeCommand=lambda v:_editor()._safe(_save_map,node,hidden,feature,channel,{'amount':v}))
     refresh()
     return controls
 
@@ -410,19 +306,10 @@ def map_fields(node,values,hidden,feature,channel):
 def brush_fields(node,values,hidden=False,feature=None):
     frame=cmds.frameLayout(label=tr('Brush Settings'),collapsable=True,collapse=False)
     cmds.columnLayout(adjustableColumn=True,rowSpacing=3)
-    dashes={}
-    def refresh_dashes():
-        if not cmds.objExists(node) or not cmds.frameLayout(frame,exists=True):return
-        current=_resolved(node,hidden,feature)
-        for key,control in dashes.items():
-            cmds.floatSliderGrp(control,e=True,value=current[key])
-    if hidden or feature:
-        from . import preset_editor
-        cmds.button(label=tr('Line / Brush presets'),command=lambda *_:preset_editor.show(node,refresh_dashes,hidden,feature))
     _editor()._blend_menu(values['blend_mode'],lambda v:_editor()._safe(_set,node,hidden,feature,'blend_mode',v))
     _number(node,hidden,feature,'line_opacity','Brush opacity (CPU)',values['line_opacity'],0,1)
     color=cmds.colorSliderGrp(label=tr('Color'),rgbValue=values['line_color'],adjustableColumn=3,columnWidth3=(LABEL_WIDTH,64,180))
-    _live_slider(color,lambda v:_set(node,hidden,feature,'line_color',v),color=True)
+    cmds.colorSliderGrp(color,e=True,changeCommand=lambda *_:_editor()._safe(_set,node,hidden,feature,'line_color',cmds.colorSliderGrp(color,q=True,rgbValue=True)))
     map_fields(node,values,hidden,feature,'color')
     _number(node,hidden,feature,'line_width','Size (pixels)',values['line_width'],.01,20)
     map_fields(node,values,hidden,feature,'width')
@@ -430,15 +317,14 @@ def brush_fields(node,values,hidden=False,feature=None):
     cmds.columnLayout(adjustableColumn=True,rowSpacing=3)
     _number(node,hidden,feature,'brush_size_scale','Width multiplier (CPU)',values['brush_size_scale'],0,1)
     for key,label in [('dash_length','Dash length'),('dash_gap','Dash gap (-1 = length)')]:
-        dashes[key]=_number(node,hidden,feature,key,label,values[key],-1 if key=='dash_gap' else 0,40)
+        _number(node,hidden,feature,key,label,values[key],-1 if key=='dash_gap' else 0,40)
     _editor()._nested_profile_fields(node,hidden,feature)
     if feature is None:
         _check('Relative size (640 px width)',values['relative_line_size'],lambda v:_set(node,hidden,None,'relative_line_size',v),True) if not hidden else None
         cmds.button(label=tr('Hidden depth reduction (CPU)' if hidden else 'Camera depth reduction'),command=lambda *_:_editor()._edit_reduction(node,hidden))
     cmds.setParent(controls);cmds.setParent('..')
-    cmds.text(label=tr('2D UV maps (0–1) · Right-click the map to reload an edited image.'),align='left',height=20)
+    cmds.text(label=tr('Maps: Normal Preview / CPU · 2D UV 0–1'),align='left',height=20)
     cmds.setParent(frame);cmds.setParent('..')
-    return refresh_dashes
 
 
 def open_brush(node,hidden=False,feature=None):

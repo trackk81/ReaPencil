@@ -1,9 +1,10 @@
-"""Retained line maps. Upload changed parameters and source images to GL.
+"""Normal-preview Maya brush maps. Bake only on DG changes; sample on GPU.
 
-Direct map programs evaluate at the stroke UV, including during navigation.
+The same 256-square Maya UV tile and color/width blend used by the CPU path
+are uploaded once. Camera changes do not evaluate Maya textures or mesh UVs.
 """
 import ctypes as c
-from itertools import count
+import json
 import numpy as np
 from maya import cmds
 from maya.api import OpenMaya as om
@@ -11,9 +12,6 @@ from . import maya_brush_maps as maps, brush_map_geometry as geo
 
 _lib=None
 _textures={}
-_uploads=count(1)
-_file_watch=maps.FileWatch()
-_file_timer=None
 _callbacks=[]
 _dirty=set()
 _refine_pending=set()
@@ -27,16 +25,11 @@ stats=dict(samples=0,uploads=0,uv_exports=0)
 
 
 def reset_scene():
-    global _watch_key,_refine_timer,_texture_refresh_pending,_file_timer
+    global _watch_key,_refine_timer,_texture_refresh_pending
     for cb in _callbacks:
         try:om.MMessage.removeCallback(cb)
         except RuntimeError:pass
-    _callbacks.clear();_watch_key=None;_dirty.clear();_textures.clear();_refine_pending.clear();_refine_now.clear();_warnings.clear()
-    _file_watch.reset([],cmds)
-    if _file_timer is not None:
-        try:_file_timer.stop()
-        except RuntimeError:pass
-        _file_timer=None
+    _callbacks.clear();_watch_key=None;_dirty.update(_textures);_refine_pending.clear();_refine_now.clear();_warnings.clear()
     _texture_refresh_pending=False
     if _refine_timer is not None:
         try:_refine_timer.stop()
@@ -45,8 +38,16 @@ def reset_scene():
 
 
 def bind(lib):
-    global _lib
-    reset_scene()
+    global _lib,_watch_key,_refine_timer,_texture_refresh_pending
+    for cb in _callbacks:
+        try:om.MMessage.removeCallback(cb)
+        except RuntimeError:pass
+    _callbacks.clear();_textures.clear();_dirty.clear();_refine_pending.clear();_refine_now.clear();_warnings.clear();_watch_key=None
+    _texture_refresh_pending=False
+    if _refine_timer is not None:
+        try:_refine_timer.stop()
+        except RuntimeError:pass
+        _refine_timer=None
     _lib=lib if hasattr(lib,'rt_style_maps') else None
     if _lib:
         lib.rt_style_maps.argtypes=[c.c_uint,c.c_int,c.c_int,c.c_float,c.c_float,c.c_int]
@@ -155,56 +156,29 @@ def refresh_dirty(passes):
     return updated
 
 
-def _poll_files():
-    from . import viewport,retained_viewport
-    if viewport._exiting or not viewport._registered or retained_viewport._mode!='retained':
-        return
-    for identity in _file_watch.poll(cmds):
-        _invalidate(identity)
-
-
 def watch(styles):
     """Observe only upstream map nodes, not unrelated scene shader edits."""
-    global _watch_key,_file_timer
-    descriptors={d.get('uuid') or d.get('node'):d for s in geo.iter_styles(styles)
-                 for d in s.get('brush_maps',{}).values() if maps.active(d)}
-    key=frozenset(descriptors)
+    global _watch_key
+    descriptors=[d for s in geo.iter_styles(styles) for d in s.get('brush_maps',{}).values() if maps.active(d)]
+    key=json.dumps(descriptors,sort_keys=True)
     if key==_watch_key:return
     for cb in _callbacks:
         try:om.MMessage.removeCallback(cb)
         except RuntimeError:pass
     _callbacks.clear();_watch_key=key
-    _file_watch.reset({'brush_maps':descriptors},cmds)
-    if _file_watch.roots and not cmds.about(batch=True):
-        if _file_timer is None:
-            from PySide6 import QtCore
-            _file_timer=QtCore.QTimer()
-            _file_timer.timeout.connect(_poll_files)
-        _file_timer.start(500)
-    elif _file_timer is not None:
-        _file_timer.stop()
-    active=set()
-    for d in descriptors.values():
+    for d in descriptors:
         try:
             node=maps.resolve_node(d,cmds);identity=(cmds.ls(node,uuid=True) or [node])[0]
-            active.add(identity)
-            for dependency in maps.sources(node,cmds):
+            for dependency in set((cmds.listHistory(node,pruneDagObjects=True) or [])+[node]):
                 sel=om.MSelectionList();sel.add(dependency);obj=sel.getDependNode(0)
                 _callbacks.append(om.MNodeMessage.addNodeDirtyCallback(obj,lambda *_,ident=identity:_invalidate(ident,False)))
                 def changed(msg,*_,ident=identity):
                     if msg & (om.MNodeMessage.kConnectionMade|om.MNodeMessage.kConnectionBroken):
                         _invalidate(ident,True)
-                    elif msg & (om.MNodeMessage.kAttributeSet|om.MNodeMessage.kAttributeArrayAdded|
-                                om.MNodeMessage.kAttributeArrayRemoved):
+                    elif msg & om.MNodeMessage.kAttributeSet:
                         _invalidate(ident,False)
                 _callbacks.append(om.MNodeMessage.addAttributeChangedCallback(obj,changed))
         except (ValueError,RuntimeError) as e:warn(e)
-    # A detached graph can be edited while its callbacks are gone. Release
-    # its slot now, and force a full sample when it is attached again.
-    for identity in set(_textures)-active:
-        del _textures[identity]
-    for pending in (_dirty,_refine_now,_refine_pending):
-        pending.intersection_update(active)
 
 
 def texture(descriptor,interactive=False):
@@ -214,9 +188,8 @@ def texture(descriptor,interactive=False):
         node=maps.resolve_node(descriptor,cmds);identity=(cmds.ls(node,uuid=True) or [node])[0]
         entry=_textures.get(identity)
         if entry is None:
-            if len(_textures)>=256:raise ValueError('At most 256 simultaneous preview brush maps are supported')
-            used={item['id'] for item in _textures.values()}
-            entry=_textures[identity]=dict(id=next(i for i in range(256) if i not in used),revision=0)
+            if len(_textures)>=256:raise ValueError('256 preview brush maps reached; restart Maya to reclaim the texture cache')
+            entry=_textures[identity]=dict(id=len(_textures),revision=0)
         if not entry['revision'] or identity in _dirty:
             _sampling=True
             try:
@@ -227,8 +200,7 @@ def texture(descriptor,interactive=False):
                 h,w=pixels.shape[:2]
                 rgba=np.ones((h,w,4),np.float32)
                 rgba[:,:,:3]=pixels;stats['samples']+=1
-                # Native textures can outlive Maya scene changes and reuse IDs.
-                entry['revision']=next(_uploads)
+                entry['revision']+=1
                 _lib.rt_map_texture(entry['id'],rgba.ctypes.data,w,h,entry['revision'])
                 stats['uploads']+=1;entry.pop('error',None)
                 if sampled.get('approximate'):

@@ -1,6 +1,5 @@
 """ReaPencil Live. Maya owns evaluation during capture only."""
 import ctypes
-from itertools import chain
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import math
@@ -17,7 +16,7 @@ from maya import cmds
 from maya.api import OpenMaya as om
 from PySide6 import QtCore, QtWidgets
 
-from . import line_parity, toon_viewport as vp
+from . import toon_viewport as vp
 
 _session = None
 
@@ -53,44 +52,12 @@ def _line_mode(styles, merged=False, width=640):
 def _map_nodes(styles):
     from . import maya_brush_maps
     for style in styles:
-        for channel,binding in style.get('brush_maps', {}).items():
-            if channel in ('width','color') and maya_brush_maps.active(binding):
+        for binding in style.get('brush_maps', {}).values():
+            if maya_brush_maps.active(binding):
                 yield maya_brush_maps.resolve_node(binding, cmds)
         yield from _map_nodes(style.get('feature_brushes', {}).values())
         if style.get('hidden_style'):
             yield from _map_nodes([style['hidden_style']])
-
-
-def _preferred_line_mode(styles, merged, width):
-    """Respect an explicit fast preference without dropping CPU-only styles."""
-    if line_parity.enabled():
-        return 2
-    mode = _line_mode(styles, merged, width)
-    if mode == 1:
-        # Some maps need an arbitrary DG or a composite of multiple graphs.
-        # Keep those on the exact path even if fast display was requested.
-        from . import brush_program, direct_maps
-        try:
-            for node in set(_map_nodes(styles)):
-                if not brush_program.supported(direct_maps.capture(node, cmds)):
-                    return 2
-        except (ValueError, RuntimeError):
-            return 2
-    return mode
-
-
-def _shader_buckets(name):
-    """All native material slots for a Maya shader, including object-space variants."""
-    return tuple(sorted(index for sg in vp._node_to_sgs.get(name, ())
-                        for index in vp._sg_bucket_indices(sg)))
-
-
-def _line_revision():
-    # Timeline changes alone are not edits. They must not invalidate the
-    # entire animated line cache during playback or timed DG evaluation.
-    from . import viewport
-    return (line_parity.revision(), getattr(viewport, '_fast_target_revision', 0),
-            getattr(viewport, '_visibility_generation', 0))
 
 
 from .gpu_line_engine import _brush_packet, vector_packet, VectorLayout, routing_key
@@ -112,7 +79,6 @@ class Session:
         self.fx_samples = None
         self.fx_fields = None
         self.fx_curves = set()
-        self.fx_animated = {}
         self.ink_active = self.ink_error = self.ink_playing = False
         self.ink_camera = -1
         self.ink_vector = False
@@ -122,25 +88,15 @@ class Session:
         self.render_defaults_sig = None
         self.view_lut_sig = None
         self.style_signature = self.object_slots = None
-        self._hard_edges = False
-        self._stale_edges = set()
-        self.object_paths = set()
         self.ink_done = set()
-        self._ink_next = first
-        self._line_revision = None
-        self.ink_check = 0.
         self.ink_shared = False
         self.ink_cache_revised = False
-        self._ink_has_alpha = False
-        self._export_ink = None
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ReaPencilLine')
         self._pending_state = {}
         self._layout = self._layout_key = self._build_layout = None
         self._changed_maps = set()
         self._line_patches = 0
         self._map_scheduled = False
-        self._file_watch = None
-        self._file_check = 0.
         self._layout_graph = None
         self.timer = QtCore.QTimer()
         self.timer.timeout.connect(self.tick)
@@ -152,7 +108,6 @@ class Session:
         self.process = self.folder = None
         self.scene_dir = None
         self.scene_version = 0
-        self._object_layout_revision = vp._object_layout_revision
         self.members_patch = None
         self.scene_due = 0
         self.force_scene = False
@@ -237,14 +192,12 @@ class Session:
                             phase, index, self.aspect)
         if error:
             raise RuntimeError(error.decode('utf8', 'replace'))
-        if phase == 0:
-            self._object_layout_revision = vp._object_layout_revision
 
     def reuse_motion(self, previous):
         """Keep the existing frame files only for identical animated layouts."""
         import filecmp
         dest = self.scene_dir
-        if not previous or (previous/'still').exists() or next(previous.glob('variant*'), None) is not None:
+        if not previous or next(previous.glob('variant*'), None) is not None:
             return False
         try:
             # Compare actual bytes, not file size or a timestamp. The first
@@ -347,55 +300,6 @@ class Session:
         except (KeyError, RuntimeError, ValueError, TypeError):
             return None
 
-    @staticmethod
-    def _clock_free():
-        # Check all time outputs, including unwarpedTime. Ignore only Maya's
-        # orphan expressions which have no consumers in the scene.
-        if cmds.ls(type=('animCurve', 'cacheFile')):
-            return False
-        if any(cmds.listConnections(node, s=False, d=True) for node in cmds.ls(type='expression')):
-            return False
-        return not any(cmds.nodeType(dst) != 'expression'
-                       for node in cmds.ls(type='time')
-                       for dst in cmds.listConnections(node, s=False, d=True) or [])
-
-    @staticmethod
-    def _static_ass_proxies():
-        # proxy_scene_signature rows for aiStandIn include useFrameExtension
-        # at slot 3. A cache, instancer or file sequence needs normal sampling.
-        return all(len(row) >= 4 and row[1] == 'aiStandIn' and not row[3]
-                   and row[2].lower().endswith(('.ass', '.ass.gz'))
-                   for row in vp._last_proxy_sig or ())
-
-    def _hold_instances(self, root):
-        """Share the camera and static ASS transforms without treating them as baked mesh spans."""
-        if not vp._last_proxy_sig or not self._static_ass_proxies():
-            return False
-        try:
-            stride = int((root/'lineLayout').read_text())
-            if not 320 <= stride <= 16384:
-                return False
-            path = root/f'frame{self.first}'
-            with path.open('rb') as stream:
-                if struct.unpack('<IQ', stream.read(12)) != (0x52505604, len(self.cameras)):
-                    return False
-                stream.seek(len(self.cameras)*stride, 1)
-                vertices, instances = struct.unpack('<QQ', stream.read(16))
-                if vertices or not 0 < instances <= len(vp._last_proxy_sig):
-                    return False
-                # live_packet.h v4 and the Windows RtxInstanceDesc ABI.
-                stream.seek(instances * struct.calcsize('<I12fB3xi'), 1)
-                if stream.read(9) != bytes(8):  # no animated hard edges or extra data
-                    return False
-            # The viewer atomically replaces frame files on pose, key and undo.
-            # Keep the initial packet independent even when frame one changes.
-            temp = root/'instanceHold.tmp'
-            shutil.copyfile(path, temp)
-            temp.replace(root/'instanceHold')
-            return True
-        except (OSError, ValueError, struct.error):
-            return False
-
     def capture(self, reuse=None):
         saved = cmds.currentTime(q=True)
         undo = cmds.undoInfo(q=True, state=True)
@@ -407,14 +311,7 @@ class Session:
             cmds.refresh(suspend=True)
             if saved!=self.first:
                 cmds.currentTime(self.first)
-            clock_free = self._clock_free()
-            # Reuse the native buckets from a clean RTX Preview. Membership
-            # rebuilds and any unresolved edits still require a fresh scan.
-            warm = (self.scene_dir is None and vp._last_cpp_sync_sig is not None
-                    and vp._last_include_maya_std and vp._scene_extras_synced
-                    and not (vp._dirty or vp._watchers_stale or vp._drag_nodes)
-                    and (saved == self.first or (clock_free and self._static_ass_proxies())))
-            vp.sync(not warm)
+            vp.sync(True)
             # The VP2 compiler skips image lighting for scenes without a
             # PBR material. Live still needs its environment/background.
             if not vp._light_tex_nodes and 'aiSkyDomeLight' in cmds.allNodeTypes() and cmds.ls(type='aiSkyDomeLight'):
@@ -454,14 +351,14 @@ class Session:
                     previous = None
                     self.send(4, frame)
                 if frame == self.first:
-                    if clock_free and previous is not None:
-                        baked = self._static_line_range(geometry=True, probe=True)
-                        if baked or self._hold_instances(root):
-                            (root/'still').write_text(str(round(saved)), encoding='ascii')
-                            # Only a fully baked shot can use phase 9 for all
-                            # geometry edits. Instances retain motion bindings.
-                            self.still_stream = baked
-                            break
+                    if (not cmds.ls(type=('animCurve','cacheFile')) and
+                            not any(cmds.nodeType(dst)!='expression' or cmds.listConnections(dst,s=False,d=True)
+                                    for node in cmds.ls(type='time')
+                                    for dst in cmds.listConnections(node+'.outTime',s=False,d=True) or []) and
+                            self._static_line_range(geometry=True,probe=True)):
+                        ((self.scene_dir or self.folder)/'still').write_text(str(round(saved)),encoding='ascii')
+                        self.still_stream=True
+                        break
                     if reuse and self.reuse_motion(reuse):
                         break
                     need = ((self.scene_dir or self.folder) / f'frame{frame}').stat().st_size * (self.last - frame)
@@ -534,24 +431,6 @@ class Session:
         temp.write_text(payload, encoding='utf-8')
         self._pending_state.setdefault('renderDefaults', time.monotonic())
         self._publish_state('renderDefaults')
-
-    @staticmethod
-    def _standard_srgb_view(data, size, k, limit, acescg):
-        """Use the analytical display path only for matching OCIO transforms."""
-        import numpy as np
-        knots = k * (np.power(1.0 + limit / k, np.linspace(0., 1., size)) - 1.0)
-        b, g, r = np.meshgrid(knots, knots, knots, indexing='ij', sparse=True)
-        if acescg:
-            r, g, b = (1.70505*r - .62179*g - .08326*b,
-                       -.13026*r + 1.14080*g - .01055*b,
-                       -.02400*r - .12897*g + 1.15297*b)
-        lut = np.frombuffer(data, dtype=np.float32).reshape(size, size, size, 4)
-        for i, linear in enumerate((r, g, b)):
-            v = np.clip(linear, 0., 1.)
-            srgb = np.where(v <= .0031308, v*12.92, 1.055*np.power(v, 1./2.4) - .055)
-            if not np.allclose(lut[..., i], srgb, atol=.002, rtol=0):
-                return False
-        return True
 
     def update_view_lut(self):
         def _cm_pref(flag, default):
@@ -635,19 +514,7 @@ class Session:
             rgba[..., 3] = 1.0
             baked = rgba.tobytes()
 
-        # Interpolating already-clipped display values bleeds red into
-        # saturated blues. The display/export shaders can transform linear
-        # RGB exactly. Preserve custom OCIO views and workspace changes.
-        acescg = rs_name.lower() == 'acescg'
-        if not hasattr(self, '_viewer_acescg'):
-            self._viewer_acescg = vp._is_acescg_workspace()
-        direct = (disp_name.lower() == 'srgb' and view_name.lower() == 'un-tone-mapped'
-                  and rs_name.lower() in ('acescg', 'scene-linear rec.709-srgb')
-                  and acescg == self._viewer_acescg
-                  and self._standard_srgb_view(baked, size, shaper_k, shaper_max, acescg))
-        if direct:
-            baked = b''
-        header = struct.pack('<IIIIff', magic, version, int(not direct), 0 if direct else size, shaper_k, shaper_max)
+        header = struct.pack('<IIIIff', magic, version, 1, size, shaper_k, shaper_max)
         temp.write_bytes(header + baked)
         self._pending_state.setdefault('viewLut', time.monotonic())
         self._publish_state('viewLut')
@@ -687,8 +554,7 @@ class Session:
         packed = pp.pack_floats(cfg)
         options=(int(vp.lines_before_effects()),int(vp.dof_enabled()))
         from array import array
-        cache_valid = not self.fx_dirty and self.fx_fields is pp.anim._fields and self.previous_fx is not None
-        if cache_valid:
+        if not self.fx_dirty and self.fx_fields is pp.anim._fields and self.previous_fx is not None:
             if (packed, options) == self.previous_fx:
                 return
             # Scrubbing evaluates keyed controls in Maya. The viewer already
@@ -699,42 +565,30 @@ class Session:
                     offset = (int(frame) - self.first) * len(packed)
                     if self.fx_samples[offset:offset+len(packed)] == array('f', packed):
                         self.previous_fx = (packed, options)
-                        self.fx_animated = {key: cfg[key] for key in self.fx_animated}
                         return
-        count = self.last - self.first + 1
-        if (cache_valid and self.fx_samples is not None
-                and all(cfg[k] == v for k, v in self.fx_animated.items())):
-            # A static slider or colour edit can patch just those columns in
-            # every cached row. Keep the other channels' exact keyed samples.
-            values = self.fx_samples[:]
-            for i, (before, after) in enumerate(zip(self.previous_fx[0], packed)):
-                if before != after:
-                    values[i::len(packed)] = array('f', [after]) * count
-            animated, curves = self.fx_animated, self.fx_curves
+        values = array('f')
+        # Evaluate only animated channels at the cached times without moving the timeline.
+        animated = {}
+        curves = set()
+        for key, paths in pp.anim._fields.items():
+            sources = cmds.keyframe(paths, q=True, name=True) or []
+            if sources:
+                curves.update(sources)
+                animated[key] = paths
+        if animated:
+            for frame in range(self.first, self.last + 1):
+                row = cfg.copy()
+                for key, paths in animated.items():
+                    samples = [cmds.getAttr(plug, time=frame) for plug in paths]
+                    row[key] = samples if len(paths)>1 else samples[0]
+                values.extend(pp.pack_floats(row))
         else:
-            values = array('f')
-            animated = {}
-            curves = set()
-            for key, paths in pp.anim._fields.items():
-                sources = cmds.keyframe(paths, q=True, name=True) or []
-                if sources:
-                    curves.update(sources)
-                    animated[key] = paths
-            if animated:
-                for frame in range(self.first, self.last + 1):
-                    row = cfg.copy()
-                    for key, paths in animated.items():
-                        samples = [cmds.getAttr(plug, time=frame) for plug in paths]
-                        row[key] = samples if len(paths)>1 else samples[0]
-                    values.extend(pp.pack_floats(row))
-            else:
-                values = array('f', packed) * count
+            values = array('f', packed) * (self.last-self.first+1)
         self.fx_version += 1
         (self.folder/f'fx{self.fx_version}').write_bytes(values.tobytes())
         self.atomic_text('fxVersion', f'{self.fx_version} {options[0]} {options[1]}')
         self.fx_fields = pp.anim._fields
         self.fx_curves = curves
-        self.fx_animated = {key: cfg[key] for key in animated}
         self.fx_samples = values if animated else None
         self.fx_dirty = False
         self.previous_fx = (packed,options)
@@ -750,28 +604,15 @@ class Session:
                 flags.kConnectionBroken | flags.kAttributeArrayAdded | flags.kAttributeArrayRemoved):
             if msg & (flags.kConnectionMade | flags.kConnectionBroken):
                 self._layout = None
-            self._invalidate_maps(identities)
-
-    def _invalidate_maps(self, identities):
-        self._changed_maps.update(identities)
-        self.ink_signature = None
-        self.ink_error = False
-        if self._layout is None:
-            self.style_signature = None
-            self.style_check = 0
-        if not self._map_scheduled:
-            self._map_scheduled = True
-            QtCore.QTimer.singleShot(self.edit_delay, self._flush_map)
-
-    def poll_brush_files(self):
-        """Catch disk replacements without a Maya attribute edit."""
-        now = time.monotonic()
-        if self._file_watch is None or now < self._file_check or self.busy:
-            return
-        self._file_check = now + .5
-        dirty = self._file_watch.poll(cmds)
-        if dirty:
-            self._invalidate_maps(dirty)
+            self._changed_maps.update(identities)
+            self.ink_signature = None
+            self.ink_error = False
+            if self._layout is None:
+                self.style_signature = None
+                self.style_check = 0
+            elif not self._map_scheduled:
+                self._map_scheduled = True
+                QtCore.QTimer.singleShot(self.edit_delay, self._flush_map)
 
     edit_delay = 16
 
@@ -781,8 +622,7 @@ class Session:
             self.tick()
 
     def _style_changed(self, msg, plug, *_):
-        if not self.busy and msg & om.MNodeMessage.kAttributeSet and plug.partialName(useLongNames=True) in (
-                'overrides', 'reaToonOverrides', 'active', 'renderPriority', 'outputToRE', 'bindings'):
+        if not self.busy and msg & om.MNodeMessage.kAttributeSet and plug.partialName(useLongNames=True) in ('overrides','active','renderPriority'):
             self.style_check = 0
             self.ink_signature = None
             if not self._map_scheduled:
@@ -790,10 +630,6 @@ class Session:
                 QtCore.QTimer.singleShot(self.edit_delay, self._flush_map)
 
     def _watch_brushes(self, styles, targets=()):
-        from . import maya_brush_maps
-        if self._file_watch is None:
-            self._file_watch = maya_brush_maps.FileWatch()
-        self._file_watch.reset(styles, cmds)
         dependencies = {}
         for root in set(_map_nodes(styles)):
             ident = (cmds.ls(root,uuid=True) or [root])[0]
@@ -833,33 +669,27 @@ class Session:
                   for node in sorted(legacy_sets)]
         # A graph rewire only changes the line table for shader targets
         # whose assigned bucket set actually changed.
-        shader_targets=tuple((name, _shader_buckets(name))
+        shader_targets=tuple((name, tuple(sorted(vp._sg_to_bucket_idx.get(sg,-1)
+                                    for sg in vp._node_to_sgs.get(name,()))))
                              for line in graph for target in line['sets']
                              for name in target['shaders'])
-        groups = tuple((group, tuple(line_graph.get_merge_targets(group)))
-                       for group in line_graph.list_merge_groups())
-        signature = repr((base, graph, legacy, shader_targets, groups, line_graph.list_lines(),
-                          line_parity.enabled(), line_parity.revision(), self.width, self.height, self.aspect))
+        signature = repr((base, graph, legacy, shader_targets))
         if self.style_signature == signature:
             return
-        self.ink_signature = None
         targets = [z for line in graph for z in line['sets']]
         styles = ([dict(base, **z['settings']) for z in targets] +
                   [dict(base, **(v or {})) for _, _, v in legacy]) or [base]
-        mode = _preferred_line_mode(styles, bool(groups), self.width)
+        mode = _line_mode(styles, bool(line_graph.list_merge_groups()), self.width)
         if any('.e[' in name or '.f[' in name for z in targets for name in z['objects']):
             mode = max(mode, 1)
         try:
-            watched = targets + [dict(node=line['line']) for line in graph if 'line' in line]
-            watched.extend(dict(node=node) for node in legacy_sets)
-            self._watch_brushes(styles, watched)
+            self._watch_brushes(styles, targets)
         except ValueError as error:
             # A deleted texture should not prevent launching the viewer.
             self._watch_brushes([])
             cmds.warning('ReaPencil Live Line: ' + str(error))
         if self.object_slots is None:
             self.object_slots = {}
-            self.object_paths.clear()
             self.motion_kinds={}
             motion=(self.scene_dir or self.folder)/'motionKinds'
             if motion.exists():
@@ -868,7 +698,6 @@ class Session:
             self.requires_view_time = False
             for line in ((self.scene_dir or self.folder)/'objects').read_text(encoding='utf8').splitlines():
                 slot, _, path = line.partition(' ')
-                self.object_paths.add(path)
                 # Maya's VP2 smooth geometry extractor reads the normal context.
                 if not self.requires_view_time and self.motion_kinds.get(int(slot)) == 2:
                     self.requires_view_time = bool(cmds.objExists(path+'.displaySmoothMesh')
@@ -882,9 +711,6 @@ class Session:
         self.atomic_text('lineMode', str(mode))
         self.atomic_text('styleVersion', str(self.style_version))
         self.style_signature = signature
-        self._hard_edges = any(mask & 16 for *_, mask, _angle in struct.iter_unpack('<I6fIf', data))
-        if self._hard_edges:
-            self.shape_dirty.update(self._stale_edges)
         if self.style_version > 3:
             try:
                 (self.folder/f'styles{self.style_version-3}').unlink(missing_ok=True)
@@ -918,8 +744,9 @@ class Session:
                     for index in self.object_slots.get(name, ()):
                         table.setdefault(index, record)
                 for shader in target['shaders']:
-                    for bucket in _shader_buckets(shader):
-                        if 0 <= bucket < 65536:
+                    for sg in vp._node_to_sgs.get(shader, ()):
+                        bucket = vp._sg_to_bucket_idx.get(sg)
+                        if bucket is not None and 0 <= bucket < 65536:
                             table.setdefault(65536+bucket,record)
         for _, members, overrides in legacy:
             record = encode(overrides or {})
@@ -934,12 +761,10 @@ class Session:
         return data
 
     def _static_line_range(self, geometry=False, probe=False):
-        """Share a single vector or CPU line layer only for a verified hold."""
+        """Share one immutable GPU packet only for a verified still shot."""
         import struct
-        if ((not geometry and (self.ink_camera < 0 or self.first == self.last))
+        if ((not geometry and (not self.ink_vector or self.ink_camera < 0 or self.first == self.last))
                 or self.ink_cache_revised or self.pending or self.pose or self.motion):
-            return False
-        if not geometry and not self.ink_vector and not self._clock_free():
             return False
         if cmds.ls(type='animCurve') or any(cmds.listConnections(n, source=False, destination=True)
                                              for n in cmds.ls(type='expression')):
@@ -949,8 +774,6 @@ class Session:
                                                 and cmds.getAttr(node+'.useFrameExtension')):
                 return False
         try:
-            if not geometry and ((self.scene_dir or self.folder)/'instanceHold').exists():
-                return True
             stride = int(((self.scene_dir or self.folder)/'lineLayout').read_text())
             if stride < 320 or stride > 16384:
                 return False
@@ -980,7 +803,7 @@ class Session:
 
     def ink_status(self):
         count = -1 if self.ink_error else len(self.ink_done)
-        self.atomic_text('inkState', f'{self.ink_serial} {self.ink_camera} {count} {int(self.ink_vector)} {int(self.ink_shared)} {self.scene_version}')
+        self.atomic_text('inkState', f'{self.ink_serial} {self.ink_camera} {count} {int(self.ink_vector)} {int(self.ink_shared)}')
 
     def reset_ink(self, patch=False):
         # A reader may still be consuming the preceding generation.
@@ -993,7 +816,6 @@ class Session:
             self.ink_shared = self._static_line_range()
         self.ink_serial += 1
         self.ink_done.clear()
-        self._ink_next = self.ink_frame
         self.ink_error = False
         if not patch:
             self.ink_status()
@@ -1002,21 +824,8 @@ class Session:
         from . import maya_scene
         return maya_scene.load_settings()
 
-    def _snapshot_cpu(self, frame, camera, width, height, mesh_filter=None):
-        with self.sample_time(frame, geometry=True):
-            scene, settings = line_parity.snapshot(
-                self.cameras[camera], width, height, self.aspect,
-                mesh_filter=mesh_filter, base=self.ink_settings())
-            scene['frame'] = float(frame)
-            return scene, settings
-
     def snapshot_ink(self, frame, mesh_filter=None):
         from . import maya_scene
-        if not self.ink_vector:
-            scene, settings = self._snapshot_cpu(frame, self.ink_camera, self.width, self.height, mesh_filter)
-            self._ink_has_alpha = any(mesh.get('alpha_boundary') or mesh.get('cpu_alpha_warning')
-                                      for mesh in scene.get('meshes', ()))
-            return scene, settings
         with self.sample_time(frame):
             camera = self.cameras[self.ink_camera]
             settings = dict(self.ink_settings(), width=self.width, height=self.height)
@@ -1061,49 +870,6 @@ class Session:
         tmp.write_bytes(memoryview(data).cast("B") if data.size else b"")
         tmp.replace(target)
 
-    def export_line_tick(self, playing=False):
-        """Answer an F9 render request without changing the viewport or playback cache."""
-        request = self.folder/'lineRequest'
-        if self._export_ink:
-            if not self._export_ink.done():
-                return
-            job, self._export_ink = self._export_ink, None
-            job.result()
-        if not request.exists():
-            return
-        message = self.folder/'lineRequest.read'
-        try:
-            request.replace(message)
-        except FileNotFoundError:  # User cancelled during the poll.
-            return
-        token, version, camera, frame, width, height = map(int, message.read_text().split())
-        output = self.folder/f'lineResult{token}'
-        error = output.with_suffix('.error')
-
-        def render_frame(scene, settings):
-            try:
-                pixels = line_parity.render(scene, settings)
-                if pixels.nbytes != width*height*4:
-                    raise ValueError('Incorrect line buffer size')
-                self.write_packet(output.with_suffix('.tmp'), output, pixels)
-            except Exception:
-                error.touch()
-                raise
-
-        try:
-            if playing or version != self.scene_version or not 0 <= camera < len(self.cameras):
-                raise ValueError('Stop Maya playback and refresh the Live scene before rendering')
-            if not (self.first <= frame <= self.last and 16 <= width <= 8192 and 16 <= height <= 8192):
-                raise ValueError('Invalid Live export dimensions or frame')
-            if shutil.disk_usage(self.folder).free < width*height*4:
-                raise RuntimeError('라인 캐시 디스크 공간이 부족합니다.')
-            scene, settings = self._snapshot_cpu(frame, camera, width, height)
-            from .direct_maps import submit
-            self._export_ink = submit(self.worker,render_frame,scene,settings)
-        except Exception:
-            error.touch()
-            raise
-
     def _commit_ink(self, frame, pixels, shared_layout=None):
         directory = self.folder/f'ink{self.ink_serial}'
         directory.mkdir(exist_ok=True)
@@ -1132,21 +898,13 @@ class Session:
         self.ink_status()
 
     def ink_tick(self):
-        from . import line_graph, maya_scene
-        if self.ink_active:
-            self.poll_brush_files()
-        revision = _line_revision()
-        if revision != self._line_revision:
-            self._line_revision = revision
-            self.ink_signature = None
-            self._layout = None
-            self.style_check = 0
+        from . import line_graph, maya_scene, renderer
         if self.ink_io:
             serial, future = self.ink_io
             if not future.done():
                 return
             self.ink_io = None
-            if serial==self.ink_serial and self.ink_signature is not None:
+            if serial==self.ink_serial:
                 future.result()
                 self.ink_done.update(range(self.first,self.last+1))
                 self.ink_status()
@@ -1163,22 +921,14 @@ class Session:
             if bool(vector) != self.ink_vector:
                 self.ink_vector = bool(vector)
                 self.ink_signature = None
-                self._layout = None
-                self.members_patch = None
-                self.finish_drag = False
             if camera >= 0 and camera != self.ink_camera:
                 self.ink_camera = camera
                 self.ink_signature = None
-                self._layout = None
             self.ink_active = camera >= 0
         if self.camera_settle:
             if time.monotonic() < self.camera_settle:
                 return
             self.camera_settle = 0
-            # A formerly static camera may now be keyed. Its old projection
-            # is invalid, but the cached geometry at the same time is usable.
-            if self.ink_shared and not self.ink_vector:
-                self.ink_shared = self._static_line_range()
         if self.ink_job and self.ink_job.done():
             job, self.ink_job = self.ink_job, None
             if self.ink_target[0] == self.ink_serial and self.ink_signature is not None:
@@ -1200,13 +950,12 @@ class Session:
                       for name in maya_scene._tagged('lineSet', 'objectSet')
                       if cmds.objExists(name+'.reaToonOverrides')]
             graph, base = line_graph.snapshot(), maya_scene.load_settings()
-            signature = repr((graph, legacy, base, self.width, self.height, self.aspect,
-                              self.ink_camera, self.ink_vector, revision))
+            signature = repr((graph, legacy, base))
             if signature != self.ink_signature:
                 self.ink_signature = signature
                 route = routing_key(graph, base) if graph and not legacy and self.ink_vector else None
                 key = (self.ink_camera, route or repr(graph), repr(base), repr(legacy))
-                reusable = (self.ink_vector and self._layout is not None and self._layout_key == key
+                reusable = (self._layout is not None and self._layout_key == key
                             and self.ink_shared and not self.ink_job and not self.ink_cache_revised)
                 dirty, self._changed_maps = self._changed_maps, set()
                 styles_changed = self._layout_graph != repr(graph)
@@ -1234,17 +983,14 @@ class Session:
         if frame in self.ink_done:
             if not self.ink_playing or len(self.ink_done) == self.last-self.first+1:
                 return
-            # Prefetch sequentially without re-scanning the whole cached
-            # prefix for every frame of a long playback range.
-            frame = next((i for i in chain(range(self._ink_next,self.last+1), range(self.first,self._ink_next))
+            frame = next((i for i in (*range(frame+1,self.last+1), *range(self.first,frame))
                           if i not in self.ink_done), None)
             if frame is None:
                 return
-        self._ink_next = self.first if frame == self.last else frame + 1
         if shutil.disk_usage(self.folder).free < self.width*self.height*4:
             raise RuntimeError('라인 캐시 디스크 공간이 부족합니다.')
         # Retain the unrelated meshes and their UV/crease data on membership changes.
-        if self.ink_vector and self.members_patch:
+        if self.members_patch:
             previous,added,removed,signature=self.members_patch
             self.members_patch=None
             if self.ink_shared and self.ink_signature==signature and not self.line_snapshot:
@@ -1257,7 +1003,7 @@ class Session:
                                                             **partial.get('brush_map_textures',{})})
                 self.line_snapshot=frame,dict(source,meshes=meshes),options
         # Camera motion only changes projection. Keep geometry and brush samples.
-        if self.ink_vector and self.ink_shared and self.line_snapshot is None:
+        if self.ink_shared and self.line_snapshot is None:
             from . import rtx_ink, viewport
             preview = rtx_ink._instance
             if (preview and preview.frozen and preview.animation_static and preview.signature
@@ -1271,9 +1017,7 @@ class Session:
                 self.line_snapshot = frame, dict(source,brush_map_textures=dict(source.get('brush_map_textures',{}))), opts
         if self.line_snapshot and (self.ink_shared or self.line_snapshot[0] == frame):
             _, scene, settings = self.line_snapshot
-            with self.sample_time(frame):
-                scene = dict(scene, frame=float(frame),
-                             camera=maya_scene._camera(self.cameras[self.ink_camera],self.aspect))
+            scene = dict(scene, camera=maya_scene._camera(self.cameras[self.ink_camera],self.aspect))
         else:
             scene, settings = self.snapshot_ink(frame)
             self.line_snapshot = frame, scene, settings
@@ -1283,8 +1027,7 @@ class Session:
             self.ink_job = self.worker.submit(vector_packet, scene, dict(settings,_world_strokes=True,_edit_points=self.ink_shared), self._build_layout)
         else:
             self._build_layout = None
-            from .direct_maps import submit
-            self.ink_job = submit(self.worker,line_parity.render,scene,settings)
+            self.ink_job = self.worker.submit(renderer.render, scene, None, settings)
 
     def curve_data(self, name):
         # Time/value alone cannot distinguish tangent edits from a drag
@@ -1657,9 +1400,6 @@ class Session:
                 self.on_shape_dirty(plug.node(),plug)
             elif plug.partialName(useLongNames=True).startswith(('pnts','pt[','controlPoints','tweaks')):
                 self.defer_shape(plug)
-            elif (not self.ink_vector and self.ink_camera >= 0 and
-                  plug.partialName(useLongNames=True).startswith(('uvSet', 'uvpt', 'reaPencilAlphaBoundary'))):
-                self.ink_signature = None
 
     def share_strokes(self, preview):
         # The two renderers use the same world-coordinate packet. A geometry
@@ -1779,28 +1519,18 @@ class Session:
         replaced = self.shape_dirty & self.replaced_shapes if self.still_stream else set()
         if replaced:
             if not self.patch_objects(replaced,replaced):
-                if self.force_scene:
-                    return
                 raise RuntimeError('Cannot update replaced mesh')
             self.last_shape_sync=time.monotonic()
             if self.ink_active and self.ink_vector:
                 self.reset_ink(patch=True)
             if not self.shape_dirty:
                 return
-        # Phase 9 moves vertices only. Phase 12 also recaptures the
-        # world-space hard edges, including after a style is re-enabled.
-        refresh_edges = self.still_stream and self._hard_edges
-        if refresh_edges or self.history_dirty or self.smooth_dirty or (not self.still_stream and not self.motion):
+        if self.history_dirty or self.smooth_dirty or (not self.still_stream and not self.motion):
             paths=set(self.shape_dirty)
             if self.patch_objects(paths,paths):
                 self.last_shape_sync=time.monotonic()
                 if self.ink_active and self.ink_vector:
                     self.reset_ink(patch=True)
-                return
-            if self.force_scene:
-                return
-            if refresh_edges:
-                self.request_scene('hard-edge geometry')
                 return
         if not self.still_stream or self.ink_cache_revised or self.motion:
             if self.smooth_dirty:
@@ -1846,17 +1576,9 @@ class Session:
         smooth,self.smooth_dirty=self.smooth_dirty,set()
         ((self.scene_dir or self.folder)/'shape.tmp').replace((self.scene_dir or self.folder)/f'shape{self.shape_revision+1}')
         self.shape_revision += 1
-        self._stale_edges.update(paths)
         self.last_shape_sync=time.monotonic()
         if self.ink_camera>=0:
             previous=self.line_snapshot
-            if not self.ink_vector:
-                # Positions, topology, painted UVs and smooth provenance are
-                # a single CPU snapshot. Never patch it with a vector mesh.
-                self.finish_drag = False
-                self.reset_ink()
-                self.update_status(100,'LIVE')
-                return
             if dragging and not current:
                 import numpy as np
                 layout=self._layout
@@ -1988,13 +1710,11 @@ class Session:
     def sync_view(self):
         if self.focus_dirty:
             self.sync_focus_targets()
-        if not (self.camera_dirty or self.lens_dirty):
-            return
-        # The EXE consumes numbered packets in order and removes each after
-        # reading it. Keep the latest edits dirty until it has caught up,
-        # especially when minimised or when an animated shot needs all keys.
-        if self.camera_revision and (self.folder/f'camera{self.camera_revision}').exists():
-            return
+        if self.seek_dirty:
+            self.seek_dirty = False
+            if self.follow:
+                self.seek_revision += 1
+                self.atomic_text('followFrame', f'{self.seek_revision} {round(cmds.currentTime(q=True))}')
         # Full camera packets already carry the latest lens.
         self.lens_dirty.difference_update(self.camera_dirty)
         for index in tuple(self.lens_dirty):
@@ -2005,10 +1725,9 @@ class Session:
         if not self.ink_vector and self.ink_camera in self.camera_dirty:
             if not self.camera_settle:
                 if self.ink_serial > 1:
-                    self.worker.submit(shutil.rmtree,self.folder/f'ink{self.ink_serial-1}',ignore_errors=True)
+                    shutil.rmtree(self.folder/f'ink{self.ink_serial-1}',ignore_errors=True)
                 self.ink_serial += 1
                 self.ink_done.clear()
-                self._ink_next = self.ink_frame
                 self.ink_error = False
                 self._layout = None
                 self.ink_status()
@@ -2201,8 +1920,7 @@ class Session:
                     self.patch_slots = None
             self.send(6, frame, output)
 
-    def sync_transport(self):
-        """Publish only the latest seek during playback, without evaluating geometry."""
+    def animate(self):
         flags = self.folder / 'settings'
         if flags.exists():
             snapshot = self.folder / 'settings.read'
@@ -2213,13 +1931,6 @@ class Session:
                 self.seek_dirty = True
             elif not self.auto and self.pending:
                 self.update_status(0, 'PAUSED')
-        if self.seek_dirty:
-            if self.follow:
-                self.seek_revision += 1
-                self.atomic_text('followFrame', f'{self.seek_revision} {round(cmds.currentTime(q=True))}')
-            self.seek_dirty = False
-
-    def animate(self):
         self.sync_view()
         self.sync_shapes()
         for code in range(1, 5):
@@ -2380,14 +2091,7 @@ class Session:
                     handle=om.MObjectHandle(src.node())
                     self.assignment_nodes[handle.hashCode()]=handle
                     self.scene_due=time.monotonic()+.012
-                    # After reassignment the old SG is absent from getConnectedShaders.
-                    # Remember a removed object-space binding while it is still known.
-                    if (not made and handle.hashCode() in self.shape_nodes
-                            and om.MFnDependencyNode(node).name() in vp._object_space_sgs):
-                        self.request_scene('object-space material removal')
                 elif attr in vp._SG_SHADER_PLUGS:
-                    if not self.ink_vector and self.ink_camera >= 0 and attr=='surfaceShader':
-                        self.ink_signature = None
                     sg=om.MFnDependencyNode(node).name()
                     if sg in vp._sg_to_bucket_idx and attr in ('surfaceShader','aiSurfaceShader','ai_surface_shader','miMaterialShader','aiVolumeShader','volumeShader'):
                         # The triangle -> bucket mapping is unchanged. Recompile
@@ -2410,16 +2114,10 @@ class Session:
                     (fn.name()=='defaultArnoldRenderOptions' and dst.partialName(useLongNames=True).split('[')[0]=='imagers')):
                 self.imager_reconnect=self.imager_changed=self.changed=True
             elif (node.hasFn(om.MFn.kLight) or fn.typeName in vp._LIGHT_NODE_TYPES or
-                    (fn.name() == 'defaultArnoldRenderOptions' and
-                     dst.partialName(useLongNames=True) == 'atmosphere') or
                     fn.name() in self.light_inputs):
                 self.map_refresh=True
                 self.light_due=time.monotonic()+.016
             elif fn.name() in vp._node_to_sgs:
-                if (not self.ink_vector and self.ink_camera >= 0 and
-                        (fn.typeName in ('file','reverse','place2dTexture') or
-                         dst.partialName(useLongNames=True).startswith(('transparency','opacity')))):
-                    self.ink_signature = None
                 self.reconnect=self.changed=True
         except RuntimeError:
             pass
@@ -2522,15 +2220,6 @@ class Session:
             names=[om.MFnDependencyNode(group).name() for group in groups]
             if not names:
                 return False
-            # Phases 12/14 look up an SG by name, so they cannot pick the
-            # mesh-specific slot of a split material. Re-export its face map.
-            for name in names:
-                if name in vars(vp).get('_object_space_sgs', ()):
-                    if self.assignment_changed:
-                        return False
-                    if len(vp._sg_bucket_indices(name)) > 1:
-                        self.request_scene('object-space topology')
-                        return False
             required.update(names)
             records.append((path,slots[0],names))
         # The preview compiler preserves bucket indices across edits. Populate
@@ -2540,11 +2229,6 @@ class Session:
                 continue
             spec=vp.extract_shading_engine(name,include_maya_standard=True)
             if spec is None:
-                return False
-            if vp._object_space_material(spec):
-                # New assignments require the full path list before binding.
-                if not self.assignment_changed:
-                    self.request_scene('object-space material assignment')
                 return False
             idx=vp._sg_to_bucket_idx.get(name)
             if idx is None:
@@ -2577,17 +2261,10 @@ class Session:
                 self.replaced_shapes.add(path)
             if path in topology and self.motion_kinds[slot]==2:
                 self.samples[path]=(self.scene_dir or self.folder,self.revision,slot,self.first)
-        self._stale_edges.difference_update(topology)
         self.direct_mesh.difference_update(paths)
         self.shape_dirty.difference_update(paths)
         self.history_dirty.difference_update(paths)
         self.smooth_dirty.difference_update(paths)
-        if not self.ink_vector and self.ink_camera >= 0:
-            # Also covers material reassignments without topology changes.
-            self.ink_signature = None
-            self.line_snapshot = None
-            self.style_signature = None
-            self.style_check = 0
         self.watch_materials()
         return True
 
@@ -2704,16 +2381,12 @@ class Session:
             self.busy=False
         if old:
             self.retired_scenes.append(old)
-        # Camera packets live outside the versioned scene directories. A
-        # queued override for an old index must not mask this new capture.
-        if self.camera_revision and (self.folder/f'camera{self.camera_revision}').exists():
-            self.send_camera(-1)
         self.camera_dirty.clear()
         self.lens_dirty.clear()
         self.camera_overrides.clear()
         self.scene_version=version
         self.members_patch=None
-        if (self.ink_vector and self.ink_shared and self.still_stream and self.line_snapshot and self.ink_active
+        if (self.ink_shared and self.still_stream and self.line_snapshot and self.ink_active
                 and not self.line_snapshot[1].get('merge_groups') and not self._changed_maps):
             removed={p for p,_ in self.members-members}
             added={p for p,_ in members-self.members} | (self.shape_dirty-removed)
@@ -2723,7 +2396,6 @@ class Session:
         self.members=members
         self.smooth_dirty.clear()
         self.revision=self.shape_revision=0
-        self._stale_edges.clear()
         self.shape_dirty.clear()
         self.history_dirty.clear()
         self.lighting_changed=self.finish_drag=self.changed=self.reconnect=False
@@ -2890,11 +2562,6 @@ class Session:
                 self.live_lamps[handle.hashCode()]=handle
         self.light_handles.clear()
         self.light_inputs=set(vp._light_tex_nodes)
-        # Atmosphere is a DG input on Arnold's options, not a DAG lamp.
-        atmosphere = 'defaultArnoldRenderOptions.atmosphere'
-        if cmds.objExists(atmosphere):
-            self.light_inputs.update(cmds.listConnections(atmosphere, source=True,
-                                                         destination=False) or ())
         for light in lights:
             for source in cmds.listHistory(light,pruneDagObjects=True) or []:
                 if cmds.nodeType(source) not in vp._UNWATCHABLE_NODE_TYPES:
@@ -2981,9 +2648,7 @@ class Session:
         self.transform_state={}
         self.transform_pending={}
         self.member_ids={i for _,i in self.members}
-        # object_slots contains both shapes and their parent aliases. Register
-        # once per exported shape and walk its ancestors only from that path.
-        for name in self.object_paths:
+        for name in self.object_slots or {}:
             try:
                 dag = om.MSelectionList().add(name).getDagPath(0)
                 shape = dag.node()
@@ -3058,13 +2723,7 @@ class Session:
             return
         if msg & (om.MNodeMessage.kAttributeSet | om.MNodeMessage.kAttributeArrayAdded |
                   om.MNodeMessage.kAttributeArrayRemoved):
-            kind = om.MFnDependencyNode(plug.node()).typeName
-            # Live can run without the viewport's alpha dependency watchers.
-            # Shader sliders and light changes do not invalidate CPU strokes.
-            if (not self.ink_vector and self.ink_camera >= 0 and (self._ink_has_alpha or self.ink_error)
-                    and kind in ('file','place2dTexture')):
-                self.ink_signature = None
-            if kind in vp._IMAGER_NODE_TYPES:
+            if om.MFnDependencyNode(plug.node()).typeName in vp._IMAGER_NODE_TYPES:
                 self.imager_changed=True
             if om.MObjectHandle(plug.node()).hashCode() in self.light_handles:
                 self.lighting_changed=True
@@ -3072,50 +2731,6 @@ class Session:
                     self.map_refresh=True
                     self.light_due=time.monotonic()+.015
             self.changed = True
-
-    def sync_quality(self, initial=False):
-        # A revision prevents a delayed Viewer edit from undoing newer Maya
-        # settings. Never write back a change just read from the other side.
-        now = time.monotonic()
-        if initial:
-            self._quality_version = 0
-            self._last_quality = None
-        elif now < self._quality_check:
-            return
-        self._quality_check = now + 0.15
-        current = (vp.rtx_upscaler(), vp.upscale_quality(),
-                   vp.rtx_denoise_mode(), vp.rtx_target_samples())
-        if current != self._last_quality:
-            self._quality_version += 1
-            self.atomic_text('previewQuality', ' '.join(map(str, (*current, self._quality_version))))
-            self._last_quality = current
-            return
-        incoming = self.folder / 'liveQuality'
-        if not incoming.exists():
-            return
-        try:
-            path = incoming.replace(self.folder / 'liveQuality.read')
-            provider, scale, denoise, samples, version = map(int, path.read_text(encoding='ascii').split())
-        except (FileNotFoundError, PermissionError, ValueError):
-            return
-        if (version != self._quality_version or provider not in range(3) or scale not in range(6)
-                or denoise not in range(4) or samples not in vp.RTX_SAMPLE_TARGETS):
-            return
-        quality = provider, scale, denoise, samples
-        if quality == current:
-            return
-        scale_option = (vp.RTX_DLSS_MODE_OPTION, vp.RTX_FSR_QUALITY_OPTION,
-                        vp.RTX_XESS_QUALITY_OPTION)[provider]
-        for key, value in ((scale_option, scale), (vp.RTX_DENOISE_MODE_OPTION, denoise),
-                           (vp.RTX_DENOISE_OPTION, int(denoise != 0)), (vp.RTX_SAMPLES_OPTION, samples)):
-            cmds.optionVar(intValue=(key, value))
-        vp.set_rtx_upscaler(provider)  # apply the entire snapshot once
-        self._last_quality = quality
-        if not cmds.about(batch=True):
-            from . import preview_settings
-            if cmds.window(preview_settings.WINDOW, exists=True):
-                preview_settings.show()
-            cmds.refresh(force=True)
 
     def tick(self):
         if self.busy or self.folder is None:
@@ -3128,34 +2743,12 @@ class Session:
                 cmds.warning(path.read_text(errors='replace')[-600:] if path.exists() else 'Live Viewer failed')
             self.close()
             return
-        if hasattr(self, '_quality_check'):
-            try:
-                self.sync_quality()
-            except (OSError, RuntimeError, ValueError) as exc:
-                cmds.warning('ReaPencil Live Quality: ' + str(exc))
-        # During Maya playback the viewer already owns the cached frames.
-        # A seek is safe here, even while geometry work is paused.
-        try:
-            self.sync_transport()
-        except (OSError, RuntimeError, ValueError) as exc:
-            cmds.warning('ReaPencil Live Follow: ' + str(exc))
-        if self.busy:
-            return
-        playing = cmds.play(q=True, state=True)
-        try:
-            self.export_line_tick(playing)
-        except Exception as exc:
-            cmds.warning('ReaPencil Live export: ' + str(exc))
-        if playing:
+        if self.busy or cmds.play(q=True, state=True):
             return
         try:
             drafts = self.check_drafts()
             if self.transform_pending:
                 self.flush_transforms(drafts)
-            # A simultaneous VP2 sync may already have replaced the triangle
-            # routing, even when the number of material slots did not change.
-            if self._object_layout_revision != vp._object_layout_revision and not self.force_scene:
-                self.request_scene('object-space material layout')
             if not self.refresh_members():
                 self.animate()
         except Exception as exc:
@@ -3200,10 +2793,6 @@ class Session:
             # A removed light can remain in the registry until watch_lights.
             self.light_motion = None
             self.changed = self.lighting_changed = True
-        # Read final DAG matrices on idle, never from a Maya dirty callback.
-        # This also covers Live-only sessions without an active VP2 panel.
-        if not self.scene_due and vp._object_space_sgs and vp._refresh_object_spaces():
-            self.changed = True
         # Completed AxF imports do not emit a Maya attribute-change event.
         if self.async_look!=getattr(vp,"_async_look",0):
             self.async_look=vp._async_look
@@ -3224,9 +2813,6 @@ class Session:
                 finally:
                     if geom:
                         vp._geom_dirty=vp._dirty=True
-            if self._object_layout_revision != vp._object_layout_revision:
-                self.request_scene('object-space material layout')
-                return
             if self.imager_changed:
                 vp._sync_arnold_imagers()
             lights=self.lighting_changed
@@ -3271,8 +2857,6 @@ class Session:
         self.cameras,self.camera_ids=self.camera_list()
         self.write_cameras()
         self.atomic_text('aspect', str(self.aspect))
-        if not test:
-            self.sync_quality(initial=True)
         self.update_render_defaults()
         self.update_view_lut()
         from . import post_process as pp
@@ -3290,9 +2874,6 @@ class Session:
         self.watch()
         rate = om.MTime(1, om.MTime.kSeconds).asUnits(om.MTime.uiUnit())
         args = [self.executable, self.folder, self.first, self.last, self.width, self.height, rate]
-        from . import i18n
-        if i18n.language() == 'en':
-            args.append('en')
         if vp._is_acescg_workspace():
             args.append('acescg')
         startup=subprocess.STARTUPINFO()
@@ -3335,20 +2916,8 @@ class Session:
             _session = None
 
 
-def _perspective_shape(camera):
-    path = om.MSelectionList().add(camera).getDagPath(0)
-    if path.node().hasFn(om.MFn.kTransform):
-        path.extendToShape()
-    if not path.node().hasFn(om.MFn.kCamera) or om.MFnCamera(path).isOrtho():
-        raise RuntimeError('ReaPencil Live: Select a perspective camera.')
-    return path.fullPathName()
-
-
 def launch(panel, camera, first, last, width, height, test=False):
     global _session
-    # Normalize a public caller's camera transform to the shape IDs used by
-    # camera_list before replacing any working session.
-    camera = _perspective_shape(camera)
     if _session:
         _session.close()
     _session = Session(panel, camera, first, last, width, height)
@@ -3362,10 +2931,9 @@ def launch(panel, camera, first, last, width, height, test=False):
 
 def show():
     from maya.api import OpenMayaUI
-    from .view_scope import active_model_panel
-    panel = active_model_panel()
-    if not panel:
-        raise RuntimeError('ReaPencil Live: Open a perspective viewport.')
+    panel = cmds.getPanel(withFocus=True)
+    if panel not in cmds.getPanel(type='modelPanel'):
+        panel = next(p for p in cmds.getPanel(visiblePanels=True) if p in cmds.getPanel(type='modelPanel'))
     view = OpenMayaUI.M3dView.getM3dViewFromModelPanel(panel)
     camera = view.getCamera().fullPathName()
     first, last = (int(cmds.playbackOptions(q=True, **{field: True})) for field in ('minTime', 'maxTime'))

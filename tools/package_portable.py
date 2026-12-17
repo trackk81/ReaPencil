@@ -29,7 +29,7 @@ def copy(source,relative):
     target=stage/relative;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(source,target)
 for folder in ('scripts','plug-ins','rendererDesc'):
     for path in (ROOT/folder).rglob('*'):
-        if path.is_file() and path.suffix in ('.py','.mel','.mll','.exe','.dll','.xml','.ogsfx','.ogsfh','.dxil','.hlsl','.hlsli') and '__pycache__' not in path.parts:
+        if path.is_file() and path.suffix in ('.py','.mel','.mll','.exe','.dll','.xml','.ogsfx','.ogsfh','.dxil','.hlsl') and '__pycache__' not in path.parts:
             if path.suffix == '.dll' and path.name.lower().startswith(('amd_fidelityfx_', 'libxess', 'libxefg', 'libxell', 'nvngx_')):
                 continue
             copy(path,path.relative_to(ROOT))
@@ -43,7 +43,6 @@ for name in vendor_notices:
 copy(ROOT/'tools/install.py',Path('tools/install.py'))
 copy(ROOT/'distribution/README_PUBLIC.md',Path('README.md'))
 copy(ROOT/'docs/updates.md',Path('docs/updates.md'))
-copy(ROOT/'docs/arnold_preview.md',Path('docs/arnold_preview.md'))
 copy(ROOT/'docs/wavefront-playback.md',Path('docs/wavefront-playback.md'))
 for path in sorted((ROOT/'docs').glob('release_*.md')):copy(path,Path('docs')/path.name)
 for name in ('INSTALL.cmd','CHECK.cmd','SETUP.py','CHECK.py','INSTALL_KO.md'):

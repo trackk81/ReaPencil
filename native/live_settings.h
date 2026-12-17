@@ -21,7 +21,7 @@ struct RenderSettings {
     uint32_t dlssMode = 2;            // 0=Native 100%, 1=DLAA/NativeAA 100%, 2=Quality 67%, 3=Balanced 58%, 4=Perf 50%, 5=Ultra 33%
     uint32_t denoiseMode = 3;         // 0=Off, 1=GPU A-Trous, 2=Hybrid (GPU + OIDN AI), 3=DLSS Ray Reconstruction
     uint32_t sppThisFrame = 1;        // 1, 2, 4, 8, 16
-    uint32_t pausedTargetSamples = 24;// 1, 16, 24, 64, 128, 256, 512
+    uint32_t pausedTargetSamples = 24;// 1, 16, 24, 64, 128, 256
     bool fullPlaybackQuality = true;  // true=Full Rays during playback, false=Fast Rays
     uint32_t frameGenMode = 0;        // 0=Off, 1=Auto, 2=2x, 3=3x, 4=4x, 5=5x, 6=6x (Playback only)
 
@@ -91,7 +91,7 @@ inline RenderSettings sanitizeRenderSettings(RenderSettings s) {
         if (s.sppThisFrame >= v) bestSpp = v;
     }
     s.sppThisFrame = bestSpp;
-    static constexpr uint32_t kAllowedPaused[] = { 1, 16, 24, 64, 128, 256, 512 };
+    static constexpr uint32_t kAllowedPaused[] = { 1, 16, 24, 64, 128, 256 };
     uint32_t bestPaused = 24;
     uint32_t bestDist = UINT32_MAX;
     for (uint32_t v : kAllowedPaused) {
@@ -359,7 +359,6 @@ struct SettingsWindow {
             { L"64",  ActionKind::PausedSamples, 64u,  settings->pausedTargetSamples == 64u,  true },
             { L"128", ActionKind::PausedSamples, 128u, settings->pausedTargetSamples == 128u, true },
             { L"256", ActionKind::PausedSamples, 256u, settings->pausedTargetSamples == 256u, true },
-            { L"512", ActionKind::PausedSamples, 512u, settings->pausedTargetSamples == 512u, true },
         });
 
         // 6. Playback Ray Budget

@@ -1,6 +1,10 @@
-"""Maya brush bindings. Freeze node parameters and source images, not a UV tile.
+"""Live Maya 2D brush textures, frozen once per CPU render.
 
-_sample is retained only for the explicitly enabled compatibility option.
+Bindings are node UUIDs, not sampled colors. The snapshot evaluates the current
+frame through Maya so file color management and place2dTexture remain active.
+The CPU renderer uses a bounded 256 x 256 UV tile (0..1). Out-of-tile UVs,
+3D/projection/UDIM textures are deliberately rejected instead of silently
+producing an unrelated result. Placement is evaluated inside that tile.
 """
 import copy
 import math
@@ -158,116 +162,19 @@ def _sample_fast_ramp(node, cmds, resolution, compact=False):
     return lut[i0] * (1.0 - frac) + lut[i1] * frac
 
 
-def sources(node, cmds):
-    """listHistory need not include the output texture itself."""
-    return dict.fromkeys([node] + (cmds.listHistory(node, pruneDagObjects=True) or []))
-
-
-def _file_path(source, cmds):
-    filename = cmds.getAttr(source+'.fileTextureName') or ''
-    return cmds.workspace(expandName=os.path.expandvars(filename)) if filename else ''
-
-
-def _stamp(path):
-    try:
-        st = os.stat(path)
-        return path, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino
-    except (ValueError, OSError):
-        return path, None
-
-
-_warned = {}
-
-
-class FileWatch:
-    """Track disk edits, resolving file inputs separately from output map UUIDs."""
-
-    def __init__(self):
-        self.roots = {}
-        self.stamps = {}
-
-    def reset(self, styles, cmds):
-        from .brush_map_geometry import iter_styles
-        roots, seen = {}, set()
-        for style in iter_styles(styles):
-            for descriptor in style.get('brush_maps', {}).values():
-                if not active(descriptor):
-                    continue
-                key = descriptor.get('uuid') or descriptor.get('node')
-                if key in seen:
-                    continue
-                seen.add(key)
-                try:
-                    node = resolve_node(descriptor, cmds)
-                    identity = (cmds.ls(node, uuid=True) or [node])[0]
-                    for src in sources(node, cmds):
-                        if cmds.nodeType(src) == 'file':
-                            file_id = (cmds.ls(src, uuid=True) or [src])[0]
-                            roots.setdefault(file_id, set()).add(identity)
-                            if file_id not in self.stamps:
-                                self.stamps[file_id] = _stamp(_file_path(src, cmds))
-                except (ValueError, RuntimeError):
-                    # A disconnected node is reported by the actual sampler.
-                    continue
-        self.roots = roots
-        self.stamps = {key: self.stamps.get(key) for key in roots}
-
-    def poll(self, cmds):
-        changed = set()
-        for key, roots in self.roots.items():
-            try:
-                matches = cmds.ls(key, long=True) or []
-                stamp = _stamp(_file_path(matches[0], cmds)) if len(matches) == 1 else None
-            except (RuntimeError, ValueError):
-                stamp = None
-            previous = self.stamps.get(key)
-            if previous == stamp:
-                continue
-            self.stamps[key] = stamp
-            changed.update(roots)
-            # Maya can keep the old image in memory. Its native reload writes
-            # the filename plug and marks the scene modified, so keep it opt-in.
-            if (previous and stamp and stamp[0] == previous[0] and stamp[1] is not None
-                    and _warned.get(key) != stamp):
-                if len(_warned) >= 256:
-                    _warned.clear()
-                _warned[key] = stamp
-                from .i18n import tr
-                cmds.warning('ReaPencil: '+tr('If the edited image still looks unchanged, right-click the brush map and choose Reload map.')+' '+stamp[0])
-        return changed
-
-
-def reload_map(descriptor, cmds):
-    """Explicitly reload file inputs the same way as Maya's File AE template."""
-    node = resolve_node(descriptor, cmds)
-    files = []
-    for source in sources(node, cmds):
-        if cmds.nodeType(source) != 'file':
-            continue
-        attr = source+'.fileTextureName'
-        expanded = _file_path(source, cmds)
-        if not os.path.isfile(expanded):
-            raise ValueError('Brush map image was not found: '+expanded)
-        if cmds.referenceQuery(source, isNodeReferenced=True) or not cmds.getAttr(attr, settable=True):
-            raise ValueError('Cannot reload a referenced, locked or driven brush map: '+source)
-        files.append((attr, cmds.getAttr(attr)))
-    for attr, filename in files:
-        cmds.setAttr(attr, filename, type='string')
-        cmds.callbacks(filename, executeCallbacks=True, hook='textureReload')
-    return (cmds.ls(node, uuid=True) or [node])[0]
-
-
 def _sample(node, cmds, resolution=RESOLUTION, fast_preview=False, compact=False):
-    for source in sources(node, cmds):
+    history = cmds.listHistory(node, pruneDagObjects=True) or [node]
+    for source in history:
         kind = cmds.nodeType(source)
         if kind in ('projection', 'place3dTexture') or (cmds.getClassification(kind, satisfies='texture/3d')):
             raise ValueError('Brush maps currently support UV-based 2D textures only: '+node)
         if kind == 'file':
             if cmds.attributeQuery('uvTilingMode', node=source, exists=True) and cmds.getAttr(source+'.uvTilingMode'):
                 raise ValueError('UDIM brush maps are not supported yet: '+source)
-            expanded = _file_path(source, cmds)
-            if not expanded:
+            filename = cmds.getAttr(source+'.fileTextureName') or ''
+            if not filename:
                 raise ValueError('Brush map file has no image: '+source)
+            expanded=cmds.workspace(expandName=os.path.expandvars(filename))
             if not os.path.isfile(expanded):
                 raise ValueError('Brush map image was not found: '+expanded)
     fast_pixels = _sample_fast_ramp(node, cmds, resolution, compact)
@@ -301,8 +208,7 @@ def freeze_settings_maps(settings, cmds, cache):
             node = resolve_node(descriptor, cmds)
             texture_id = (cmds.ls(node, uuid=True) or [node])[0]
             if texture_id not in cache:
-                from .direct_maps import capture
-                cache[texture_id] = capture(node, cmds)
+                cache[texture_id] = _sample(node, cmds)
             descriptor['texture_id'] = texture_id
             descriptor['node'] = node
         result['brush_maps'] = frozen

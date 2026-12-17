@@ -98,60 +98,6 @@ class UpdateTests(unittest.TestCase):
                 with self.assertRaises(core.CancelledError):core.stage(info,p,cancel=cancel)
             self.assertEqual(set(p.iterdir()),before)
 
-    def test_worker_must_acknowledge_before_restart(self):
-        with tempfile.TemporaryDirectory() as temp:
-            cache=Path(temp)
-            folder=cache/'release-test'
-            folder.mkdir()
-            job=folder/'job.json'
-            status=folder/'status.json'
-            pending=cache/'pending.json'
-            pending.write_text(json.dumps(dict(job=str(job),status=str(status),worker_pid=101,created=500)))
-            job.write_text(json.dumps(dict(previous_version='1.1.26',version='1.1.44')))
-            def state():return core.pending_state(cache,'1.1.26')['state']
-            with patch.object(core,'process_stamp',return_value=500):
-                self.assertEqual(state(),'starting')
-                status.write_text(json.dumps(dict(state='waiting_for_maya_exit',version='1.1.44',worker_pid=99)))
-                self.assertEqual(state(),'unconfirmed')
-                status.write_text(json.dumps(dict(state='waiting_for_maya_exit',version='1.1.44',worker_pid=101)))
-                self.assertEqual(state(),'waiting_for_maya_exit')
-                self.assertEqual(core.pending_state(cache,'1.1.44')['state'],'installed')
-            for stamp in (0,600):
-                with patch.object(core,'process_stamp',return_value=stamp):
-                    self.assertEqual(state(),'interrupted')
-            status.write_text(json.dumps(dict(state='installed',version='1.1.44')))
-            self.assertEqual(state(),'installed')
-
-    def test_cancel_orphaned_legacy_record_without_worker(self):
-        with tempfile.TemporaryDirectory() as temp:
-            cache=Path(temp);folder=cache/'release-test';folder.mkdir()
-            job=folder/'job.json';status=folder/'status.json';pending=cache/'pending.json'
-            pending.write_text(json.dumps(dict(job=str(job),status=str(status))))
-            def state():return core.pending_state(cache,'1.1.26')['state']
-            self.assertEqual(state(),'interrupted')
-            job.write_text(json.dumps(dict(previous_version='1.1.26',version='1.1.44')))
-            self.assertEqual(state(),'unconfirmed')
-            status.write_text(json.dumps(dict(state='waiting_for_maya_exit')))
-            self.assertEqual(state(),'unconfirmed')
-            (folder/'cancel').touch()
-            self.assertEqual(state(),'cancelled')
-            pending.write_text('{')
-            self.assertEqual(state(),'interrupted')
-            pending.write_text(json.dumps(dict(job=str(cache/'job.json'),status=str(status))))
-            with self.assertRaises(ValueError):core.pending_job(cache)
-
-    def test_worker_lists_blockers_and_honors_cancellation(self):
-        from reatoon import update_worker as worker
-        with tempfile.TemporaryDirectory() as d:
-            job=Path(d)/'job.json';job.write_text(json.dumps(dict(version='1.1.45')))
-            def status():return json.loads(job.with_name('status.json').read_text(encoding='utf8'))
-            def pause(_):
-                self.assertEqual(status()['blocking_pids'],[55,77])
-                self.assertIn('mayapy.exe (PID 77)',status()['blockers'])
-                job.with_name('cancel').touch()
-            worker.main(job,running=lambda:[('maya.exe',55),('mayapy.exe',77)],sleep=pause,notify=False)
-            self.assertEqual(status()['state'],'cancelled')
-
     def test_worker_installs_and_restarts_maya_with_clean_env(self):
         from reatoon import update_worker as worker
         with tempfile.TemporaryDirectory() as d:

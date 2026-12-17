@@ -1,4 +1,4 @@
-"""Settled CPU line layers and optional DXR strokes for ReaPencil Preview."""
+"""DXR ink for the Maya RTX override. Normal VP2 never enters this adapter."""
 import ctypes as c
 from pathlib import Path
 import time
@@ -6,7 +6,7 @@ import time
 from maya import cmds, OpenMaya as legacy_om
 from maya.api import OpenMaya as om, OpenMayaUI as ui
 from PySide6 import QtCore, QtWidgets
-from . import gpu_line_engine as engine, live_viewer, line_graph, maya_scene, line_parity
+from . import gpu_line_engine as engine, live_viewer, line_graph, maya_scene
 from . import preview_settings as prefs, toon_viewport as toon, viewport
 
 _instance = None
@@ -22,9 +22,6 @@ def install(lib):
     if hasattr(lib, 'rp_ink_view'):
         lib.rp_ink_view.argtypes = [c.POINTER(c.c_double)]
         lib.rp_ink_view.restype = None
-    if hasattr(lib, 'rp_ink_exact_view'):
-        lib.rp_ink_exact_view.argtypes = [c.c_char_p,c.c_double,c.POINTER(c.c_double)]
-        lib.rp_ink_exact_view.restype = None
     if hasattr(lib,'rp_ink_points'):
         lib.rp_ink_points.argtypes = [c.c_uint,c.c_void_p,c.c_uint]
         lib.rp_ink_points.restype = c.c_int
@@ -42,8 +39,7 @@ def bound(destination):
     x = _instance
     return bool(x and x.panel==destination and x.published and not x.error
                 and (not hasattr(x.lib,'rp_ink_bound') or x.lib.rp_ink_bound())
-                and ((x.parity and hasattr(x.lib,'rp_ink_exact_view'))
-                     or (toon.rtx_enabled() and x.lib.rp_toon_rtx_active()))
+                and toon.rtx_enabled() and x.lib.rp_toon_rtx_active()
                 and cmds.modelEditor(destination,q=True,rendererOverrideName=True)==toon.NAME)
 
 
@@ -54,19 +50,6 @@ def uninstall():
         _instance = None
 
 
-def _panel_camera(camera, aspect, projection):
-    """Use the actual VP2 film gate, including pan, zoom and off-axis views."""
-    cam = maya_scene._camera(camera, aspect)
-    if cam['projection'] == 'orthographic':
-        # Orthographic offsets live in the translation row. No near scaling.
-        offset_x, offset_y, scale = -projection[12], -projection[13], 1.
-    else:
-        offset_x, offset_y, scale = projection[8], projection[9], cam['near']
-    cam['render_frustum'] = [scale*(offset_x+i)/projection[0] for i in (-1,1)] + [
-        scale*(offset_y+i)/projection[5] for i in (-1,1)]
-    return cam
-
-
 class Preview(live_viewer.Session):
     edit_delay = 0
 
@@ -75,9 +58,6 @@ class Preview(live_viewer.Session):
         self.lib = lib
         self.ink_camera = 0
         self.ink_vector = True
-        self.parity = False
-        self._panel_request = self._panel_snapshot = None
-        self._map_revision = 0
         self.signature = self.frozen_style = self.frozen = self.view_key = None
         self.geometry = -1
         self.graph = self.base = None
@@ -110,10 +90,18 @@ class Preview(live_viewer.Session):
         if attr=='undo':
             return
         try:
-            if isinstance(node,om.MObject) and (node.hasFn(om.MFn.kMesh) or node.hasFn(om.MFn.kTransform)):
-                handle = om.MObjectHandle(node)
-                self.edit_nodes[handle.hashCode()] = handle
-                return
+            if isinstance(node,om.MObject):
+                if node.hasFn(om.MFn.kLight) or node.hasFn(om.MFn.kCamera):
+                    return
+                if node.hasFn(om.MFn.kTransform):
+                    fn = om.MFnDagNode(node)
+                    cc = fn.childCount()
+                    if cc > 0 and all(fn.child(i).hasFn(om.MFn.kLight) or fn.child(i).hasFn(om.MFn.kCamera) for i in range(cc)):
+                        return
+                if node.hasFn(om.MFn.kMesh) or node.hasFn(om.MFn.kTransform):
+                    handle = om.MObjectHandle(node)
+                    self.edit_nodes[handle.hashCode()] = handle
+                    return
         except RuntimeError:
             pass
         self.edit_global = True
@@ -304,12 +292,6 @@ class Preview(live_viewer.Session):
         self.lib.rp_ink_styles(bytes(data),len(data))
 
     def reset(self,*_):
-        if self.ink_job is not None:
-            self.ink_job.cancel()
-            self.ink_job = None
-        self._panel_request = self._panel_snapshot = None
-        self.next_check = self.settle = 0.
-        self.world_strokes = self.animation_static = False
         self.edit_nodes.clear()
         self.edit_global = True
         self._watch_brushes([])
@@ -325,16 +307,6 @@ class Preview(live_viewer.Session):
             self.lib.rp_ink_packet(None,None,None,0,0,0,None)
             self.published = False
             self.signature = None
-
-    def _reset_panel(self):
-        """Timer only: redraw a panel that has just lost its cached overlay."""
-        previous = self.panel if self.published else ''
-        self.reset()
-        if previous:
-            try:
-                ui.M3dView.getM3dViewFromModelPanel(previous).scheduleRefresh()
-            except RuntimeError:  # Maya may already have closed this panel.
-                pass
 
     def stop(self):
         viewport._ink_invalidate = None
@@ -355,31 +327,21 @@ class Preview(live_viewer.Session):
             return
         self.running = True
         try:
-            precise = line_parity.enabled()
-            if precise != self.parity:
-                self._reset_panel()
-                self.parity = precise
-            if precise:
-                self.advance_cpu()
-            else:
-                self.advance()
+            self.advance()
         except Exception as exc:
             self.disable()
             self.timer.setInterval(500)
             self.next_check = time.monotonic()+.5
             if str(exc)!=self.error:
                 self.error = str(exc)
-                cmds.warning('ReaPencil preview lines: '+self.error)
+                cmds.warning('ReaPencil DXR lines: '+self.error)
         finally:
             self.running = False
 
     def publish_packet(self, data, camera, key, layout):
         eye = (c.c_float*3)(*camera['position']) if layout is not None else None
         self.motion_count = self.lib.rp_ink_screen_frames()
-        if self.parity and hasattr(self.lib,'rp_ink_exact_view'):
-            self.lib.rp_ink_exact_view(key[0][0].encode('utf8'),key[1][1],
-                                       (c.c_double*32)(*key[0][3],*key[0][4]))
-        elif hasattr(self.lib,'rp_ink_view'):
+        if hasattr(self.lib,'rp_ink_view'):
             self.lib.rp_ink_view((c.c_double*32)(*key[0][3],*key[0][4]))
         self.lib.rp_ink_packet(self.panel.encode(),_shader,data.ctypes.data,data.nbytes,self.width,self.height,eye)
         self.error = ""
@@ -391,129 +353,6 @@ class Preview(live_viewer.Session):
             layout.owners.clear()
             self._layout = layout
         ui.M3dView.getM3dViewFromModelPanel(self.panel).scheduleRefresh()
-
-    def _snapshot_panel(self, view_key, state):
-        """Freeze Maya arrays and maps once, then reuse them for camera moves."""
-        name, w, h, _, projection = view_key
-        camera = _panel_camera(name, w/h, projection)
-        if self._panel_snapshot is not None and self._panel_snapshot[0] == state:
-            _, scene, settings = self._panel_snapshot
-            return dict(scene,camera=camera), settings
-        self._panel_snapshot = None
-        from . import view_scope
-        # The retained helper can skip its prepare() while an exact texture
-        # is resident. Attach callbacks to new sets, settings and DAG nodes
-        # before freezing the next layer even in that case.
-        if viewport._watchers_stale:
-            viewport._watch_scene()
-        isolate, polygons, members = state[-1]
-        subset = None
-        if not polygons:
-            subset = ()
-        elif isolate:
-            names = tuple(self.dag_meshes())
-            mask = view_scope.member_mask(names,members)
-            subset = tuple(name for name,keep in zip(names,mask) if keep)
-        base = maya_scene.load_settings()
-        targets = [t for line in line_graph.snapshot() for t in line['sets']]
-        styles = [dict(base, **t['settings']) for t in targets]
-        if not targets:
-            styles = [dict(base, **(maya_scene._json_attr(n,'reaToonOverrides') or {}))
-                      for n in maya_scene._tagged('lineSet','objectSet')]
-        self._watch_brushes([base,*styles],targets)
-        scene, settings = line_parity.snapshot(name, w, h, w/h, camera_override=camera,
-                                               mesh_filter=subset, base=base)
-        self._panel_snapshot = state, scene, settings
-        return scene, settings
-
-    def advance_cpu(self):
-        """Coalesce drags, keep the retained navigation path, reject stale jobs."""
-        from . import view_scope
-        now = time.monotonic()
-        if cmds.play(q=True,state=True):
-            self.was_playing = True
-            self.disable()
-            return
-        if self.was_playing:
-            self.was_playing = False
-            self._panel_request = None
-        if now >= self.next_check:
-            panels = [p for p in cmds.getPanel(type='modelPanel') or []
-                      if cmds.modelEditor(p,q=True,rendererOverrideName=True)==toon.NAME]
-            # An older native module can still upload exact packets to its
-            # perspective RTX pass until Maya is restarted after an upgrade.
-            available = hasattr(self.lib,'rp_ink_exact_view') or toon.rtx_enabled()
-            if not (panels and available and prefs.lines_enabled() and viewport.helper_ready()
-                    and toon._scene_has_reapencil_lines()):
-                if self.panel:
-                    self._reset_panel()
-                    self.panel = ''
-                self.timer.setInterval(150)
-                return
-            focus = view_scope.active_model_panel()
-            panel = focus if focus in panels else self.panel if self.panel in panels else panels[0]
-            if self.panel != panel:
-                self._reset_panel()
-                self.panel = panel
-            self.next_check = now+.2
-            if self.timer.interval()!=33:
-                self.timer.setInterval(33)
-        if not self.panel:
-            return
-        view = ui.M3dView.getM3dViewFromModelPanel(self.panel)
-        camera = view.getCamera()
-        w,h = view.portWidth(),view.portHeight()
-        if min(w,h)<16 or (not hasattr(self.lib,'rp_ink_exact_view') and om.MFnCamera(camera).isOrtho()):
-            self.disable()
-            self._panel_request = None
-            return
-        self.poll_brush_files()
-        if self.ink_signature is None or self._changed_maps:
-            self._map_revision += 1
-            self._changed_maps.clear()
-            self.ink_signature = True
-        key = (camera.fullPathName(),w,h,tuple(camera.inclusiveMatrix()),tuple(view.projectionMatrix()))
-        scope = view_scope.snapshots(self.panel,fast_panel_only=True).get(self.panel)
-        if scope is None:
-            self.disable()
-            self._panel_request = None
-            return
-        state = (viewport._generation,cmds.currentTime(q=True),viewport._visibility_generation,
-                 viewport._fast_target_revision,line_parity.revision(),self._map_revision,w,h,scope)
-        signature = key,state
-        if self._panel_request != signature:
-            # Never leave a frozen silhouette over edited objects. While the
-            # artist drags, VP2 continues drawing inexpensive retained strokes.
-            if self.published:
-                self.disable()
-                view.scheduleRefresh()
-            moved = self._panel_request and self._panel_request[0]!=key
-            self._panel_request = signature
-            self.settle = now+(.14 if moved else .06)
-        if self.ink_job is not None:
-            if not self.ink_job.done():
-                return
-            job,self.ink_job = self.ink_job,None
-            request,self.request = self.request,None
-            if request==signature:
-                data = job.result()
-                if data.shape!=(h,w,4) or data.dtype!='uint8' or not data.flags.c_contiguous:
-                    raise ValueError('Expected a contiguous premultiplied RGBA8 line layer')
-                self.publish_packet(data,None,signature,None)
-                return
-        if self.published and self.signature==signature:
-            fields = self.lib.rp_ink_stats().decode(errors='replace').split(maxsplit=5)
-            if len(fields)>5:
-                raise RuntimeError(fields[5])
-            return
-        if now<self.settle or QtWidgets.QApplication.mouseButtons()!=QtCore.Qt.NoButton:
-            return
-        self.width,self.height,self.aspect = w,h,w/h
-        self.cameras = [key[0]]
-        scene,settings = self._snapshot_panel(key,state)
-        self.request = signature
-        from .direct_maps import submit
-        self.ink_job = submit(self.worker,line_parity.render,scene,settings)
 
     def advance(self):
         now = time.monotonic()
@@ -696,14 +535,10 @@ class Preview(live_viewer.Session):
         self.request = key,viewport._generation,cam,signature,layout
         self.send_styles(graph,base)
         from . import renderer
-        from . import brush_program
-        self.world_strokes = (live_viewer._line_mode(styles,bool(scene.get('merge_groups')),w)!=2
-                             and all(brush_program.supported(t)
-                                     for t in scene.get('brush_map_textures',{}).values()))
+        self.world_strokes = live_viewer._line_mode(styles,bool(scene.get('merge_groups')),w)!=2
         if not self.world_strokes:
             self.request = key,viewport._generation,cam,signature,None
-            from .direct_maps import submit
-            self.ink_job = submit(self.worker,renderer.render,scene,None,settings)
+            self.ink_job = self.worker.submit(renderer.render,scene,None,settings)
         else:
             self.ink_job = self.worker.submit(engine.vector_packet,scene,dict(settings,_world_strokes=True,_edit_points=hasattr(self.lib,'rp_ink_points')),layout)
 

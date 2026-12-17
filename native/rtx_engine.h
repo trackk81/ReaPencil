@@ -4,15 +4,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <string>
 #include <vector>
 
 namespace reatoon_rtx {
-
-// GPU addressability guard. Buffer reservations are based on the scene's
-// actual element counts; keep the last page out of 32-bit shader offsets.
-inline constexpr uint64_t kMaxRtxBufferBytes = (1ull << 32) - 4096ull;
 
 inline uint32_t packOctNormal(float nx, float ny, float nz) {
     float l1 = std::fabs(nx) + std::fabs(ny) + std::fabs(nz);
@@ -133,7 +128,6 @@ struct RtxWorldProjLayer {
     float pad[3];
 };
 static_assert(sizeof(RtxWorldProjLayer) == 112, "RtxWorldProjLayer size mismatch");
-inline constexpr uint32_t kMaxProjLayers = uint32_t(kMaxRtxBufferBytes / sizeof(RtxWorldProjLayer));
 
 // Per-material Arnold aiToon / layered aiLayerRgba / Maya Lambert / surfaceShader data (t13, 1:1 with gMaterials)
 struct RtxToonData {
@@ -188,16 +182,6 @@ struct RtxLight {
     uint32_t quadShapePacked; // low16=aiRoundness (UNORM16), high16=aiSoftEdge (UNORM16)
 };
 static_assert(sizeof(RtxLight) == 144, "RtxLight size mismatch");
-
-// Only these light features change which path shader can be used.
-// Recheck on every dispatch, including light-only edits.
-struct PathLighting {
-    bool fog=false, sky=false, mesh=false;
-    static PathLighting from(bool fog, float sky, const std::vector<RtxLight>& lights) {
-        return {fog, sky!=0, std::any_of(lights.begin(),lights.end(),
-            [](const RtxLight& light){return light.type==4u;})};
-    }
-};
 
 struct RtxLightBlocker {
     float worldToLocal[16]; // Maya worldMatrix.inverse() (row-major in memory -> column-major mul in HLSL)
@@ -268,19 +252,6 @@ struct RtxGeometryGroup {
     std::vector<uint32_t> opaqueTriMats;      // material index per opaque triangle
     std::vector<uint32_t> nonOpaqueIndices;   // alpha-cutout or transparent glass triangles
     std::vector<uint32_t> nonOpaqueTriMats;   // material index per non-opaque triangle
-
-    // Optional read-only vertex span into the Live scene cache. The shared
-    // owner holds the mapping through the last upload, including rebuilds.
-    std::shared_ptr<const RtxVertex> mapped;
-    size_t mappedCount = 0;
-    size_t vertexCount() const { return mapped ? mappedCount : vertices.size(); }
-    const RtxVertex* vertexData() const { return mapped ? mapped.get() : vertices.data(); }
-    void makeVerticesWritable() {
-        if (!mapped) return;
-        vertices.assign(mapped.get(), mapped.get() + mappedCount);
-        mapped.reset();
-        mappedCount = 0;
-    }
 };
 
 struct RtxInstanceMesh {
@@ -441,9 +412,11 @@ struct RtxInteropFrame {
     RtxSharedTexExport volFog;        // DXGI_FORMAT_R16G16B16A16_FLOAT (valid if hasVolFog)
     uint32_t fgGenCount = 0;          // >0 when Direct RTX DLSS-FG generated Zero-Copy G1..GK
     RtxSharedTexExport fgGen[kRtxFgMaxGenFrames]; // DXGI_FORMAT_R16G16B16A16_FLOAT
-    void* fenceNtHandle = nullptr;    // Shared ID3D12Fence Win32 HANDLE (owned by RtxEngine)
+    void* fenceNtHandle = nullptr;    // Shared DX12->GL ID3D12Fence Win32 HANDLE (signaled only by DX12)
     uint64_t fenceGen = 0;
-    uint64_t dx12DoneFenceVal = 0;    // OpenGL waits for interopFence >= dx12DoneFenceVal before sampling
+    void* glToDxFenceNtHandle = nullptr; // Shared GL->DX12 ID3D12Fence Win32 HANDLE (signaled only by OpenGL)
+    uint64_t glToDxFenceGen = 0;
+    uint64_t dx12DoneFenceVal = 0;    // OpenGL waits for dxToGlFence >= dx12DoneFenceVal before sampling
     float depthJitterX = 0.0f;        // Sub-texel jitter offset baked into depth buffer when sampleIdx==0
     float depthJitterY = 0.0f;
 };
@@ -456,23 +429,29 @@ struct RtxFgExtInteropTargets {
     uint32_t genOutCount = 0;
     void* fenceNtHandle = nullptr;
     uint64_t fenceGen = 0;
+    void* glToDxFenceNtHandle = nullptr;
+    uint64_t glToDxFenceGen = 0;
 };
 
-class ShaderProgress;
+struct RtxCompileProgress {
+    bool active = false;
+    uint32_t done = 0;
+    uint32_t total = 0;
+    uint32_t threads = 0;
+    std::string currentShader;
+};
+
 class RtxEngine {
 public:
     RtxEngine();
     ~RtxEngine();
 
-    bool initialize(const std::string& shaderDir, ShaderProgress* liveProgress = nullptr);
-    void requestScenePipeline(const std::vector<RtxMaterial>& materials,const std::vector<RtxWorldProjLayer>& layers,PathLighting lighting);
-    bool needsScenePipeline() const;
-    bool prepareScenePipeline();
-    const std::string& pipelineInfo() const;
+    bool initialize(const std::string& shaderDir);
     void shutdown();
     bool isAvailable() const;
     bool hasVolumeMesh() const;
     const std::string& lastError() const;
+    RtxCompileProgress shaderCompileProgress() const;
 
     // GPU model detection & RTX series classification
     const RtxGpuInfo& gpuInfo() const;
@@ -560,10 +539,8 @@ public:
     bool uploadSkyEnv(int width, int height, const float* rgba32f);
     void uploadLightLinkMasks(const uint32_t* masks, uint32_t objCount);
     void uploadLightBlockers(const RtxLightBlocker* blockers, uint32_t count);
-    // Replace the complete table. Empty spans clear the binding; a failed
-    // allocation leaves the last table intact and reports the failure via lastError().
-    bool uploadProjLayers(const RtxWorldProjLayer* layers, size_t count);
-    bool uploadToonData(const RtxToonData* data, size_t count);
+    void uploadProjLayers(const RtxWorldProjLayer* layers, uint32_t count);
+    void uploadToonData(const RtxToonData* data, uint32_t count);
     void uploadMeshLightTris(const RtxMeshLightTri* tris, uint32_t count);
     void uploadUdimTables(const RtxUdimSet* sets, uint32_t setCount, const int32_t* tileMap, uint32_t tileMapCount);
     void resetAccumulation();
@@ -607,7 +584,7 @@ public:
     // Zero-Copy DX12 <-> OpenGL hardware fence handshake helpers
     bool isZeroCopyInteropSupported() const;
     uint64_t reserveInteropFenceValue();
-    void markInteropGlSignaled(uint64_t val);
+    void markInteropGlSignaled(uint64_t val, uint64_t colorGen = 0ull, uint64_t depthGen = 0ull, uint64_t volGen = 0ull);
     void* viewerQueue();
 
     bool viewerGeometry(uint64_t* addresses) const;

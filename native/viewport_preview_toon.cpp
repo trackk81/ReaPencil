@@ -39,6 +39,7 @@
 #include <maya/MDagPathArray.h>
 #include <maya/MDrawContext.h>
 #include <maya/MEventMessage.h>
+#include <maya/MSceneMessage.h>
 #include <maya/MTime.h>
 #include <maya/MDGContextGuard.h>
 #include <maya/MFnAreaLight.h>
@@ -95,8 +96,6 @@
 #include <maya/MViewport2Renderer.h>
 
 #include "gpu_ink.h"
-#include "proxy_mesh.h"
-#include "shader_progress.h"
 
 using namespace MHWRender;
 
@@ -898,6 +897,7 @@ static bool gQuadDrawCheckedOnce = false;
 static int gQuadDrawOverrideMode = -1;   // -1=auto (ToolChanged), 0=force off, 1=force on
 static int gDefaultMatOverrideMode = -1; // -1=auto (kDefaultMaterial), 0=force off, 1=force on
 static MCallbackId gToolChangedCbId = 0;
+static MCallbackId gMayaExitingCbId = 0;
 static std::unordered_map<unsigned long long, std::unique_ptr<MultiShaderGpuMesh>> gMultiShaderMeshes;
 static int gLastBoundBucket = -2;
 static bool gLastPassAllowedValid = false;
@@ -947,9 +947,7 @@ static bool gRtxInitTried = false;
 static bool gRtxActiveThisFrame = false;
 // The RTX composite normally skips Maya mesh draws. After a smooth topology
 // change VP2 must rebuild its selection buffers before the next pick.
-// Refresh pick buffers for the affected meshes only. A whole-scene VP2
-// pass here also asks MtoA to load the stand-ins a second time.
-static MSelectionList gRtxPickMeshes;
+static bool gRtxRefreshPickGeometry = false;
 static reatoon_rtx::RtxEngine gRtxEngine;
 static unsigned gWaveMode = 0;
 extern "C" __declspec(dllexport) void rp_toon_wave_mode(unsigned mode) {
@@ -1006,7 +1004,6 @@ static unsigned gLastRtxSyncFrame = 0u;
 static uint64_t gLastRtxSyncSelHash = 0ull;
 static uint64_t gLastRtxSyncSelTransformHash = 0ull;
 static bool gSelJustChangedThisFrame = false;
-static bool gDirectionalLightSelected = false;
 static std::chrono::steady_clock::time_point gLastSelChangeTime;
 static std::chrono::steady_clock::time_point gPostProcessLastEditTime;
 static bool gInPostProcessEditThisFrame = false;
@@ -1149,6 +1146,13 @@ public:
         pendingWorkers = 0u;
         curTask = nullptr;
         totalTasks = 0u;
+    }
+
+    ~RtxWorkerPool() {
+        for (auto& w : workers) {
+            if (w.joinable()) w.detach();
+        }
+        workers.clear();
     }
 };
 static RtxWorkerPool gWorkerPool;
@@ -1436,7 +1440,6 @@ static std::string gRtxGpuCachedName;
 static float gRtxBgC1[3] = {0.36f, 0.36f, 0.36f};
 static float gRtxBgC2[3] = {0.10f, 0.10f, 0.10f};
 static bool gRtxBgGradient = false;
-static bool gRtxUseMayaBackground = false;
 static bool gRtxCamBasisValid = false;
 static float gRtxCamRight[3] = {1.0f, 0.0f, 0.0f};
 static float gRtxCamUp[3] = {0.0f, 1.0f, 0.0f};
@@ -1874,11 +1877,16 @@ struct GlRtxInteropState {
     int colorNext = 0;
     int depthNext = 0;
     int volNext = 0;
-    GLuint sem = 0;
+    GLuint sem = 0;        // DX12 -> GL semaphore (waited on only by OpenGL)
     uint64_t semGen = 0;
-    uint64_t pendingGlSignalVal = 0;
+    GLuint glSem = 0;      // GL -> DX12 semaphore (signaled only by OpenGL)
+    uint64_t glSemGen = 0;
+    bool hasPendingSignal = false;
     GLuint pendingTexs[kMaxSyncTexs] = {};
     GLuint pendingNumTexs = 0;
+    uint64_t pendingColorGen = 0;
+    uint64_t pendingDepthGen = 0;
+    uint64_t pendingVolGen = 0;
     uint64_t fgLastDxDoneVal = 0;
     GLuint fgHoldTexs[kMaxSyncTexs] = {};
     GLuint fgHoldNumTexs = 0;
@@ -1993,34 +2001,40 @@ struct GlRtxInteropState {
         return importSlotInternal(s, exp, internalFormat, disabled);
     }
 
-    GLuint importOrGetSem(void* fenceNtHandle, uint64_t fenceGen) {
-        if (disabled || !gGl.hasDx12Interop || !fenceNtHandle || fenceGen == 0) return 0u;
-        if (sem != 0u && semGen == fenceGen) return sem;
-        if (sem != 0u) {
-            gGl.deleteSemaphoresEXT(1, &sem);
-            sem = 0u;
-            semGen = 0;
+    bool importSingleSem(GLuint& dstSem, uint64_t& dstGen, void* fenceNtHandle, uint64_t fenceGen, const char* tag) {
+        if (disabled || !gGl.hasDx12Interop || !fenceNtHandle || fenceGen == 0) return false;
+        if (dstSem != 0u && dstGen == fenceGen) return true;
+        if (dstSem != 0u) {
+            gGl.deleteSemaphoresEXT(1, &dstSem);
+            dstSem = 0u;
+            dstGen = 0;
         }
         while (glGetError() != GL_NO_ERROR) {}
-        gGl.genSemaphoresEXT(1, &sem);
-        if (!sem) {
+        gGl.genSemaphoresEXT(1, &dstSem);
+        if (!dstSem) {
             disabled = true;
-            failReason = "genSemaphoresEXT";
-            return 0u;
+            failReason = std::string("genSemaphoresEXT:") + tag;
+            return false;
         }
-        gGl.importSemaphoreWin32HandleEXT(sem, GL_HANDLE_TYPE_D3D12_FENCE_EXT, fenceNtHandle);
+        gGl.importSemaphoreWin32HandleEXT(dstSem, GL_HANDLE_TYPE_D3D12_FENCE_EXT, fenceNtHandle);
         GLenum err = glGetError();
         if (err != GL_NO_ERROR) {
-            char eb[64];
-            std::snprintf(eb, sizeof(eb), "importSemWin32=0x%X", static_cast<unsigned>(err));
+            char eb[96];
+            std::snprintf(eb, sizeof(eb), "importSemWin32(%s)=0x%X", tag, static_cast<unsigned>(err));
             failReason = eb;
-            gGl.deleteSemaphoresEXT(1, &sem);
-            sem = 0u;
-            semGen = 0;
+            gGl.deleteSemaphoresEXT(1, &dstSem);
+            dstSem = 0u;
+            dstGen = 0;
             disabled = true;
-            return 0u;
+            return false;
         }
-        semGen = fenceGen;
+        dstGen = fenceGen;
+        return true;
+    }
+
+    GLuint importOrGetSem(void* dxFenceNtHandle, uint64_t dxFenceGen, void* glFenceNtHandle, uint64_t glFenceGen) {
+        if (!importSingleSem(sem, semGen, dxFenceNtHandle, dxFenceGen, "dx2gl")) return 0u;
+        if (!importSingleSem(glSem, glSemGen, glFenceNtHandle, glFenceGen, "gl2dx")) return 0u;
         return sem;
     }
 
@@ -2035,36 +2049,45 @@ struct GlRtxInteropState {
         return true;
     }
 
-    void signalGlDone(uint64_t glDoneVal, const GLuint* texs, GLuint numTexs) {
-        if (!sem || glDoneVal == 0ull || !gGl.hasDx12Interop || numTexs == 0u || !wglGetCurrentContext()) return;
+    uint64_t signalGlDone(const GLuint* texs, GLuint numTexs, uint64_t colorGen = 0ull, uint64_t depthGen = 0ull, uint64_t volGen = 0ull) {
+        if (!glSem || !gGl.hasDx12Interop || numTexs == 0u || !wglGetCurrentContext()) return 0ull;
+        const uint64_t glDoneVal = gRtxEngine.reserveInteropFenceValue();
+        if (glDoneVal == 0ull) return 0ull;
         const GLuint n = std::min(numTexs, kMaxSyncTexs);
         GLuint64RP v = static_cast<GLuint64RP>(glDoneVal);
-        gGl.semaphoreParameterui64vEXT(sem, GL_D3D12_FENCE_VALUE_EXT, &v);
+        gGl.semaphoreParameterui64vEXT(glSem, GL_D3D12_FENCE_VALUE_EXT, &v);
         GLenum layouts[kMaxSyncTexs];
         for (GLuint i = 0u; i < n; ++i) layouts[i] = GL_LAYOUT_GENERAL_EXT;
-        gGl.signalSemaphoreEXT(sem, 0u, nullptr, n, texs, layouts);
+        gGl.signalSemaphoreEXT(glSem, 0u, nullptr, n, texs, layouts);
         glFlush();
-        gRtxEngine.markInteropGlSignaled(glDoneVal);
+        gRtxEngine.markInteropGlSignaled(glDoneVal, colorGen, depthGen, volGen);
+        return glDoneVal;
     }
 
-    void setPendingSignal(uint64_t glDoneVal, const GLuint* texs, GLuint numTexs) {
-        pendingGlSignalVal = glDoneVal;
+    void setPendingSignal(const GLuint* texs, GLuint numTexs, uint64_t colorGen, uint64_t depthGen, uint64_t volGen) {
+        hasPendingSignal = (numTexs > 0u);
         pendingNumTexs = std::min(numTexs, kMaxSyncTexs);
         for (GLuint i = 0u; i < pendingNumTexs; ++i) pendingTexs[i] = texs[i];
+        pendingColorGen = colorGen;
+        pendingDepthGen = depthGen;
+        pendingVolGen = volGen;
     }
 
     void flushPendingSignal() {
-        if (pendingGlSignalVal != 0ull) {
+        if (hasPendingSignal) {
             if (wglGetCurrentContext() == nullptr) {
                 return;
             }
-            uint64_t val = pendingGlSignalVal;
             GLuint n = pendingNumTexs;
             GLuint tx[kMaxSyncTexs] = {};
             for (GLuint i = 0u; i < n; ++i) tx[i] = pendingTexs[i];
-            pendingGlSignalVal = 0ull;
+            const uint64_t cGen = pendingColorGen;
+            const uint64_t dGen = pendingDepthGen;
+            const uint64_t vGen = pendingVolGen;
+            hasPendingSignal = false;
             pendingNumTexs = 0u;
-            signalGlDone(val, tx, n);
+            pendingColorGen = pendingDepthGen = pendingVolGen = 0ull;
+            signalGlDone(tx, n, cGen, dGen, vGen);
         }
     }
 
@@ -2083,10 +2106,7 @@ struct GlRtxInteropState {
             GLuint tx[kMaxSyncTexs] = {};
             for (GLuint i = 0u; i < n; ++i) tx[i] = fgHoldTexs[i];
             fgHoldNumTexs = 0u;
-            uint64_t val = gRtxEngine.reserveInteropFenceValue();
-            if (val != 0ull) {
-                signalGlDone(val, tx, n);
-            }
+            signalGlDone(tx, n, 0ull, 0ull, 0ull);
         }
     }
 
@@ -2096,8 +2116,9 @@ struct GlRtxInteropState {
             flushPendingSignal();
             flushFgHoldSignal();
         } else {
-            pendingGlSignalVal = 0ull;
+            hasPendingSignal = false;
             pendingNumTexs = 0u;
+            pendingColorGen = pendingDepthGen = pendingVolGen = 0ull;
             fgHoldNumTexs = 0u;
         }
         fgLastDxDoneVal = 0ull;
@@ -2119,8 +2140,16 @@ struct GlRtxInteropState {
             sem = 0u;
         }
         semGen = 0;
-        pendingGlSignalVal = 0ull;
+        if (glSem) {
+            if (hasCtx && gGl.deleteSemaphoresEXT) {
+                gGl.deleteSemaphoresEXT(1, &glSem);
+            }
+            glSem = 0u;
+        }
+        glSemGen = 0;
+        hasPendingSignal = false;
         pendingNumTexs = 0u;
+        pendingColorGen = pendingDepthGen = pendingVolGen = 0ull;
         fgHoldNumTexs = 0u;
     }
 
@@ -2207,41 +2236,23 @@ struct RtxAsyncCompleted {
 };
 
 class RtxAsyncRunner {
-    void ensureStartedLocked() {
-        if (m_started) return;
-        m_stop = false;
-        m_thread = std::thread([this]() { workerLoop(); });
-        m_started = true;
-    }
-
-    bool slotFreeLocked() const {
-        return !m_busy && !m_hasPending && !m_hasCompleted;
-    }
-
 public:
     void ensureStarted() {
         std::lock_guard<std::mutex> lk(m_mtx);
-        ensureStartedLocked();
+        if (m_started) return;
+        m_stop = false;
+        m_started = true;
+        m_thread = std::thread([this]() { workerLoop(); });
     }
 
-    // The displayed GL texture owns one interop slot. The worker owns
-    // the other one until the viewport consumes the finished frame.
-    bool canSubmit() {
-        std::unique_lock<std::mutex> lk(m_mtx, std::try_to_lock);
-        return lk && slotFreeLocked();
-    }
-
-    bool trySubmit(RtxAsyncJob&& job) {
+    void submitLatest(RtxAsyncJob&& job) {
+        ensureStarted();
         {
-            std::unique_lock<std::mutex> lk(m_mtx, std::try_to_lock);
-            if (!lk || !slotFreeLocked()) return false;
-            ensureStartedLocked();
-            if (m_stop) return false;
+            std::lock_guard<std::mutex> lk(m_mtx);
             m_pending = std::move(job);
             m_hasPending = true;
         }
         m_cv.notify_one();
-        return true;
     }
 
     bool tryConsumeCompleted(RtxAsyncCompleted& out) {
@@ -2293,6 +2304,10 @@ public:
         m_started = false;
     }
 
+    ~RtxAsyncRunner() {
+        if (m_thread.joinable()) m_thread.detach();
+    }
+
 private:
     void workerLoop() {
         while (true) {
@@ -2306,80 +2321,85 @@ private:
                 m_busy = true;
             }
 
-            if (job.fp.lightBlockerCount > 0u && !job.blockers.empty()) {
-                gRtxEngine.uploadLightBlockers(job.blockers.data(), job.fp.lightBlockerCount);
-            }
-            gRtxEngine.uploadMeshLightTris(job.meshLightTris.data(), static_cast<uint32_t>(job.meshLightTris.size()));
-            const uint16_t* rgba16f = nullptr;
-            const float* depth32f = nullptr;
-            const uint16_t* volPtr = nullptr;
-            uint32_t outCW = 0, outCH = 0, outDW = 0, outDH = 0, outVW = 0, outVH = 0;
-            auto t0 = std::chrono::steady_clock::now();
-            reatoon_rtx::RtxInteropFrame asyncInterop = {};
-            bool ok = gRtxEngine.renderFrame(
-                job.fp, job.lights,
-                job.vw, job.vh,
-                job.rw, job.rh,
-                rgba16f, outCW, outCH,
-                depth32f, outDW, outDH,
-                &volPtr, &outVW, &outVH,
-                job.tryZeroCopy ? &asyncInterop : nullptr
-            );
-            if (ok && asyncInterop.valid) {
-                // Wait for DX12 GPU completion RIGHT HERE on the background worker thread so Maya's main thread
-                // can bind the double-buffered ping-pong VRAM texture in 0.04ms with ZERO CPU readback & ZERO glTexSubImage2D!
-                gRtxEngine.waitInteropDx12Done();
-            }
-            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-
+            bool ok = false;
             RtxAsyncCompleted done;
-            if (ok && asyncInterop.valid) {
-                done.interopFrame = asyncInterop;
-                done.colorW = asyncInterop.color.width;
-                done.colorH = asyncInterop.color.height;
-                done.depthW = asyncInterop.depth.width;
-                done.depthH = asyncInterop.depth.height;
-                done.volW = asyncInterop.hasVolFog ? asyncInterop.volFog.width : 0u;
-                done.volH = asyncInterop.hasVolFog ? asyncInterop.volFog.height : 0u;
-                done.displayW = job.vw; done.displayH = job.vh;
-                done.depthJitterX = asyncInterop.depthJitterX;
-                done.depthJitterY = asyncInterop.depthJitterY;
-                std::memcpy(done.viewProj, job.fp.viewProj, sizeof(done.viewProj));
-                std::memcpy(done.invViewProj, job.fp.invViewProj, sizeof(done.invViewProj));
-                done.dlssActive = job.dlssActive;
-                done.softDofAlpha = job.softDofAlpha;
-                done.sceneGen = job.sceneGen;
-                done.stateHash = job.stateHash;
-                done.panelName = job.panelName;
-                done.sampleCount = gRtxEngine.sampleCount();
-                done.renderMs = ms;
-            } else if (ok && rgba16f && depth32f && outCW > 0 && outCH > 0 && outDW > 0 && outDH > 0) {
-                const size_t cElems = static_cast<size_t>(outCW) * outCH * 4u;
-                const size_t dElems = static_cast<size_t>(outDW) * outDH;
-                done.colorRgba16f.resize(cElems);
-                std::memcpy(done.colorRgba16f.data(), rgba16f, cElems * sizeof(uint16_t));
-                done.depth32f.resize(dElems);
-                std::memcpy(done.depth32f.data(), depth32f, dElems * sizeof(float));
-                if (volPtr && outVW > 0 && outVH > 0) {
-                    const size_t vElems = static_cast<size_t>(outVW) * outVH * 4u;
-                    done.volFogRgba16f.resize(vElems);
-                    std::memcpy(done.volFogRgba16f.data(), volPtr, vElems * sizeof(uint16_t));
-                    done.volW = outVW;
-                    done.volH = outVH;
+            try {
+                if (job.fp.lightBlockerCount > 0u && !job.blockers.empty()) {
+                    gRtxEngine.uploadLightBlockers(job.blockers.data(), job.fp.lightBlockerCount);
                 }
-                done.colorW = outCW; done.colorH = outCH;
-                done.depthW = outDW; done.depthH = outDH;
-                done.displayW = job.vw; done.displayH = job.vh;
-                gRtxEngine.getCompDepthJitter(done.depthJitterX, done.depthJitterY);
-                std::memcpy(done.viewProj, job.fp.viewProj, sizeof(done.viewProj));
-                std::memcpy(done.invViewProj, job.fp.invViewProj, sizeof(done.invViewProj));
-                done.dlssActive = job.dlssActive;
-                done.softDofAlpha = job.softDofAlpha;
-                done.sceneGen = job.sceneGen;
-                done.stateHash = job.stateHash;
-                done.panelName = job.panelName;
-                done.sampleCount = gRtxEngine.sampleCount();
-                done.renderMs = ms;
+                gRtxEngine.uploadMeshLightTris(job.meshLightTris.data(), static_cast<uint32_t>(job.meshLightTris.size()));
+                const uint16_t* rgba16f = nullptr;
+                const float* depth32f = nullptr;
+                const uint16_t* volPtr = nullptr;
+                uint32_t outCW = 0, outCH = 0, outDW = 0, outDH = 0, outVW = 0, outVH = 0;
+                auto t0 = std::chrono::steady_clock::now();
+                reatoon_rtx::RtxInteropFrame asyncInterop = {};
+                ok = gRtxEngine.renderFrame(
+                    job.fp, job.lights,
+                    job.vw, job.vh,
+                    job.rw, job.rh,
+                    rgba16f, outCW, outCH,
+                    depth32f, outDW, outDH,
+                    &volPtr, &outVW, &outVH,
+                    job.tryZeroCopy ? &asyncInterop : nullptr
+                );
+                if (ok && asyncInterop.valid) {
+                    // Wait for DX12 GPU completion RIGHT HERE on the background worker thread so Maya's main thread
+                    // can bind the double-buffered ping-pong VRAM texture in 0.04ms with ZERO CPU readback & ZERO glTexSubImage2D!
+                    gRtxEngine.waitInteropDx12Done();
+                }
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+                if (ok && asyncInterop.valid) {
+                    done.interopFrame = asyncInterop;
+                    done.colorW = asyncInterop.color.width;
+                    done.colorH = asyncInterop.color.height;
+                    done.depthW = asyncInterop.depth.width;
+                    done.depthH = asyncInterop.depth.height;
+                    done.volW = asyncInterop.hasVolFog ? asyncInterop.volFog.width : 0u;
+                    done.volH = asyncInterop.hasVolFog ? asyncInterop.volFog.height : 0u;
+                    done.displayW = job.vw; done.displayH = job.vh;
+                    done.depthJitterX = asyncInterop.depthJitterX;
+                    done.depthJitterY = asyncInterop.depthJitterY;
+                    std::memcpy(done.viewProj, job.fp.viewProj, sizeof(done.viewProj));
+                    std::memcpy(done.invViewProj, job.fp.invViewProj, sizeof(done.invViewProj));
+                    done.dlssActive = job.dlssActive;
+                    done.softDofAlpha = job.softDofAlpha;
+                    done.sceneGen = job.sceneGen;
+                    done.stateHash = job.stateHash;
+                    done.panelName = job.panelName;
+                    done.sampleCount = gRtxEngine.sampleCount();
+                    done.renderMs = ms;
+                } else if (ok && rgba16f && depth32f && outCW > 0 && outCH > 0 && outDW > 0 && outDH > 0) {
+                    const size_t cElems = static_cast<size_t>(outCW) * outCH * 4u;
+                    const size_t dElems = static_cast<size_t>(outDW) * outDH;
+                    done.colorRgba16f.resize(cElems);
+                    std::memcpy(done.colorRgba16f.data(), rgba16f, cElems * sizeof(uint16_t));
+                    done.depth32f.resize(dElems);
+                    std::memcpy(done.depth32f.data(), depth32f, dElems * sizeof(float));
+                    if (volPtr && outVW > 0 && outVH > 0) {
+                        const size_t vElems = static_cast<size_t>(outVW) * outVH * 4u;
+                        done.volFogRgba16f.resize(vElems);
+                        std::memcpy(done.volFogRgba16f.data(), volPtr, vElems * sizeof(uint16_t));
+                        done.volW = outVW;
+                        done.volH = outVH;
+                    }
+                    done.colorW = outCW; done.colorH = outCH;
+                    done.depthW = outDW; done.depthH = outDH;
+                    done.displayW = job.vw; done.displayH = job.vh;
+                    gRtxEngine.getCompDepthJitter(done.depthJitterX, done.depthJitterY);
+                    std::memcpy(done.viewProj, job.fp.viewProj, sizeof(done.viewProj));
+                    std::memcpy(done.invViewProj, job.fp.invViewProj, sizeof(done.invViewProj));
+                    done.dlssActive = job.dlssActive;
+                    done.softDofAlpha = job.softDofAlpha;
+                    done.sceneGen = job.sceneGen;
+                    done.stateHash = job.stateHash;
+                    done.panelName = job.panelName;
+                    done.sampleCount = gRtxEngine.sampleCount();
+                    done.renderMs = ms;
+                }
+            } catch (...) {
+                ok = false;
             }
 
             {
@@ -2477,6 +2497,7 @@ static MObjectHandle gArnoldOptsHandle;
 static bool gArnoldOptsResolved = false;
 
 // Maya Light Linking (MLightLinks) -> GPU 256-bit per-object bitmask table
+static bool gLiveCapture = false;
 static constexpr uint32_t kMaxRtxLightLinkObjs = 32768u;
 static constexpr uint32_t kRtxLightLinkWordsPerObj = 8u; // 8 * 32 = 256 lights
 static std::vector<MDagPath> gRtxLightLinkObjPaths; // slot 0 = default/fallback; 1..N = scene meshes
@@ -2609,20 +2630,20 @@ static void updateRtxLightLinkMasks() {
         }
         return;
     }
-    if (isPlaybackActive()) return;
+    if (isPlaybackActive() && !gLiveCapture) return;
 
     uint64_t curLightsHash = static_cast<uint64_t>(gPbrLightCount) * 0x9e3779b97f4a7c15ULL;
     for (int li = 0; li < gPbrLightCount; ++li) {
         if (gPbrLights[li].dagPath.isValid()) {
-            const MString path = gPbrLights[li].dagPath.fullPathName();
-            const char* s = path.asChar();
+            const char* s = gPbrLights[li].dagPath.fullPathName().asChar();
             uint64_t h = 1469598103934665603ULL;
             for (; *s; ++s) { h ^= static_cast<unsigned char>(*s); h *= 1099511628211ULL; }
             curLightsHash ^= h + 0x9e3779b97f4a7c15ULL + (curLightsHash << 6) + (curLightsHash >> 2);
         }
     }
 
-    bool needCheck = (curLightsHash != gRtxLightLinkLightsHash)
+    bool needCheck = gLiveCapture
+                  || (curLightsHash != gRtxLightLinkLightsHash)
                   || (objCount != gRtxLightLinkLastObjCount)
                   || (gBucketRevision != gRtxLightLinkLastRev)
                   || ((gFrameCounter - gRtxLightLinkLastFrame) >= 90u);
@@ -2641,6 +2662,7 @@ static void updateRtxLightLinkMasks() {
             gRtxAsync.waitIdle();
             gRtxLightLinkActiveObjCount = 0u;
             gRtxLightLinkHash = 0ull;
+            gRtxLightLinkMasks.clear();
             gRtxEngine.resetSamplesOnly();
         }
         return;
@@ -2763,6 +2785,7 @@ static void updateRtxLightLinkMasks() {
     }
 
     if (!anyCustom) {
+        gRtxLightLinkMasks.clear();
         if (gRtxLightLinkActiveObjCount != 0u) {
             gRtxAsync.waitIdle();
             gRtxLightLinkActiveObjCount = 0u;
@@ -2819,7 +2842,14 @@ static FrameProfileStats gFrameProf;
 static std::string gFrameProfStr;
 
 static std::mutex gRtxInitMutex;
-static std::thread gRtxInitThread;
+struct RtxInitThreadHolder {
+    std::thread th;
+    ~RtxInitThreadHolder() {
+        if (th.joinable()) th.detach();
+    }
+};
+static RtxInitThreadHolder gRtxInitThreadHolder;
+static std::thread& gRtxInitThread = gRtxInitThreadHolder.th;
 static std::atomic<bool> gRtxInitStarted{ false };
 static std::atomic<bool> gRtxInitDone{ false };
 static std::string gRtxInitAsyncError;
@@ -4693,8 +4723,6 @@ static bool syncBucketsToGpu() {
     if (!shaderMgr || gShaderPath.empty()) return false;
     MString shaderMPath = utf8ToMString(gShaderPath);
 
-    using reatoon_rtx::ShaderProgress;
-    ShaderProgress progress(ShaderProgress::Task::Viewport, !gToonShader);
     if (!gShadowShader) {
         gShadowShader = shaderMgr->getEffectsFileShader(
             shaderMPath, "ShadowDepth", nullptr, 0, true, shadowPreDraw, shadowPostDraw);
@@ -4725,7 +4753,6 @@ static bool syncBucketsToGpu() {
         }
         return true;
     }
-    progress.step(1);
     bool pendingAllPbr = !gPendingBuckets.empty();
     for (const auto& pb : gPendingBuckets) {
         if (pb && pb->params.toonMode != 2) { pendingAllPbr = false; break; }
@@ -4735,7 +4762,6 @@ static bool syncBucketsToGpu() {
         uploadTextures();
     }
 
-    progress.step(2);
     if (!gToonShader) {
         gToonShader = shaderMgr->getEffectsFileShader(
             shaderMPath, "Main", nullptr, 0, true, toonSinglePreDraw, toonPostDraw);
@@ -4748,7 +4774,6 @@ static bool syncBucketsToGpu() {
         gToonShader->setIsTransparent(false);
         bindAnisoSamplersOnce(gToonShader);
     }
-    progress.close();
 
     gActiveBuckets.clear();
     gActiveOpaqueToonObjects.clear();
@@ -5142,17 +5167,10 @@ public:
 class StandardScenePass : public MSceneRender {
 public:
     bool shadedOnly = false;
-    bool suppressPencil = false;
     bool forceDefaultMat = false;
     unsigned int cachedDispStyle = 0;
     explicit StandardScenePass(const MString& name, bool shaded = false, bool defaultMat = false)
         : MSceneRender(name), shadedOnly(shaded), forceDefaultMat(defaultMat) {}
-    void preRender() override {
-        if(suppressPencil)if(auto phase=resolveAlphaPhase())phase(2);
-    }
-    void postRender() override {
-        if(suppressPencil)if(auto phase=resolveAlphaPhase())phase(0);
-    }
     MSceneFilterOption renderFilterOverride() override {
         return shadedOnly ? kRenderShadedItems : kRenderAllItems;
     }
@@ -5168,12 +5186,6 @@ public:
         return static_cast<MDisplayMode>(m);
     }
     MClearOperation& clearOperation() override { return mClearOperation; }
-};
-
-class SmoothPickPass : public StandardScenePass {
-public:
-    SmoothPickPass() : StandardScenePass("ReaPencil_smoothPick") {}
-    const MSelectionList* objectSetOverride() override { return &gRtxPickMeshes; }
 };
 
 class BaseNonToonPass : public MSceneRender {
@@ -9367,7 +9379,7 @@ static bool extractMeshToRtxGroup(
 
     // O(1) flat-array vertex welding across shared smooth (vid, nid, uid, uid1) corners:
     // cuts smooth dynamic/static vertex counts, CPU deform scatter, and PCIe upload by ~4x with zero hash overhead!
-    struct WeldKey { int32_t nid, uid, uid1, previous; };
+    struct WeldKey { int32_t nid; int32_t uid; int32_t uid1; };
     static std::vector<int32_t> sFirstEmit;
     static std::vector<WeldKey> sEmitKeys;
     sFirstEmit.assign(nPts, -1);
@@ -9409,19 +9421,16 @@ static bool extractMeshToRtxGroup(
         }
         if (usedNid >= 0) {
             int32_t existing = sFirstEmit[static_cast<size_t>(vid)];
-            // Reuse both sides of a UV seam or hard edge. Keep UV and normal
-            // IDs distinct even for equal values so later edits remain local.
-            for (int probe=0; existing>=0 && probe<8; ++probe) {
+            if (existing >= 0) {
                 const WeldKey& ek = sEmitKeys[static_cast<size_t>(existing)];
                 if (ek.nid == usedNid && ek.uid == usedUid && ek.uid1 == usedUid1) {
                     return startVertOffset + static_cast<uint32_t>(existing);
                 }
-                existing = ek.previous;
             }
         }
         const uint32_t newLocal = static_cast<uint32_t>(sEmitKeys.size());
-        sEmitKeys.push_back({ usedNid, usedUid, usedUid1, sFirstEmit[static_cast<size_t>(vid)] });
-        if (usedNid >= 0) {
+        sEmitKeys.push_back({ usedNid, usedUid, usedUid1 });
+        if (usedNid >= 0 && sFirstEmit[static_cast<size_t>(vid)] < 0) {
             sFirstEmit[static_cast<size_t>(vid)] = static_cast<int32_t>(newLocal);
         }
         const float* pp = &wPtsPtr[static_cast<size_t>(vid) * 3u];
@@ -11155,8 +11164,6 @@ static void readLiveRenderDepth(reatoon_rtx::RtxFrameParams& fp){
                     if (s4) arnVolDepth = static_cast<uint32_t>(std::clamp(p4.asInt(), 0, 8));
                 }
             }
-            // Both viewport and Live use these settings for interactive beauty.
-            fp.indirectClamp = 30.0f;
             fp.maxDiffDepth = arnDiffDepth;
             fp.maxSpecDepth = arnSpecDepth;
             fp.maxTransDepth = arnTransDepth;
@@ -11173,7 +11180,6 @@ struct ViewerStaticMesh {
     std::vector<MeshMaterialLookup::FaceRangeBucket> buckets;
 };
 static std::unordered_map<std::string,ViewerStaticMesh> gViewerStaticRecords;
-static bool gLiveCapture=false;
 static size_t gViewerMaterialCount;
 static std::vector<unsigned long long> viewerObjectKeys;
 static void saveViewerLook(reatoon_rtx::RtxSceneUpload&,int);
@@ -11212,39 +11218,16 @@ static std::vector<reatoon_rtx::RtxLight> resolvedRtxLights() {
 
     return rtxLights;
 }
-// Extra materials are indexed from the end of the bucket array. Keep
-// their original indices and opacity/transmission flags on incremental edits.
-static std::vector<reatoon_rtx::RtxMaterial> gRtxExtraMaterials;
-static std::vector<reatoon_rtx::RtxToonData> gRtxExtraToon;
-static size_t gRtxExtraStart = 0;
-static bool buildRtxMaterialsAndTextures(
+static void buildRtxMaterialsAndTextures(
     std::vector<reatoon_rtx::RtxMaterial>& outMaterials,
-    std::vector<reatoon_rtx::RtxTextureUpload>& outTextures,
-    bool incremental = false
+    std::vector<reatoon_rtx::RtxTextureUpload>& outTextures
 ) {
     outMaterials.clear();
     outMaterials.reserve(gActiveBuckets.size() + 32);
     gRtxActiveToonData.clear();
     gRtxActiveToonData.reserve(gActiveBuckets.size() + 32);
     std::vector<reatoon_rtx::RtxWorldProjLayer> allProjLayers;
-    // Count entire per-object programs before narrowing offsets. A partial
-    // instruction stream is invalid even when only its final row is missing.
-    size_t totalLayers = 0;
-    for (const auto& bucket : gActiveBuckets) {
-        const auto& p = bucket->params;
-        if (p.toonMode != 1 && p.toonMode != 2) continue;
-        if (p.rtxProjLayers.size() > reatoon_rtx::kMaxProjLayers - totalLayers) {
-            gLastError = "RTX material programs exceed the addressable GPU buffer size";
-            return false;
-        }
-        totalLayers += p.rtxProjLayers.size();
-    }
-    try {
-        allProjLayers.reserve(totalLayers);
-    } catch (const std::bad_alloc&) {
-        gLastError = "Unable to allocate CPU storage for RTX material programs";
-        return false;
-    }
+    allProjLayers.reserve(64);
     for (size_t i = 0; i < gActiveBuckets.size(); ++i) {
         const auto& p = gActiveBuckets[i]->params;
         const bool isToonBucket = (p.toonMode != 2);
@@ -11304,11 +11287,18 @@ static bool buildRtxMaterialsAndTextures(
         m.pad2 = 0.0f;
         m.pad3 = 0.0f;
         if ((p.toonMode == 2 || p.toonMode == 1) && !p.rtxProjLayers.empty()) {
-            m.projLayerStart = static_cast<uint32_t>(allProjLayers.size());
-            m.projLayerCount = static_cast<uint32_t>(p.rtxProjLayers.size());
-            allProjLayers.insert(allProjLayers.end(), p.rtxProjLayers.begin(), p.rtxProjLayers.end());
-            if (p.pbrTransProjLocalIdx >= 0 && static_cast<uint32_t>(p.pbrTransProjLocalIdx) < m.projLayerCount) {
-                m.transProjLayer = static_cast<int32_t>(m.projLayerStart) + p.pbrTransProjLocalIdx;
+            uint32_t startIdx = static_cast<uint32_t>(allProjLayers.size());
+            uint32_t avail = (startIdx < 512u) ? (512u - startIdx) : 0u;
+            uint32_t cnt = std::min(static_cast<uint32_t>(p.rtxProjLayers.size()), avail);
+            if (cnt > 0u) {
+                m.projLayerStart = startIdx;
+                m.projLayerCount = cnt;
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    allProjLayers.push_back(p.rtxProjLayers[k]);
+                }
+                if (p.pbrTransProjLocalIdx >= 0 && static_cast<uint32_t>(p.pbrTransProjLocalIdx) < cnt) {
+                    m.transProjLayer = static_cast<int32_t>(startIdx + static_cast<uint32_t>(p.pbrTransProjLocalIdx));
+                }
             }
         }
         m.pad2 = 0.0f;
@@ -11346,25 +11336,14 @@ static bool buildRtxMaterialsAndTextures(
         }
         gRtxActiveToonData.push_back(td);
     }
-    if (incremental && outMaterials.size() == gRtxExtraStart) {
-        outMaterials.insert(outMaterials.end(), gRtxExtraMaterials.begin(), gRtxExtraMaterials.end());
-        gRtxActiveToonData.insert(gRtxActiveToonData.end(), gRtxExtraToon.begin(), gRtxExtraToon.end());
-    }
-    if (gLiveCapture) {
-        gViewerLook.layers = std::move(allProjLayers);
-    } else {
+    if(gLiveCapture) gViewerLook.layers=allProjLayers;
+    else if (!allProjLayers.empty()) {
         gRtxAsync.waitIdle();
-        // Prefetch only. The final table including any extra proxy and
-        // light slots is checked again before dispatch.
-        reatoon_rtx::PathLighting lighting{gVolFogResolved.mode!=0,gSkyDomeActive && gSkyParams[2]!=0};
-        for (int i=0;i<gPbrLightCount;++i) lighting.mesh |= gPbrLights[i].type==4;
-        gRtxEngine.requestScenePipeline(outMaterials,allProjLayers,lighting);
-        // A full scene upload adds proxy and light slots later.
-        if (!gRtxEngine.uploadProjLayers(allProjLayers.data(), allProjLayers.size()) ||
-            (incremental && !gRtxEngine.uploadToonData(gRtxActiveToonData.data(), gRtxActiveToonData.size()))) {
-            gLastError = "RTX material upload failed: " + gRtxEngine.lastError();
-            return false;
-        }
+        gRtxEngine.uploadProjLayers(allProjLayers.data(), static_cast<uint32_t>(allProjLayers.size()));
+    }
+    if (!gLiveCapture && !gRtxActiveToonData.empty()) {
+        gRtxAsync.waitIdle();
+        gRtxEngine.uploadToonData(gRtxActiveToonData.data(), static_cast<uint32_t>(gRtxActiveToonData.size()));
     }
     {
         std::vector<reatoon_rtx::RtxUdimSet> udimSets;
@@ -11426,7 +11405,6 @@ static bool buildRtxMaterialsAndTextures(
             tu.rgba8 = slot.rtxRgba8.data();
         }
     }
-    return true;
 }
 
 static void appendLiveMeshLightMaterials(std::vector<reatoon_rtx::RtxMaterial>& mats) {
@@ -11446,6 +11424,19 @@ static void appendLiveMeshLightMaterials(std::vector<reatoon_rtx::RtxMaterial>& 
 }
 
 static bool ensureRtxEngineInitialized() {
+    const bool interactive = (MGlobal::mayaState() == MGlobal::kInteractive);
+    if (interactive && !gRtxInitStarted.load(std::memory_order_acquire) && !gRtxInitTried) {
+        std::string shaderDir = gShaderPath;
+        size_t pos = shaderDir.find_last_of("\\/");
+        if (pos != std::string::npos) shaderDir = shaderDir.substr(0, pos);
+        if (!shaderDir.empty()) {
+            startRtxPreinitAsync(shaderDir);
+        }
+    }
+    if (interactive && gRtxInitStarted.load(std::memory_order_acquire) && !gRtxInitDone.load(std::memory_order_acquire)) {
+        // Keep Maya interactive while multithreaded DX12 shader compilation completes in background.
+        return false;
+    }
     waitRtxPreinit();
     if (!gRtxInitTried) {
         gRtxInitTried = true;
@@ -11624,7 +11615,6 @@ static bool syncRtxSceneFromMaya(
     // and stationary idle refine: skips 8,500+ mesh visHash/staticHash/dynCpu loops whenever nothing moved!
     gRtxMatChangedThisFrame = false;
     gSelJustChangedThisFrame = false;
-    gDirectionalLightSelected = false;
     uint64_t curSelHash = 0ull;
     uint64_t curSelTransformHash = 0ull;
     bool selHasLargeGroup = false;
@@ -11678,14 +11668,12 @@ static bool syncRtxSceneFromMaya(
                 // Ignore pure camera/light/locator/curve selections on stationary frames
                 if (sp.node().hasFn(MFn::kCamera) || sp.node().hasFn(MFn::kLight) ||
                     sp.node().hasFn(MFn::kLocator) || sp.node().hasFn(MFn::kNurbsCurve)) {
-                    if (sp.node().hasFn(MFn::kDirectionalLight)) gDirectionalLightSelected = true;
                     continue;
                 }
                 if (sp.node().hasFn(MFn::kTransform)) {
                     MDagPath sh = sp;
                     if (sh.extendToShape() && (sh.node().hasFn(MFn::kCamera) || sh.node().hasFn(MFn::kLight) ||
                         sh.node().hasFn(MFn::kLocator) || sh.node().hasFn(MFn::kNurbsCurve))) {
-                        if (sh.node().hasFn(MFn::kDirectionalLight)) gDirectionalLightSelected = true;
                         continue;
                     }
                 }
@@ -11789,7 +11777,7 @@ static bool syncRtxSceneFromMaya(
         auto tMatStart = std::chrono::steady_clock::now();
         std::vector<reatoon_rtx::RtxMaterial> mats;
         std::vector<reatoon_rtx::RtxTextureUpload> texs;
-        if (!buildRtxMaterialsAndTextures(mats, texs, true)) return false;
+        buildRtxMaterialsAndTextures(mats, texs);
         appendLiveMeshLightMaterials(mats);
         if (gRtxEngine.updateMaterials(mats, texs)) {
             auto tMatEnd = std::chrono::steady_clock::now();
@@ -11858,10 +11846,7 @@ static bool syncRtxSceneFromMaya(
             } else {
                 readVisFlagsCached(ent, v, pv, cs);
                 sm = v ? readSmoothSigFast(ent) : 0;
-                if (!gLiveCapture && sm != ent.lastSmoothSig &&
-                    (!hasIsoFilter || isPathInIsoKeys(ent.dagPath, isoKeys))) {
-                    gRtxPickMeshes.add(ent.dagPath);
-                }
+                if (sm != ent.lastSmoothSig) gRtxRefreshPickGeometry = true;
                 ent.lastSmoothSig = sm;
             }
             // Already-bound dynamic & rigid-instanced meshes handle animated visibility toggles in-place via 0.02ms
@@ -11965,7 +11950,7 @@ static bool syncRtxSceneFromMaya(
         auto tMatStart = std::chrono::steady_clock::now();
         std::vector<reatoon_rtx::RtxMaterial> mats;
         std::vector<reatoon_rtx::RtxTextureUpload> texs;
-        if (!buildRtxMaterialsAndTextures(mats, texs, true)) return false;
+        buildRtxMaterialsAndTextures(mats, texs);
         appendLiveMeshLightMaterials(mats);
         if (gRtxEngine.updateMaterials(mats, texs)) {
             auto tMatEnd = std::chrono::steady_clock::now();
@@ -12405,7 +12390,6 @@ static bool syncRtxSceneFromMaya(
     if (gRtxUploadedHasAnyMesh && gRtxHasBaseLayout && !gRtxBaseStaticMeshes.empty()
         && gRtxUploadedProxyRev == gRtxProxyRevision
         && gRtxUploadedMeshLightSig == curMeshLightSig
-        && (gRtxExtraMaterials.empty() || gRtxExtraStart == gActiveBuckets.size())
         && !(gRtxUploadedHasIso && !hasIsoFilter)) {
         const unsigned curNonToonCount = gHasNonToonObjects ? gNonToonObjects.length() : 0u;
         bool canUseFastBase = (curNonToonCount == gRtxBaseNonToonCount)
@@ -12437,7 +12421,7 @@ static bool syncRtxSceneFromMaya(
         if (canUseFastBase) {
             std::vector<reatoon_rtx::RtxMaterial> mats;
             std::vector<reatoon_rtx::RtxTextureUpload> texs;
-            if (!buildRtxMaterialsAndTextures(mats, texs, true)) return false;
+            buildRtxMaterialsAndTextures(mats, texs);
             appendLiveMeshLightMaterials(mats);
 
             auto isBucketNonOpaque = [&](int bIdx) -> bool {
@@ -12732,12 +12716,14 @@ static bool syncRtxSceneFromMaya(
                         const size_t off = dstGrp.opaqueIndices.size();
                         dstGrp.opaqueIndices.resize(off + c.opaqueIndices.size());
                         for (size_t ii = 0; ii < c.opaqueIndices.size(); ++ii) dstGrp.opaqueIndices[off + ii] = vBase + c.opaqueIndices[ii];
+                        dstGrp.opaqueTriMats.reserve(dstGrp.opaqueTriMats.size() + c.opaqueTriMats.size());
                         for (uint32_t lm : c.opaqueTriMats) dstGrp.opaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                     }
                     if (!c.nonOpaqueIndices.empty()) {
                         const size_t off = dstGrp.nonOpaqueIndices.size();
                         dstGrp.nonOpaqueIndices.resize(off + c.nonOpaqueIndices.size());
                         for (size_t ii = 0; ii < c.nonOpaqueIndices.size(); ++ii) dstGrp.nonOpaqueIndices[off + ii] = vBase + c.nonOpaqueIndices[ii];
+                        dstGrp.nonOpaqueTriMats.reserve(dstGrp.nonOpaqueTriMats.size() + c.nonOpaqueTriMats.size());
                         for (uint32_t lm : c.nonOpaqueTriMats) dstGrp.nonOpaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                     }
                     outBind.key = key;
@@ -13031,9 +13017,8 @@ static bool syncRtxSceneFromMaya(
     }
 
     reatoon_rtx::RtxSceneUpload upload;
-    if (!buildRtxMaterialsAndTextures(upload.materials, upload.textures)) return false;
-    const size_t bucketCount = upload.materials.size();
-    if(gLiveCapture) gViewerMaterialCount=bucketCount;
+    buildRtxMaterialsAndTextures(upload.materials, upload.textures);
+    if(gLiveCapture) gViewerMaterialCount=upload.materials.size();
     // Pre-reserve static buffers to avoid repeated std::vector reallocations on large scenes
     if (gActiveMeshMap.size() > 32) {
         size_t estTris = gActiveMeshMap.size() * 1400u;
@@ -13086,8 +13071,6 @@ static bool syncRtxSceneFromMaya(
         for(auto i=gActiveMeshMap.cbegin();i!=gActiveMeshMap.cend();++i)ordered.push_back(i);
         std::sort(ordered.begin(),ordered.end(),[](auto a,auto b){return a->first<b->first;});
     }
-    size_t totalCachedVerts = 0;
-    for (const auto& item : gRtxMeshGeomCache) totalCachedVerts += item.second.vertices.size();
     auto original=gActiveMeshMap.cbegin();
     for(size_t mi=0;mi<gActiveMeshMap.size();++mi){
         const auto& kv=*(gLiveCapture?ordered[mi]:original++);
@@ -13174,12 +13157,14 @@ static bool syncRtxSceneFromMaya(
                     const size_t off = grp->opaqueIndices.size();
                     grp->opaqueIndices.resize(off + c.opaqueIndices.size());
                     for (size_t ii = 0; ii < c.opaqueIndices.size(); ++ii) grp->opaqueIndices[off + ii] = vBase + c.opaqueIndices[ii];
+                    grp->opaqueTriMats.reserve(grp->opaqueTriMats.size() + c.opaqueTriMats.size());
                     for (uint32_t lm : c.opaqueTriMats) grp->opaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                 }
                 if (!c.nonOpaqueIndices.empty()) {
                     const size_t off = grp->nonOpaqueIndices.size();
                     grp->nonOpaqueIndices.resize(off + c.nonOpaqueIndices.size());
                     for (size_t ii = 0; ii < c.nonOpaqueIndices.size(); ++ii) grp->nonOpaqueIndices[off + ii] = vBase + c.nonOpaqueIndices[ii];
+                    grp->nonOpaqueTriMats.reserve(grp->nonOpaqueTriMats.size() + c.nonOpaqueTriMats.size());
                     for (uint32_t lm : c.nonOpaqueTriMats) grp->nonOpaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                 }
                 outBind.key = kv.first;
@@ -13281,6 +13266,7 @@ static bool syncRtxSceneFromMaya(
                     for (size_t ii = 0; ii < c.opaqueIndices.size(); ++ii) {
                         grp->opaqueIndices[dstOff + ii] = vBase + c.opaqueIndices[ii];
                     }
+                    grp->opaqueTriMats.reserve(grp->opaqueTriMats.size() + c.opaqueTriMats.size());
                     for (uint32_t lm : c.opaqueTriMats) grp->opaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                 }
                 if (!c.nonOpaqueIndices.empty()) {
@@ -13289,6 +13275,7 @@ static bool syncRtxSceneFromMaya(
                     for (size_t ii = 0; ii < c.nonOpaqueIndices.size(); ++ii) {
                         grp->nonOpaqueIndices[dstOff + ii] = vBase + c.nonOpaqueIndices[ii];
                     }
+                    grp->nonOpaqueTriMats.reserve(grp->nonOpaqueTriMats.size() + c.nonOpaqueTriMats.size());
                     for (uint32_t lm : c.nonOpaqueTriMats) grp->nonOpaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                 }
                 RtxBaseStaticRecord rec;
@@ -13320,11 +13307,8 @@ static bool syncRtxSceneFromMaya(
                 }
             } else {
                 // Cap static CPU geometry cache at ~4M verts (~160MB) so 13M+ tri mega-scenes never hoard GBs of duplicate RAM!
-                // Account for replacement, without rescanning thousands of cached meshes.
-                if (itC != gRtxMeshGeomCache.end()) {
-                    totalCachedVerts -= itC->second.vertices.size();
-                    gRtxMeshGeomCache.erase(itC);
-                }
+                size_t totalCachedVerts = 0;
+                for (const auto& ck : gRtxMeshGeomCache) totalCachedVerts += ck.second.vertices.size();
                 reatoon_rtx::RtxGeometryGroup tmpGrp;
                 RtxDynMeshBinding uvBind;
                 if (extractMeshToRtxGroup(
@@ -13353,8 +13337,9 @@ static bool syncRtxSceneFromMaya(
                         gRtxStaticQuickHashes[kv.first] = computeMeshQuickHash(entry.dagPath);
                     }
                     if (totalCachedVerts + localC.vertices.size() <= 4000000u) {
-                        totalCachedVerts += localC.vertices.size();
                         gRtxMeshGeomCache[kv.first] = std::move(localC);
+                    } else {
+                        gRtxMeshGeomCache.erase(kv.first);
                     }
                 }
             }
@@ -14011,8 +13996,10 @@ static bool syncRtxSceneFromMaya(
         saveViewerLook(upload,0);
         return true;
     }
-    if (!gRtxEngine.uploadToonData(gRtxActiveToonData.data(), gRtxActiveToonData.size()) ||
-        !gRtxEngine.uploadScene(upload)) {
+    if (!gRtxActiveToonData.empty()) {
+        gRtxEngine.uploadToonData(gRtxActiveToonData.data(), static_cast<uint32_t>(gRtxActiveToonData.size()));
+    }
+    if (!gRtxEngine.uploadScene(upload)) {
         gLastError = "RTX uploadScene failed: " + gRtxEngine.lastError();
         gRtxUploadedHasAnyMesh = false;
         gRtxHasBaseLayout = false;
@@ -14024,9 +14011,6 @@ static bool syncRtxSceneFromMaya(
         gArnoldOptsHandle = MObjectHandle();
         return false;
     }
-    gRtxExtraStart = bucketCount;
-    gRtxExtraMaterials.assign(upload.materials.begin()+bucketCount, upload.materials.end());
-    gRtxExtraToon.assign(gRtxActiveToonData.begin()+bucketCount, gRtxActiveToonData.end());
     gRtxHasUploadFailure = false;
     auto tUpload = std::chrono::steady_clock::now();
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -14041,8 +14025,7 @@ static bool syncRtxSceneFromMaya(
         << "ms sky=" << static_cast<int>(ms(tInit, tSky))
         << "ms extract=" << static_cast<int>(ms(tSky, tExtract))
         << "ms gpuUpload+BVH=" << static_cast<int>(ms(tExtract, tUpload))
-        << "ms staticVerts=" << (upload.groupBoth.vertices.size()+upload.groupShadowOnly.vertices.size()+upload.groupPrimaryOnly.vertices.size())
-        << " staticTris=" << staticTris << " dynTris=" << dynTris
+        << "ms staticTris=" << staticTris << " dynTris=" << dynTris
         << " dynMeshes=" << gRtxDynBindings.size()
         << " instMeshes=" << upload.instanceMeshes.size()
         << " instances=" << upload.instances.size()
@@ -14327,6 +14310,7 @@ public:
             fp.waveMode = isPlaying ? gWaveMode : 0;
             fp.waveTime = curTimelineVal;
             fp.targetSamples = gRtxTargetSamples;
+            fp.indirectClamp = 30.0f;
 
             // Resolve active DLSS Frame Generation multiplier (playback-only!)
             // When FullViewportFgPass handles FG post-composite (aiToon/hybrid), keep internal RTX FG disabled (1x)
@@ -14355,17 +14339,17 @@ public:
                                                : gRtxEngine.isDlssAvailable())) ||
                                 (gRtxUpscaler == 0u && gRtxDenoise && gRtxDenoiseMode == 3u && gRtxEngine.isDlssRrAvailable())) &&
                                vw >= 64 && vh >= 64);
-            // Keep DLSS at one sample per asynchronous step, but converge
-            // to the same user-selected idle target as the Live Viewer.
-            effTargetSamples = gRtxTargetSamples;
+            // With DLSS Ray Reconstruction active interactively, 1 SPP per async step + 24-sample idle cap eliminates
+            // 47ms 4-SPP GPU hitches and converges to razor-sharp quality (~2s off-thread) then goes 0% GPU idle!
+            effTargetSamples = (isInteractive && dlssActive && gRtxDenoise && gRtxDenoiseMode == 3u)
+                ? std::min(gRtxTargetSamples, 24u)
+                : gRtxTargetSamples;
             gRtxEffTargetSamples = effTargetSamples;
             if (inFastMotion || gRtxMatChangedThisFrame) {
                 fp.sppThisFrame = gRtxSppInteractive;
             } else if (!isInteractive) {
                 fp.sppThisFrame = gRtxBatchSpp;
-            } else if (dlssActive || (gRtxHandlesAiToon && gHasAiToonBuckets)) {
-                // Pure toon surfaces reuse the first hit within an SPP batch.
-                // Give every accumulated sample its own subpixel position.
+            } else if (dlssActive) {
                 fp.sppThisFrame = 1u;
             } else {
                 fp.sppThisFrame = gRtxSppIdle;
@@ -14543,11 +14527,7 @@ public:
             // Stationary physical DOF and animated post DOF use different
             // depth/color layouts. Avoid GL imported textures on idle lens
             // updates, including background refinements after a camera switch.
-            // Light manipulator repaints can reuse the displayed GL texture
-            // while a new DX frame is still being rendered. Keep the two
-            // queues independent through the drag, release and refinement.
-            const bool allowInterop = (isPlaying || (!gFrameDof.enabled && !gDirectionalLightSelected))
-                                      && gGlInterop.isAvailable();
+            const bool allowInterop = gGlInterop.isAvailable() && (isPlaying || !gFrameDof.enabled);
             const bool wantHybridAsync = !purePostOrSelReuse
                                       && (gRtxOrbitBoostMode == 2u)
                                       && isInteractive
@@ -14629,7 +14609,7 @@ public:
                         break;
                     }
                 }
-                if (gRtxAsync.canSubmit()) {
+                if (camMoved || !gRtxAsync.isBusy()) {
                     RtxAsyncJob job;
                     job.fp = fp;
                     job.lights = std::move(rtxLights);
@@ -14669,7 +14649,7 @@ public:
                         zcVolTex = interopFrame.hasVolFog
                             ? gGlInterop.importOrGetTex(gGlInterop.volSlots, gGlInterop.volNext, interopFrame.volFog, GL_RGBA16F)
                             : 0u;
-                        GLuint zcSem = gGlInterop.importOrGetSem(interopFrame.fenceNtHandle, interopFrame.fenceGen);
+                        GLuint zcSem = gGlInterop.importOrGetSem(interopFrame.fenceNtHandle, interopFrame.fenceGen, interopFrame.glToDxFenceNtHandle, interopFrame.glToDxFenceGen);
                         if (zcColorTex != 0u && zcDepthTex != 0u && zcSem != 0u && (!interopFrame.hasVolFog || zcVolTex != 0u)) {
                             usedZeroCopy = true;
                             needUploadTex = false;
@@ -14731,14 +14711,10 @@ public:
                     }
                 }
 
-                // Read worker-owned accumulation only while idle. While a job
-                // is outstanding the async poll redraws with the latest inputs.
-                const bool canSubmit = gRtxAsync.canSubmit();
-                const uint32_t curSppNow = consumedFresh ? asyncDone.sampleCount :
-                    (canSubmit ? gRtxEngine.sampleCount() : 0u);
+                const uint32_t curSppNow = consumedFresh ? asyncDone.sampleCount : gRtxEngine.sampleCount();
                 const bool needAsyncWork = stateHashMismatch || gRtxLastFrameHalfRes || gRtxLastFrameReprojected ||
                                            (curSppNow < effTargetSamples);
-                if (needAsyncWork && !gRtxPendingMatUpload && canSubmit) {
+                if (needAsyncWork && !gRtxPendingMatUpload && (stateHashMismatch || !gRtxAsync.isBusy())) {
                     // Flush any pending GL->DX12 interop signal cleanly before launching background DX12 worker
                     gGlInterop.flushPendingSignal();
                     gGlInterop.flushFgHoldSignal();
@@ -14746,11 +14722,10 @@ public:
                     job.fp = fp;
                     // Keep DLSS-RR / first-response async slices at 1 SPP (~11ms GPU, zero Maya/Hypershade starvation),
                     // while non-DLSS / Ray-Traced DOF (OIDN) progressive chunks amortize OIDN cost at up to 4 SPP off-thread!
-                    if (fp.sppThisFrame == 1u || dlssActive || stateHashMismatch || curSppNow == 0u) {
+                    if (dlssActive || stateHashMismatch || curSppNow == 0u) {
                         job.fp.sppThisFrame = 1u;
                     } else {
-                        const uint32_t remaining = curSppNow < effTargetSamples ? effTargetSamples - curSppNow : 1u;
-                        job.fp.sppThisFrame = std::min(remaining, std::clamp(gRtxSppIdle, 1u, 4u));
+                        job.fp.sppThisFrame = std::clamp(gRtxSppIdle, 1u, 4u);
                     }
                     job.tryZeroCopy = allowInterop;
                     job.fp.asyncZeroCopyPingPong = job.tryZeroCopy;
@@ -14820,20 +14795,6 @@ public:
                 } else {
                     prev.textures.valid = false;
                 }
-                // A reset can move an edit from async to synchronous rendering.
-                // A cached repaint can still be sampling the last displayed slot.
-                if (!isPlaying && tryZeroCopy) {
-                    fp.asyncZeroCopyPingPong = true;
-                    fp.asyncHoldColorGen = gRtxActiveColorGen;
-                    fp.asyncHoldDepthGen = gRtxActiveDepthGen;
-                    fp.asyncHoldVolGen = gRtxActiveVolGen;
-                }
-                // Clamp after hashing so a partial last step never restarts accumulation.
-                if(isInteractive && !stateHashMismatch && !inFastMotion) {
-                    const uint32_t accumulated = gRtxEngine.sampleCount();
-                    if(accumulated < effTargetSamples)
-                        fp.sppThisFrame = std::min(fp.sppThisFrame, effTargetSamples - accumulated);
-                }
                 if (!gRtxEngine.renderFrame(
                         fp, rtxLights,
                         static_cast<uint32_t>(vw), static_cast<uint32_t>(vh),
@@ -14869,7 +14830,7 @@ public:
                     zcVolTex = interopFrame.hasVolFog
                         ? gGlInterop.importOrGetTex(gGlInterop.volSlots, gGlInterop.volNext, interopFrame.volFog, GL_RGBA16F)
                         : 0u;
-                    GLuint zcSem = gGlInterop.importOrGetSem(interopFrame.fenceNtHandle, interopFrame.fenceGen);
+                    GLuint zcSem = gGlInterop.importOrGetSem(interopFrame.fenceNtHandle, interopFrame.fenceGen, interopFrame.glToDxFenceNtHandle, interopFrame.glToDxFenceGen);
                     if (zcColorTex != 0u && zcDepthTex != 0u && zcSem != 0u && (!interopFrame.hasVolFog || zcVolTex != 0u)) {
                         usedZeroCopy = true;
                         needUploadTex = false;
@@ -15265,11 +15226,13 @@ public:
             if (fgBurstHeldZeroCopy) {
                 gGlInterop.setFgHold(zcWaitTexs, zcWaitNum);
             } else {
-                uint64_t glDone = gRtxEngine.reserveInteropFenceValue();
+                const uint64_t cGen = interopFrame.color.generation;
+                const uint64_t dGen = interopFrame.depth.generation;
+                const uint64_t vGen = interopFrame.hasVolFog ? interopFrame.volFog.generation : 0ull;
                 if (gRtxActiveVolIsInterop) {
-                    gGlInterop.setPendingSignal(glDone, zcWaitTexs, zcWaitNum);
+                    gGlInterop.setPendingSignal(zcWaitTexs, zcWaitNum, cGen, dGen, vGen);
                 } else {
-                    gGlInterop.signalGlDone(glDone, zcWaitTexs, zcWaitNum);
+                    gGlInterop.signalGlDone(zcWaitTexs, zcWaitNum, cGen, dGen, vGen);
                 }
             }
         } else if (zcSubFrameTex != 0u && !gRtxFgBurst.hasPending()) {
@@ -16500,7 +16463,7 @@ public:
                 bool fgImpFail = false;
                 GLuint zcExtCol = gGlInterop.importSlotInternal(gGlInterop.fgExtColorSlot, extTargets.extColor, GL_RGBA16F, fgImpFail);
                 GLuint zcExtDep = gGlInterop.importSlotInternal(gGlInterop.fgExtDepthSlot, extTargets.extDepth, GL_R32F, fgImpFail);
-                GLuint zcSem = gGlInterop.importOrGetSem(extTargets.fenceNtHandle, extTargets.fenceGen);
+                GLuint zcSem = gGlInterop.importOrGetSem(extTargets.fenceNtHandle, extTargets.fenceGen, extTargets.glToDxFenceNtHandle, extTargets.glToDxFenceGen);
                 GLuint zcGen[reatoon_rtx::kRtxFgMaxGenFrames] = {};
                 const uint32_t nGenSlots = std::min(extTargets.genOutCount, reatoon_rtx::kRtxFgMaxGenFrames);
                 bool allGenImported = (nGenSlots > 0u);
@@ -16579,8 +16542,7 @@ public:
                         gGl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
 
                         const GLuint extSyncTexs[2] = { zcExtCol, zcExtDep };
-                        const uint64_t glReadyVal = gRtxEngine.reserveInteropFenceValue();
-                        gGlInterop.signalGlDone(glReadyVal, extSyncTexs, 2u);
+                        const uint64_t glReadyVal = gGlInterop.signalGlDone(extSyncTexs, 2u, 0ull, 0ull, 0ull);
 
                         uint64_t dxDoneVal = 0ull;
                         uint32_t genCount = 0u;
@@ -17918,7 +17880,6 @@ class PreviewToonOverride : public MRenderOverride {
         SkyVisDepthPass(12), SkyVisDepthPass(13), SkyVisDepthPass(14), SkyVisDepthPass(15)
     };
     StandardScenePass stdScene{"ReaPencil_scene", false, false};
-    SmoothPickPass smoothPick;
     StandardScenePass stdDefaultMatScene{"ReaPencil_scene_default_mat", false, true};
     StandardScenePass alphaSurface{"ReaPencil_alpha_surface", true, false};
     QuadDrawBgPass quadDrawBg;
@@ -17973,35 +17934,19 @@ public:
     MString uiName() const override { return kOverrideUiName; }
 
     bool startOperationIterator() override {
-        auto& ink=mayaInk();
-        auto has=[&](MRenderOperation* op){return std::find(ops.begin(),ops.end(),op)!=ops.end();};
-        // A settled line layer can replace retained geometry in both the
-        // RTX and standard shaded passes. Never draw it into picking passes
-        // or a generated sub-frame which has already been composited.
-        const bool wasMatched=ink.matched;
-        const bool eligible=ink.precise
-            ? ink.allowPrecise && ink.panel==ink.setupPanel &&
-                (has(&pencilLines)||has(&overlay)||has(&stdScene)||has(&stdDefaultMatScene)||has(&rtxComposite))
-            : ink.panel==gTemporalPanel && has(&rtxComposite);
-        ink.matched=ink.w && eligible && ink.matchesView();
-        if(wasMatched&&!ink.matched&&ink.precise){
-            if(auto dirty=resolveRetainedSetDirty())dirty(1);
-        }
-        if(ink.active()&&!has(&ink)){
+        mayaInk().matched = mayaInk().w && mayaInk().panel==gTemporalPanel && mayaInk().matchesView();
+        if(mayaInk().active()&&std::find(ops.begin(),ops.end(),&rtxComposite)!=ops.end()
+                &&std::find(ops.begin(),ops.end(),&mayaInk())==ops.end()){
             auto it=std::find(ops.begin(),ops.end(),&pencilLines);
             if(it!=ops.end())*it=&mayaInk();
-            else if((ink.precise||!gLinesBeforeEffects)&&refreshPencilLineHelpersCache()){
+            else if(!gLinesBeforeEffects&&refreshPencilLineHelpersCache()){
                 auto pos=std::find_if(ops.begin(),ops.end(),[&](MRenderOperation* p){
-                    return (gLinesBeforeEffects&&(p==&cameraDof||p==&postProcess||p==&rtxVolFog))
-                        ||p==&fullViewportFg||p==&imagePlanePass||p==&rtxSelectionWire
-                        ||p==&fastOverlay||p==&overlay||p==&hud||p==&present;
+                    return p==&fullViewportFg||p==&imagePlanePass||p==&rtxSelectionWire||p==&overlay||p==&hud||p==&present;
                 });
                 ops.insert(pos,&mayaInk());
                 gPencilLinesDrawnThisFrame=true;
             }
-            else ink.matched=false;
         }
-        stdScene.suppressPencil=stdDefaultMatScene.suppressPencil=ink.precise&&ink.active()&&has(&ink);
         cursor = 0;
         opTimingsBuf.clear();
         opStart = std::chrono::steady_clock::now();
@@ -18028,16 +17973,7 @@ public:
         gGlInterop.flushPendingSignal();
         if (gHasPendingDecoupledJob) {
             gHasPendingDecoupledJob = false;
-            gGlInterop.flushFgHoldSignal();
-            // Cleanup may run without a current GL context. In that case
-            // leave the signal pending for the next GL draw.
-            const bool glStillReading = gGlInterop.pendingGlSignalVal || gGlInterop.fgHoldNumTexs;
-            if (glStillReading || !gRtxAsync.trySubmit(std::move(gPendingDecoupledJob))) {
-                // The poll scheduled in the composite pass will retry with
-                // current lights, camera and GL generations on the next draw.
-                gRtxLastStateHashDirty = true;
-                gPendingDecoupledJob = {};
-            }
+            gRtxAsync.submitLatest(std::move(gPendingDecoupledJob));
         }
         auto now = std::chrono::steady_clock::now();
         gFrameProf.overrideTotalMs = std::chrono::duration<double, std::milli>(now - gFrameProf.frameStart).count();
@@ -18096,8 +18032,6 @@ public:
         const bool hasResolvedView = resolveM3dViewForDestination(
             destination, frameCtx, resolvedView, panelDest, resolvedIsModelPanel);
         const std::string panelStr(panelDest.asChar());
-        mayaInk().setupPanel=panelStr;
-        mayaInk().allowPrecise=resolvedIsModelPanel&&(!frameCtx||!frameCtx->getSelectionInfo());
         if (resolvedIsModelPanel && !panelStr.empty()) {
             watchPanelOverride(panelStr);
         }
@@ -18227,12 +18161,6 @@ public:
                 gRtxBgC1[0] = bg.clearColor1.r; gRtxBgC1[1] = bg.clearColor1.g; gRtxBgC1[2] = bg.clearColor1.b;
                 gRtxBgC2[0] = bg.clearColor2.r; gRtxBgC2[1] = bg.clearColor2.g; gRtxBgC2[2] = bg.clearColor2.b;
                 gRtxBgGradient = bg.displayGradient;
-                // The Live beauty composites uncovered pixels over black.
-                // Keep Maya's global colours and non-RTX panels untouched.
-                if (!gRtxUseMayaBackground) {
-                    gRtxBgGradient = false;
-                    for(int i=0; i<3; ++i) gRtxBgC1[i] = gRtxBgC2[i] = 0.f;
-                }
             }
             MDagPath camPath = ctx->getCurrentCameraPath();
             if (camPath.isValid()) {
@@ -18675,15 +18603,15 @@ public:
                     }
                 }
             }
-            gRtxPickMeshes.clear();
             if ((gHasPbrBuckets || (gHasAiToonBuckets && gRtxHandlesAiToon) || hasProxyOrInstancer || volFogActive) && gRtxEnabled) {
                 gRtxActiveThisFrame = syncRtxSceneFromMaya(panelDest, gFrameIsoActive, gFrameIsoKeys);
             }
-            if (gRtxActiveThisFrame && gRtxPickMeshes.length()) {
+            if (gRtxActiveThisFrame && gRtxRefreshPickGeometry) {
                 // Run the regular shaded and wire passes once. The following
                 // clear + RTX composite replace their pixels, not their pick data.
-                applyBackgroundClear(smoothPick);
-                ops.push_back(&smoothPick);
+                applyBackgroundClear(stdScene);
+                ops.push_back(&stdScene);
+                gRtxRefreshPickGeometry = false;
             }
             // Decide physical Ray-Traced Thin-Lens DOF vs GPU Bokeh Post-DOF:
             //   - Stationary pure RTX PBR scenes -> true physical thin-lens ray-traced DOF in DXR!
@@ -18803,11 +18731,6 @@ public:
                     clearBgPass.c1[0] = bg.clearColor1.r; clearBgPass.c1[1] = bg.clearColor1.g; clearBgPass.c1[2] = bg.clearColor1.b; clearBgPass.c1[3] = bg.clearColor1.a;
                     clearBgPass.c2[0] = bg.clearColor2.r; clearBgPass.c2[1] = bg.clearColor2.g; clearBgPass.c2[2] = bg.clearColor2.b; clearBgPass.c2[3] = bg.clearColor2.a;
                     clearBgPass.gradient = bg.displayGradient;
-                    if (gRtxActiveThisFrame && !gRtxUseMayaBackground) {
-                        clearBgPass.gradient = false;
-                        for(int i=0; i<3; ++i) clearBgPass.c1[i] = clearBgPass.c2[i] = 0.f;
-                        clearBgPass.c1[3] = clearBgPass.c2[3] = 1.f;
-                    }
                 }
                 ops.push_back(&clearBgPass);
             }
@@ -19480,10 +19403,6 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gRtxStaticPoseHashes.clear();
     gRtxStaticQuickHashes.clear();
     gRtxMeshGeomCache.clear();
-    gRtxExtraMaterials.clear();
-    gRtxExtraToon.clear();
-    gRtxExtraStart = 0;
-    gRtxPickMeshes.clear();
     gRtxDynGeomCache.clear();
     gPreviousDisp = {};
     gCachedDirLightPaths.clear();
@@ -19562,13 +19481,6 @@ static bool isMaterialParamsNonOpaque(const MaterialParams& p) {
     return (p.pbrScalarOpacity < 0.995f) || (p.opacityTexId >= 0);
 }
 
-// Called from the Maya UI thread only. Render threads read the snapshot.
-extern "C" __declspec(dllexport) void rp_toon_shader_progress(int language) {
-    using UI = reatoon_rtx::ShaderProgress;
-    UI::configure(language == 0 || MGlobal::mayaState()!=MGlobal::kInteractive
-        ? UI::Language::Off : language == 2 ? UI::Language::English : UI::Language::Korean);
-}
-
 extern "C" __declspec(dllexport) void rp_toon_preinit_rtx_async(const char* shaderDir) {
     if (!gRtxEnabled) return;
     std::string dir = shaderDir ? shaderDir : "";
@@ -19580,6 +19492,22 @@ extern "C" __declspec(dllexport) void rp_toon_preinit_rtx_async(const char* shad
     if (!dir.empty()) {
         startRtxPreinitAsync(dir);
     }
+}
+
+extern "C" __declspec(dllexport) int rp_toon_rtx_compile_status(int* outDone, int* outTotal, int* outThreads) {
+    const auto cp = gRtxEngine.shaderCompileProgress();
+    const bool preinitRunning = gRtxInitStarted.load(std::memory_order_acquire) && !gRtxInitDone.load(std::memory_order_acquire);
+    const bool active = preinitRunning || cp.active;
+    if (outDone) *outDone = static_cast<int>(cp.done);
+    if (outTotal) *outTotal = static_cast<int>(cp.total);
+    if (outThreads) *outThreads = static_cast<int>(cp.threads);
+    return active ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) const char* rp_toon_rtx_compile_stage() {
+    thread_local std::string stageBuf;
+    stageBuf = gRtxEngine.shaderCompileProgress().currentShader;
+    return stageBuf.c_str();
 }
 
 extern "C" __declspec(dllexport) int rp_toon_begin_material_update(int bucketIdx) {
@@ -19939,10 +19867,6 @@ extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_displacement(
     p.dispMode = dispMode;
 }
 
-extern "C" __declspec(dllexport) int rp_toon_rtx_max_proj_layers() {
-    return static_cast<int>(reatoon_rtx::kMaxProjLayers);
-}
-
 extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_rtx_proj_extras(
     int coatTexId,
     int transProjLocalIdx,
@@ -20017,10 +19941,6 @@ extern "C" __declspec(dllexport) void rp_toon_set_rtx_enabled(int enabled) {
 
 extern "C" __declspec(dllexport) int rp_toon_get_rtx_enabled() {
     return gRtxEnabled ? 1 : 0;
-}
-
-extern "C" __declspec(dllexport) void rp_toon_set_rtx_maya_background(int enabled) {
-    gRtxUseMayaBackground = enabled != 0;
 }
 
 extern "C" __declspec(dllexport) void rp_toon_set_rtx_selection_highlight(int enabled) {
@@ -20306,32 +20226,6 @@ extern "C" __declspec(dllexport) int rp_toon_rtx_proxy_reuse_asset(const char* a
     if (it == gRtxActiveProxyAssets.end() || it->second.geom.vertices.empty()) return 0;
     gRtxPendingProxyAssets[k] = std::move(it->second);
     return 1;
-}
-
-// A private builder keeps partially read archives out of the active scene.
-// The caller owns it until destroy, including after a failed append/commit.
-extern "C" __declspec(dllexport) RtxProxyAssetData* rp_proxy_create() noexcept {
-    try { return new RtxProxyAssetData; } catch (...) { return nullptr; }
-}
-extern "C" __declspec(dllexport) void rp_proxy_destroy(RtxProxyAssetData* asset) noexcept {
-    delete asset;
-}
-extern "C" __declspec(dllexport) int rp_proxy_append(
-        RtxProxyAssetData* asset, const reatoon_proxy::Mesh* mesh, size_t inputSize) noexcept {
-    if (!asset || !mesh || inputSize!=sizeof(*mesh)) return 0;
-    try { return reatoon_proxy::append(asset->geom, *mesh) ? 1 : 0; }
-    catch (...) { return 0; }
-}
-extern "C" __declspec(dllexport) uint32_t rp_proxy_commit(
-        RtxProxyAssetData* asset, const char* key, const reatoon_rtx::RtxMaterial* mats, uint32_t count) noexcept {
-    if (!asset || !key || !*key || !mats || !count || asset->geom.vertices.empty()) return 0;
-    try {
-        const auto size=uint32_t(asset->geom.vertices.size());
-        asset->key=key;
-        asset->materials.assign(mats,mats+count);
-        gRtxPendingProxyAssets[key]=std::move(*asset);
-        return size;
-    } catch (...) { return 0; }
 }
 
 extern "C" __declspec(dllexport) void rp_toon_rtx_proxy_add_asset(
@@ -21858,6 +21752,15 @@ MStatus initializePlugin(MObject object) {
         gToolChangedCbId = MEventMessage::addEventCallback("PostToolChanged", onToolChangedCallback, nullptr, &cbSt);
         if (!cbSt) gToolChangedCbId = 0;
     }
+    if (!gMayaExitingCbId) {
+        MStatus exitSt;
+        gMayaExitingCbId = MSceneMessage::addCallback(MSceneMessage::kMayaExiting, [](void*) {
+            waitRtxPreinit();
+            gRtxAsync.shutdown();
+            gWorkerPool.shutdown();
+        }, nullptr, &exitSt);
+        if (!exitSt) gMayaExitingCbId = 0;
+    }
     installPanelWatchCallbacks();
     gQuadDrawCheckedOnce = false;
     return MS::kSuccess;
@@ -21869,6 +21772,10 @@ MStatus uninitializePlugin(MObject) {
     if (gToolChangedCbId) {
         MMessage::removeCallback(gToolChangedCbId);
         gToolChangedCbId = 0;
+    }
+    if (gMayaExitingCbId) {
+        MMessage::removeCallback(gMayaExitingCbId);
+        gMayaExitingCbId = 0;
     }
     gQuadDrawActive = false;
     gModelingToolActive = false;

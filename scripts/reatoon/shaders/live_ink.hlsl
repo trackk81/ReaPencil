@@ -114,31 +114,11 @@ float3 texel(uint start,uint3 shape,int2 p){
     else p=clamp(p,0,size-1);
     return asfloat(strokes.Load3(start+16+12*(p.y*shape.x+p.x)));
 }
-// GPU vector strokes use the same compact parameter records as GL.
-float3 rpReadBrush(uint source, int i) {
-    return asfloat(strokes.Load3(source+16+(uint)i*12));
-}
-#define RP_LIVE_BRUSH
-#define sampler2D uint
-#define vec2 float2
-#define vec3 float3
-#define mix lerp
-#define fract frac
-#define atan atan2
-#include "brush_direct.ogsfh"
-#undef atan
-#undef fract
-#undef mix
-#undef vec3
-#undef vec2
-#undef sampler2D
-#undef RP_LIVE_BRUSH
 float3 sampleBrush(uint slot,float t,float3 base){
     uint start=strokes.Load(slot+20);
     if(!start)return base;
     float4 ends=asfloat(strokes.Load4(slot));
     float2 uv=lerp(ends.xy,ends.zw,t);
-    if(strokes.Load(start+12)==1u) return lerp(base,rpEvaluateBrush(start,uv),asfloat(strokes.Load(slot+16)));
     uint3 shape=strokes.Load3(start);
     float2 xy=(shape.z?frac(uv):saturate(uv))*shape.xy-.5;
     int2 q=int2(floor(xy));

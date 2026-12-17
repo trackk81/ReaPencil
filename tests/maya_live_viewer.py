@@ -148,8 +148,7 @@ def check(panel='modelPanel4'):
     still=(folder/'still').exists()
     assert len(list(folder.glob('frame*'))) == (1 if still else last - first + 1)
     if still:
-        assert session.still_stream or (folder/'instanceHold').is_file()
-        assert not session.follow
+        assert session.still_stream and not session.follow
         assert int((folder/'still').read_text())==round(saved)
     timer = QtCore.QElapsedTimer()
     timer.start()

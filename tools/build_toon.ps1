@@ -33,27 +33,6 @@ if (!$SkipShaderCompile -and $dxc -and (Test-Path (Join-Path $shaderDir 'rtx_pat
         if ($LASTEXITCODE -ne 0) { throw 'DXC failed on live_ink.hlsl' }
         & $dxc -T cs_6_5 -E main -O3 -Fo rtx_pathtracer.dxil rtx_pathtracer.hlsl
         if ($LASTEXITCODE -ne 0) { throw 'DXC failed on rtx_pathtracer.hlsl' }
-        & $dxc -T cs_6_5 -E main -O3 -D RP_OPAQUE_SCENE=1 -Fo rtx_opaque.dxil rtx_pathtracer.hlsl
-        if ($LASTEXITCODE -ne 0) { throw 'DXC failed on opaque path tracer' }
-        $variants = [ordered]@{
-            surface = @('RP_COMPACT', 'RP_NO_OSL', 'RP_GRAPH_DIRECT', 'RP_NO_FILM', 'RP_LOCAL_LIGHTS', 'RP_NO_MESH_VOLUME', 'RP_SIMPLE_SHADOW', 'RP_FLAT')
-            uv = @('RP_COMPACT', 'RP_NO_OSL', 'RP_GRAPH_DIRECT', 'RP_NO_FILM', 'RP_NO_MESH_VOLUME', 'RP_RAMP_SHADOW')
-            image = @('RP_COMPACT', 'RP_NO_OSL', 'RP_NO_MESH_VOLUME', 'RP_RAMP_SHADOW', 'RP_FILE_SHADOW', 'RP_NO_TOON')
-            graph = @('RP_COMPACT', 'RP_NO_OSL', 'RP_GRAPH_DIRECT', 'RP_NO_FILM', 'RP_LOCAL_LIGHTS', 'RP_NO_TOON', 'RP_UV_TRANSMISSION', 'RP_NO_MESH_VOLUME')
-            uniform = @('RP_COMPACT', 'RP_NO_OSL', 'RP_GRAPH_DIRECT', 'RP_NO_FILM', 'RP_LOCAL_LIGHTS', 'RP_NO_TOON', 'RP_UV_TRANSMISSION', 'RP_UNIFORM_VOLUME')
-            solid = @('RP_OPAQUE_SCENE', 'RP_NO_OSL', 'RP_NO_MESH_VOLUME')
-            alpha = @('RP_SIMPLE_SHADOW', 'RP_NO_OSL', 'RP_NO_MESH_VOLUME')
-            ramp = @('RP_RAMP_SHADOW', 'RP_NO_OSL', 'RP_NO_MESH_VOLUME')
-            alpha_osl = @('RP_SIMPLE_SHADOW', 'RP_NO_MESH_VOLUME')
-            volume = @('RP_SIMPLE_SHADOW')
-            direct = @('RP_NO_OSL', 'RP_GRAPH_DIRECT')
-            mapped = @('RP_NO_OSL')
-        }
-        foreach ($variant in $variants.Keys) {
-            $defines = @(foreach ($flag in $variants[$variant]) { "-D$flag=1" })
-            & $dxc -T cs_6_5 -E main -O3 @defines -Fo "rtx_$variant.dxil" rtx_pathtracer.hlsl
-            if ($LASTEXITCODE -ne 0) { throw "DXC failed on variant $variant" }
-        }
         & $dxc -T cs_6_5 -E main -O3 -Fo rtx_denoise.dxil rtx_denoise.hlsl
         if ($LASTEXITCODE -ne 0) { throw 'DXC failed on rtx_denoise.hlsl' }
         & (Join-Path $MayaRoot 'bin/mayapy.exe') -s ../../../tools/build_wavefront.py $dxc .
@@ -71,9 +50,6 @@ Copy-Item -LiteralPath (Join-Path $nativeDir 'rtx_engine.h') -Destination (Join-
 Copy-Item -LiteralPath (Join-Path $nativeDir 'rtx_engine.cpp') -Destination (Join-Path $build 'rtx_engine.cpp')
 Copy-Item -LiteralPath (Join-Path $nativeDir 'live_viewer.ico') -Destination (Join-Path $build 'live_viewer.ico')
 Copy-Item -LiteralPath (Join-Path $nativeDir 'live_viewer.rc') -Destination (Join-Path $build 'live_viewer.rc')
-foreach ($header in @('rtx_program.h','rtx_pipeline.h')) {
-    Copy-Item -LiteralPath (Join-Path $nativeDir $header) -Destination $build
-}
 $dlssIncSrc = Join-Path $nativeDir 'dlss\include'
 $dlssLibSrc = Join-Path $nativeDir 'dlss\lib\nvsdk_ngx_d.lib'
 $dlssFlags = ''

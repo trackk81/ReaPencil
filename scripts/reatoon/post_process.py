@@ -717,8 +717,10 @@ def get_active_viewport_camera():
     """Return ``(camera_transform, camera_shape)`` of the active Maya modelPanel."""
     try:
         cmds = _maya_cmds()
-        from .view_scope import active_model_panel
-        panel = active_model_panel()
+        panel = cmds.getPanel(withFocus=True)
+        if not panel or cmds.getPanel(typeOf=panel) != 'modelPanel':
+            vis = [p for p in (cmds.getPanel(vis=True) or []) if cmds.getPanel(typeOf=p) == 'modelPanel']
+            panel = vis[0] if vis else None
         if not panel:
             return None, None
         cam = cmds.modelEditor(panel, query=True, camera=True)

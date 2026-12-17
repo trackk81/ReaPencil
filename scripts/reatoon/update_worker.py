@@ -2,7 +2,7 @@
 import ctypes,importlib.util,json,os,subprocess,sys,time,traceback
 from pathlib import Path
 
-def blocking_processes():
+def maya_running():
     if sys.platform!='win32':raise RuntimeError('Windows Maya 2025 only')
     from ctypes import wintypes as w
     class Entry(ctypes.Structure):
@@ -17,17 +17,12 @@ def blocking_processes():
     try:
         e=Entry();e.size=ctypes.sizeof(e)
         if not k.Process32FirstW(handle,ctypes.byref(e)):raise ctypes.WinError(ctypes.get_last_error())
-        blockers=[]
         while True:
-            if e.pid!=os.getpid() and e.exe.casefold() in ('maya.exe','mayabatch.exe','mayapy.exe','reapencilviewer.exe'):
-                blockers.append((e.exe,e.pid))
+            if e.pid!=os.getpid() and e.exe.casefold() in ('maya.exe','mayabatch.exe','mayapy.exe'):return True
             if not k.Process32NextW(handle,ctypes.byref(e)):
                 if ctypes.get_last_error()!=18:raise ctypes.WinError(ctypes.get_last_error())
-                return sorted(blockers)
+                return False
     finally:k.CloseHandle(handle)
-
-def maya_running():
-    return bool(blocking_processes())
 
 def _launch_maya(maya_exe,env_restore=None,launcher=None):
     exe=Path(maya_exe)
@@ -51,35 +46,18 @@ def _launch_maya(maya_exe,env_restore=None,launcher=None):
                      stderr=subprocess.DEVNULL,creationflags=flags,close_fds=True)
     return True
 
-def main(job_path,running=blocking_processes,sleep=time.sleep,notify=True,launcher=None):
+def main(job_path,running=maya_running,sleep=time.sleep,notify=True,launcher=None):
     if __package__:
         from .update_core import verify_payload
     else:
         from update_core import verify_payload
     job_path=Path(job_path);job=json.loads(job_path.read_text(encoding='utf-8'));status=job_path.with_name('status.json')
     def report(state,**extra):
-        temp=status.with_suffix('.tmp')
-        message=dict(state=state,version=job['version'],worker_pid=os.getpid(),**extra)
-        temp.write_text(json.dumps(message,ensure_ascii=False),encoding='utf-8')
-        for attempt in range(5):
-            try:
-                os.replace(temp,status)
-                return
-            except PermissionError:
-                if attempt==4:raise
-                sleep(.05)
+        temp=status.with_suffix('.tmp');temp.write_text(json.dumps(dict(state=state,version=job['version'],**extra),ensure_ascii=False),encoding='utf-8');os.replace(temp,status)
     try:
-        deadline=time.monotonic()+24*3600
-        last=None
-        while True:
+        report('waiting_for_maya_exit');deadline=time.monotonic()+24*3600
+        while running():
             if job_path.with_name('cancel').exists():report('cancelled');return
-            active=running()
-            if not active:break
-            blockers=active if isinstance(active,list) else []
-            if blockers!=last:
-                report('waiting_for_maya_exit',blockers=[f'{name} (PID {pid})' for name,pid in blockers],
-                       blocking_pids=[pid for _,pid in blockers])
-                last=blockers
             if time.monotonic()>deadline:raise RuntimeError('24시간 내 Maya가 종료되지 않아 설치를 취소했습니다.')
             sleep(0.5)
         if job_path.with_name('cancel').exists():report('cancelled');return
@@ -89,13 +67,11 @@ def main(job_path,running=blocking_processes,sleep=time.sleep,notify=True,launch
         root=Path(job['payload']);verify_payload(root,job['version'])
         target=Path(job['install_dir']);previous=json.loads((target/'reatoon-install.json').read_text())
         if previous['version']!=job['previous_version']:raise RuntimeError('설치 버전이 다른 설치 작업으로 변경되었습니다. 업데이트를 다시 확인하세요.')
-        if job_path.with_name('cancel').exists():report('cancelled');return
         report('installing')
         spec=importlib.util.spec_from_file_location('reapencil_update_installer',root/'tools/install.py')
         installer=importlib.util.module_from_spec(spec);spec.loader.exec_module(installer)
         for attempt in range(4):
             try:
-                if job_path.with_name('cancel').exists():report('cancelled');return
                 installer.install(modules_dir=job['modules_dir'],install_dir=target)
                 break
             except PermissionError:

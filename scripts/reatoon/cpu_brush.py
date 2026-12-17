@@ -144,7 +144,7 @@ def _clip_packed_depth(packed, camera, ss, brush_margin=False):
         if not keep.any():
             continue
         clipped = dict(part, count=int(keep.sum()))
-        for key in ('points', 'flags', 'vertex_ids', 'profile_u', 'mapped_widths', 'mapped_colors', 'map_caps', 'edge_ids'):
+        for key in ('points', 'flags', 'vertex_ids', 'profile_u', 'mapped_widths', 'mapped_colors', 'map_caps'):
             if key in part:
                 clipped[key] = part[key][keep] if not keep.all() else part[key]
         if 'map_uvs' in part:
@@ -183,10 +183,7 @@ def _clip_packed_depth(packed, camera, ss, brush_margin=False):
         style = part['settings']
         reduction = style.get('width_depth_reduction')
         scale = max(1., *reduction[2:]) if reduction else 1.
-        if style.get('width_variation'):
-            scale *= 1.+min(.95,max(0.,float(style['width_variation'])))
-        width = np.max(clipped['mapped_widths']) if 'mapped_widths' in clipped else float(style['line_width'])
-        pad = width*ss*scale/2+2
+        pad = float(style['line_width'])*ss*scale/2+2
         if brush_margin:
             pad += ss*(2*float(style.get('pattern_amplitude',3.)) + float(style.get('pattern_period',20.))
                        + float(style['line_width'])*style.get('brush_width_scale',1.)
@@ -196,7 +193,7 @@ def _clip_packed_depth(packed, camera, ss, brush_margin=False):
         if not on_screen.any():
             continue
         if not on_screen.all():
-            for key in ('points', 'flags', 'vertex_ids', 'profile_u', 'mapped_widths', 'mapped_colors', 'map_caps', 'edge_ids'):
+            for key in ('points', 'flags', 'vertex_ids', 'profile_u', 'mapped_widths', 'mapped_colors', 'map_caps'):
                 if key in clipped:
                     clipped[key] = clipped[key][on_screen]
             if 'map_uvs' in clipped:clipped['map_uvs']={k:v[on_screen] for k,v in clipped['map_uvs'].items()}

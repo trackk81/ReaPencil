@@ -62,10 +62,8 @@ def dropped_node(messages):
 def validate_texture(texture):
     maya_brush_maps.binding(texture,cmds)
     # Reject spatial maps here, before replacing a working connection.
-    for node in maya_brush_maps.sources(texture,cmds):
+    for node in cmds.listHistory(texture,pruneDagObjects=True) or [texture]:
         kind=cmds.nodeType(node)
-        if kind=='file' and cmds.attributeQuery('uvTilingMode',node=node,exists=True) and cmds.getAttr(node+'.uvTilingMode'):
-            raise ValueError(tr('UDIM brush maps are not supported.'))
         if kind in ('projection','place3dTexture') or cmds.getClassification(kind,satisfies='texture/3d'):
             raise ValueError(tr('Brush maps support UV-based Maya 2D textures; 3D and projection maps are not supported.'))
 

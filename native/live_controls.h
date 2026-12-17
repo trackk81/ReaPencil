@@ -13,6 +13,13 @@ static std::vector<std::wstring> cameraNames;
 static Path sessionDir;
 static double displayFps=0;
 static std::wstring statusText=L"Loading";
+struct CompileOverlayState {
+    bool active=false;
+    uint32_t done=0,total=0,threads=0,tick=0;
+    long long elapsedSec=0;
+    std::wstring currentShader;
+};
+static CompileOverlayState compileOverlay{};
 struct BarLayout {
     int bw,shadeW,camW,aspectW,settingsW,renderW;
     int lineX,shadeX,camX,aspectX,settingsX,renderX;
@@ -102,6 +109,66 @@ static void drawBar(HWND parent,HDC dc){
     BitBlt(dc,0,y,w,barHeight,mem,0,0,SRCCOPY);
     SelectObject(mem,oldFont);DeleteObject(font);SelectObject(mem,old);
     DeleteObject(bitmap);DeleteDC(mem);
+}
+static void drawCompileOverlay(HWND parent,HDC dc){
+    if(!compileOverlay.active)return;
+    RECT rc;GetClientRect(parent,&rc);
+    int w=rc.right,h=rc.bottom-barHeight;
+    if(w<1||h<1)return;
+    HDC mem=CreateCompatibleDC(dc);
+    HBITMAP bmp=CreateCompatibleBitmap(dc,w,h);
+    auto oldBmp=SelectObject(mem,bmp);
+    SetBkMode(mem,TRANSPARENT);
+    auto fill=[&](int l,int t,int r,int b,COLORREF c){
+        RECT rr{l,t,r,b};auto br=CreateSolidBrush(c);FillRect(mem,&rr,br);DeleteObject(br);
+    };
+    fill(0,0,w,h,RGB(18,21,26));
+    int cardW=std::min(w-48,540),cardH=std::min(h-36,220);
+    int cx=(w-cardW)/2,cy=(h-cardH)/2;
+    fill(cx-1,cy-1,cx+cardW+1,cy+cardH+1,RGB(56,64,78));
+    fill(cx,cy,cx+cardW,cy+cardH,RGB(28,31,38));
+    auto mkFont=[&](int sz,int wt){
+        return CreateFontW(-sz,0,0,0,wt,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Malgun Gothic");
+    };
+    HFONT fTitle=mkFont(20,FW_BOLD),fBody=mkFont(14,FW_SEMIBOLD),fSub=mkFont(12,FW_NORMAL);
+    auto drawTxt=[&](HFONT f,const std::wstring& s,int l,int t,int r,int b,COLORREF c,UINT fl=DT_CENTER){
+        auto of=SelectObject(mem,f);SetTextColor(mem,c);
+        RECT rr{l,t,r,b};DrawTextW(mem,s.c_str(),-1,&rr,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX|fl);
+        SelectObject(mem,of);
+    };
+    const COLORREF white=RGB(239,243,248),gray=RGB(157,168,182),muted=RGB(115,126,142),mint=RGB(77,226,181);
+    const wchar_t* dots[]={L".",L"..",L"..."};
+    std::wstring heading=std::wstring(L"DX12 셰이더 컴파일 중")+dots[(compileOverlay.tick/4u)%3u];
+    drawTxt(fTitle,heading,cx+24,cy+22,cx+cardW-24,cy+52,white);
+    drawTxt(fSub,L"최초 설치·업데이트 후 1회만 진행되며 완료 후 캐시로 즉시 실행됩니다.",cx+24,cy+54,cx+cardW-24,cy+76,gray);
+    int barL=cx+36,barR=cx+cardW-36,barT=cy+92,barB=cy+108,barW=std::max(1,barR-barL);
+    fill(barL,barT,barR,barB,RGB(48,54,66));
+    uint32_t tot=compileOverlay.total,dn=std::min(compileOverlay.done,tot);
+    int pct=tot>0u?int((dn*100u)/tot):0;
+    int fillW=tot>0u?int((int64_t(barW)*dn)/tot):0;
+    if(fillW>0)fill(barL,barT,barL+fillW,barB,mint);
+    int remW=barW-fillW;
+    if(remW>8){
+        int pulseW=std::min(remW,std::max(36,barW/6));
+        int span=std::max(1,remW-pulseW+1);
+        int off=int((compileOverlay.tick*10u)%uint32_t(span));
+        fill(barL+fillW+off,barT,barL+fillW+off+pulseW,barB,RGB(46,138,118));
+    }
+    std::wstring stat;
+    if(tot>0u){
+        stat=std::to_wstring(dn)+L" / "+std::to_wstring(tot)+L"  ("+std::to_wstring(pct)+L"%)";
+        if(compileOverlay.threads>0u)stat+=L"   •   멀티스레드 "+std::to_wstring(compileOverlay.threads)+L"개";
+    }else{
+        stat=L"DX12 디바이스 초기화 중";
+    }
+    stat+=L"   •   "+std::to_wstring(compileOverlay.elapsedSec)+L"초";
+    drawTxt(fBody,stat,cx+24,cy+118,cx+cardW-24,cy+144,mint);
+    std::wstring shLine=compileOverlay.currentShader.empty()?L"파이프라인 준비 중...":(L"현재 컴파일: "+compileOverlay.currentShader);
+    drawTxt(fSub,shLine,cx+24,cy+146,cx+cardW-24,cy+168,white);
+    drawTxt(fSub,L"Esc 키를 누르면 취소합니다",cx+24,cy+cardH-32,cx+cardW-24,cy+cardH-12,muted);
+    DeleteObject(fTitle);DeleteObject(fBody);DeleteObject(fSub);
+    BitBlt(dc,0,0,w,h,mem,0,0,SRCCOPY);
+    SelectObject(mem,oldBmp);DeleteObject(bmp);DeleteDC(mem);
 }
 static void paintBar(HWND hwnd){
     RECT r;GetClientRect(hwnd,&r);r.top=r.bottom-barHeight;

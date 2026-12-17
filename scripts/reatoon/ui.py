@@ -58,25 +58,6 @@ def install_menu(_attempt=0):
     cmds.menuItem(label=tr("Open Line Window"), command=lambda *_: show())
     from . import post_process, live_viewer
     cmds.menuItem(label="라이브 뷰어", command=lambda *_: _safe(live_viewer.show))
-    from . import osl_render, osl_preview, osl_gpu, direct_settings
-    cmds.menuItem(label=tr("Allow legacy texture baking for unsupported Maya nodes"),
-                  checkBox=direct_settings.allow_bake(),
-                  command=lambda state, *_: _safe(lambda: direct_settings.configure(state)))
-    cmds.menuItem(label=tr("OSL Materials"), subMenu=True)
-    cmds.menuItem(label=tr("Run compatible OSL on GPU"), checkBox=osl_gpu.enabled(),
-                  command=lambda state, *_: _safe(lambda: osl_gpu.configure(state)))
-    cmds.menuItem(label=tr("OSL execution paths"), command=lambda *_: _safe(osl_gpu.show_paths))
-    cmds.menuItem(label=tr("Automatic Arnold OSL baking"), checkBox=osl_preview.enabled(),
-                  command=lambda state, *_: _safe(lambda: osl_preview.configure(active=state)))
-    cmds.menuItem(label=tr("Rebuild OSL textures"), command=lambda *_: _safe(osl_preview.rebuild))
-    cmds.menuItem(label=tr("Full scene in Arnold IPR"), command=osl_render.preview)
-    cmds.menuItem(divider=True, dividerLabel=tr("OSL texture size"))
-    cmds.radioMenuItemCollection()
-    size = osl_preview.resolution()
-    for side in (256, 512, 1024, 2048):
-        cmds.menuItem(label=f"{side} × {side}", radioButton=(size == side),
-                      command=lambda *_, value=side: _safe(lambda: osl_preview.configure(side=value)))
-    cmds.setParent(MENU, menu=True)
     cmds.menuItem(label=tr("Post-Processing…"), command=lambda *_: _safe(post_process.show))
     from . import menu_actions
     cmds.menuItem(label=tr("Pencil+ 장면 가져오기 / 이전"),command=lambda *_:_safe(menu_actions.import_pencil_scene))

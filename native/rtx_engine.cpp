@@ -2,12 +2,10 @@
 #define NOMINMAX
 #endif
 #include "rtx_engine.h"
-#include "rtx_pipeline.h"
 #include "fsr_backend.h"
 #include "xess_upscaler.h"
 
 #include <windows.h>
-#include "shader_progress.h"
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -78,10 +76,10 @@ namespace {
 constexpr uint32_t kMaxBindlessTextures = 2048;
 constexpr uint32_t kMaxLights = 256;
 constexpr uint32_t kMaxLightLinkObjs = 32768;
-// Packed triangle records reserve 16 low bits for material IDs 0..65535.
-constexpr uint32_t kMaxRtxMaterials = 1u << 16;
+constexpr uint32_t kMaxToonData = 4096;
 constexpr uint32_t kLightLinkWordsPerObj = kMaxLights / 32u; // 8 uint32s = 256 bits per object
 constexpr uint32_t kMaxLightBlockers = 64;
+constexpr uint32_t kMaxProjLayers = 512;
 // Descriptor layout inside shader-visible CBV/SRV/UAV heap:
 //   [0]  SRV: TLAS (t0)
 //   [1]  SRV: gVertices (t1)
@@ -2634,8 +2632,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
         ID3D12CommandAllocator* alloc,
         ID3D12GraphicsCommandList* cmdList,
         ID3D12CommandQueue* queue,
-        ID3D12Fence* interopFence,
+        ID3D12Fence* waitFence,
         uint64_t waitInteropVal,
+        ID3D12Fence* signalFence,
         uint64_t signalInteropVal,
         ID3D12Resource* colorSrcTex,
         D3D12_RESOURCE_STATES colorSrcState,
@@ -3009,12 +3008,12 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
         cmdList->Close();
         ID3D12CommandList* lists[] = { cmdList };
-        if (waitInteropVal > 0 && interopFence) {
-            queue->Wait(interopFence, waitInteropVal);
+        if (waitInteropVal > 0 && waitFence) {
+            queue->Wait(waitFence, waitInteropVal);
         }
         queue->ExecuteCommandLists(1, lists);
-        if (signalInteropVal > 0 && interopFence) {
-            queue->Signal(interopFence, signalInteropVal);
+        if (signalInteropVal > 0 && signalFence) {
+            queue->Signal(signalFence, signalInteropVal);
         }
 
         if (computeExtMvec) {
@@ -3099,7 +3098,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         lastGeneratedCount = 0;
         return false;
     }
-    bool evaluateMultiFrameZeroCopy(ID3D12Device*, ID3D12CommandAllocator*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, ID3D12Fence*, uint64_t, uint64_t, ID3D12Resource*, D3D12_RESOURCE_STATES, uint32_t, uint32_t, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource* const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const RtxFrameParams&, float, float, uint32_t, bool, bool, uint32_t& outGenCount, ID3D12Resource* = nullptr, ID3D12Resource* = nullptr, uint32_t = 0u, uint32_t = 0u) {
+    bool evaluateMultiFrameZeroCopy(ID3D12Device*, ID3D12CommandAllocator*, ID3D12GraphicsCommandList*, ID3D12CommandQueue*, ID3D12Fence*, uint64_t, ID3D12Fence*, uint64_t, ID3D12Resource*, D3D12_RESOURCE_STATES, uint32_t, uint32_t, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource*, D3D12_RESOURCE_STATES, ID3D12Resource* const*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const RtxFrameParams&, float, float, uint32_t, bool, bool, uint32_t& outGenCount, ID3D12Resource* = nullptr, ID3D12Resource* = nullptr, uint32_t = 0u, uint32_t = 0u) {
         outGenCount = 0u;
         lastGeneratedCount = 0u;
         return false;
@@ -3143,83 +3142,6 @@ struct RtxEngine::Impl {
 
     ComPtr<ID3D12RootSignature> ptRootSig;
     ComPtr<ID3D12PipelineState> ptPso;
-    PathFeatures features;
-    pipeline::Cache pipelineCache;
-    using Program=PathProgram;
-    Program current=Program::Count, queued=Program::Count;
-    std::array<pipeline::Result,size_t(Program::Count)> programs{};
-    std::future<pipeline::Result> compiling;
-    std::string pipelineStatus;
-    // Worker owns all its inputs. No scene, command list, or mutable engine
-    // state is touched by the driver compilation thread.
-    void queueProgram(Program program) {
-        if(!ptRootSig) {queued=program;return;}
-        if(programs[size_t(program)].state || compiling.valid())return;
-        auto job=[dev=device,root=ptRootSig,cache=pipelineCache,dir=cachedShaderDir,program]() {
-            using Clock=std::chrono::steady_clock;
-            auto start=Clock::now();
-            pipeline::Result result;
-            for(auto p:{program,Program::Full}) {
-                std::vector<uint8_t> bytes;
-                const auto name=programName(p);
-                if(readBinaryFile(dir+"/rtx_"+name+".dxil",bytes)) {
-                    result=pipeline::make(dev.Get(),root.Get(),bytes,cache,name);
-                    if(result.state) {
-                        auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start).count();
-                        result.status=std::string(name)+" "+result.status+" "+std::to_string(ms)+"ms";
-                        break;
-                    }
-                }
-                if(p==Program::Full)break;
-            }
-            return result;
-        };
-        queued=program;
-        try { compiling=std::async(std::launch::async,job); }
-        catch(const std::system_error&) { programs[size_t(program)]=job(); queued=Program::Count; }
-    }
-    PathLighting lighting;
-    void anticipate(const std::vector<RtxMaterial>& mats,const std::vector<RtxWorldProjLayer>& layers,PathLighting lights) {
-        lighting=lights;
-        PathFeatures plan;
-        plan.materials(mats);
-        plan.layers(layers.data(),layers.size());
-        bool transparent=false;
-        for(auto& m:mats)if(m.opacity<.995f || m.opacityTexIdx>=0 || m.transmission>.02f) {
-            transparent=true;break;
-        }
-        queueProgram(plan.select(transparent,lighting));
-    }
-    Program requiredProgram() const {return features.select(hasAnyNonOpaqueOrTrans,lighting);}
-    bool activateProgram() {
-        auto desired=requiredProgram();
-        if(desired==current && ptPso)return true;
-        auto& slot=programs[size_t(desired)];
-        auto finish=[&]() {
-            auto key=queued;
-            queued=Program::Count;
-            if(key!=Program::Count) programs[size_t(key)]=compiling.get();
-        };
-        try {
-            bool resident=bool(slot.state);
-            if(!resident) {
-                if(compiling.valid() && queued!=desired)finish();
-                queueProgram(desired);
-                if(compiling.valid())finish();
-            }
-            if(!slot.state) {
-                err=std::string("Path tracer unavailable: ")+programName(desired);
-                return false;
-            }
-            if(dx12InFlight)waitGpu();
-            ptPso=slot.state;
-            current=desired;
-            pipelineStatus=resident?std::string(programName(desired))+" resident":slot.status;
-            return true;
-        } catch(const std::exception& e) {
-            err=std::string("Path tracer initialization: ")+e.what();return false;
-        }
-    }
     // Optional single-sample GPU wavefront path. The normal PT root
     // signature and progressive editor pipeline remain independent.
     struct Wavefront {
@@ -3241,24 +3163,258 @@ struct RtxEngine::Impl {
         bool valid=false, failed=false;
     } wave;
 
+    struct PsoCompileJob {
+        std::string label;
+        std::string path;
+        ID3D12RootSignature* rootSig = nullptr;
+        ComPtr<ID3D12PipelineState>* dst = nullptr;
+        std::vector<uint8_t> preloadedDxil;
+        bool optional = false;
+        bool ok = false;
+    };
+
+    std::atomic<bool> compileActive{ false };
+    std::atomic<uint32_t> compileDone{ 0 };
+    std::atomic<uint32_t> compileTotal{ 0 };
+    std::atomic<uint32_t> compileThreads{ 0 };
+    mutable std::mutex compileStageMutex;
+    std::string compileStageName;
+
+    RtxCompileProgress getCompileProgress() const {
+        RtxCompileProgress p;
+        p.active = compileActive.load(std::memory_order_acquire);
+        p.done = compileDone.load(std::memory_order_acquire);
+        p.total = compileTotal.load(std::memory_order_acquire);
+        p.threads = compileThreads.load(std::memory_order_acquire);
+        std::lock_guard<std::mutex> lk(compileStageMutex);
+        p.currentShader = compileStageName;
+        return p;
+    }
+
+    static std::wstring getPsoCacheDir() {
+        wchar_t base[MAX_PATH] = {};
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) return {};
+        std::wstring d1 = std::wstring(base, n) + L"\\ReaPencil";
+        CreateDirectoryW(d1.c_str(), nullptr);
+        std::wstring d2 = d1 + L"\\pso_cache";
+        CreateDirectoryW(d2.c_str(), nullptr);
+        return d2;
+    }
+
+    static uint64_t hashPsoKey(const uint8_t* bytes, size_t len, const std::string& label, uint32_t vendorId, uint32_t deviceId) {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](const void* p, size_t n) {
+            const uint8_t* u = static_cast<const uint8_t*>(p);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= static_cast<uint64_t>(u[i]);
+                h *= 1099511628211ULL;
+            }
+        };
+        mix(bytes, len);
+        mix(label.data(), label.size());
+        mix(&vendorId, sizeof(vendorId));
+        mix(&deviceId, sizeof(deviceId));
+        return h;
+    }
+
+    static bool readWideFile(const std::wstring& path, std::vector<uint8_t>& out, size_t maxBytes = 64u * 1024u * 1024u) {
+        out.clear();
+        HANDLE fh = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (fh == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER sz = {};
+        bool ok = false;
+        if (GetFileSizeEx(fh, &sz) && sz.QuadPart > 0 && static_cast<uint64_t>(sz.QuadPart) <= maxBytes) {
+            out.resize(static_cast<size_t>(sz.QuadPart));
+            size_t off = 0;
+            ok = true;
+            while (off < out.size()) {
+                DWORD chunk = static_cast<DWORD>(std::min<size_t>(out.size() - off, 1u << 24));
+                DWORD got = 0;
+                if (!ReadFile(fh, out.data() + off, chunk, &got, nullptr) || got == 0) {
+                    ok = false;
+                    break;
+                }
+                off += got;
+            }
+        }
+        CloseHandle(fh);
+        if (!ok) out.clear();
+        return ok;
+    }
+
+    static void writeWideFileAtomic(const std::wstring& path, const void* data, size_t len) {
+        if (!data || len == 0 || path.empty()) return;
+        wchar_t suffix[64];
+        swprintf_s(suffix, L".tmp.%lu.%lu", GetCurrentProcessId(), GetCurrentThreadId());
+        std::wstring tmpPath = path + suffix;
+        HANDLE fh = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (fh == INVALID_HANDLE_VALUE) return;
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        size_t off = 0;
+        bool ok = true;
+        while (off < len) {
+            DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - off, 1u << 24));
+            DWORD wrote = 0;
+            if (!WriteFile(fh, p + off, chunk, &wrote, nullptr) || wrote != chunk) {
+                ok = false;
+                break;
+            }
+            off += wrote;
+        }
+        CloseHandle(fh);
+        if (ok) {
+            if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                DeleteFileW(tmpPath.c_str());
+            }
+        } else {
+            DeleteFileW(tmpPath.c_str());
+        }
+    }
+
+    void compilePsoBatch(std::vector<PsoCompileJob>& jobs) {
+        if (jobs.empty() || !device) return;
+        const uint32_t total = static_cast<uint32_t>(jobs.size());
+        const uint32_t hw = std::max(1u, std::thread::hardware_concurrency());
+        const uint32_t workers = std::min<uint32_t>(total, std::clamp(hw, 2u, 8u));
+        const std::wstring cacheDir = getPsoCacheDir();
+
+        std::vector<uint8_t> inFlight(jobs.size(), 0u);
+        auto refreshStage = [&]() {
+            std::string picked;
+            for (size_t i = 0; i < jobs.size(); ++i) {
+                if (inFlight[i]) {
+                    picked = jobs[i].label;
+                    break;
+                }
+            }
+            if (!picked.empty()) {
+                compileStageName = picked;
+            }
+        };
+
+        compileDone.store(0u, std::memory_order_release);
+        compileTotal.store(total, std::memory_order_release);
+        compileThreads.store(workers, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(compileStageMutex);
+            compileStageName = jobs[0].label;
+        }
+        compileActive.store(true, std::memory_order_release);
+
+        std::atomic<size_t> nextIdx{ 0u };
+        auto workerFn = [&]() {
+            for (;;) {
+                const size_t idx = nextIdx.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= jobs.size()) break;
+                auto& job = jobs[idx];
+                {
+                    std::lock_guard<std::mutex> lk(compileStageMutex);
+                    inFlight[idx] = 1u;
+                    refreshStage();
+                }
+                std::vector<uint8_t> localDxil;
+                const uint8_t* bytes = nullptr;
+                size_t byteLen = 0;
+                if (!job.preloadedDxil.empty()) {
+                    bytes = job.preloadedDxil.data();
+                    byteLen = job.preloadedDxil.size();
+                } else if (!job.path.empty() && readBinaryFile(job.path, localDxil) && !localDxil.empty()) {
+                    bytes = localDxil.data();
+                    byteLen = localDxil.size();
+                }
+                if (bytes && byteLen > 0 && job.rootSig && job.dst) {
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
+                    desc.pRootSignature = job.rootSig;
+                    desc.CS.pShaderBytecode = bytes;
+                    desc.CS.BytecodeLength = byteLen;
+
+                    std::wstring cachePath;
+                    std::vector<uint8_t> cachedBlob;
+                    if (!cacheDir.empty()) {
+                        const uint64_t kh = hashPsoKey(bytes, byteLen, job.label, gpuInfo.vendorId, gpuInfo.deviceId);
+                        wchar_t fname[192];
+                        std::wstring wlabel(job.label.begin(), job.label.end());
+                        swprintf_s(fname, L"%ls_%04x_%04x_%016llx.pso",
+                            wlabel.c_str(), gpuInfo.vendorId, gpuInfo.deviceId, static_cast<unsigned long long>(kh));
+                        cachePath = cacheDir + L"\\" + fname;
+                        readWideFile(cachePath, cachedBlob);
+                    }
+
+                    ComPtr<ID3D12PipelineState> built;
+                    bool cacheHit = false;
+                    if (!cachedBlob.empty()) {
+                        desc.CachedPSO.pCachedBlob = cachedBlob.data();
+                        desc.CachedPSO.CachedBlobSizeInBytes = cachedBlob.size();
+                        if (SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&built)))) {
+                            cacheHit = true;
+                        } else {
+                            desc.CachedPSO.pCachedBlob = nullptr;
+                            desc.CachedPSO.CachedBlobSizeInBytes = 0;
+                            built.Reset();
+                        }
+                    }
+                    if (!cacheHit && SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&built)))) {
+                        if (!cachePath.empty()) {
+                            ComPtr<ID3DBlob> blob;
+                            if (SUCCEEDED(built->GetCachedBlob(&blob)) && blob && blob->GetBufferSize() > 0) {
+                                writeWideFileAtomic(cachePath, blob->GetBufferPointer(), blob->GetBufferSize());
+                            }
+                        }
+                    }
+                    if (built) {
+                        *job.dst = std::move(built);
+                        job.ok = true;
+                    }
+                }
+                compileDone.fetch_add(1u, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(compileStageMutex);
+                    inFlight[idx] = 0u;
+                    refreshStage();
+                }
+            }
+        };
+
+        std::vector<std::thread> pool;
+        pool.reserve(workers > 1u ? workers - 1u : 0u);
+        for (uint32_t t = 1u; t < workers; ++t) {
+            pool.emplace_back(workerFn);
+        }
+        workerFn();
+        for (auto& th : pool) {
+            if (th.joinable()) th.join();
+        }
+        compileActive.store(false, std::memory_order_release);
+    }
+
+    static constexpr const char* kWaveStageNames[12] = {
+        "Generate","Intersect","Shade","Light","Resolve","Schedule",
+        "Volume","Shadow","Scatter","Subsurface","GroupPaths","VolumeUniform"
+    };
+
     bool prepareWave(uint32_t pixels) {
         if (!wave.root || wave.failed || !pixels || pixels>65535u*64u) return false;
         if (!wave.pso[0]) {
-            ShaderProgress progress(ShaderProgress::Task::Wavefront);
-            std::vector<uint8_t> ptDxil;
-            D3D12_COMPUTE_PIPELINE_STATE_DESC ptPsoDesc{};
-            const char* stages[]={"Generate","Intersect","Shade","Light","Resolve","Schedule",
-                                  "Volume","Shadow","Scatter","Subsurface","GroupPaths","VolumeUniform"};
-            for(unsigned i=0;i<12 && !wave.failed;++i){
-                progress.step(i);
-                const bool optional=i==11;
-                if(!readBinaryFile(cachedShaderDir+"/wave"+stages[i]+".dxil",ptDxil)){
-                    if(optional) continue;
-                    wave.failed=true;break;
+            static constexpr unsigned kOrder[12] = {2,3,6,11,8,9,7,1,0,4,5,10};
+            std::vector<PsoCompileJob> wJobs;
+            wJobs.reserve(12);
+            for (unsigned idx : kOrder) {
+                PsoCompileJob j;
+                j.label = std::string("wave") + kWaveStageNames[idx];
+                j.path = cachedShaderDir + "/wave" + kWaveStageNames[idx] + ".dxil";
+                j.rootSig = wave.root.Get();
+                j.dst = &wave.pso[idx];
+                j.optional = (idx == 11u);
+                wJobs.push_back(std::move(j));
+            }
+            compilePsoBatch(wJobs);
+            for (const auto& j : wJobs) {
+                if (!j.optional && !j.ok) {
+                    wave.failed = true;
+                    break;
                 }
-                ptPsoDesc.pRootSignature=wave.root.Get();
-                ptPsoDesc.CS={ptDxil.data(),ptDxil.size()};
-                wave.failed=FAILED(device->CreateComputePipelineState(&ptPsoDesc,IID_PPV_ARGS(&wave.pso[i]))) && !optional;
             }
             if (wave.failed) return false;
         }
@@ -3272,8 +3428,7 @@ struct RtxEngine::Impl {
             mem.CurrentUsage + uint64_t(pixels)*1536 + (2048ull<<20) > mem.Budget) return false;
         // Six single-entry queues + up to nine direct-light rays per
         // pixel. ShadowWork is 44 bytes. Keep the ten-word header separate.
-        // Buffer 1 is SurfaceHit, including secondary-UV differentials.
-        constexpr uint64_t bytes[] = {496,120,208,15*4,256,9*44};
+        constexpr uint64_t bytes[] = {496,112,208,15*4,256,9*44};
         auto heap=makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
         for (unsigned i=0;i<6;++i) {
             auto desc=makeBufferDesc(bytes[i]*pixels+64,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -3451,20 +3606,10 @@ struct RtxEngine::Impl {
     uint8_t* lightLinkBufPtr = nullptr;
     ComPtr<ID3D12Resource> lightBlockerBuf;
     uint8_t* lightBlockerBufPtr = nullptr;
-    struct MaterialTable {
-        ComPtr<ID3D12Resource> buffer;
-        uint8_t* mapped = nullptr;
-        uint32_t capacity = 0;
-        uint32_t rows = 0;
-
-        void reset() {
-            if (mapped) buffer->Unmap(0, nullptr);
-            buffer.Reset();
-            mapped = nullptr;
-            capacity = rows = 0;
-        }
-    };
-    MaterialTable projLayers, toonData;
+    ComPtr<ID3D12Resource> projLayerBuf;
+    uint8_t* projLayerBufPtr = nullptr;
+    ComPtr<ID3D12Resource> toonDataBuf;
+    uint8_t* toonDataBufPtr = nullptr;
     ComPtr<ID3D12Resource> meshLightTriBuf;
     uint8_t* meshLightTriBufPtr = nullptr;
     uint32_t meshLightTriCap = 0;
@@ -3690,7 +3835,7 @@ struct RtxEngine::Impl {
     OidnBackend oidn;
     std::string cachedShaderDir;
     bool oidnInitTried = false;
-    std::atomic<bool> oidnAuxDirty{true};
+    bool oidnAuxDirty = true;
     uint32_t nextCpuOidnTarget = 16u;
 
     // Detected DXR GPU info (model name, vendor/device ID, RTX series, FG HW cap)
@@ -3732,9 +3877,7 @@ struct RtxEngine::Impl {
     float compDepthJitterY = 0.0f;
 
     // Accumulation state
-    // Maya polls the sample count and can invalidate accumulation while
-    // the background renderer is finishing a previous light state.
-    std::atomic<uint32_t> sampleIdx{0};
+    uint32_t sampleIdx = 0;
     float lastViewProj[16] = {};
     float lastSkyTint[3] = {};
     float lastSkyInt = -1.0f;
@@ -3770,6 +3913,7 @@ struct RtxEngine::Impl {
         uint32_t h = 0;
         DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
         uint64_t generation = 0;
+        std::atomic<uint64_t> lastGlReadFenceVal{0};
 
         void reset() {
             if (ntHandle) {
@@ -3782,6 +3926,7 @@ struct RtxEngine::Impl {
             h = 0;
             fmt = DXGI_FORMAT_UNKNOWN;
             generation = 0;
+            lastGlReadFenceVal.store(0ull, std::memory_order_release);
         }
         RtxSharedTexExport toExport() const {
             RtxSharedTexExport ex;
@@ -3804,11 +3949,21 @@ struct RtxEngine::Impl {
     int interopVolNext = 0;
     uint64_t interopTexGenCounter = 0;
 
+    // Two strictly unidirectional shared fences prevent out-of-order timeline
+    // signals and cross-API GPU deadlocks when DX12 async worker and OpenGL overlap:
+    //   interopFence (DX12 -> GL): signaled ONLY by DX12, waited on ONLY by OpenGL.
+    //   glToDxFence  (GL -> DX12): signaled ONLY by OpenGL, waited on ONLY by DX12.
     ComPtr<ID3D12Fence> interopFence;
     HANDLE interopFenceHandle = nullptr;
     HANDLE interopFenceEvent = nullptr;
     uint64_t interopFenceGen = 0;
     std::atomic<uint64_t> interopFenceVal{0};
+
+    ComPtr<ID3D12Fence> glToDxFence;
+    HANDLE glToDxFenceHandle = nullptr;
+    HANDLE glToDxFenceEvent = nullptr;
+    uint64_t glToDxFenceGen = 0;
+    std::atomic<uint64_t> glToDxFenceVal{0};
     std::atomic<uint64_t> pendingGlInteropFenceVal{0};
     bool interopFailed = false;
     bool fgInteropFailed = false;
@@ -3854,37 +4009,52 @@ struct RtxEngine::Impl {
 
     void waitInteropGlDone() {
         const uint64_t target = pendingGlInteropFenceVal.load(std::memory_order_acquire);
-        if (!interopFence || !interopFenceEvent || target == 0) return;
-        if (interopFence->GetCompletedValue() < target) {
-            interopFence->SetEventOnCompletion(target, interopFenceEvent);
-            WaitForSingleObject(interopFenceEvent, 1500);
+        if (!glToDxFence || !glToDxFenceEvent || target == 0) return;
+        if (glToDxFence->GetCompletedValue() < target) {
+            glToDxFence->SetEventOnCompletion(target, glToDxFenceEvent);
+            WaitForSingleObject(glToDxFenceEvent, 1500);
         }
     }
 
     bool ensureInteropFence() {
         if (interopFailed || !device) return false;
-        if (interopFence && interopFenceHandle && interopFenceEvent) return true;
-        ComPtr<ID3D12Fence> f;
-        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&f)))) {
+        if (interopFence && interopFenceHandle && interopFenceEvent &&
+            glToDxFence && glToDxFenceHandle && glToDxFenceEvent) return true;
+        ComPtr<ID3D12Fence> fDx, fGl;
+        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fDx))) ||
+            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fGl)))) {
             interopFailed = true;
             return false;
         }
-        HANDLE h = nullptr;
-        if (FAILED(device->CreateSharedHandle(f.Get(), nullptr, GENERIC_ALL, nullptr, &h)) || !h) {
+        HANDLE hDx = nullptr, hGl = nullptr;
+        if (FAILED(device->CreateSharedHandle(fDx.Get(), nullptr, GENERIC_ALL, nullptr, &hDx)) || !hDx ||
+            FAILED(device->CreateSharedHandle(fGl.Get(), nullptr, GENERIC_ALL, nullptr, &hGl)) || !hGl) {
+            if (hDx) CloseHandle(hDx);
+            if (hGl) CloseHandle(hGl);
             interopFailed = true;
             return false;
         }
-        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!ev) {
-            CloseHandle(h);
+        HANDLE evDx = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        HANDLE evGl = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!evDx || !evGl) {
+            if (evDx) CloseHandle(evDx);
+            if (evGl) CloseHandle(evGl);
+            CloseHandle(hDx);
+            CloseHandle(hGl);
             interopFailed = true;
             return false;
         }
-        interopFence = f;
-        interopFenceHandle = h;
-        interopFenceEvent = ev;
+        interopFence = fDx;
+        interopFenceHandle = hDx;
+        interopFenceEvent = evDx;
         interopFenceGen = ++interopTexGenCounter;
         interopFenceVal.store(0, std::memory_order_release);
+
+        glToDxFence = fGl;
+        glToDxFenceHandle = hGl;
+        glToDxFenceEvent = evGl;
+        glToDxFenceGen = ++interopTexGenCounter;
+        glToDxFenceVal.store(0, std::memory_order_release);
         pendingGlInteropFenceVal.store(0, std::memory_order_release);
         return true;
     }
@@ -4013,6 +4183,11 @@ struct RtxEngine::Impl {
         interopFence.Reset();
         interopFenceGen = 0;
         interopFenceVal.store(0, std::memory_order_release);
+        if (glToDxFenceHandle) { CloseHandle(glToDxFenceHandle); glToDxFenceHandle = nullptr; }
+        if (glToDxFenceEvent) { CloseHandle(glToDxFenceEvent); glToDxFenceEvent = nullptr; }
+        glToDxFence.Reset();
+        glToDxFenceGen = 0;
+        glToDxFenceVal.store(0, std::memory_order_release);
         pendingGlInteropFenceVal.store(0, std::memory_order_release);
     }
 
@@ -4107,11 +4282,6 @@ struct RtxEngine::Impl {
         return true;
     }
 
-    // DX12 resource widths and CopyBufferRegion offsets are 64 bit. Our
-    // shader address math is unsigned 32 bit. Leave the last page unused,
-    // and let the adapter decide whether a large committed buffer fits.
-    static constexpr uint64_t kMaxBufBytes = kMaxRtxBufferBytes;
-
     void writeBufferSrv(uint32_t slot, ID3D12Resource* res, uint32_t count, uint32_t stride) {
         D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
         d.Format = DXGI_FORMAT_UNKNOWN;
@@ -4121,71 +4291,6 @@ struct RtxEngine::Impl {
         d.Buffer.NumElements = std::max(count, 1u);
         d.Buffer.StructureByteStride = stride;
         device->CreateShaderResourceView(res, &d, cpuHandle(slot));
-    }
-
-    bool mapUpload(size_t bytes, ComPtr<ID3D12Resource>& buffer, uint8_t*& mapped) {
-        D3D12_RANGE noRead = {0, 0};
-        void* ptr = nullptr;
-        if (!createUploadBuffer(nullptr, bytes, buffer) ||
-            FAILED(buffer->Map(0, &noRead, &ptr)) || !ptr) return false;
-        mapped = static_cast<uint8_t*>(ptr);
-        return true;
-    }
-
-    // Grow geometrically during interactive edits. If the optional room for
-    // future edits does not fit, retry once with the exact requested size.
-    template<class Allocate>
-    static bool growTable(uint32_t rows, uint32_t oldCapacity, uint32_t limit,
-                          uint32_t& capacity, Allocate allocate) {
-        capacity = std::min(limit, std::max({rows, 256u, oldCapacity + oldCapacity / 2u}));
-        if (allocate(capacity)) return true;
-        if (capacity == rows) return false;
-        capacity = rows;
-        return allocate(capacity);
-    }
-
-    // Both the direct and wavefront paths read these persistent upload SRVs.
-    // Wait before touching a live mapping or descriptor. Advertise only the
-    // submitted range, so removing rows cannot reveal stale data to the GPU.
-    template<class T>
-    bool setMaterialTable(MaterialTable& table, uint32_t slot, const char* name,
-                          const T* data, size_t count) {
-        constexpr uint32_t limit = std::is_same_v<T, RtxToonData> ? kMaxRtxMaterials
-                                                                : uint32_t(kMaxBufBytes / sizeof(T));
-        if (count > limit || (count && !data)) {
-            err = std::string("Invalid RTX ") + name + " upload (" +
-                  std::to_string(count) + " rows, limit " + std::to_string(limit) + ")";
-            return false;
-        }
-        if (!count && !table.rows && table.mapped) return true;
-        const uint32_t rows = static_cast<uint32_t>(count);
-        const bool replace = !table.mapped || rows > table.capacity;
-        if (dx12InFlight) waitGpu();
-        if (replace) {
-            ComPtr<ID3D12Resource> buffer;
-            uint8_t* mapped = nullptr;
-            uint32_t capacity;
-            if (!growTable(std::max(rows, 1u), table.capacity, limit, capacity, [&](uint32_t n) {
-                    buffer.Reset();
-                    return mapUpload(size_t(n) * sizeof(T), buffer, mapped);
-                })) {
-                err = std::string("Cannot allocate or map RTX ") + name +
-                      " buffer for " + std::to_string(count) + " rows";
-                return false;
-            }
-            table.reset();
-            table.buffer = std::move(buffer);
-            table.mapped = mapped;
-            table.capacity = capacity;
-        }
-        if (rows) std::memcpy(table.mapped, data, count * sizeof(T));
-        else std::memset(table.mapped, 0, sizeof(T)); // valid, neutral one-row SRV
-        if (replace || table.rows != rows)
-            writeBufferSrv(slot, table.buffer.Get(), rows, sizeof(T));
-        table.rows = rows;
-        playbackImages.clear();
-        playbackImageBytes = 0;
-        return true;
     }
 
     void writeTexture2DSrv(uint32_t slot, ID3D12Resource* res, DXGI_FORMAT fmt) {
@@ -4348,7 +4453,7 @@ struct RtxEngine::Impl {
         return true;
     }
 
-    bool init(const std::string& shaderDir, ShaderProgress& progress) {
+    bool init(const std::string& shaderDir) {
         if (available) return true;
         err.clear();
 
@@ -4441,13 +4546,13 @@ struct RtxEngine::Impl {
         if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&descHeap)))) { err = "CreateDescriptorHeap failed"; return false; }
         descSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-        progress.step(1);
         // Load precompiled DXIL shaders
-        std::vector<uint8_t> dnDxil;
-        std::string dnPath = shaderDir + "/rtx_denoise.dxil";
+        std::vector<uint8_t> ptDxil, dnDxil;
+        std::string ptPath = shaderDir + "\\rtx_pathtracer.dxil";
+        std::string dnPath = shaderDir + "\\rtx_denoise.dxil";
+        if (!readBinaryFile(ptPath, ptDxil)) { err = "Missing shader: " + ptPath; return false; }
         if (!readBinaryFile(dnPath, dnDxil)) { err = "Missing shader: " + dnPath; return false; }
 
-        progress.step(2);
         // Path tracer Root Signature:
         //   param 0: CBV b0 (FrameCB)
         //   param 1: DescriptorTable SRV t0..t8 (9)
@@ -4548,12 +4653,8 @@ struct RtxEngine::Impl {
             return false;
         }
 
-        cachedShaderDir=shaderDir;
-        pipelineCache.init(chosen.Get(),rsBlob.Get());
-        if(queued!=Program::Count)queueProgram(queued);
-
-        // Create the layout here. Delay the expensive driver compilation
-        // until the artist actually requests wavefront playback.
+        // Create wavefront root signature & indirect buffers up front so all PSOs
+        // (pathtracer + wavefront stages + denoise) can compile concurrently on CPU threads.
         {
             for(unsigned i=0;i<5;++i){
                 ptParams[5+i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -4600,7 +4701,6 @@ struct RtxEngine::Impl {
                     D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&wave.probe));
             }
         }
-        progress.step(3);
         // Denoise Root Signature:
         //   param 0: CBV b0
         //   param 1: SRV t0 (input)
@@ -4643,13 +4743,81 @@ struct RtxEngine::Impl {
         rsBlob.Reset(); errBlob.Reset();
         if (FAILED(fnSerializeRS(&dnRsDesc, &rsBlob, &errBlob))) { err = "Denoise RS serialize failed"; return false; }
         if (FAILED(device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&denoiseRootSig)))) { err = "CreateRootSignature(DN) failed"; return false; }
-        D3D12_COMPUTE_PIPELINE_STATE_DESC dnPsoDesc = {};
-        dnPsoDesc.pRootSignature = denoiseRootSig.Get();
-        dnPsoDesc.CS.pShaderBytecode = dnDxil.data();
-        dnPsoDesc.CS.BytecodeLength = dnDxil.size();
-        if (FAILED(device->CreateComputePipelineState(&dnPsoDesc, IID_PPV_ARGS(&denoisePso)))) { err = "CreateComputePipelineState(DN) failed"; return false; }
 
-        progress.step(4);
+        // Compile all DX12 compute PSOs in parallel (heaviest megakernel first so all
+        // wavefront & denoise shaders finish concurrently in its shadow).
+        {
+            std::vector<PsoCompileJob> jobs;
+            jobs.reserve(14);
+            {
+                PsoCompileJob ptJob;
+                ptJob.label = "rtx_pathtracer";
+                ptJob.rootSig = ptRootSig.Get();
+                ptJob.dst = &ptPso;
+                ptJob.preloadedDxil = std::move(ptDxil);
+                ptJob.optional = false;
+                jobs.push_back(std::move(ptJob));
+            }
+            bool queuedWave = false;
+            size_t waveJobStart = 0;
+            size_t waveJobCount = 0;
+            if (wave.root && !wave.failed) {
+                static constexpr unsigned kOrder[12] = {2,3,6,11,8,9,7,1,0,4,5,10};
+                std::vector<PsoCompileJob> wJobs;
+                wJobs.reserve(12);
+                bool allReqExist = true;
+                for (unsigned idx : kOrder) {
+                    std::string p = shaderDir + "\\wave" + kWaveStageNames[idx] + ".dxil";
+                    std::vector<uint8_t> bytes;
+                    if (!readBinaryFile(p, bytes) || bytes.empty()) {
+                        if (idx != 11u) { allReqExist = false; break; }
+                        continue;
+                    }
+                    PsoCompileJob wj;
+                    wj.label = std::string("wave") + kWaveStageNames[idx];
+                    wj.rootSig = wave.root.Get();
+                    wj.dst = &wave.pso[idx];
+                    wj.preloadedDxil = std::move(bytes);
+                    wj.optional = (idx == 11u);
+                    wJobs.push_back(std::move(wj));
+                }
+                if (allReqExist && !wJobs.empty()) {
+                    queuedWave = true;
+                    waveJobStart = jobs.size();
+                    waveJobCount = wJobs.size();
+                    for (auto& wj : wJobs) jobs.push_back(std::move(wj));
+                }
+            }
+            const size_t dnJobIdx = jobs.size();
+            {
+                PsoCompileJob dnJob;
+                dnJob.label = "rtx_denoise";
+                dnJob.rootSig = denoiseRootSig.Get();
+                dnJob.dst = &denoisePso;
+                dnJob.preloadedDxil = std::move(dnDxil);
+                dnJob.optional = false;
+                jobs.push_back(std::move(dnJob));
+            }
+            compilePsoBatch(jobs);
+            if (!jobs[0].ok) {
+                err = "CreateComputePipelineState(PT) failed";
+                return false;
+            }
+            if (!jobs[dnJobIdx].ok) {
+                err = "CreateComputePipelineState(DN) failed";
+                return false;
+            }
+            if (queuedWave) {
+                for (size_t wi = 0; wi < waveJobCount; ++wi) {
+                    const auto& wj = jobs[waveJobStart + wi];
+                    if (!wj.optional && !wj.ok) {
+                        wave.failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         // Persistent upload buffers for CBs & Lights (10 denoise slots: up to 4 spec + 5 diffuse passes)
         if (!createUploadBuffer(nullptr, sizeof(FrameCBData), frameCbBuf)) return false;
         if (!createUploadBuffer(nullptr, sizeof(DenoiseCBData) * 16, denoiseCbBuf)) return false;
@@ -4658,22 +4826,27 @@ struct RtxEngine::Impl {
         if (!createUploadBuffer(nullptr, llBytes, lightLinkBuf)) return false;
         const size_t blkBytes = static_cast<size_t>(kMaxLightBlockers) * sizeof(RtxLightBlocker);
         if (!createUploadBuffer(nullptr, blkBytes, lightBlockerBuf)) return false;
-        // An initialization retry creates a fresh device and descriptor heap.
-        projLayers.reset();
-        toonData.reset();
-        if (!setMaterialTable<RtxWorldProjLayer>(projLayers, kDescProjLayers, "projection", nullptr, 0) ||
-            !setMaterialTable<RtxToonData>(toonData, kDescToonData, "toon", nullptr, 0)) return false;
+        const size_t plBytes = static_cast<size_t>(kMaxProjLayers) * sizeof(RtxWorldProjLayer);
+        if (!createUploadBuffer(nullptr, plBytes, projLayerBuf)) return false;
+        const size_t tdBytes = static_cast<size_t>(kMaxToonData) * sizeof(RtxToonData);
+        if (!createUploadBuffer(nullptr, tdBytes, toonDataBuf)) return false;
         D3D12_RANGE zeroRange = { 0, 0 };
         frameCbBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&frameCbPtr));
         denoiseCbBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&denoiseCbPtr));
         lightBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&lightBufPtr));
         lightLinkBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&lightLinkBufPtr));
         lightBlockerBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&lightBlockerBufPtr));
+        projLayerBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&projLayerBufPtr));
+        toonDataBuf->Map(0, &zeroRange, reinterpret_cast<void**>(&toonDataBufPtr));
         if (lightLinkBufPtr) std::memset(lightLinkBufPtr, 0xFF, llBytes);
         if (lightBlockerBufPtr) std::memset(lightBlockerBufPtr, 0, blkBytes);
+        if (projLayerBufPtr) std::memset(projLayerBufPtr, 0, plBytes);
+        if (toonDataBufPtr) std::memset(toonDataBufPtr, 0, tdBytes);
         writeBufferSrv(kDescLights, lightBuf.Get(), kMaxLights, sizeof(RtxLight));
         writeBufferSrv(kDescLightLinkMasks, lightLinkBuf.Get(), kMaxLightLinkObjs * kLightLinkWordsPerObj, sizeof(uint32_t));
         writeBufferSrv(kDescLightBlockers, lightBlockerBuf.Get(), kMaxLightBlockers, sizeof(RtxLightBlocker));
+        writeBufferSrv(kDescProjLayers, projLayerBuf.Get(), kMaxProjLayers, sizeof(RtxWorldProjLayer));
+        writeBufferSrv(kDescToonData, toonDataBuf.Get(), kMaxToonData, sizeof(RtxToonData));
         // Pre-allocate initial meshLightTriBuf (4096 tris = 256 KB; grows dynamically on demand up to 262144 tris)
         meshLightTriCap = 4096u;
         if (createUploadBuffer(nullptr, static_cast<size_t>(meshLightTriCap) * sizeof(RtxMeshLightTri), meshLightTriBuf)) {
@@ -4752,7 +4925,7 @@ struct RtxEngine::Impl {
         }
 
         // Defer Intel OIDN initialization until Hybrid OIDN mode is actually needed (saves 1-3s on DLSS-RR startup!)
-
+        cachedShaderDir = shaderDir;
         HMODULE self = nullptr;
         wchar_t modulePath[MAX_PATH] = {};
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -4763,10 +4936,8 @@ struct RtxEngine::Impl {
         oidnInitTried = false;
 
         // Optional: initialize NVIDIA DLSS 4.5+ Super Resolution & Ray Reconstruction (2nd-Gen Transformer)
-        progress.step(5);
         dlss.init(device.Get(), shaderDir);
         // Optional: query NVIDIA DLSS Frame Generation (DLSS 3 / DLSS 4 & 4.5 Multi Frame Generation) capabilities
-        progress.step(6);
         dlssFg.init(device.Get(), dlss.ngxInited, gpuInfo, shaderDir);
 
         available = true;
@@ -4800,8 +4971,8 @@ struct RtxEngine::Impl {
         if (lightBuf && lightBufPtr) { lightBuf->Unmap(0, nullptr); lightBufPtr = nullptr; }
         if (lightLinkBuf && lightLinkBufPtr) { lightLinkBuf->Unmap(0, nullptr); lightLinkBufPtr = nullptr; }
         if (lightBlockerBuf && lightBlockerBufPtr) { lightBlockerBuf->Unmap(0, nullptr); lightBlockerBufPtr = nullptr; }
-        projLayers.reset();
-        toonData.reset();
+        if (projLayerBuf && projLayerBufPtr) { projLayerBuf->Unmap(0, nullptr); projLayerBufPtr = nullptr; }
+        if (toonDataBuf && toonDataBufPtr) { toonDataBuf->Unmap(0, nullptr); toonDataBufPtr = nullptr; }
         if (meshLightTriBuf && meshLightTriBufPtr) { meshLightTriBuf->Unmap(0, nullptr); meshLightTriBufPtr = nullptr; }
         if (udimSetBuf && udimSetBufPtr) { udimSetBuf->Unmap(0, nullptr); udimSetBufPtr = nullptr; }
         if (udimTileMapBuf && udimTileMapBufPtr) { udimTileMapBuf->Unmap(0, nullptr); udimTileMapBufPtr = nullptr; }
@@ -4843,12 +5014,10 @@ struct RtxEngine::Impl {
         overlayTlasInstances.clear(); overlayTlasFirstTri.clear();
         vbBuf.Reset(); ibBuf.Reset(); triMatBuf.Reset(); matBuf.Reset();
         totalVertCount = staticVertCount = dynVertCount = 0;
-        frameCbBuf.Reset(); denoiseCbBuf.Reset(); lightBuf.Reset(); lightLinkBuf.Reset(); lightBlockerBuf.Reset();
+        frameCbBuf.Reset(); denoiseCbBuf.Reset(); lightBuf.Reset(); lightLinkBuf.Reset(); lightBlockerBuf.Reset(); projLayerBuf.Reset(); toonDataBuf.Reset();
         meshLightTriBuf.Reset(); meshLightTriCap = 0; lastMeshLightTriHash = 0;
         udimSetBuf.Reset(); udimTileMapBuf.Reset(); lastUdimTableHash = 0;
         wave=Wavefront{};
-        if(compiling.valid()){compiling.wait();compiling={};}
-        programs={};current=queued=Program::Count;features={};pipelineStatus.clear();
         ptPso.Reset(); ptRootSig.Reset(); denoisePso.Reset(); denoiseRootSig.Reset();
         descHeap.Reset();
         if (fenceEvent) { CloseHandle(fenceEvent); fenceEvent = nullptr; }
@@ -5262,13 +5431,13 @@ struct RtxEngine::Impl {
         uint64_t curTris = 0ull;
 
         auto planGroup = [&](const RtxGeometryGroup* grp, uint8_t mask, bool isDynamic, int32_t instMeshIdx, uint32_t matBase) {
-            if (!grp || !grp->vertexCount()) return;
+            if (!grp || grp->vertices.empty()) return;
             GroupSpan sp;
             sp.grp = grp;
             sp.vBase = static_cast<uint32_t>(curVerts);
             sp.matBase = matBase;
             spans.push_back(sp);
-            curVerts += grp->vertexCount();
+            curVerts += grp->vertices.size();
 
             auto planPart = [&](const std::vector<uint32_t>& idxList, const std::vector<uint32_t>& matList, bool isOpaque) {
                 if (idxList.size() < 3 || matList.empty()) return;
@@ -5276,10 +5445,7 @@ struct RtxEngine::Impl {
                 // Chunk huge static groups (>2M tris) into ~2M-tri BLAS slices:
                 // keeps VB/IB/TriMat layout 100% identical while slashing peak BLAS scratch & per-delete refit/rebuild cost!
                 const size_t kMaxStaticBlasTris = 2000000u;
-                // A stand-in can be much larger than the regular mesh chunks.
-                // Each instance already maps to a list of parts, including the
-                // triangle base for each part. Bound its peak build scratch too.
-                const bool doChunk = !isDynamic && totalTris > kMaxStaticBlasTris;
+                const bool doChunk = (!isDynamic && instMeshIdx < 0 && totalTris > kMaxStaticBlasTris);
                 const size_t stepTris = doChunk ? kMaxStaticBlasTris : totalTris;
                 for (size_t tOff = 0; tOff < totalTris; tOff += stepTris) {
                     const size_t tCnt = std::min(stepTris, totalTris - tOff);
@@ -5295,7 +5461,7 @@ struct RtxEngine::Impl {
                         }
                     } else {
                         minV = sp.vBase;
-                        maxV = sp.vBase + static_cast<uint32_t>(grp->vertexCount());
+                        maxV = sp.vBase + static_cast<uint32_t>(grp->vertices.size());
                     }
                     SubGeom sg = {};
                     sg.firstIndex = static_cast<uint32_t>(curIndices + tOff * 3u);
@@ -5336,15 +5502,6 @@ struct RtxEngine::Impl {
         planGroup(&scene.dynGroupBoth, 0x07u, true, -1, 0u);
         planGroup(&scene.dynGroupShadowOnly, 0x06u, true, -1, 0u);
         planGroup(&scene.dynGroupPrimaryOnly, 0x05u, true, -1, 0u);
-        // Check before narrowing the aggregate counts or doubling dynamic
-        // reservations. All geometry paths (including Live) share this layout.
-        if (curVerts > kMaxBufBytes / sizeof(RtxVertex) ||
-            curIndices > kMaxBufBytes / sizeof(uint32_t) ||
-            curTris > kMaxBufBytes / sizeof(uint32_t)) {
-            err = "RTX geometry exceeds the shader address range (" + std::to_string(curVerts) +
-                  " verts, " + std::to_string(curTris) + " tris)";
-            return false;
-        }
         dynVertCount = static_cast<uint32_t>(curVerts) - dynVertStart;
         const uint32_t dynIdxCount = static_cast<uint32_t>(curIndices) - dynIdxStart;
         const uint32_t dynTriCount = static_cast<uint32_t>(curTris) - dynTriStart;
@@ -5355,11 +5512,6 @@ struct RtxEngine::Impl {
             return false;
         }
 
-        if (scene.materials.size() > kMaxRtxMaterials) {
-            err = "RTX material table exceeds the 16-bit material ID range (" +
-                  std::to_string(scene.materials.size()) + " rows)";
-            return false;
-        }
         std::vector<RtxMaterial> mats = scene.materials;
         if (mats.empty()) {
             RtxMaterial def = {};
@@ -5372,23 +5524,19 @@ struct RtxEngine::Impl {
         }
 
         const bool hugeScene = (curTris > 5000000ull || curVerts > 15000000ull);
-        // Sacrifice edit headroom before rejecting geometry which already
-        // fits. Overlay allocations can grow on demand after the initial upload.
-        constexpr uint32_t maxVerts = uint32_t(kMaxBufBytes / sizeof(RtxVertex));
-        constexpr uint32_t maxWords = uint32_t(kMaxBufBytes / sizeof(uint32_t));
-        dynVertCap = std::min(maxVerts - dynVertStart, std::max(dynVertCount * 2u, hugeScene ? 65536u : 262144u));
-        dynIdxCap = std::min(maxWords - dynIdxStart, std::max(dynIdxCount * 2u, hugeScene ? 196608u : 786432u));
-        dynTriCap = std::min(maxWords - dynTriStart, std::max(dynTriCount * 2u, hugeScene ? 65536u : 262144u));
+        dynVertCap = std::max<uint32_t>(dynVertCount * 2u, hugeScene ? 65536u : 262144u);
+        dynIdxCap = std::max<uint32_t>(dynIdxCount * 2u, hugeScene ? 196608u : 786432u);
+        dynTriCap = std::max<uint32_t>(dynTriCount * 2u, hugeScene ? 65536u : 262144u);
         const uint32_t kOverlayVertReserve = hugeScene ? 262144u : 131072u;
         const uint32_t kOverlayIdxReserve = hugeScene ? 786432u : 393216u;
         const uint32_t kOverlayTriReserve = hugeScene ? 262144u : 131072u;
         overlayVertStart = dynVertStart + dynVertCap;
         overlayIdxStart = dynIdxStart + dynIdxCap;
         overlayTriStart = dynTriStart + dynTriCap;
-        vbCapVerts = std::min(maxVerts, overlayVertStart + kOverlayVertReserve);
-        ibCapIndices = std::min(maxWords, overlayIdxStart + kOverlayIdxReserve);
-        tmCapTris = std::min(maxWords, overlayTriStart + kOverlayTriReserve);
-        matCapCount = std::min(kMaxRtxMaterials, std::max(static_cast<uint32_t>(mats.size()) + 128u, 512u));
+        vbCapVerts = overlayVertStart + kOverlayVertReserve;
+        ibCapIndices = overlayIdxStart + kOverlayIdxReserve;
+        tmCapTris = overlayTriStart + kOverlayTriReserve;
+        matCapCount = std::max<uint32_t>(static_cast<uint32_t>(mats.size()) + 128u, 512u);
         overlayBlasList.clear();
         overlayTlasInstances.clear();
         overlayTlasFirstTri.clear();
@@ -5397,8 +5545,8 @@ struct RtxEngine::Impl {
         const uint64_t ibBytesTotal = static_cast<uint64_t>(ibCapIndices) * sizeof(uint32_t);
         const uint64_t tmBytesTotal = static_cast<uint64_t>(tmCapTris) * sizeof(uint32_t);
         const uint64_t matBytesTotal = static_cast<uint64_t>(matCapCount) * sizeof(RtxMaterial);
-        if (vbBytesTotal > kMaxBufBytes || ibBytesTotal > kMaxBufBytes || tmBytesTotal > kMaxBufBytes || matBytesTotal > kMaxBufBytes) {
-            err = "RTX geometry and edit reserve exceed the shader address range (" + std::to_string(curVerts) + " verts, " + std::to_string(curTris) + " tris)";
+        if (vbBytesTotal >= 2147483648ull || ibBytesTotal >= 2147483648ull || tmBytesTotal >= 2147483648ull) {
+            err = "RTX scene exceeds 2GB D3D12 single-buffer limit (" + std::to_string(curVerts) + " verts, " + std::to_string(curTris) + " tris)";
             return false;
         }
 
@@ -5425,15 +5573,15 @@ struct RtxEngine::Impl {
             rtSlots[0].reset();
             rtSlots[1].reset();
             activeRtSlot = -1;
-            dynVertCap = std::min(maxVerts - dynVertStart, std::max<uint32_t>(dynVertCount + 4096u, 16384u));
-            dynIdxCap = std::min(maxWords - dynIdxStart, std::max<uint32_t>(dynIdxCount + 12288u, 49152u));
-            dynTriCap = std::min(maxWords - dynTriStart, std::max<uint32_t>(dynTriCount + 4096u, 16384u));
+            dynVertCap = std::max<uint32_t>(dynVertCount + 4096u, 16384u);
+            dynIdxCap = std::max<uint32_t>(dynIdxCount + 12288u, 49152u);
+            dynTriCap = std::max<uint32_t>(dynTriCount + 4096u, 16384u);
             overlayVertStart = dynVertStart + dynVertCap;
             overlayIdxStart = dynIdxStart + dynIdxCap;
             overlayTriStart = dynTriStart + dynTriCap;
-            vbCapVerts = std::min(maxVerts, overlayVertStart + 4096u);
-            ibCapIndices = std::min(maxWords, overlayIdxStart + 12288u);
-            tmCapTris = std::min(maxWords, overlayTriStart + 4096u);
+            vbCapVerts = overlayVertStart + 4096u;
+            ibCapIndices = overlayIdxStart + 12288u;
+            tmCapTris = overlayTriStart + 4096u;
             uint64_t retryVbBytes = static_cast<uint64_t>(vbCapVerts) * sizeof(RtxVertex);
             uint64_t retryIbBytes = static_cast<uint64_t>(ibCapIndices) * sizeof(uint32_t);
             uint64_t retryTmBytes = static_cast<uint64_t>(tmCapTris) * sizeof(uint32_t);
@@ -5545,8 +5693,8 @@ struct RtxEngine::Impl {
         uint64_t vbOff = 0ull, ibOff = 0ull, tmOff = 0ull;
         for (const auto& sp : spans) {
             const auto& g = *sp.grp;
-            const size_t vBytes = g.vertexCount() * sizeof(RtxVertex);
-            streamCopyRaw(vbBuf.Get(), vbOff, g.vertexData(), vBytes);
+            const size_t vBytes = g.vertices.size() * sizeof(RtxVertex);
+            streamCopyRaw(vbBuf.Get(), vbOff, g.vertices.data(), vBytes);
             vbOff += vBytes;
 
             if (g.opaqueIndices.size() >= 3 && !g.opaqueTriMats.empty()) {
@@ -5993,7 +6141,6 @@ struct RtxEngine::Impl {
         hasAnyNonOpaqueOrTrans = false;
         hasAnyVolumeMesh = false;
         hasMappedVolume = false;
-        features.materials(mats);
         for (const auto& m : mats) {
             if ((m.flags & 128u) != 0u) {
                 hasAnyVolumeMesh = true;
@@ -6026,69 +6173,16 @@ struct RtxEngine::Impl {
         return false;
     }
 
-    // Each edit replaces the entire material table. All entry points have
-    // fenced prior GPU work before reaching this point. Allocate both sides
-    // before swapping either, then reuse the normal copy and SRV barriers.
-    bool stageMaterials(const std::vector<RtxMaterial>& materials) {
-        if (materials.empty() || materials.size() > kMaxRtxMaterials) {
-            err = "Invalid RTX material count (16-bit material IDs): " + std::to_string(materials.size());
-            return false;
-        }
-        const uint32_t count = static_cast<uint32_t>(materials.size());
-        if (count > matCapCount || count > matStagingCap || !matStagingPtr) {
-            ComPtr<ID3D12Resource> replacement, staging;
-            uint8_t* mapped = nullptr;
-            uint32_t capacity;
-            const bool growGpu = count > matCapCount;
-            // A full scene upload may already have provisioned a larger GPU
-            // buffer. When only staging is missing, size that separately.
-            const uint32_t limit = growGpu ? kMaxRtxMaterials : matCapCount;
-            const uint32_t oldCap = growGpu ? matCapCount : matStagingCap;
-            if (!growTable(count, oldCap, limit, capacity, [&](uint32_t n) {
-                    replacement.Reset();
-                    staging.Reset();
-                    const size_t bytes = size_t(n) * sizeof(RtxMaterial);
-                    if (growGpu) {
-                        auto hp = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
-                        auto desc = makeBufferDesc(bytes);
-                        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
-                                IID_PPV_ARGS(&replacement)))) return false;
-                    }
-                    return mapUpload(bytes, staging, mapped);
-                })) {
-                err = "Cannot allocate or map RTX material buffers for " + std::to_string(count) + " rows";
-                return false;
-            }
-            if (growGpu) {
-                matBuf = std::move(replacement);
-                matCapCount = capacity;
-                writeBufferSrv(kDescMaterials, matBuf.Get(), matCapCount, sizeof(RtxMaterial));
-            }
-            if (matStagingPtr) matStagingBuf->Unmap(0, nullptr);
-            matStagingBuf = std::move(staging);
-            matStagingPtr = mapped;
-            matStagingCap = capacity;
-        }
-        std::memcpy(matStagingPtr, materials.data(), materials.size() * sizeof(RtxMaterial));
-        pendingMatUpload = true;
-        pendingMatCount = count;
-        playbackImages.clear();
-        playbackImageBytes = 0;
-        return true;
-    }
-
     // Zero-stall (<0.02ms) material/texture-only GPU update:
     // - Scalar-only changes: memcpy into persistent staging buffer & fuse CopyBufferRegion into renderFrame() (ZERO waitGpu!)
     // - Texture changes: upload only dirty textures cleanly
     bool updateMaterials(const std::vector<RtxMaterial>& materials, const std::vector<RtxTextureUpload>& textures) {
         if (!available || !hasScene || !matBuf) return false;
-        if (!stageMaterials(materials)) return false;
+        if (materials.empty() || materials.size() > matCapCount) return false;
 
         hasAnyNonOpaqueOrTrans = false;
         hasAnyVolumeMesh = false;
         hasMappedVolume = false;
-        features.materials(materials);
         for (const auto& m : materials) {
             if ((m.flags & 128u) != 0u) {
                 hasAnyVolumeMesh = true;
@@ -6099,7 +6193,26 @@ struct RtxEngine::Impl {
             }
         }
 
+        const uint32_t matCount = static_cast<uint32_t>(materials.size());
+        const size_t matBytes = static_cast<size_t>(matCount) * sizeof(RtxMaterial);
         if (!anyTextureDirty(textures)) {
+            if (matCount > matStagingCap || !matStagingBuf || !matStagingPtr) {
+                if (matStagingBuf && matStagingPtr) { matStagingBuf->Unmap(0, nullptr); matStagingPtr = nullptr; }
+                matStagingBuf.Reset();
+                matStagingCap = std::max<uint32_t>(matCapCount, matCount);
+                if (!createUploadBuffer(nullptr, static_cast<size_t>(matStagingCap) * sizeof(RtxMaterial), matStagingBuf)) {
+                    return false;
+                }
+                D3D12_RANGE z = { 0, 0 };
+                if (FAILED(matStagingBuf->Map(0, &z, reinterpret_cast<void**>(&matStagingPtr)))) {
+                    matStagingBuf.Reset();
+                    matStagingPtr = nullptr;
+                    return false;
+                }
+            }
+            std::memcpy(matStagingPtr, materials.data(), matBytes);
+            pendingMatUpload = true;
+            pendingMatCount = matCount;
             sampleIdx = 0;
             oidnAuxDirty = true;
             nextCpuOidnTarget = 16u;
@@ -6116,7 +6229,25 @@ struct RtxEngine::Impl {
         if (pendingOvRefit) {
             recordPendingOvRefit(cmdList.Get(), true);
         }
-        recordPendingMatUpload(cmdList.Get());
+        if (matCount > matStagingCap || !matStagingBuf || !matStagingPtr) {
+            if (matStagingBuf && matStagingPtr) { matStagingBuf->Unmap(0, nullptr); matStagingPtr = nullptr; }
+            matStagingBuf.Reset();
+            matStagingCap = std::max<uint32_t>(matCapCount, matCount);
+            if (!createUploadBuffer(nullptr, static_cast<size_t>(matStagingCap) * sizeof(RtxMaterial), matStagingBuf)) {
+                cmdList->Close();
+                return false;
+            }
+            D3D12_RANGE z = { 0, 0 };
+            matStagingBuf->Map(0, &z, reinterpret_cast<void**>(&matStagingPtr));
+        }
+        std::memcpy(matStagingPtr, materials.data(), matBytes);
+        pendingMatUpload = false;
+        auto bToCopy = makeTransition(matBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        cmdList->ResourceBarrier(1, &bToCopy);
+        cmdList->CopyBufferRegion(matBuf.Get(), 0, matStagingBuf.Get(), 0, matBytes);
+        auto bToSrv = makeTransition(matBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        cmdList->ResourceBarrier(1, &bToSrv);
+
         uploadDirtyTextures(textures, keepAlive);
 
         cmdList->Close();
@@ -6146,6 +6277,7 @@ struct RtxEngine::Impl {
         const bool growTm = (needTm > tmCapTris);
         if (!growVb && !growIb && !growTm) return true;
 
+        constexpr uint64_t kMaxBufBytes = 2147483648ull - 4096ull;
         const uint64_t maxVbElems = kMaxBufBytes / sizeof(RtxVertex);
         const uint64_t maxIbElems = kMaxBufBytes / sizeof(uint32_t);
         const uint64_t maxTmElems = kMaxBufBytes / sizeof(uint32_t);
@@ -6259,6 +6391,7 @@ struct RtxEngine::Impl {
         uint32_t needT,
         std::vector<ComPtr<ID3D12Resource>>& keepAlive
     ) {
+        constexpr uint64_t kMaxBufBytes = 2147483648ull - 4096ull;
         const uint64_t maxVElems = kMaxBufBytes / sizeof(RtxVertex);
         const uint64_t maxIElems = kMaxBufBytes / sizeof(uint32_t);
         const uint64_t maxTElems = kMaxBufBytes / sizeof(uint32_t);
@@ -6332,7 +6465,7 @@ struct RtxEngine::Impl {
         const std::vector<RtxInstanceDesc>& liveInstances
     ) {
         if (!available || !hasScene || !vbBuf || !ibBuf || !triMatBuf || !matBuf) return false;
-        if (materials.empty()) return false;
+        if (materials.empty() || materials.size() > matCapCount) return false;
 
         struct OvSub {
             uint32_t firstIndex;
@@ -6370,10 +6503,11 @@ struct RtxEngine::Impl {
         appendOv(ovShadowOnly, 0x06u);
         appendOv(ovPrimaryOnly, 0x05u);
 
+        constexpr uint64_t kMaxBufBytes = 2147483648ull - 4096ull;
         if ((static_cast<uint64_t>(overlayVertStart) + ovVerts.size()) * sizeof(RtxVertex) > kMaxBufBytes ||
             (static_cast<uint64_t>(overlayIdxStart) + ovIndices.size()) * sizeof(uint32_t) > kMaxBufBytes ||
             (static_cast<uint64_t>(overlayTriStart) + ovTriMats.size()) * sizeof(uint32_t) > kMaxBufBytes) {
-            return false; // Exceeds the shader address range -> caller falls back to uploadScene()
+            return false; // Exceeds 2GB D3D12 single-buffer limit -> caller falls back to uploadScene()
         }
 
         waitGpu();
@@ -6403,21 +6537,38 @@ struct RtxEngine::Impl {
                 return false;
             }
         }
-        bool grewMaterials = false;
         auto failAfterGrow = [&]() -> bool {
             cmdList->Close();
-            if (needGrowOv || grewMaterials) hasScene = false;
+            if (needGrowOv) hasScene = false;
             return false;
         };
         if (pendingDynRefit) {
             recordPendingDynRefit(cmdList.Get(), false);
         }
 
-        // 1. Upload the complete table, growing it independently of geometry.
-        const uint32_t oldMatCapacity = matCapCount;
-        if (!stageMaterials(materials)) return failAfterGrow();
-        grewMaterials = matCapCount != oldMatCapacity;
-        recordPendingMatUpload(cmdList.Get());
+        // 1. Upload materials (reuse persistent matStagingBuf -> zero Upload-heap alloc!)
+        {
+            const uint32_t matCount = static_cast<uint32_t>(materials.size());
+            const size_t matBytes = static_cast<size_t>(matCount) * sizeof(RtxMaterial);
+            if (matCount > matStagingCap || !matStagingBuf || !matStagingPtr) {
+                if (matStagingBuf && matStagingPtr) { matStagingBuf->Unmap(0, nullptr); matStagingPtr = nullptr; }
+                if (matStagingBuf) keepAlive.push_back(matStagingBuf);
+                matStagingBuf.Reset();
+                matStagingCap = std::max<uint32_t>(matCapCount, matCount);
+                if (!createUploadBuffer(nullptr, static_cast<size_t>(matStagingCap) * sizeof(RtxMaterial), matStagingBuf)) {
+                    return failAfterGrow();
+                }
+                D3D12_RANGE zMat = { 0, 0 };
+                matStagingBuf->Map(0, &zMat, reinterpret_cast<void**>(&matStagingPtr));
+            }
+            std::memcpy(matStagingPtr, materials.data(), matBytes);
+            pendingMatUpload = false;
+            auto b1 = makeTransition(matBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            cmdList->ResourceBarrier(1, &b1);
+            cmdList->CopyBufferRegion(matBuf.Get(), 0, matStagingBuf.Get(), 0, matBytes);
+            auto b2 = makeTransition(matBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            cmdList->ResourceBarrier(1, &b2);
+        }
 
         // 2. Patch base triMat slices if any existing static mesh changed shader (same opacity class)
         if (!triMatPatches.empty()) {
@@ -6620,7 +6771,6 @@ struct RtxEngine::Impl {
         hasAnyNonOpaqueOrTrans = false;
         hasAnyVolumeMesh = false;
         hasMappedVolume = false;
-        features.materials(materials);
         for (const auto& m : materials) {
             if ((m.flags & 128u) != 0u) {
                 hasAnyVolumeMesh = true;
@@ -6658,7 +6808,7 @@ struct RtxEngine::Impl {
         bool reuseExistingDyn = false
     ) {
         if (!available || !hasScene || !vbBuf || !ibBuf || !triMatBuf || !matBuf) return false;
-        if (materials.empty()) return false;
+        if (materials.empty() || materials.size() > matCapCount) return false;
 
         struct SubRec {
             uint32_t firstIndex;
@@ -6730,6 +6880,7 @@ struct RtxEngine::Impl {
         appendOv(ovShadowOnly, 0x06u);
         appendOv(ovPrimaryOnly, 0x05u);
 
+        constexpr uint64_t kMaxBufBytes = 2147483648ull - 4096ull;
         if ((static_cast<uint64_t>(overlayVertStart) + ovVerts.size()) * sizeof(RtxVertex) > kMaxBufBytes ||
             (static_cast<uint64_t>(overlayIdxStart) + ovIndices.size()) * sizeof(uint32_t) > kMaxBufBytes ||
             (static_cast<uint64_t>(overlayTriStart) + ovTriMats.size()) * sizeof(uint32_t) > kMaxBufBytes) {
@@ -6785,21 +6936,38 @@ struct RtxEngine::Impl {
                 return false;
             }
         }
-        bool grewMaterials = false;
         auto failAfterGrow = [&]() -> bool {
             cmdList->Close();
-            if (needGrowOv || grewMaterials) hasScene = false;
+            if (needGrowOv) hasScene = false;
             return false;
         };
         if (reuseExistingDyn && pendingDynRefit) {
             recordPendingDynRefit(cmdList.Get(), false);
         }
 
-        // 1. Upload the complete table, growing it independently of geometry.
-        const uint32_t oldMatCapacity = matCapCount;
-        if (!stageMaterials(materials)) return failAfterGrow();
-        grewMaterials = matCapCount != oldMatCapacity;
-        recordPendingMatUpload(cmdList.Get());
+        // 1. Upload materials (reuse persistent matStagingBuf -> zero Upload-heap alloc!)
+        {
+            const uint32_t matCount = static_cast<uint32_t>(materials.size());
+            const size_t matBytes = static_cast<size_t>(matCount) * sizeof(RtxMaterial);
+            if (matCount > matStagingCap || !matStagingBuf || !matStagingPtr) {
+                if (matStagingBuf && matStagingPtr) { matStagingBuf->Unmap(0, nullptr); matStagingPtr = nullptr; }
+                if (matStagingBuf) keepAlive.push_back(matStagingBuf);
+                matStagingBuf.Reset();
+                matStagingCap = std::max<uint32_t>(matCapCount, matCount);
+                if (!createUploadBuffer(nullptr, static_cast<size_t>(matStagingCap) * sizeof(RtxMaterial), matStagingBuf)) {
+                    return failAfterGrow();
+                }
+                D3D12_RANGE zMat = { 0, 0 };
+                matStagingBuf->Map(0, &zMat, reinterpret_cast<void**>(&matStagingPtr));
+            }
+            std::memcpy(matStagingPtr, materials.data(), matBytes);
+            pendingMatUpload = false;
+            auto b1 = makeTransition(matBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            cmdList->ResourceBarrier(1, &b1);
+            cmdList->CopyBufferRegion(matBuf.Get(), 0, matStagingBuf.Get(), 0, matBytes);
+            auto b2 = makeTransition(matBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            cmdList->ResourceBarrier(1, &b2);
+        }
 
         // 2. Patch base triMat slices if any static mesh changed shader
         if (!triMatPatches.empty()) {
@@ -7238,7 +7406,6 @@ struct RtxEngine::Impl {
         hasAnyNonOpaqueOrTrans = false;
         hasAnyVolumeMesh = false;
         hasMappedVolume = false;
-        features.materials(materials);
         for (const auto& m : materials) {
             if ((m.flags & 128u) != 0u) {
                 hasAnyVolumeMesh = true;
@@ -7896,15 +8063,21 @@ struct RtxEngine::Impl {
         return true;
     }
 
+    static uint64_t slotGlWaitValue(const SharedTexSlot* cSlot, const SharedTexSlot* dSlot, const SharedTexSlot* vSlot) {
+        uint64_t w = 0ull;
+        if (cSlot) w = std::max(w, cSlot->lastGlReadFenceVal.load(std::memory_order_acquire));
+        if (dSlot) w = std::max(w, dSlot->lastGlReadFenceVal.load(std::memory_order_acquire));
+        if (vSlot) w = std::max(w, vSlot->lastGlReadFenceVal.load(std::memory_order_acquire));
+        return w;
+    }
+
     // With two textures the previous submission can be displayed while
     // this one runs. Put the shared fence signal BEFORE current work only
-    // when presenting the previous texture. This keeps GL and DX signals
-    // monotonic even when the old texture is consumed immediately.
-    uint64_t submitPlayback(ID3D12CommandList* list, bool previous) {
-        const auto wait = pendingGlInteropFenceVal.load(std::memory_order_acquire);
-        // Preserve GL ownership until the previous composite has released it.
-        if (wait && interopFence->GetCompletedValue() < wait)
-            queue->Wait(interopFence.Get(), wait);
+    // when presenting the previous texture. Uses separate unidirectional
+    // glToDxFence (wait) and interopFence (signal) so GL and DX never race.
+    uint64_t submitPlayback(ID3D12CommandList* list, bool previous, uint64_t slotWaitVal) {
+        if (slotWaitVal > 0ull && glToDxFence && glToDxFence->GetCompletedValue() < slotWaitVal)
+            queue->Wait(glToDxFence.Get(), slotWaitVal);
         const auto done = interopFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
         if (previous) queue->Signal(interopFence.Get(), done);
         queue->ExecuteCommandLists(1, &list);
@@ -7941,8 +8114,6 @@ struct RtxEngine::Impl {
         if (outVolH) *outVolH = 0u;
         dlssFg.lastGeneratedCount = 0u;
         if (!available || !hasScene || displayWidth == 0 || displayHeight == 0) return false;
-        lighting=PathLighting::from(params.volFogMode!=0,params.skyIntensity,lights);
-        if (!activateProgram()) return false;
         if (dx12InFlight) {
             waitGpu();
         }
@@ -8183,11 +8354,7 @@ struct RtxEngine::Impl {
         // Advance spatiotemporal RNG/QMC seed on every moving/playback frame (sampleIdx == 0)
         // so DLSS-RR and volumetric fog temporal accumulation always integrate fresh decorrelated samples!
         if (sampleIdx == 0u) {
-            // Static native renders should not depend on how many times the
-            // Maya panel was resized before its first converged frame. Keep
-            // temporal sampling decorrelated for motion and reconstruction.
-            activeTemporalSeed = (params.inInteraction || useTemporalUpscale)
-                ? temporalFrameCounter++ : 0u;
+            activeTemporalSeed = temporalFrameCounter++;
         }
 
         // Prepare exact per-vertex & per-instance previous-frame motion-vector state BEFORE FrameCB fill!
@@ -8380,15 +8547,6 @@ struct RtxEngine::Impl {
         SharedTexSlot* zcDepthSlot = nullptr;
         SharedTexSlot* zcVolSlot = nullptr;
         bool wantZeroCopy = (outInterop != nullptr) && !useOidn && ensureInteropFence();
-        if (wantZeroCopy && params.asyncZeroCopyPingPong) {
-            // A GL flush submits a release, but does not guarantee completion.
-            // Avoid a DX wait on Maya's display queue while the UI may be
-            // draining DX work. Use readback for this frame only.
-            const auto released = pendingGlInteropFenceVal.load(std::memory_order_acquire);
-            if (released && interopFence->GetCompletedValue() < released) {
-                wantZeroCopy = false;
-            }
-        }
         bool wantZeroCopyFg = false;
         uint32_t zcFgSlotCount = 0u;
         if (wantZeroCopy) {
@@ -8533,7 +8691,8 @@ struct RtxEngine::Impl {
                     cmdList->ResourceBarrier(1,&end);
                 }
                 if (FAILED(cmdList->Close())) return false;
-                const auto done = submitPlayback(cmdList.Get(),presentPrevious);
+                const uint64_t slotWait = slotGlWaitValue(zcColorSlot, zcDepthSlot, volActive ? zcVolSlot : nullptr);
+                const auto done = submitPlayback(cmdList.Get(), presentPrevious, slotWait);
                 outInterop->presentPrevious = presentPrevious;
                 dx12InFlight = true;
                 outInterop->valid = true;
@@ -8543,6 +8702,8 @@ struct RtxEngine::Impl {
                 if (volActive) outInterop->volFog = zcVolSlot->toExport();
                 outInterop->fenceNtHandle = interopFenceHandle;
                 outInterop->fenceGen = interopFenceGen;
+                outInterop->glToDxFenceNtHandle = glToDxFenceHandle;
+                outInterop->glToDxFenceGen = glToDxFenceGen;
                 outInterop->dx12DoneFenceVal = done;
                 outInterop->depthJitterX = image.jitterX;
                 outInterop->depthJitterY = image.jitterY;
@@ -9039,13 +9200,16 @@ struct RtxEngine::Impl {
             cmdList->Close();
             ID3D12CommandList* lists[] = { cmdList.Get() };
             if (doZeroCopyNow) {
+                const uint64_t slotWait = slotGlWaitValue(zcColorSlot, zcDepthSlot, (volActive && finalVolTex) ? zcVolSlot : nullptr);
                 uint64_t dxDone = 0;
                 if (wantZeroCopyFg) {
-                    const auto wait = pendingGlInteropFenceVal.load(std::memory_order_acquire);
-                    if (wait) queue->Wait(interopFence.Get(),wait);
+                    const uint64_t fgWait = std::max(slotWait, pendingGlInteropFenceVal.load(std::memory_order_acquire));
+                    if (fgWait > 0ull && glToDxFence && glToDxFence->GetCompletedValue() < fgWait) {
+                        queue->Wait(glToDxFence.Get(), fgWait);
+                    }
                     queue->ExecuteCommandLists(1,lists);
                 } else {
-                    dxDone = submitPlayback(cmdList.Get(),presentPrevious);
+                    dxDone = submitPlayback(cmdList.Get(), presentPrevious, slotWait);
                     outInterop->presentPrevious = presentPrevious;
                 }
                 dx12InFlight = true;
@@ -9058,6 +9222,8 @@ struct RtxEngine::Impl {
                 if (outInterop->hasVolFog) outInterop->volFog = zcVolSlot->toExport();
                 outInterop->fenceNtHandle = interopFenceHandle;
                 outInterop->fenceGen = interopFenceGen;
+                outInterop->glToDxFenceNtHandle = glToDxFenceHandle;
+                outInterop->glToDxFenceGen = glToDxFenceGen;
                 outInterop->dx12DoneFenceVal = dxDone;
                 outInterop->depthJitterX = compDepthJitterX;
                 outInterop->depthJitterY = compDepthJitterY;
@@ -9182,9 +9348,12 @@ struct RtxEngine::Impl {
             cmdList->Close();
             ID3D12CommandList* lists[] = { cmdList.Get() };
             if (doZeroCopyNow) {
-                const uint64_t glWaitVal = pendingGlInteropFenceVal.load(std::memory_order_acquire);
-                if (glWaitVal > 0) {
-                    queue->Wait(interopFence.Get(), glWaitVal);
+                const uint64_t slotWait = slotGlWaitValue(zcColorSlot, zcDepthSlot, (volActive && finalVolTex) ? zcVolSlot : nullptr);
+                const uint64_t glWaitVal = wantZeroCopyFg
+                    ? std::max(slotWait, pendingGlInteropFenceVal.load(std::memory_order_acquire))
+                    : slotWait;
+                if (glWaitVal > 0ull && glToDxFence && glToDxFence->GetCompletedValue() < glWaitVal) {
+                    queue->Wait(glToDxFence.Get(), glWaitVal);
                 }
                 queue->ExecuteCommandLists(1, lists);
                 uint64_t dxDone = 0ull;
@@ -9201,6 +9370,8 @@ struct RtxEngine::Impl {
                 if (outInterop->hasVolFog) outInterop->volFog = zcVolSlot->toExport();
                 outInterop->fenceNtHandle = interopFenceHandle;
                 outInterop->fenceGen = interopFenceGen;
+                outInterop->glToDxFenceNtHandle = glToDxFenceHandle;
+                outInterop->glToDxFenceGen = glToDxFenceGen;
                 outInterop->dx12DoneFenceVal = dxDone;
                 outInterop->depthJitterX = compDepthJitterX;
                 outInterop->depthJitterY = compDepthJitterY;
@@ -9324,7 +9495,7 @@ struct RtxEngine::Impl {
                 uint32_t zcGenCount = 0u;
                 bool zcOk = dlssFg.evaluateMultiFrameZeroCopy(
                     device.Get(), fgCmdAlloc.Get(), fgCmdList.Get(), queue.Get(),
-                    interopFence.Get(), 0ull, dxDone,
+                    glToDxFence.Get(), 0ull, interopFence.Get(), dxDone,
                     fgColorSrc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, fgSrcW, fgSrcH,
                     rt.compDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     rt.ndcDepthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -9437,23 +9608,11 @@ RtxEngine::~RtxEngine() {
     m_impl = nullptr;
 }
 
-bool RtxEngine::initialize(const std::string& shaderDir, ShaderProgress* liveProgress) {
-    if (m_impl->available) return true;
-    if (liveProgress) return m_impl->init(shaderDir, *liveProgress);
-    ShaderProgress progress(ShaderProgress::Task::Preview);
-    return m_impl->init(shaderDir, progress);
-}
-void RtxEngine::requestScenePipeline(const std::vector<RtxMaterial>& materials,const std::vector<RtxWorldProjLayer>& layers,PathLighting lights) {
-    m_impl->anticipate(materials,layers,lights);
-}
-bool RtxEngine::needsScenePipeline() const {
-    return m_impl && m_impl->current!=m_impl->requiredProgram();
-}
-bool RtxEngine::prepareScenePipeline() { return m_impl && m_impl->available && m_impl->activateProgram(); }
-const std::string& RtxEngine::pipelineInfo() const { return m_impl->pipelineStatus; }
+bool RtxEngine::initialize(const std::string& shaderDir) { return m_impl->init(shaderDir); }
 void RtxEngine::shutdown() { if (m_impl) m_impl->shutdown(); }
 bool RtxEngine::isAvailable() const { return m_impl && m_impl->available; }
 const std::string& RtxEngine::lastError() const { return m_impl->err; }
+RtxCompileProgress RtxEngine::shaderCompileProgress() const { return m_impl ? m_impl->getCompileProgress() : RtxCompileProgress{}; }
 
 RtxGpuInfo RtxEngine::classifyNvidiaGpu(const std::string& name, uint32_t vendorId, uint32_t deviceId) {
     RtxGpuInfo info;
@@ -9774,16 +9933,18 @@ void RtxEngine::uploadLightBlockers(const RtxLightBlocker* blockers, uint32_t co
     std::memcpy(m_impl->lightBlockerBufPtr, blockers, static_cast<size_t>(clamped) * sizeof(RtxLightBlocker));
 }
 
-bool RtxEngine::uploadProjLayers(const RtxWorldProjLayer* layers, size_t count) {
-    if(!m_impl || !m_impl->available ||
-       !m_impl->setMaterialTable(m_impl->projLayers,kDescProjLayers,"projection",layers,count))return false;
-    m_impl->features.layers(layers,count);
-    return true;
+void RtxEngine::uploadProjLayers(const RtxWorldProjLayer* layers, uint32_t count) {
+    if (!m_impl || !m_impl->available || !m_impl->projLayerBufPtr || !layers || count == 0u) return;
+    if (m_impl->dx12InFlight) m_impl->waitGpu();
+    uint32_t clamped = std::min(count, kMaxProjLayers);
+    std::memcpy(m_impl->projLayerBufPtr, layers, static_cast<size_t>(clamped) * sizeof(RtxWorldProjLayer));
 }
 
-bool RtxEngine::uploadToonData(const RtxToonData* data, size_t count) {
-    return m_impl && m_impl->available &&
-           m_impl->setMaterialTable(m_impl->toonData, kDescToonData, "toon", data, count);
+void RtxEngine::uploadToonData(const RtxToonData* data, uint32_t count) {
+    if (!m_impl || !m_impl->available || !m_impl->toonDataBufPtr || !data || count == 0u) return;
+    if (m_impl->dx12InFlight) m_impl->waitGpu();
+    uint32_t clamped = std::min(count, kMaxToonData);
+    std::memcpy(m_impl->toonDataBufPtr, data, static_cast<size_t>(clamped) * sizeof(RtxToonData));
 }
 
 void RtxEngine::uploadMeshLightTris(const RtxMeshLightTri* tris, uint32_t count) {
@@ -10072,6 +10233,8 @@ bool RtxEngine::prepareExternalFrameGenInterop(uint32_t width, uint32_t height, 
     outTargets.genOutCount = genSlots;
     outTargets.fenceNtHandle = m_impl->interopFenceHandle;
     outTargets.fenceGen = m_impl->interopFenceGen;
+    outTargets.glToDxFenceNtHandle = m_impl->glToDxFenceHandle;
+    outTargets.glToDxFenceGen = m_impl->glToDxFenceGen;
     outTargets.valid = true;
     return true;
 }
@@ -10143,8 +10306,9 @@ bool RtxEngine::evaluateExternalFrameGenZeroCopy(
         m_impl->fgCmdAlloc.Get(),
         m_impl->fgCmdList.Get(),
         m_impl->queue.Get(),
-        m_impl->interopFence.Get(),
+        m_impl->glToDxFence.Get(),
         waitVal,
+        m_impl->interopFence.Get(),
         dxDone,
         m_impl->interopFgExtColor.tex.Get(), D3D12_RESOURCE_STATE_COMMON, width, height,
         m_impl->interopFgExtDepth.tex.Get(), D3D12_RESOURCE_STATE_COMMON,
@@ -10233,8 +10397,9 @@ bool RtxEngine::evaluateViewerCompositedFrameGen(
         m_impl->fgCmdAlloc.Get(),
         m_impl->fgCmdList.Get(),
         m_impl->queue.Get(),
-        m_impl->interopFence.Get(),
+        m_impl->glToDxFence.Get(),
         0ull,
+        m_impl->interopFence.Get(),
         dxDone,
         static_cast<ID3D12Resource*>(compositedHdrTexD3d12),
         D3D12_RESOURCE_STATE_COMMON,
@@ -10267,9 +10432,7 @@ bool RtxEngine::evaluateViewerCompositedFrameGen(
     }
     return true;
 }
-uint32_t RtxEngine::sampleCount() const {
-    return m_impl ? m_impl->sampleIdx.load(std::memory_order_relaxed) : 0u;
-}
+uint32_t RtxEngine::sampleCount() const { return m_impl ? m_impl->sampleIdx : 0u; }
 
 bool RtxEngine::isZeroCopyInteropSupported() const {
     return m_impl && m_impl->available && !m_impl->interopFailed && m_impl->ensureInteropFence();
@@ -10277,13 +10440,25 @@ bool RtxEngine::isZeroCopyInteropSupported() const {
 
 uint64_t RtxEngine::reserveInteropFenceValue() {
     if (!m_impl || !m_impl->available) return 0ull;
-    return m_impl->interopFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
+    return m_impl->glToDxFenceVal.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
-void RtxEngine::markInteropGlSignaled(uint64_t val) {
+void RtxEngine::markInteropGlSignaled(uint64_t val, uint64_t colorGen, uint64_t depthGen, uint64_t volGen) {
     if (!m_impl || val == 0ull) return;
     uint64_t prev = m_impl->pendingGlInteropFenceVal.load(std::memory_order_acquire);
     while (val > prev && !m_impl->pendingGlInteropFenceVal.compare_exchange_weak(prev, val, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+    auto stampSlot = [&](Impl::SharedTexSlot& slot, uint64_t gen, bool matchAll) {
+        if (matchAll || (gen != 0ull && slot.generation == gen)) {
+            uint64_t cur = slot.lastGlReadFenceVal.load(std::memory_order_acquire);
+            while (val > cur && !slot.lastGlReadFenceVal.compare_exchange_weak(cur, val, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+        }
+    };
+    const bool stampAll = (colorGen == 0ull && depthGen == 0ull && volGen == 0ull);
+    for (int i = 0; i < 2; ++i) {
+        stampSlot(m_impl->interopColorSlots[i], colorGen, stampAll);
+        stampSlot(m_impl->interopDepthSlots[i], depthGen, stampAll);
+        stampSlot(m_impl->interopVolSlots[i], volGen, stampAll);
+    }
 }
 
 bool RtxEngine::viewerGeometry(uint64_t* addresses) const {

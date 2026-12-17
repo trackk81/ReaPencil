@@ -234,30 +234,19 @@ struct CageEdges {
         MStatus st;
         if(!path.isValid()||(!local&&!path.isVisible()))return;
         MObject owner;
-        MFnMesh evaluated;
-        if(!prepared){
-            MObject obj=evaluate(owner);
-            if(obj.isNull()||!evaluated.setObject(obj))return;
-            prepared=std::addressof(evaluated);
-        }
-        if(prepared->numVertices()!=points)return;
-        MMatrix world=local?MMatrix::identity:path.inclusiveMatrix();
-        // Borrow object-space points for this read only. A full MPointArray
-        // can cost 90+ MiB per block on multi-million-vertex sets.
-        const double* d=prepared->getRawDoublePoints(&st);
-        const float* f=nullptr;
         MPointArray positions;
-        if(!st||!d){
-            d=nullptr;
-            f=prepared->getRawPoints(&st);
-            if(!st||!f){
-                f=nullptr;
-                if(!prepared->getPoints(positions,MSpace::kObject)||int(positions.length())!=points)return;
-            }
+        if(prepared){
+            if(!prepared->getPoints(positions,MSpace::kObject))return;
+        }else{
+            MObject obj=evaluate(owner);
+            if(obj.isNull())return;
+            MFnMesh mesh(obj,&st);
+            if(!st||!mesh.getPoints(positions,MSpace::kObject))return;
         }
+        if(int(positions.length())!=points)return;
+        MMatrix world=local?MMatrix::identity:path.inclusiveMatrix();
         auto transform=[&](int id,float* xyz){
-            const size_t i=size_t(id)*3;
-            MPoint v=(d?MPoint(d[i],d[i+1],d[i+2]):f?MPoint(f[i],f[i+1],f[i+2]):positions[id])*world;
+            MPoint v=positions[id]*world;
             xyz[0]=float(v.x);xyz[1]=float(v.y);xyz[2]=float(v.z);
         };
         for(const auto& pair:pairs){
@@ -273,23 +262,7 @@ static void captureCages(uint32_t only=0, MeshMaterialLookup* replacement=nullpt
         std::vector<live::HardEdge>* patch=nullptr, bool local=false){
     if(!only)animatedCages.clear();
     const bool smooth=std::filesystem::exists(gViewerDir/"lineSmooth");
-    // Keep the existing vector wire layout, writing the final count once
-    // the stream is complete. Static edges need no scene-sized CPU mirror.
-    constexpr size_t block=32768;
-    std::unique_ptr<live::Stream> out;
-    uint64_t total=0;
-    std::streampos countPos{};
-    if(!only){
-        out=std::make_unique<live::Stream>(gViewerDir/"hardStatic",false);
-        countPos=out->file.tellp();
-        out->pod(total);
-    }
     std::vector<live::HardEdge> fixed;
-    auto flush=[&](){
-        out->bytes(fixed.data(),fixed.size()*sizeof(live::HardEdge));
-        total+=fixed.size();
-        fixed.clear();
-    };
     for(uint32_t id=only?only:1;id<(only?only+1:gRtxLightLinkObjPaths.size());++id){
         auto path=replacement?replacement->dagPath:gRtxLightLinkObjPaths[id];
         auto key=dagPathKey(path);
@@ -318,57 +291,55 @@ static void captureCages(uint32_t only=0, MeshMaterialLookup* replacement=nullpt
         MFnMesh mesh(evaluated,&st);
         if(!st)continue;
         cage.points=mesh.numVertices();
-        const bool animated=!patch&&(gRtxDynamicMeshKeys.count(key)||gRtxRigidAnimKeys.count(key));
-        if(!animated&&!local&&!path.isVisible())continue;
-        int uniform=entry.fullBucket;
-        // Subdivision changes face IDs. Keep one common fast-pass target.
-        if(uniform<0&&cage.level>0&&!entry.partialBuckets.empty())uniform=entry.partialBuckets.front().bucketIdx;
-        std::vector<int> material;
-        if(uniform<0&&!entry.partialBuckets.empty()){
-            material.assign(mesh.numPolygons(),-1);
-            for(const auto& part:entry.partialBuckets)
-                for(int face:part.faces)if(size_t(face)<material.size())material[face]=part.bucketIdx;
+        auto keyOf=[](int a,int b){return (uint64_t(std::min(a,b))<<32)|uint32_t(std::max(a,b));};
+        std::unordered_map<uint64_t,std::pair<int,int>> owners;
+        const int n=mesh.numEdges();
+        for(int e=0;e<n;++e){
+            if(mesh.isEdgeSmooth(e,&st)||!st)continue;
+            int2 pair;
+            if(mesh.getEdgeVertices(e,pair))owners.emplace(keyOf(pair[0],pair[1]),std::make_pair(-1,-1));
         }
-        // Maya already has the adjacent faces. Walking edge IDs directly
-        // avoids hashing every polygon corner and keeps patch order stable.
-        MIntArray faces;
-        MItMeshEdge edge(evaluated,&st);
-        if(!st)continue;
-        for(;!edge.isDone();edge.next()){
-            if(edge.isSmooth(&st)||!st)continue;
-            if(edge.getConnectedFaces(faces,&st)<2||!st)continue;
-            int primary=uniform,other=uniform;
-            if(!material.empty()){
-                int first=faces[0],last=first;
-                for(unsigned i=1;i<faces.length();++i){
-                    first=std::min(first,faces[i]);last=std::max(last,faces[i]);
+        if(owners.empty())continue;
+        MIntArray counts,indices;
+        if(!mesh.getVertices(counts,indices))continue;
+        unsigned cursor=0;
+        for(unsigned f=0;f<counts.length();++f){
+            const int count=counts[f];
+            for(int i=0;i<count;++i){
+                auto found=owners.find(keyOf(indices[cursor+i],indices[cursor+(i+1)%count]));
+                if(found==owners.end())continue;
+                auto& faces=found->second;
+                (faces.first<0?faces.first:faces.second)=int(f);
+            }
+            cursor+=count;
+        }
+        for(const auto& edge:owners){
+            auto faces=edge.second;
+            if(faces.second<0)continue;
+            int ids[]={int(edge.first>>32),int(edge.first&0xffffffffu)};
+            int primary=entry.fullBucket,other=primary;
+            if(primary<0&&cage.level>0&&!entry.partialBuckets.empty()){
+                // Maya subdivision changes face IDs. Use a common line target
+                // for the fast pass. Vector mode retains face-wise provenance.
+                primary=entry.partialBuckets.front().bucketIdx;
+            }
+            if(primary<0){
+                for(auto& part:entry.partialBuckets){
+                    if(part.faces.count(faces.first))primary=part.bucketIdx;
+                    if(part.faces.count(faces.second))other=part.bucketIdx;
                 }
-                if(first<0||size_t(last)>=material.size())continue;
-                primary=material[first];other=material[last];
             }
-            int a=edge.index(0),b=edge.index(1);
-            if(a<0||b<0||a>=cage.points||b>=cage.points)continue;
-            if(a>b)std::swap(a,b);
-            cage.pairs.push_back({a,b,(id<<16)|(primary&65535u),(id<<16)|(other&65535u)});
-            if(!animated&&!patch&&cage.pairs.size()>=block){
-                cage.append(fixed,std::addressof(mesh));
-                cage.pairs.clear();
-                flush();
-            }
+            cage.pairs.push_back({ids[0],ids[1],(id<<16)|(primary&65535u),(id<<16)|(other&65535u)});
         }
         if(cage.pairs.empty())continue;
         if(patch)cage.append(*patch,std::addressof(mesh),local);
-        else if(animated)animatedCages.push_back(std::move(cage));
-        else{
-            cage.append(fixed,std::addressof(mesh));
-            if(fixed.size()>=block)flush();
-        }
+        else if(gRtxDynamicMeshKeys.count(key)||gRtxRigidAnimKeys.count(key))
+            animatedCages.push_back(std::move(cage));
+        else cage.append(fixed,std::addressof(mesh));
     }
     if(only)return;
-    flush();
-    out->file.seekp(countPos);
-    out->pod(total);
-    out->file.close();
+    live::Stream out(gViewerDir/"hardStatic",false);
+    out.vec(fixed);
 }
 
 struct ViewerGeometry {
@@ -494,10 +465,6 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
             ~RestoreDir(){gViewerDir=old;}
         } restoreDir{phase==0?outputDir:gViewerDir};
         gViewerDir=outputDir;
-        // A standalone Live session has no viewport draw to populate this
-        // state. Resolve before selecting the shader and serializing the look.
-        if(phase==0 || phase==4 || phase==2 || phase==14)
-            resolveActiveVolFogParams(gVolFogResolved);
         if(phase==0){
             gViewerDir=folder;
             std::ofstream(gViewerDir/"lineLayout")<<sizeof(reatoon_rtx::RtxFrameParams);
@@ -574,9 +541,7 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
                     changed.insert(viewerObjectKeys[id]);
                 }
                 if(changed.empty())throw std::runtime_error("No changed objects");
-                auto source=live::framePath(restoreDir.old,index);
-                if(!std::filesystem::exists(source))source=restoreDir.old/"instanceHold";
-                live::Stream src(source,true);
+                live::Stream src(live::framePath(restoreDir.old,index),true);
                 std::vector<reatoon_rtx::RtxFrameParams> unused;
                 src.vec(unused);src.vec(prior);src.vec(priorInstances);src.vec(priorEdges);
                 if(prior.size()!=gRtxDynVerts.size()||priorInstances.size()<gRtxLiveRigidMeshes.size())
@@ -653,11 +618,11 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
             // only. Never traverse textures or rebuild light state per sample.
             if(phase==14)u.materials=sampleMaterials;
             else{
-                if(!buildRtxMaterialsAndTextures(u.materials,u.textures))throw std::runtime_error(gLastError);
+                buildRtxMaterialsAndTextures(u.materials,u.textures);
                 sampleMaterials=u.materials;
             }
             if(phase==12||phase==14){
-                if(u.materials.size()<gViewerMaterialCount ||
+                if(u.materials.size()<gViewerMaterialCount || u.materials.size()>gViewerMaterialCount+128 ||
                     (!gViewerExtra.empty() && u.materials.size()!=gViewerMaterialCount))
                     throw std::runtime_error("Material layout changed");
                 auto routes=phase==14?std::vector<int32_t>{}:gViewerLook.routing;
@@ -729,6 +694,7 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
                 // Maya keeps the existing slots, appending new SGs. Proxies
                 // with appended material blocks require a fresh base instead.
                 if(u.materials.size()<gViewerMaterialCount ||
+                   u.materials.size()>gViewerMaterialCount+128 ||
                    (!gViewerExtra.empty() && u.materials.size()!=gViewerMaterialCount))
                     throw std::runtime_error("Material layout changed");
                 auto routes=gViewerLook.routing;
@@ -741,7 +707,7 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
                 gViewerLook.routing.swap(routes);
             }
             if(u.materials.size()!=gViewerMaterialCount && (gViewerLook.routing.empty() ||
-                    u.materials.size()<gViewerMaterialCount))
+                    u.materials.size()<gViewerMaterialCount || u.materials.size()>gViewerMaterialCount+128))
                 throw std::runtime_error("Material layout changed. Rebuild viewer cache.");
             u.materials.insert(u.materials.end(),gViewerExtra.begin(),gViewerExtra.end());
             if(phase==10 || phase==11 || phase==12){

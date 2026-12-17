@@ -96,17 +96,6 @@ def _sync_line_controls_enabled(is_on):
 
 def set_option(name,enabled):
     from . import viewport_alpha,viewport_alpha_gpu,toon_viewport,viewport
-    from . import line_parity
-    if name == toon_viewport.RTX_MAYA_BG_OPTION:
-        cmds.optionVar(intValue=(name, int(bool(enabled))))
-        toon_viewport._apply_rtx_options()
-        cmds.refresh(force=True)
-        return
-    if name == line_parity.OPTION:
-        cmds.optionVar(intValue=(name,int(bool(enabled))))
-        line_parity.invalidate_maps()
-        cmds.refresh(force=True)
-        return
     valid=(
         LINES_ENABLED,LINES_BEFORE_EFFECTS,SMOOTH,INTERSECTIONS,DEFER_DRAG_INTERSECTIONS,PROFILES,BRUSH_NAVIGATION,
         viewport_alpha.OPTION,viewport_alpha_gpu.OPTION,
@@ -240,14 +229,6 @@ def show():
     )
     cmds.separator(height=4,style='in')
     cmds.columnLayout('reaPencilPreviewLineSubCol',adjustableColumn=True,rowSpacing=6,enable=lines_on)
-    from . import line_parity
-    cmds.checkBox('reaPencilMatchCpuLinesControl',
-                  label=label('Match CPU lines in Preview and Live (Auto)',
-                              '프리뷰와 Live 자동 모드에서 CPU 렌더와 같은 선 사용'),
-                  value=line_parity.enabled(), changeCommand=lambda v:set_option(line_parity.OPTION, v))
-    cmds.text(align='left', wordWrap=True, label=label(
-        'After editing, use render settings for smoothing, intersections, profiles and maps. Turn this off for faster approximate lines.',
-        '편집이 끝나면 스무스, 교차선, 곡선과 맵에 CPU 렌더 설정을 사용합니다. 이 옵션을 끄면 아래의 빠른 프리뷰 설정을 사용합니다.'))
     cmds.checkBox(
         'reaPencilPreviewLinesBeforeFxControl',
         label=label('Composite lines before Fog / DOF / Post-Process / Frame Gen (Recommended)',
@@ -492,8 +473,8 @@ def show():
                        changeCommand=lambda *_: toon_viewport.set_wave_playback(
                            cmds.optionMenuGrp(wave, query=True, select=True) - 1))
     cmds.text(label=label(
-        'Experimental, 1 sample per frame. A popup tracks shader setup, which may take a few minutes. Extra VRAM required. ReSTIR may introduce ghosting or brightness shifts.',
-        'Wavefront는 프레임당 1샘플 재생용 실험 기능입니다. 추가 VRAM이 필요하며 첫 재생 시 셰이더 준비 창이 몇 분간 표시될 수 있습니다. ReSTIR에서 잔상이나 밝기 차이가 생길 수 있습니다.'),
+        'Experimental, 1 sample per frame. First playback may pause for several minutes to compile. Extra VRAM required. ReSTIR may introduce ghosting or brightness shifts.',
+        'Wavefront는 프레임당 1샘플 재생용 실험 기능입니다. 첫 재생 시 컴파일로 수분간 멈출 수 있고 VRAM을 추가 사용합니다. ReSTIR에서 잔상이나 밝기 차이가 생길 수 있습니다.'),
         align='left', wordWrap=True, height=58)
     cmds.checkBox('reaPencilPlaybackOverlapControl',
                   label=label('Overlap RTX playback (1 frame delay)', 'RTX 병렬 재생 (화면 1프레임 지연)'),
@@ -548,12 +529,8 @@ def show():
         value=toon_viewport.rtx_selection_highlight_enabled(),
         changeCommand=lambda v: set_option(toon_viewport.RTX_SEL_HIGHLIGHT_OPTION, v)
     )
-    cmds.checkBox('reaPencilPreviewRtxMayaBackground',
-                  label=label('Show Maya background on transparent pixels', '투명 영역에 Maya 배경 표시'),
-                  value=toon_viewport.rtx_maya_background(),
-                  changeCommand=lambda v: set_option(toon_viewport.RTX_MAYA_BG_OPTION, v))
     rtx_spp=cmds.optionMenuGrp('reaPencilPreviewRtxSamplesControl',label=label('RTX target samples (progressive)','RTX 목표 수렴 샘플 수'))
-    for s in toon_viewport.RTX_SAMPLE_TARGETS:cmds.menuItem(label=str(s))
+    for s in (64,128,256,512):cmds.menuItem(label=str(s))
     cmds.optionMenuGrp(rtx_spp,e=True,value=str(toon_viewport.rtx_target_samples()))
     def _on_rtx_spp(*_):
         toon_viewport.set_rtx_target_samples(int(cmds.optionMenuGrp(rtx_spp,q=True,value=True)))

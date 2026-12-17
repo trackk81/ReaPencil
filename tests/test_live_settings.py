@@ -6,18 +6,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class LiveViewerSettingsContractTests(unittest.TestCase):
-    def test_scaled_camera_dispatch_uses_unit_axes_without_changing_cached_poses(self):
-        viewer = (ROOT / 'native' / 'live_viewer.cpp').read_text(encoding='utf8')
-        for axis in ('camRight','camUp','camFwd'):
-            self.assertIn('normalize(fp.' + axis + ',', viewer)
-        # Camera cut detection uses a dot product, so the exported pose must
-        # be normalized before that comparison as well as before dispatch.
-        self.assertLess(viewer.index('normalizeCameraBasis(fCam);'), viewer.index('float fwdDot=prevCamFwd'))
-        self.assertLess(viewer.index('#undef CAMERA'), viewer.index('normalizeCameraBasis(fp);'))
-        self.assertLess(viewer.index('normalizeCameraBasis(fp);'), viewer.index('engine.renderFrame(fp,'))
-        interp = viewer[viewer.index('static RtxFrameParams interpolateCameraParams('):viewer.index('struct RigidOsl')]
-        self.assertNotIn('normalizeCameraBasis(', interp)
-
     def test_settings_header_exposes_render_controls_and_defaults(self):
         src = (ROOT / 'native' / 'live_settings.h').read_text(encoding='utf8')
         for token in (
@@ -248,6 +236,74 @@ class LiveViewerSettingsContractTests(unittest.TestCase):
             'const bool transparentBg=!shading&&(cfg.format!=2u);',
         ):
             self.assertIn(token, viewer)
+
+    def test_multithreaded_pso_compile_and_progress_ui_contract(self):
+        rtx_h = (ROOT / 'native' / 'rtx_engine.h').read_text(encoding='utf8')
+        rtx_cpp = (ROOT / 'native' / 'rtx_engine.cpp').read_text(encoding='utf8')
+        controls = (ROOT / 'native' / 'live_controls.h').read_text(encoding='utf8')
+        viewer = (ROOT / 'native' / 'live_viewer.cpp').read_text(encoding='utf8')
+        vp_cpp = (ROOT / 'native' / 'viewport_preview_toon.cpp').read_text(encoding='utf8')
+        vp_py = (ROOT / 'scripts' / 'reatoon' / 'toon_viewport.py').read_text(encoding='utf8')
+
+        for token in ('struct RtxCompileProgress', 'shaderCompileProgress()'):
+            self.assertIn(token, rtx_h)
+
+        for token in (
+            'compilePsoBatch(',
+            'std::thread::hardware_concurrency',
+            'CreateComputePipelineState',
+            'GetCachedBlob',
+            'CachedPSO',
+            'compileActive',
+            'compileDone',
+            'compileTotal',
+            'compileThreads',
+            'rtx_pathtracer',
+            'rtx_denoise',
+        ):
+            self.assertIn(token, rtx_cpp)
+
+        for token in ('struct CompileOverlayState', 'drawCompileOverlay(', 'DX12 셰이더 컴파일 중'):
+            self.assertIn(token, controls)
+
+        for token in ('drawCompileOverlay(h,dc)', 'engine.shaderCompileProgress()', 'compileOverlay.active'):
+            self.assertIn(token, viewer)
+
+        for token in (
+            'rp_toon_rtx_compile_status',
+            'rp_toon_rtx_compile_stage',
+            'MGlobal::kInteractive',
+        ):
+            self.assertIn(token, vp_cpp)
+
+        for token in (
+            'rp_toon_rtx_compile_status',
+            'rp_toon_rtx_compile_stage',
+            '_start_rtx_compile_monitor',
+            '_stop_rtx_compile_monitor',
+            'reaPencilRtxCompileBanner',
+            'DX12 셰이더 컴파일 중',
+        ):
+            self.assertIn(token, vp_py)
+
+    def test_unidirectional_interop_fences_and_async_thread_safety_contract(self):
+        rtx_h = (ROOT / 'native' / 'rtx_engine.h').read_text(encoding='utf8')
+        rtx_cpp = (ROOT / 'native' / 'rtx_engine.cpp').read_text(encoding='utf8')
+        vp_cpp = (ROOT / 'native' / 'viewport_preview_toon.cpp').read_text(encoding='utf8')
+        ink_inl = (ROOT / 'native' / 'maya_ink.inl').read_text(encoding='utf8')
+        ink_py = (ROOT / 'scripts' / 'reatoon' / 'rtx_ink.py').read_text(encoding='utf8')
+
+        for token in ('glToDxFenceNtHandle', 'glToDxFenceGen', 'markInteropGlSignaled(uint64_t val, uint64_t colorGen'):
+            self.assertIn(token, rtx_h)
+
+        for token in ('ComPtr<ID3D12Fence> glToDxFence;', 'lastGlReadFenceVal', 'slotGlWaitValue('):
+            self.assertIn(token, rtx_cpp)
+
+        for token in ('GLuint glSem = 0;', 'importSingleSem(', 'MSceneMessage::kMayaExiting', '~RtxAsyncRunner()', '~RtxWorkerPool()'):
+            self.assertIn(token, vp_cpp)
+
+        self.assertIn('gRtxAsync.waitIdle();', ink_inl)
+        self.assertIn('om.MFn.kLight', ink_py)
 
 
 if __name__ == '__main__':

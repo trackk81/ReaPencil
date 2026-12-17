@@ -711,8 +711,15 @@ def render_scene(output_prefix, camera=None, settings=None, write_scene=False, a
             task.result()
         if progress:progress('depth',len(tasks),len(tasks))
     export_finished=time.perf_counter()
-    from .line_parity import settings_for
-    values = settings_for(scene, values, auxiliary=auxiliary_outputs, exact_visibility=exact_visibility)
+    values["line_sets"] = scene["line_sets"]
+    if 'settings' in scene:values.update(scene['settings'])
+    values['line_sets']=scene['line_sets']
+    # Maya's RevToon renderer is a line pass. Surface shading remains available
+    # only to standalone reference-renderer callers that explicitly use it.
+    values['line_only']=True
+    values['auxiliary_outputs']=bool(auxiliary_outputs)
+    values['exact_visibility']=bool(exact_visibility)
+    values['triangle_outlines']=True
     output_prefix = os.path.abspath(output_prefix)
     os.makedirs(os.path.dirname(output_prefix), exist_ok=True)
     scene_path = None

@@ -28,22 +28,10 @@ def thumbnail(shape,brush,width=8.,period=20.,amplitude=3.,roughness=1.,density=
     painter.end();return QtGui.QPixmap.fromImage(image)
 
 class Gallery(QtWidgets.QDialog):
-    def __init__(self,node,changed,parent,hidden=False,feature=None):
-        super().__init__(parent)
-        self.hidden,self.feature=hidden,feature
-        self._jobs=[]
-        self.node=node;self.changed=changed;self.cards={};self.user_combos={}
-        self._thumb_cache={};self._png_key=None;self._drag_chunk=False
-        initial=self.values()
-        self.selected={'shape':'builtin_shape_'+str(initial.get('line_pattern',0)),
-                       'brush':'builtin_brush_'+str(initial.get('brush_preset',0))}
-        self._display_identity=None
+    def __init__(self,node,changed,parent):
+        super().__init__(parent);self.node=node;self.changed=changed;self.cards={};self.user_combos={};self._thumb_cache={};self._png_key=None;self._drag_chunk=False;initial=self.values();self.selected={'shape':'builtin_shape_'+str(initial.get('line_pattern',0)),'brush':'builtin_brush_'+str(initial.get('brush_preset',0))};self._display_identity=None
         self.setObjectName('reaPencilStrokePresets');self.setWindowTitle(text('ReaPencil — Line / Brush presets','ReaPencil — 선 형태 / 브러시 프리셋'));self.resize(680,850)
-        from . import brush_ui
-        from .i18n import tr
-        title=node+' / '+tr('Hidden Lines' if hidden else 'Visible Lines')
-        if feature:title+=' / '+tr(next(label for key,_,label in brush_ui.FEATURES if key==feature))
-        layout=QtWidgets.QVBoxLayout(self);target=QtWidgets.QLabel(title);target.setWordWrap(True);layout.addWidget(target)
+        layout=QtWidgets.QVBoxLayout(self);target=QtWidgets.QLabel(node);target.setWordWrap(True);layout.addWidget(target)
         self.sample=QtWidgets.QLabel();self.sample.setAlignment(QtCore.Qt.AlignCenter);layout.addWidget(self.sample)
         tabs=QtWidgets.QTabWidget();self.tabs=tabs;layout.addWidget(tabs,1)
         for kind,names,heading in (('shape',presets.SHAPES,text('Line shape','선 형태')),('brush',presets.BRUSHES,text('Brush stroke','브러시 스트로크'))):
@@ -81,45 +69,12 @@ class Gallery(QtWidgets.QDialog):
         layout.addLayout(actions)
         help=QtWidgets.QLabel(text('Controls edit the current Line Set. Save edits updates the selected preset in the current tab. Packaged presets can be customized and reset.','수치 변경은 현재 라인셋에 적용됩니다. 저장을 누르면 현재 탭에서 선택한 프리셋도 수정됩니다.\n기본 프리셋도 사용자 설정으로 편집할 수 있으며, 기본 복원으로 되돌립니다.'));help.setWordWrap(True);layout.addWidget(help)
         tabs.currentChanged.connect(lambda *_:self.refresh())
-        hint=QtWidgets.QLabel(text('Combine line shape and brush without changing color, width or opacity. Use Match CPU lines to check the result in Preview and Live (Auto).','선 형태와 브러시를 조합해도 색상·선폭·불투명도는 유지됩니다. 프리뷰와 Live 자동 모드에서 CPU 렌더와 같은 선을 사용해 결과를 확인하세요.'))
-        hint.setWordWrap(True);layout.addWidget(hint);self.refresh()
-        self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
-        self.finished.connect(self._dispose)
-        if not cmds.about(batch=True):
-            for name in ('Undo','Redo'):
-                self._jobs.append(cmds.scriptJob(event=[name,self._on_undo]))
-            self._jobs.append(cmds.scriptJob(nodeDeleted=[node,self._target_deleted],runOnce=True))
-
-    def _target_deleted(self,*_):
-        self.changed=None
-        QtCore.QTimer.singleShot(0,self.close)
-
+        hint=QtWidgets.QLabel(text('General Preview and CPU render. Fast Preview shows the basic line. Some advanced preview combinations omit patterns. Shape and brush combine; color, width and alpha stay in the Line Set.','일반 프리뷰 · CPU 렌더에 적용됩니다. 고속 프리뷰 및 일부 고급 설정 조합에서는 기본 선으로 표시됩니다.\n선 형태와 브러시를 조합할 수 있습니다. 색상·선폭·알파 설정은 유지됩니다.'));hint.setWordWrap(True);layout.addWidget(hint);self.refresh()
     def values(self):
-        from . import brush_ui
-        return brush_ui._resolved(self.node,self.hidden,self.feature)
-
-    def _on_undo(self,*_):
-        try:values=self.values()
-        except (ValueError,RuntimeError):
-            self._target_deleted();return
-        for kind,key in (('shape','line_pattern'),('brush','brush_preset')):
-            if self._display_values[key]!=values[key]:
-                self.selected[kind]='builtin_'+kind+'_'+str(values[key])
-        self.refresh()
-        if self.changed:self.changed()
-
-    def _dispose(self,*_):
-        self._end_numeric_drag()
-        for job in self._jobs:
-            if cmds.scriptJob(exists=job):cmds.scriptJob(kill=job)
-        self._jobs.clear()
-        if _windows.get(self.node) is self:_windows.pop(self.node)
-
-    def _sample(self,values):
-        self.sample.setPixmap(thumbnail(values['line_pattern'],values['brush_preset'],max(1.,min(18.,values['line_width'])),values['pattern_period'],values['pattern_amplitude'],values['brush_roughness'],values['brush_density'],values['brush_width_scale'],values['line_image'],values['brush_image'],values['brush_stamp_spacing']))
-
+        from . import surface_lines,maya_scene
+        return dict(maya_scene.DEFAULT_SETTINGS,**surface_lines.source_style(self.node)[1])
     def refresh(self):
-        values=self._display_values=self.values()
+        values=self.values()
         self.family.blockSignals(True);self.family.clear()
         for name in (presets.SHAPES if self.kind()=='shape' else presets.BRUSHES):self.family.addItem(text(*name))
         self.family.setCurrentIndex(values['line_pattern' if self.kind()=='shape' else 'brush_preset']);self.family.blockSignals(False)
@@ -140,7 +95,7 @@ class Gallery(QtWidgets.QDialog):
         self.period.setEnabled(bool(values['line_pattern']));self.amplitude.setEnabled(values['line_pattern']>=2)
         for key,control in self.brush_controls.items():
             control.blockSignals(True);control.setValue(values[key]);control.setEnabled(bool(values['brush_preset']) and (key!='brush_roughness' or values['brush_preset']!=4));control.blockSignals(False)
-        self._sample(values)
+        self.sample.setPixmap(thumbnail(values['line_pattern'],values['brush_preset'],max(1.,min(18.,values['line_width'])),values['pattern_period'],values['pattern_amplitude'],values['brush_roughness'],values['brush_density'],values['brush_width_scale'],values['line_image'],values['brush_image'],values['brush_stamp_spacing']))
         self.stamp.setEnabled(values['brush_preset']==4)
         self.update_png_slot(values)
         identity=self.selected[self.kind()];entry=items.get(identity)
@@ -151,33 +106,16 @@ class Gallery(QtWidgets.QDialog):
             self._display_identity=identity
         self.actions['delete'].setEnabled(entry is not None)
     def update_values(self,patch):
-        from . import brush_ui,line_graph,maya_scene,viewport
-        if not cmds.objExists(self.node):self._target_deleted();return
-        value=line_graph.get_settings(self.node)
-        try:target=brush_ui._target(value,self.hidden,self.feature)
-        except ValueError:
-            self._target_deleted();return
-        if all(target.get(k)==v for k,v in patch.items()):
-            if not self._drag_chunk:self.refresh()
-            return
+        from . import line_graph,maya_scene,viewport
+        if not cmds.objExists(self.node):self.close();return
         with maya_scene.undo_chunk('ReaPencil stroke preset'):
-            target.update(patch)
-            line_graph.set_settings(self.node,value)
-        viewport.request_refresh(style_changed=True)
-        if self._drag_chunk:
-            # A numeric drag need not re-read the user library, build all card
-            # thumbnails, or traverse other Line Sets every time the slider moves.
-            self._display_values.update(patch)
-            self._sample(self._display_values)
-        else:
-            self.refresh()
-            if self.changed:self.changed()
+            value=line_graph.get_settings(self.node);value.update(patch);line_graph.set_settings(self.node,value)
+        viewport.request_refresh();self.refresh()
     def _start_numeric_drag(self):
         if not self._drag_chunk:cmds.undoInfo(openChunk=True,chunkName='ReaPencil slider');self._drag_chunk=True
     def _end_numeric_drag(self):
         if self._drag_chunk:
             cmds.undoInfo(closeChunk=True);self._drag_chunk=False
-            if self.changed:self.changed()
     def closeEvent(self,event):
         self._end_numeric_drag();super().closeEvent(event)
     def kind(self):return 'shape' if self.tabs.currentIndex()==0 else 'brush'
@@ -201,7 +139,6 @@ class Gallery(QtWidgets.QDialog):
         kind=self.kind();key='line_pattern' if kind=='shape' else 'brush_preset';image='line_image' if kind=='shape' else 'brush_image'
         if (kind=='shape' and index==7 or kind=='brush' and index==4) and not self.values().get(image):
             self.safe(self.import_png);self.refresh();return
-        self.selected[kind]='builtin_'+kind+'_'+str(index)
         self.update_values({key:index})
     def update_png_slot(self,values):
         from . import png_pattern
@@ -210,7 +147,7 @@ class Gallery(QtWidgets.QDialog):
         self.png_remove.setEnabled(bool(value))
         if value:
             self.png_info.setText(value['name']+' · '+str(value['width'])+'×'+str(value['height'])+' · '+text(value['mode'],'투명도' if value['mode']=='alpha' else '검정 잉크'))
-            identity=(kind,value['sha256'],value['mode'])
+            identity=(kind,value['sha256'])
             if identity!=self._png_key:
                 import numpy as np
                 mask=png_pattern.mask(value);h,w=mask.shape;rgba=np.full((h,w,4),40,np.uint8);rgba[:,:,3]=mask
@@ -254,13 +191,8 @@ class Gallery(QtWidgets.QDialog):
         if not identity.startswith('builtin_'):self.selected[kind]='builtin_'+kind+'_0'
         self.refresh()
 
-def close_target(node,hidden,feature=None):
-    window=_windows.get(node)
-    if window and window.hidden==hidden and (feature is None or window.feature==feature):
-        window.close()
-
-
-def show(node,changed=None,hidden=False,feature=None):
-    if node in _windows:_windows[node].close()
+def show(node,changed=None):
+    if node in _windows:
+        _windows[node].close();_windows[node].deleteLater()
     parent=wrapInstance(int(OpenMayaUI.MQtUtil.mainWindow()),QtWidgets.QWidget)
-    window=Gallery(node,changed,parent,hidden,feature);_windows[node]=window;window.show();return window
+    window=Gallery(node,changed,parent);_windows[node]=window;window.show();return window

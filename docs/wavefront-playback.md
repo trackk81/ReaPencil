@@ -6,7 +6,7 @@ diffuse indirect reuse (GI), and both. The choice is stored in the Maya
 optionVar `reaPencilWavePlayback` and does not modify the scene.
 
 The first wavefront playback after a shader or driver change can pause for
-minutes during pipeline compilation. The shader popup shows elapsed time and the fraction of completed steps. A single step can take most of the time. Hide dismisses the popup while compilation continues. Scrubbing, progressive refinement and
+minutes during pipeline compilation. Scrubbing, progressive refinement and
 editing use the existing integrator. The wavefront path applies to one-sample
 playback with a fresh accumulation buffer. If the driver cannot allocate the
 buffers or the internal image exceeds 4,194,240 pixels, it falls back to Classic.

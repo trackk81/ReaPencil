@@ -6,7 +6,6 @@
 #include <mutex>
 #include <thread>
 #include "gpu_ink.h"
-#include "shader_progress.h"
 #include "live_view_lut.h"
 namespace live {
 struct Display {
@@ -153,12 +152,10 @@ struct Display {
     float params[48]={};
     UINT w,h;
     bool acescg=false;
-    Display(HWND hwnd,RtxEngine& e,UINT width,UINT height,ShaderProgress& progress):w(width),h(height){
-        progress.step(7);
+    Display(HWND hwnd,RtxEngine& e,UINT width,UINT height):w(width),h(height){
         queue=(ID3D12CommandQueue*)e.viewerQueue();
         check(queue->GetDevice(IID_PPV_ARGS(&dev)));
         gpuInk.init(dev.Get(),w,h);
-        progress.step(8);
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
         qd.Priority=D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
@@ -259,12 +256,8 @@ struct Display {
             #define RGB(i) float3(P(i),P((i)+1),P((i)+2))
             float4 samplePencil(float2 uv){
                 uint w,h;dst.GetDimensions(w,h);
-                // F9 CPU packets have output resolution, independent of the
-                // internal shading scale, and top-down rows like the HDR output.
-                bool offlineCpu=(extraFlags&8u)!=0u;
-                if(offlineCpu){w=(extraFlags>>4)&16383u;h=extraFlags>>18;}
                 uint2 p=min(uint2(saturate(uv)*float2(w,h)),uint2(w-1,h-1));
-                uint packed=pencil.Load(4*((offlineCpu?p.y:(h-1-p.y))*w+p.x));
+                uint packed=pencil.Load(4*((h-1-p.y)*w+p.x));
                 return float4(packed&255,(packed>>8)&255,(packed>>16)&255,packed>>24)/255.;
             }
             float3 composite(float3 c,float2 uv){
@@ -416,9 +409,6 @@ struct Display {
                         return;
                     }
                     float3 c=float3(1,1,1)*(1.0-layer.a)+layer.rgb;
-                    // Exact Pencil RGB already uses the CPU renderer's white
-                    // matte convention. Do not apply a second display curve.
-                    if(extraFlags&4u){dst[id.xy]=float4(saturate(c),1);return;}
                     if(flags&2u)c=mul(float3x3(1.70505,-0.62179,-0.08326,
                                                -0.13026,1.14080,-0.01055,
                                                -0.02400,-0.12897,1.15297),c);
@@ -535,7 +525,6 @@ struct Display {
                     c=max(0,c);
                     dst[id.xy]=float4(lerp(c*12.92,1.055*pow(c,1./2.4)-0.055,step(0.0031308,c)),1);
                 })";
-            progress.step(9);
             if(FAILED(D3DCompile(finSrc,strlen(finSrc),nullptr,nullptr,nullptr,"main","cs_5_1",0,0,fblob.ReleaseAndGetAddressOf(),ferr.ReleaseAndGetAddressOf())))
                 throw std::runtime_error(ferr?(const char*)ferr->GetBufferPointer():"Finalize shader compilation failed");
             D3D12_COMPUTE_PIPELINE_STATE_DESC fpd{};
@@ -780,32 +769,21 @@ struct Display {
     // High-quality offline compositor at arbitrary resolution rw x rh outputting Linear HDR RGBA16F.
     void compositeOffscreenHdr(
         RtxEngine& e,const RtxInteropFrame& frame,const RtxFrameParams& camera,int time,
-        UINT rw,UINT rh,const Path& layer,UINT inkW,UINT inkH,const CpuFrame& cpuFrame,LiveInk* customInk,
+        UINT rw,UINT rh,const Path& layer,const CpuFrame& cpuFrame,LiveInk* customInk,
         bool skipTonemapForExr,std::vector<uint16_t>& outRgba16f,float ssaaScale=1.0f,bool transparentBg=false
     ){
         flushBurst();
         ensureOffscreen(rw,rh);
         bool hasInk=false;
         ID3D12Resource* exactBuf=pencil.Get();
-        if(lines&&!layer.empty()){
-            if(!inkW||!inkH||inkW>8192||inkH>8192)throw std::runtime_error("Invalid F9 line resolution");
-            const size_t bytes=size_t(inkW)*inkH*4;
-            std::ifstream src(layer,std::ios::binary|std::ios::ate);
-            if(!src||src.tellg()!=std::streampos(bytes))throw std::runtime_error("Missing or incomplete F9 CPU line layer");
-            src.seekg(0);
-            if(!offPencil||offPencil->GetDesc().Width!=bytes){
-                auto rd=pencil->GetDesc();
-                rd.Width=bytes;
-                D3D12_HEAP_PROPERTIES hp={D3D12_HEAP_TYPE_UPLOAD};
-                offPencil.Reset();
-                check(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&offPencil)));
+        if(lines&&!layer.empty()&&rw==w&&rh==h){
+            std::ifstream src(layer,std::ios::binary);
+            if(src){
+                char* dst=nullptr;
+                check(pencil->Map(0,nullptr,(void**)&dst));
+                hasInk=bool(src.read(dst,size_t(w)*h*4));
+                pencil->Unmap(0,nullptr);
             }
-            exactBuf=offPencil.Get();
-            char* dst=nullptr;
-            check(exactBuf->Map(0,nullptr,(void**)&dst));
-            hasInk=bool(src.read(dst,bytes));
-            exactBuf->Unmap(0,nullptr);
-            if(!hasInk)throw std::runtime_error("Failed to read F9 CPU line layer");
         }
         float localParams[48]={};
         std::memcpy(localParams,params,sizeof(localParams));
@@ -894,8 +872,7 @@ struct Display {
         cmd->SetComputeRoot32BitConstants(1,3,lens,1);
         cmd->SetComputeRoot32BitConstants(1,48,localParams,4);
         cmd->SetComputeRoot32BitConstants(1,8,view,52);
-        const UINT extraFlags=(shading?0u:1u)|((!shading&&transparentBg)?2u:0u)|
-                              (hasInk?(8u|(inkW<<4)|(inkH<<18)):0u);
+        const UINT extraFlags=(shading?0u:1u)|((!shading&&transparentBg)?2u:0u);
         cmd->SetComputeRoot32BitConstant(1,extraFlags,60);
         cmd->Dispatch((rw+7)/8,(rh+7)/8,1);
         if(blur){
@@ -1052,7 +1029,7 @@ struct Display {
         cmd->SetComputeRoot32BitConstants(1,3,lens,1);
         cmd->SetComputeRoot32BitConstants(1,48,params,4);
         cmd->SetComputeRoot32BitConstants(1,8,view,52);
-        const UINT extraFlags=shading?0u:(1u|(hasInk?4u:0u));
+        const UINT extraFlags=shading?0u:1u;
         cmd->SetComputeRoot32BitConstant(1,extraFlags,60);
         cmd->Dispatch((w+7)/8,(h+7)/8,1);
         if(blur){
@@ -1075,14 +1052,12 @@ struct Display {
             D3D12_RESOURCE_DESC rd={D3D12_RESOURCE_DIMENSION_BUFFER,0,bytes,1,1,1,DXGI_FORMAT_UNKNOWN,{1,0},D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
             D3D12_HEAP_PROPERTIES hp={D3D12_HEAP_TYPE_READBACK};
             check(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&readback)));
-            if((preview||hasInk) && capture.extension()==".rgba"){
+            if(preview && capture.extension()==".rgba"){
                 rd.Width=UINT64(w)*h*4;
                 check(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&inkReadback)));
-                // Read back the actual SRV bound above. Upload buffers stay
-                // in GENERIC_READ, which includes COPY_SOURCE.
-                if(preview)transition(gpuInk.rgba.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE);
-                cmd->CopyBufferRegion(inkReadback.Get(),0,preview?gpuInk.rgba.Get():pencil.Get(),0,rd.Width);
-                if(preview)transition(gpuInk.rgba.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition(gpuInk.rgba.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                cmd->CopyBufferRegion(inkReadback.Get(),0,gpuInk.rgba.Get(),0,rd.Width);
+                transition(gpuInk.rgba.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
             D3D12_TEXTURE_COPY_LOCATION from={dstTarget,D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
             D3D12_TEXTURE_COPY_LOCATION to={readback.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
@@ -1113,8 +1088,6 @@ struct Display {
                 std::ofstream ink(Path(capture).replace_extension(".ink"),std::ios::binary);
                 ink.write(data,size_t(w)*h*4);
                 inkReadback->Unmap(0,nullptr);
-                ink.close();
-                if(!ink)throw std::runtime_error("Cannot write line capture file");
             }
         }
     }
