@@ -77,7 +77,8 @@ def prepare():
         'docs/release_1137.md', 'tests/maya_brush_hatch.py',
         'docs/release_1140.md', 'tests/maya_dynamic_materials.py', 'tests/maya_direct_graph_connections.py',
         'docs/release_1141.md', 'tests/maya_osl_graph_inputs.py',
-        'docs/release_1142.md', 'docs/release_1143.md', 'docs/release_1144.md',
+        'docs/release_1142.md', 'docs/release_1143.md', 'docs/release_1144.md', 'docs/release_1145.md',
+        'docs/release_1148.md', 'tests/maya_live_quality.py',
     ))
     entries.extend(p for p in (ROOT/'native/fsr_sdk').rglob('*.h') if p.is_file())
     entries.extend(p for p in (ROOT/'THIRD_PARTY_LICENSES').rglob('*')

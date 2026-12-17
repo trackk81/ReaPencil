@@ -27,8 +27,8 @@ class Updates(QtWidgets.QDialog):
         base=Path(cmds.internalVar(userAppDir=True))/'ReaPencilUpdates'
         self.cache=base/hashlib.sha256(str(self.root).encode()).hexdigest()[:16]
         self.cache.mkdir(parents=True,exist_ok=True)
-        existing=self.pending()
-        self.seen_status=json.dumps(existing,sort_keys=True) if (existing and existing.get('state') not in ('waiting_for_maya_exit','installing')) else None
+        self.seen_status=None
+        self._worker_pid=None
 
         layout=QtWidgets.QVBoxLayout(self)
         layout.addWidget(QtWidgets.QLabel(tr('현재 버전 '+__version__+' · GitHub '+update_core.REPOSITORY)))
@@ -73,7 +73,7 @@ class Updates(QtWidgets.QDialog):
 
     def _has_active_pending(self,state=None):
         st=state if state is not None else self.pending()
-        return bool(st and st.get('state') in ('waiting_for_maya_exit','installing'))
+        return bool(st and st.get('state') in ('starting','waiting_for_maya_exit','unconfirmed','installing'))
 
     def _sync_buttons(self,state=None):
         st=state if state is not None else self.pending()
@@ -84,7 +84,11 @@ class Updates(QtWidgets.QDialog):
             self.action_button.setEnabled(False)
             self.cancel_button.setEnabled(self._cancel_event is not None and not self._cancel_event.is_set())
             return
-        if self._phase=='countdown' or pending_wait:
+        if st and st.get('state') in ('starting','unconfirmed'):
+            self.action_button.setText(tr('Update'))
+            self.action_button.setEnabled(False)
+            self.cancel_button.setEnabled(True)
+        elif self._phase=='countdown' or pending_wait:
             self.action_button.setText(tr('지금 Maya 재실행'))
             self.action_button.setEnabled(True)
             self.cancel_button.setEnabled(True)
@@ -150,13 +154,13 @@ class Updates(QtWidgets.QDialog):
     def start_update(self):
         if self.busy:return
         existing=self.pending()
-        if existing and existing.get('state') in ('waiting_for_maya_exit','installing'):
-            self._phase='waiting'
-            self.progress.setRange(0,100);self.progress.setValue(100)
-            self.status.setText(tr('설치 대기 중: 모든 Maya 창을 닫으면 자동 설치 후 Maya가 다시 실행됩니다.'))
-            self._sync_buttons(existing)
+        if existing and existing.get('state') in ('starting','waiting_for_maya_exit','unconfirmed','installing'):
+            self.seen_status=None
+            self.poll()
             return
         self._countdown_timer.stop()
+        self.progress.resetFormat()
+        self.hint.setText(tr('New versions download automatically and restart Maya once ready.'))
         self._phase='checking'
         self._progress_state=None
         self.progress.setRange(0,0)
@@ -248,24 +252,39 @@ class Updates(QtWidgets.QDialog):
         environment=dict(os.environ,MAYA_SKIP_USERSETUP_PY='1',PYTHONNOUSERSITE='1')
         argv=[str(job_dir/'update_worker.py'),str(job_file)]
         bootstrap='import sys,runpy; sys.path.insert(0,'+json.dumps(str(job_dir),ensure_ascii=True)+'); sys.argv='+json.dumps(argv,ensure_ascii=True)+"; runpy.run_path(sys.argv[0],run_name='__main__')"
+        if self._has_active_pending():raise RuntimeError(tr('Installation is already scheduled.'))
         with (job_dir/'worker.log').open('wb') as log:
-            subprocess.Popen([str(exe),'-s','-c',bootstrap],stdout=log,stderr=subprocess.STDOUT,
+            proc=subprocess.Popen([str(exe),'-s','-c',bootstrap],stdout=log,stderr=subprocess.STDOUT,
                              env=environment,creationflags=subprocess.CREATE_NO_WINDOW|subprocess.DETACHED_PROCESS,close_fds=True)
-        (self.cache/'pending.json').write_text(json.dumps(dict(job=str(job_file),status=str(job_dir/'status.json'))),encoding='utf-8')
+        try:
+            record=dict(job=str(job_file),status=str(job_dir/'status.json'),
+                        worker_pid=proc.pid,created=update_core.process_stamp(proc.pid))
+            tmp=job_dir/'pending.tmp'
+            tmp.write_text(json.dumps(record),encoding='utf-8')
+            os.replace(tmp,self.cache/'pending.json')
+        except Exception:
+            (job_dir/'cancel').touch()
+            raise
+        self._worker_pid=proc.pid
+        self._phase='starting'
         self.seen_status=None
+        self.poll()
 
+    def _worker_ready(self,version):
+        # Only the initiating window can begin the restart countdown.
+        self._worker_pid=None
         modified=False
         try:modified=bool(cmds.file(query=True,modified=True))
         except Exception:modified=False
         if modified:
             self._phase='waiting'
-            self.status.setText(tr('Update {version} is ready. Choose whether to save your scene; Maya will restart automatically.').format(version=info['version']))
+            self.status.setText(tr('Update {version} is ready. Choose whether to save your scene; Maya will restart automatically.').format(version=version))
             self._sync_buttons()
             QtCore.QTimer.singleShot(0,self._quit_maya)
         else:
             self._phase='countdown'
             self._countdown_left=2
-            self._countdown_version=info['version']
+            self._countdown_version=version
             self._update_countdown_text()
             self._sync_buttons()
             self._countdown_timer.start(1000)
@@ -298,30 +317,46 @@ class Updates(QtWidgets.QDialog):
         # Reached only if user clicked Cancel on Maya's Save Changes dialog.
         if isValid(self):
             self._phase='waiting'
-            self.status.setText(tr('Waiting for Maya to close. After closing all Maya windows, ReaPencil will install and restart Maya.'))
-            self._sync_buttons(state)
+            self.seen_status=None
+            self.poll()
 
     def pending(self):
-        p=self.cache/'pending.json'
-        if not p.is_file():return None
-        record=json.loads(p.read_text(encoding='utf-8'));status=Path(record['status'])
-        if not status.is_file():return dict(state='waiting_for_maya_exit')
-        return json.loads(status.read_text(encoding='utf-8'))
+        return update_core.pending_state(self.cache,__version__)
 
     def poll(self):
         try:
             state=self.pending()
             self._sync_buttons(state)
-            if self.busy or self._phase=='countdown' or not state:return
+            if self.busy or not state:return
+            st=state['state']
+            if self._phase=='countdown':
+                if st=='waiting_for_maya_exit':return
+                self._countdown_timer.stop()
+                self._phase='idle'
             signature=json.dumps(state,sort_keys=True)
             if signature==self.seen_status:return
             self.seen_status=signature
-            st=state['state']
-            if st in ('cancelled','installed','error'):
+            if st=='waiting_for_maya_exit' and self._phase=='starting' and self._worker_pid==state.get('worker_pid'):
+                # Keep the dialog available if another process would prevent
+                # installation even after this Maya exits.
+                if not any(p!=os.getpid() for p in state.get('blocking_pids',[])):
+                    self._worker_ready(state['version'])
+                    return
+                self._worker_pid=None
+                self._phase='waiting'
+            if st not in ('waiting_for_maya_exit','starting'):
+                self._worker_pid=None
                 self._phase='idle'
-                self.progress.setRange(0,100)
-                self.progress.setValue(100 if st=='installed' else 0)
+            self.progress.setRange(0,100)
+            self.progress.setValue(100 if st in ('starting','waiting_for_maya_exit','installing','installed') else 0)
+            if st in ('starting','waiting_for_maya_exit','installing'):
+                self.progress.setFormat(tr('Download verified · %p%'))
+            else:
+                self.progress.resetFormat()
             messages={
+                'starting':tr('Starting installer. Keep Maya open until it is ready.'),
+                'unconfirmed':tr('An older update cannot be confirmed. Cancel it before retrying.'),
+                'interrupted':tr('The installer stopped or its files are missing. Click Update to retry.'),
                 'waiting_for_maya_exit':tr('Waiting for Maya to close. After closing all Maya windows, ReaPencil will install and restart Maya.'),
                 'installing':tr('Installing update…'),
                 'installed':tr('Update installed. Current version: {version}').format(version=__version__),
@@ -329,6 +364,15 @@ class Updates(QtWidgets.QDialog):
                 'error':tr('Installation failed: ')+state.get('error',''),
             }
             self.status.setText(messages.get(st,st))
+            if st=='waiting_for_maya_exit':
+                blockers=', '.join(state.get('blockers',[]))
+                self.hint.setText(tr('Waiting for these processes to exit: ')+blockers if blockers else tr('Save your work and close all Maya windows.'))
+            elif st in ('interrupted','error','unconfirmed'):
+                self.hint.setText(tr('Update logs: ')+str(self.cache))
+            elif st=='starting':
+                self.hint.setText(tr('If the installer does not start, click Cancel and retry.'))
+            elif st in ('cancelled','installed'):
+                self.hint.setText('')
             self._sync_buttons(state)
         except Exception as error:
             self.status.setText(tr(str(error)))
@@ -340,19 +384,25 @@ class Updates(QtWidgets.QDialog):
             self.status.setText(tr('업데이트 취소 중…'))
             return
         self._countdown_timer.stop()
-        p=self.cache/'pending.json'
-        if p.is_file():
-            job=json.loads(p.read_text(encoding='utf-8'))['job']
-            Path(job).with_name('cancel').touch()
-            self._phase='idle'
-            self.status.setText(tr('업데이트 취소 중…'))
-            self._sync_buttons()
+        self._worker_pid=None
+        self._phase='idle'
+        try:
+            state=self.pending()
+            if state and state['state'] in ('waiting_for_maya_exit','starting','unconfirmed'):
+                _,job=update_core.pending_job(self.cache)
+                job.with_name('cancel').touch()
+            self.seen_status=None
+            self.poll()
+        except OSError as error:
+            self.status.setText(tr(str(error)))
 
 def show():
     global _window
     if _window is None or not isValid(_window):_window=Updates()
     _window.show();_window.raise_();_window.activateWindow()
-    if not _window.busy and _window._phase!='countdown' and not _window._has_active_pending():
+    _window.poll()
+    state=_window.pending() or {}
+    if not _window.busy and _window._phase!='countdown' and not _window._has_active_pending(state) and state.get('state') not in ('interrupted','error'):
         _window.start_update()
     return _window
 

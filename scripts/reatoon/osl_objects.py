@@ -10,7 +10,7 @@ def matrix_slots(layers):
     for i, layer in enumerate(layers):
         flags = layer[6]
         op = flags >> 24
-        if op in (31, 34):
+        if op in (31, 34) or (op == 9 and flags & 262146 == 262146):
             yield i, 0
         elif op == 30 and flags & 1:
             yield i, 0

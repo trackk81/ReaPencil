@@ -92,21 +92,53 @@ struct PathFeatures {
         for(uint32_t i:transmission)if(i>=flags.size() || !(flags[i]>>24))return false;
         return !projectedVolume;
     }
+    bool rampRange(std::pair<uint32_t,uint32_t> range,bool filesOnly) const {
+        if(range.second>flags.size()) return false;
+        for(uint32_t i=range.first;i<range.second;++i) {
+            uint32_t f=flags[i], op=f>>24;
+            if(op==33) continue;
+            if(op==32 && ((!filesOnly && (f&127)==1) || (f&127)==6)) {
+                uint32_t count=(f>>12)&255;
+                if(count>=range.second-i)return false;
+                i+=count;
+            } else if(op!=9 || (f&2049)!=2049) return false;
+            if((((f>>8)&7)|((f>>4)&8))==13)return true;
+        }
+        return false;
+    }
     bool rampsOnly(bool filesOnly=false) const {
+        for(auto range:alpha)if(!rampRange(range,filesOnly))return false;
+        return true;
+    }
+    // The compact UV kernel additionally handles two straight-line opacity
+    // chains. Keep the generic ramp and file-only kernels on their old grammar.
+    bool uvOpacity() const {
+        auto target=[](uint32_t f) { return ((f>>8)&7u)|((f>>4)&8u); };
         for(auto range:alpha) {
-            if(range.second>flags.size()) return false;
-            bool found=false;
-            for(uint32_t i=range.first;i<range.second;++i) {
-                uint32_t f=flags[i], op=f>>24;
-                if(op==33) continue;
-                if(op==32 && ((!filesOnly && (f&127)==1) || (f&127)==6)) {
-                    uint32_t count=(f>>12)&255;
-                    if(count>=range.second-i)return false;
-                    i+=count;
-                } else if(op!=9 || (f&2049)!=2049) return false;
-                if((((f>>8)&7)|((f>>4)&8))==13) {found=true;break;}
+            if(range.first>=range.second || range.second>flags.size())return false;
+            uint32_t i=range.first;
+            // A regular opacity graph may coexist with projected masks.
+            if(rampRange(range,false))continue;
+            const bool projected=flags[i]==(38u<<24);
+            if(projected && ++i>=range.second)return false;
+            uint32_t src=flags[i], op=src>>24;
+            if(target(src)!=0 || (src&2048u))return false;
+            if(projected) {
+                if(op!=32 || (src&127u)!=1u || ((src>>20)&7u)!=0u)return false;
+            } else {
+                if((op!=8 && (op!=32 || (src&127u)!=6u)) || ((src>>20)&7u)!=4u)return false;
             }
-            if(!found) return false;
+            // Never enter the next material on stale or malformed tables.
+            uint32_t count=op==32 ? (src>>12)&255u : 0;
+            if(op==32 && (projected ? count<3 : count!=2))return false;
+            if(count>=range.second-i)return false;
+            i+=count+1;
+            if(i>=range.second)return false;
+            uint32_t remap=flags[i];
+            if((remap>>24)!=32 || target(remap)!=13u || (remap&2048u)
+               || (remap&127u)!=(projected ? 11u : 10u))return false;
+            count=(remap>>12)&255u;
+            if(count<3 || count>=range.second-i)return false;
         }
         return true;
     }
@@ -119,7 +151,7 @@ struct PathFeatures {
             const bool direct=!scattering && !film;
             if(!meshVolume && !transmissionMap) {
                 if(direct && !light.sky && flat && alpha.empty())return PathProgram::Surface;
-                if(direct && rampsOnly())return PathProgram::Uv;
+                if(direct && uvOpacity())return PathProgram::Uv;
                 if(!toon && rampsOnly(true))return PathProgram::Image;
             } else if(direct && !light.sky && !toon && uvTransmission()) {
                 return meshVolume ? PathProgram::Uniform : PathProgram::Graph;

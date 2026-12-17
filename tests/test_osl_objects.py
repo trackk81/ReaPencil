@@ -42,6 +42,22 @@ class ObjectSpaceTests(unittest.TestCase):
         self.assertIs(spec['rtx_proj_layers'], layers)
         self.assertIs(objects.rebind(variant, (inverse, forward)), variant)
 
+    def test_sampler_info_rebinds_only_object_points_during_motion(self):
+        coord, y = 1 << 18, 2 << 20
+        layers = (layer(9, coord | y | 2), layer(9, coord | y), layer(9, 1 << 17),
+                  layer(32, coord | y | 2), layer(30, 1), layer(0))
+        self.assertEqual(list(objects.matrix_slots(layers)), [(0, 0), (4, 0), (5, 1)])
+        spec = dict(rtx_proj_layers=layers)
+        for frame in (1., 2., -1.):
+            inverse, forward = (-frame,) * 16, (frame,) * 16
+            spec = objects.rebind(spec, (inverse, forward))
+            changed = spec['rtx_proj_layers']
+            self.assertEqual(changed[0][0], inverse)
+            self.assertEqual(changed[0][1:], layers[0][1:])
+            self.assertEqual(changed[1:4], layers[1:4])
+            self.assertEqual(changed[4][0], inverse)
+            self.assertEqual(changed[5][0], forward)
+
     def test_uv_and_world_programs_are_not_split(self):
         for layers in ((), (layer(30, (4 << 8) | 2), layer(0)), (layer(27),)):
             spec = dict(rtx_proj_layers=layers)

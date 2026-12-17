@@ -1436,6 +1436,7 @@ static std::string gRtxGpuCachedName;
 static float gRtxBgC1[3] = {0.36f, 0.36f, 0.36f};
 static float gRtxBgC2[3] = {0.10f, 0.10f, 0.10f};
 static bool gRtxBgGradient = false;
+static bool gRtxUseMayaBackground = false;
 static bool gRtxCamBasisValid = false;
 static float gRtxCamRight[3] = {1.0f, 0.0f, 0.0f};
 static float gRtxCamUp[3] = {0.0f, 1.0f, 0.0f};
@@ -11154,6 +11155,8 @@ static void readLiveRenderDepth(reatoon_rtx::RtxFrameParams& fp){
                     if (s4) arnVolDepth = static_cast<uint32_t>(std::clamp(p4.asInt(), 0, 8));
                 }
             }
+            // Both viewport and Live use these settings for interactive beauty.
+            fp.indirectClamp = 30.0f;
             fp.maxDiffDepth = arnDiffDepth;
             fp.maxSpecDepth = arnSpecDepth;
             fp.maxTransDepth = arnTransDepth;
@@ -14324,7 +14327,6 @@ public:
             fp.waveMode = isPlaying ? gWaveMode : 0;
             fp.waveTime = curTimelineVal;
             fp.targetSamples = gRtxTargetSamples;
-            fp.indirectClamp = 30.0f;
 
             // Resolve active DLSS Frame Generation multiplier (playback-only!)
             // When FullViewportFgPass handles FG post-composite (aiToon/hybrid), keep internal RTX FG disabled (1x)
@@ -14353,17 +14355,17 @@ public:
                                                : gRtxEngine.isDlssAvailable())) ||
                                 (gRtxUpscaler == 0u && gRtxDenoise && gRtxDenoiseMode == 3u && gRtxEngine.isDlssRrAvailable())) &&
                                vw >= 64 && vh >= 64);
-            // With DLSS Ray Reconstruction active interactively, 1 SPP per async step + 24-sample idle cap eliminates
-            // 47ms 4-SPP GPU hitches and converges to razor-sharp quality (~2s off-thread) then goes 0% GPU idle!
-            effTargetSamples = (isInteractive && dlssActive && gRtxDenoise && gRtxDenoiseMode == 3u)
-                ? std::min(gRtxTargetSamples, 24u)
-                : gRtxTargetSamples;
+            // Keep DLSS at one sample per asynchronous step, but converge
+            // to the same user-selected idle target as the Live Viewer.
+            effTargetSamples = gRtxTargetSamples;
             gRtxEffTargetSamples = effTargetSamples;
             if (inFastMotion || gRtxMatChangedThisFrame) {
                 fp.sppThisFrame = gRtxSppInteractive;
             } else if (!isInteractive) {
                 fp.sppThisFrame = gRtxBatchSpp;
-            } else if (dlssActive) {
+            } else if (dlssActive || (gRtxHandlesAiToon && gHasAiToonBuckets)) {
+                // Pure toon surfaces reuse the first hit within an SPP batch.
+                // Give every accumulated sample its own subpixel position.
                 fp.sppThisFrame = 1u;
             } else {
                 fp.sppThisFrame = gRtxSppIdle;
@@ -14744,10 +14746,11 @@ public:
                     job.fp = fp;
                     // Keep DLSS-RR / first-response async slices at 1 SPP (~11ms GPU, zero Maya/Hypershade starvation),
                     // while non-DLSS / Ray-Traced DOF (OIDN) progressive chunks amortize OIDN cost at up to 4 SPP off-thread!
-                    if (dlssActive || stateHashMismatch || curSppNow == 0u) {
+                    if (fp.sppThisFrame == 1u || dlssActive || stateHashMismatch || curSppNow == 0u) {
                         job.fp.sppThisFrame = 1u;
                     } else {
-                        job.fp.sppThisFrame = std::clamp(gRtxSppIdle, 1u, 4u);
+                        const uint32_t remaining = curSppNow < effTargetSamples ? effTargetSamples - curSppNow : 1u;
+                        job.fp.sppThisFrame = std::min(remaining, std::clamp(gRtxSppIdle, 1u, 4u));
                     }
                     job.tryZeroCopy = allowInterop;
                     job.fp.asyncZeroCopyPingPong = job.tryZeroCopy;
@@ -14824,6 +14827,12 @@ public:
                     fp.asyncHoldColorGen = gRtxActiveColorGen;
                     fp.asyncHoldDepthGen = gRtxActiveDepthGen;
                     fp.asyncHoldVolGen = gRtxActiveVolGen;
+                }
+                // Clamp after hashing so a partial last step never restarts accumulation.
+                if(isInteractive && !stateHashMismatch && !inFastMotion) {
+                    const uint32_t accumulated = gRtxEngine.sampleCount();
+                    if(accumulated < effTargetSamples)
+                        fp.sppThisFrame = std::min(fp.sppThisFrame, effTargetSamples - accumulated);
                 }
                 if (!gRtxEngine.renderFrame(
                         fp, rtxLights,
@@ -18218,6 +18227,12 @@ public:
                 gRtxBgC1[0] = bg.clearColor1.r; gRtxBgC1[1] = bg.clearColor1.g; gRtxBgC1[2] = bg.clearColor1.b;
                 gRtxBgC2[0] = bg.clearColor2.r; gRtxBgC2[1] = bg.clearColor2.g; gRtxBgC2[2] = bg.clearColor2.b;
                 gRtxBgGradient = bg.displayGradient;
+                // The Live beauty composites uncovered pixels over black.
+                // Keep Maya's global colours and non-RTX panels untouched.
+                if (!gRtxUseMayaBackground) {
+                    gRtxBgGradient = false;
+                    for(int i=0; i<3; ++i) gRtxBgC1[i] = gRtxBgC2[i] = 0.f;
+                }
             }
             MDagPath camPath = ctx->getCurrentCameraPath();
             if (camPath.isValid()) {
@@ -18788,6 +18803,11 @@ public:
                     clearBgPass.c1[0] = bg.clearColor1.r; clearBgPass.c1[1] = bg.clearColor1.g; clearBgPass.c1[2] = bg.clearColor1.b; clearBgPass.c1[3] = bg.clearColor1.a;
                     clearBgPass.c2[0] = bg.clearColor2.r; clearBgPass.c2[1] = bg.clearColor2.g; clearBgPass.c2[2] = bg.clearColor2.b; clearBgPass.c2[3] = bg.clearColor2.a;
                     clearBgPass.gradient = bg.displayGradient;
+                    if (gRtxActiveThisFrame && !gRtxUseMayaBackground) {
+                        clearBgPass.gradient = false;
+                        for(int i=0; i<3; ++i) clearBgPass.c1[i] = clearBgPass.c2[i] = 0.f;
+                        clearBgPass.c1[3] = clearBgPass.c2[3] = 1.f;
+                    }
                 }
                 ops.push_back(&clearBgPass);
             }
@@ -19997,6 +20017,10 @@ extern "C" __declspec(dllexport) void rp_toon_set_rtx_enabled(int enabled) {
 
 extern "C" __declspec(dllexport) int rp_toon_get_rtx_enabled() {
     return gRtxEnabled ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_rtx_maya_background(int enabled) {
+    gRtxUseMayaBackground = enabled != 0;
 }
 
 extern "C" __declspec(dllexport) void rp_toon_set_rtx_selection_highlight(int enabled) {

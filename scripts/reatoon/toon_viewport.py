@@ -212,7 +212,9 @@ RTX_DYNAMIC_RES_OPTION = 'reaPencilPreviewRtxDynamicRes'    # True = 50% res dur
 RTX_SMOOTH_MESH_OPTION = 'reaPencilPreviewRtxSmoothMesh'    # True = reflect Maya viewport Smooth Mesh Preview (3 key / displaySmoothMesh) in RTX
 RTX_SEL_HIGHLIGHT_OPTION = 'reaPencilPreviewRtxSelHighlight'  # True = high-contrast halo + neon selection wireframe in RTX viewport
 DOF_ENABLED_OPTION = 'reaPencilPreviewDofEnabled'             # True = auto-sync Maya / Arnold camera Depth of Field (DOF)
+RTX_MAYA_BG_OPTION = 'reaPencilPreviewRtxMayaBackground'
 RTX_SAMPLES_OPTION = 'reaPencilPreviewRtxSamples'
+RTX_SAMPLE_TARGETS = (1, 16, 24, 64, 128, 256, 512)
 RTX_VOL_FOG_MODE_OPTION = 'reaPencilPreviewRtxVolFogMode'         # 0=Auto(Arnold), 1=On(Override), 2=Off
 RTX_VOL_FOG_DENSITY_OPTION = 'reaPencilPreviewRtxVolFogDensity'
 RTX_VOL_FOG_ANISO_OPTION = 'reaPencilPreviewRtxVolFogAniso'
@@ -468,7 +470,7 @@ def set_rtx_dlss_fg_mode(mode):
 def rtx_target_samples():
     if cmds.optionVar(exists=RTX_SAMPLES_OPTION):
         v = int(cmds.optionVar(q=RTX_SAMPLES_OPTION))
-        if v in (64, 128, 256, 512):
+        if v in RTX_SAMPLE_TARGETS:
             return v
     return 256
 
@@ -576,6 +578,10 @@ def set_rtx_orbit_boost_mode(mode):
         _library.rp_toon_set_rtx_orbit_boost(m)
     else:
         _apply_rtx_options()
+
+
+def rtx_maya_background():
+    return bool(cmds.optionVar(exists=RTX_MAYA_BG_OPTION) and cmds.optionVar(q=RTX_MAYA_BG_OPTION))
 
 
 def rtx_selection_highlight_enabled():
@@ -810,6 +816,8 @@ def _apply_rtx_options():
         _library.rp_toon_set_rtx_smooth_mesh(int(rtx_smooth_mesh_enabled()))
     if hasattr(_library, 'rp_toon_set_rtx_orbit_boost'):
         _library.rp_toon_set_rtx_orbit_boost(int(rtx_orbit_boost_mode()))
+    if hasattr(_library, 'rp_toon_set_rtx_maya_background'):
+        _library.rp_toon_set_rtx_maya_background(int(rtx_maya_background()))
     if hasattr(_library, 'rp_toon_set_rtx_selection_highlight'):
         _library.rp_toon_set_rtx_selection_highlight(int(rtx_selection_highlight_enabled()))
     if hasattr(_library, 'rp_toon_set_dof_enabled'):
@@ -849,7 +857,7 @@ def set_rtx_denoise_enabled(value):
 
 def set_rtx_target_samples(samples):
     s = int(samples)
-    if s not in (64, 128, 256, 512):
+    if s not in RTX_SAMPLE_TARGETS:
         s = 256
     cmds.optionVar(intValue=(RTX_SAMPLES_OPTION, s))
     _apply_rtx_options()
@@ -2533,6 +2541,9 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_get_rtx_enabled'):
         lib.rp_toon_get_rtx_enabled.argtypes = []
         lib.rp_toon_get_rtx_enabled.restype = c.c_int
+    if hasattr(lib, 'rp_toon_set_rtx_maya_background'):
+        lib.rp_toon_set_rtx_maya_background.argtypes = [c.c_int]
+        lib.rp_toon_set_rtx_maya_background.restype = None
     if hasattr(lib, 'rp_toon_set_rtx_selection_highlight'):
         lib.rp_toon_set_rtx_selection_highlight.argtypes = [c.c_int]
         lib.rp_toon_set_rtx_selection_highlight.restype = None
@@ -7270,6 +7281,11 @@ def _trace_toon_mask(mix_src, depth=0):
     if nt == 'ramp' and _is_facing_ratio_ramp(mix_src):
         return None, False, mix_src, None, None
     if nt == 'projection':
+        # Leave procedural images in the UV program, including downstream
+        # remapHsv. File projections still use the dedicated texture slot.
+        image, _ = _source_node(mix_src, 'image')
+        if rtx_enabled() and image and _om_type(image) in procedural_gpu.TEXTURES:
+            return None, False, None, None, None
         proj = _extract_projection_2d(mix_src)
         if proj is not None:
             return None, False, None, proj, None
@@ -7613,6 +7629,22 @@ def _ai_layer_blend_op_code(layer_node, idx):
     return 0  # overwrite / over
 
 
+def _toon_uv_program(node, plug, target, uv1_nodes):
+    # Only admit programs evalUvInstruction can run. Cell noise and other
+    # world-space masks use the dedicated toon evaluator.
+    if not node:
+        return []
+    nt = _om_type(node)
+    if nt == 'projection':
+        image, _ = _source_node(node, 'image')
+        if not image or _om_type(image) not in procedural_gpu.TEXTURES:
+            return []
+    elif nt not in procedural_gpu.TEXTURES | procedural_gpu.CURVES | procedural_gpu.BRANCHES:
+        return []
+    rows = _gpu_chain(node, plug, target, uv1_nodes)
+    return rows if _ray_program(rows) else []
+
+
 def _resolve_toon_term_b(node, plug, uv1_nodes):
     """Resolve a 2D UV or procedural Term B mask for a layered toon combiner."""
     if not node or not cmds.objExists(node):
@@ -7622,6 +7654,10 @@ def _resolve_toon_term_b(node, plug, uv1_nodes):
         return dict(is_cell_noise=True, cell=cn, tex_id=cn['lut_tex_id'],
                     uses_uv1=cn['uses_uv1'], is_alpha=False, const_val=1.0, invert=False)
     uses_uv1 = _subgraph_uses_uv1(node, uv1_nodes) if uv1_nodes else False
+    program = _toon_uv_program(node, plug, 3, uv1_nodes)
+    if program:
+        return dict(program=program, is_cell_noise=False, cell=None, tex_id=-1,
+                    uses_uv1=uses_uv1, is_alpha=False, const_val=1., invert=False)
     const_rgb, tex_id = _resolve_source_color_and_tex(node, src_plug=plug, default=(1.0, 1.0, 1.0))
     is_alpha = bool(plug and 'alpha' in plug.lower())
     return dict(
@@ -7703,12 +7739,14 @@ def _trace_toon_layer_combiner(mix_src, mix_plug, uv1_nodes):
     return None, None, 0
 
 
-def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None, uv1_nodes=None):
+def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None, uv1_nodes=None, palette=None):
     """Extract studio aiMatte -> aiLayerRgba (nomal_key + midtone + shadow + rim + hight_light) network."""
     # Layer 1: base / key color (enabled by default on aiLayerRgba)
-    key_src, _ = _source_node(layer_node, 'input1')
-    base_file_node = _primary_file_node(key_src) if key_src else None
-    key_col, key_tex = _resolve_color_and_tex(layer_node, 'input1', (0.8, 0.8, 0.8))
+    key_src, key_plug = _source_node(layer_node, 'input1')
+    palette = palette or {}
+    key_program = palette.get('input1') or _toon_uv_program(key_src, key_plug, 1, uv1_nodes)
+    base_file_node = _primary_file_node(key_src) if key_src and not key_program else None
+    key_col, key_tex = ((1., 1., 1.), -1) if key_program else _resolve_color_and_tex(layer_node, 'input1', (0.8, 0.8, 0.8))
     key_uses_uv1 = _subgraph_uses_uv1(key_src, uv1_nodes) if (key_src and uv1_nodes) else False
 
     found_toon = False
@@ -7741,11 +7779,19 @@ def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None, uv1_node
     rim_facing_ramp = None
 
     # Multi-layer GPU stack entries (packed into RtxWorldProjLayer when needed for >1 shadow / combiners / UV1 / specColor)
-    gpu_toon_layers = []
+    gpu_toon_layers = list(key_program)
     diffuse_layer_count = 0
-    needs_gpu_stack = bool(key_uses_uv1)
+    needs_gpu_stack = bool(key_uses_uv1 or key_program)
+    layer_programs = {}
 
     def _resolve_layer_col(attr_name, default_col):
+        nonlocal needs_gpu_stack
+        node, plug = _source_node(layer_node, attr_name)
+        program = palette.get(attr_name) or _toon_uv_program(node, plug, 2, uv1_nodes)
+        if program:
+            needs_gpu_stack = True
+            layer_programs[attr_name] = program
+            return (1., 1., 1.), -1
         dedup = _try_resolve_tinted_same_tex(layer_node, attr_name, base_file_node, key_tex)
         if dedup is not None:
             return dedup
@@ -7758,7 +7804,11 @@ def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None, uv1_node
         outside_val=0.0, spec_aniso_v=0.0, spec_rot_v=0.0,
         proj_mat16=None, extra_facing_id=-1,
     ):
+        gpu_toon_layers.extend(layer_programs.get(f'input{idx}', ()))
         flags = (blend_op & 15) | ((mask_type_a & 15) << 4)
+        if term_b and term_b.get('program'):
+            gpu_toon_layers.extend(term_b['program'])
+            flags |= 1 << 18
         if invert_a:
             flags |= (1 << 8)
         flags |= ((combine_op & 7) << 9)
@@ -7839,7 +7889,7 @@ def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None, uv1_node
         found_toon = True
         if combine_op != 0:
             needs_gpu_stack = True
-        if term_b is not None and (term_b.get('uses_uv1') or term_b.get('is_cell_noise')):
+        if term_b is not None and (term_b.get('program') or term_b.get('uses_uv1') or term_b.get('is_cell_noise')):
             needs_gpu_stack = True
 
         layer_name = (cmds.getAttr(f'{layer_node}.name{idx}') or '').lower() if _attr_exists(layer_node, f'name{idx}') else ''
@@ -7923,7 +7973,14 @@ def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None, uv1_node
             highlight_source = 0
             hf_id = _extract_facing_ramp_lut(facing_ramp) if facing_ramp is not None else -1
             highlight_facing_id = hf_id
-            rough_proj = _extract_spec_roughness_proj(toon_node)
+            rough_src, rough_plug = _source_node(toon_node, 'specularRoughness')
+            rough_program = _toon_uv_program(rough_src, rough_plug, 4, uv1_nodes)
+            if rough_program:
+                # Preserve both the planar and ordinary UV branches of layered
+                # roughness. The shader resets target 4 at each layer boundary.
+                gpu_toon_layers.extend(rough_program)
+                needs_gpu_stack = True
+            rough_proj = None if rough_program else _extract_spec_roughness_proj(toon_node)
             if rough_proj is not None and proj_data is None:
                 proj_data = rough_proj
                 proj_target = 2
@@ -7935,7 +7992,7 @@ def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None, uv1_node
             sc_src, sc_plug = _source_node(toon_node, 'specularColor')
             if sc_src and layer_term_b is None:
                 sc_tb = _resolve_toon_term_b(sc_src, sc_plug, uv1_nodes)
-                if sc_tb is not None and (sc_tb['is_cell_noise'] or sc_tb['tex_id'] >= 0):
+                if sc_tb is not None and (sc_tb.get('program') or sc_tb['is_cell_noise'] or sc_tb['tex_id'] >= 0):
                     layer_term_b = sc_tb
                     layer_combine = 1  # multiply specular lobe by specularColor texture/procedural
                     needs_gpu_stack = True
@@ -7992,13 +8049,23 @@ def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None, uv1_node
                 shadow_col, shadow_tex = l_col, l_tex
                 shadow_mix = 1.0
                 shadow_invert = 1
-                shadow_facing_ramp = (br_node, inverted)
-                fr_lut_id = _extract_facing_ramp_lut(br_node)
-                _append_gpu_toon_layer(
-                    l_col, l_tex, col_uses_uv1, blend_op,
-                    3, inverted, fr_lut_id, 1.0,
-                    combine_op, term_b,
-                )
+                # The layered evaluator needs the authored curve, not just
+                # N.V. The legacy Maya-only ramp slot is -1 for aiRampRgb.
+                program = _toon_uv_program(br_node, 'outColorR', 3, uv1_nodes) if not combine_op else []
+                if program:
+                    needs_gpu_stack = True
+                    _append_gpu_toon_layer(
+                        l_col, l_tex, col_uses_uv1, blend_op,
+                        0, False, -1, 1.0, 5, dict(program=program, invert=inverted),
+                    )
+                else:
+                    shadow_facing_ramp = (br_node, inverted)
+                    fr_lut_id = _extract_facing_ramp_lut(br_node)
+                    _append_gpu_toon_layer(
+                        l_col, l_tex, col_uses_uv1, blend_op,
+                        3, inverted, fr_lut_id, 1.0,
+                        combine_op, term_b,
+                    )
             else:
                 this_br_id = _extract_ramp_lut(br_node, remap_hsv_node=remap_node) if br_node else -1
                 sf_id = _extract_facing_ramp_lut(facing_ramp) if facing_ramp is not None else -1
@@ -8032,7 +8099,19 @@ def _extract_layered_toon(layer_node, allow_flat=True, matte_node=None, uv1_node
     # Resolve aiMatte.opacity (UV alpha cutout as compact R8_UNORM or 3D projection glass opacity)
     opacity_tex_id = -1
     opacity_source = 0
-    op_info = _extract_opacity_source(matte_node) if matte_node else None
+    op_info = None
+    if matte_node:
+        op_src, op_plug = _source_node(matte_node, 'opacity', 'opacityR', 'opacityG', 'opacityB')
+        opacity_program = _toon_uv_program(op_src, op_plug, 13, uv1_nodes)
+        if opacity_program:
+            # Bit 30 selects graph opacity. Primary rays, shadow rays, and the
+            # toon compositing pass all consume this same sequence of rows.
+            opacity_tex_id = 0x40000000 | len(gpu_toon_layers)
+            opacity_source = 1
+            gpu_toon_layers.extend(opacity_program)
+            needs_gpu_stack = True
+        else:
+            op_info = _extract_opacity_source(matte_node)
     if op_info is not None:
         if op_info[0] == 'uv':
             _, op_mask, op_sig = op_info
@@ -8117,9 +8196,45 @@ def _eval_layer_color_2d(layer_node, attr, default=(0.8, 0.8, 0.8)):
     return _evaluate_color_source(src)
 
 
-def _extract_layer_shader(layer_shader_node):
+def _toon_layer_palette(shader, layers, uv1_nodes):
+    """Blend key and shadow programs before applying the first layer's toon switch."""
+    row = procedural_gpu._row
+    push = row(flags=14 << 24)
+    result = {}
+    for attr, target in (('input1', 1), ('input3', 2)):
+        program = []
+        for idx, rgba in layers:
+            src, port = _source_node(rgba, attr)
+            if _uniform_mix_driver(src, port):
+                color = [row(flags=8 << 24, color=_get_rgb(rgba, attr, (.8,)*3))]
+            else:
+                # A lower layer is kept on the graph stack while shading the next.
+                color = _gpu_chain(src, port, 0, uv1_nodes, stack=int(bool(program)))
+                if not color or not _ray_program(color):
+                    return None
+            if not program:
+                program.extend(color)
+                continue
+            mix = f'mix{idx}'
+            driver, plug = _source_node(shader, mix)
+            program.append(push)
+            program.extend(color)
+            # blendColors is lerp(new, lower, x), so invert the authored weight.
+            if _uniform_mix_driver(driver, plug):
+                program.append(row((1. - _get_float(shader, mix, 1.),), flags=(32 << 24) | 12))
+            else:
+                mask = _gpu_chain(driver, plug, 0, uv1_nodes, stack=2)
+                if not mask or not _ray_program(mask):
+                    return None
+                program.extend((push, *mask, row(flags=2 << 24), row(flags=(32 << 24) | 17)))
+        program.append(row(flags=(32 << 24) | (target << 8) | 26))
+        result[attr] = program
+    return result
+
+
+def _extract_layer_shader(layer_shader_node, uv1_nodes=None):
     """Extract aiLayerShader blending multiple aiMatte->aiLayerRgba toon shaders."""
-    layers = []
+    sources = []
     for idx in range(1, 9):
         if idx > 1 and not _get_bool(layer_shader_node, f'enable{idx}', False):
             continue
@@ -8134,11 +8249,26 @@ def _extract_layer_shader(layer_shader_node):
                 rgba_node = c_src
         elif nt == 'aiLayerRgba':
             rgba_node = in_node
-        if not rgba_node:
-            continue
-        spec = _extract_layered_toon(rgba_node, allow_flat=True)
-        if spec is None:
-            continue
+        if rgba_node:
+            sources.append((idx, rgba_node))
+
+    if not sources:
+        return None
+    first = sources[0][1]
+    if len(sources) == 1:
+        return _extract_layered_toon(first, uv1_nodes=uv1_nodes)
+    if rtx_enabled():
+        palette = _toon_layer_palette(layer_shader_node, sources, uv1_nodes)
+        if palette is not None:
+            spec = _extract_layered_toon(first, uv1_nodes=uv1_nodes, palette=palette)
+            spec.update(source_kind='layered_aiLayerShader', source_node=layer_shader_node)
+            return spec
+    if not direct_settings.allow_bake():
+        direct_settings.unsupported(layer_shader_node, 'Unsupported toon layer input. Using first layer.')
+        return _extract_layered_toon(first, uv1_nodes=uv1_nodes)
+
+    layers = []
+    for idx, rgba_node in sources:
         mix_src, mix_plug = _source_node(layer_shader_node, f'mix{idx}')
         if mix_src:
             m_const_rgb, m_arr, m_sig = _evaluate_color_source(mix_src)
@@ -8150,15 +8280,10 @@ def _extract_layer_shader(layer_shader_node):
         else:
             m_mask = _get_float(layer_shader_node, f'mix{idx}', 1.0)
             m_sig = ('m', round(m_mask, 5))
-        layers.append((idx, rgba_node, spec, m_mask, m_sig))
+        layers.append((idx, rgba_node, m_mask, m_sig))
 
-    if not layers:
-        return None
-    if len(layers) == 1:
-        return layers[0][2]
-
-    # Blend 2D base and shadow colors across layers (preserving shared toon switch from L1)
-    base_spec = dict(layers[0][2])
+    # Explicit legacy mode for graphs outside the direct interpreter.
+    base_spec = _extract_layered_toon(first, uv1_nodes=uv1_nodes)
     h = w = DEFAULT_TEX_RES
 
     def _to_2d(rgb, arr):
@@ -8183,7 +8308,7 @@ def _extract_layer_shader(layer_shader_node):
     key_acc = None
     shd_acc = None
     sigs = []
-    for pos_i, (idx, rgba_node, sp, m_mask, m_sig) in enumerate(layers):
+    for pos_i, (idx, rgba_node, m_mask, m_sig) in enumerate(layers):
         kc, ka, ks = _eval_layer_color_2d(rgba_node, 'input1', (0.8, 0.8, 0.8))
         sc, sa, ss = _eval_layer_color_2d(rgba_node, 'input3', kc)
         k2 = _to_2d(kc, ka)
@@ -8396,23 +8521,15 @@ def _watch_light_input(root):
 
 
 def _gobo_ramp(node, flt, sscale, tscale, offset, rotation):
-    """Pass raw ramp controls to the light shader. No UV grid is sampled."""
-    if not rtx_enabled() or _om_type(node) != 'ramp':
+    """Pass raw light controls to the hit shader. No UV grid is sampled."""
+    if not rtx_enabled():
         return -1
-    rows = _gpu_chain(node, 'outColor', 0, None)
-    if not rows or rows[0][6] >> 24 != 32 or rows[0][6] & 127 != 1 or len(rows) < 4:
-        return -1
-    params, placement, correction = (r[0] for r in rows[:3])
-    if params[0] > 5 or any(params[8:11]):
-        return -1
-    # A tiny parameter array, one float4 per knot after the controls.
     angle = math.radians(rotation)
-    data = [(1. / max(abs(sscale), 1.e-4), 1. / max(abs(tscale), 1.e-4), *offset),
-            (math.cos(angle), math.sin(angle), len(rows)-3, correction[8]),
-            params[:4], params[4:8], correction[:4], correction[4:8],
-            (*rows[0][1], 1.)]
-    data.extend(placement[i:i+4] for i in range(0, 16, 4))
-    data.extend(row[0][:4] for row in rows[3:])
+    transform = (1. / max(abs(sscale), 1.e-4), 1. / max(abs(tscale), 1.e-4), *offset)
+    data = procedural_gpu.light_program(sys.modules[__name__],node,transform,
+                                        (math.cos(angle),math.sin(angle)))
+    if not data or len(data) > 16384:
+        return -1
     slot = _live_texture(('gobo-ramp', flt, node), np.asarray([data], dtype=np.float32))
     return slot | 0x20000000 if slot >= 0 else -1
 
@@ -8503,6 +8620,11 @@ def _sync_light_gobos():
         _watch_light_input(src_n)
         if not src_n or not cmds.objExists(src_n):
             continue
+        if src_plug == 'outColor':
+            graph = _gobo_ramp(src_n, al, 1., 1., (0., 0.), 0.)
+            if graph >= 0:
+                _library.rp_toon_set_light_gobo(al.encode('utf-8'), graph, 0.0)
+                continue
         c_rgb, arr, sig = _evaluate_color_source(src_n, out_plug=src_plug)
         if arr is None:
             arr = np.empty((4, 4, 4), dtype=np.float32)
@@ -8907,7 +9029,7 @@ def _eval_normal_node_rgba(nc_src, depth=0):
 
 
 def _ray_program(layers):
-    # Candidates supply interpolated UVs and facing ratio, but no full BSDF.
+    # Candidates supply UVs, planar position and facing ratio but no full BSDF.
     return all((pl[6] >> 24) != 9 or pl[6] & 2049 == 2049 for pl in layers)
 
 
@@ -9816,11 +9938,11 @@ def _extract_world_proj_chain(node, depth=0, out_plug=None, parameters_only=Fals
                 dl = math.sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2])
                 if dl > 1e-6:
                     dv = (dv[0] / dl, dv[1] / dl, dv[2] / dl)
-            t = np.linspace(-1.0, 1.0, RAMP_WIDTH, dtype=np.float32)
-            rgba = np.ones((1, RAMP_WIDTH, 4), dtype=np.float32)
-            rgba[0, :, 0] = t
-            rgba[0, :, 1] = t
-            rgba[0, :, 2] = t
+            rgba = None
+            if not parameters_only:
+                t = np.linspace(-1.0, 1.0, RAMP_WIDTH, dtype=np.float32)
+                rgba = np.ones((1, RAMP_WIDTH, 4), dtype=np.float32)
+                rgba[0, :, :3] = t[:, None]
             mat16 = (
                 float(dv[0]), float(dv[1]), float(dv[2]), 0.0,
                 0.0, 0.0, 0.0, 0.0,
@@ -10952,7 +11074,7 @@ def _patch_graph_inputs(sg, spec):
         return False
     targets = ('', 'baseColor', 'specularRoughness', 'metalness', 'specular', 'subsurfaceColor',
                'coat', 'emissionColor', 'transmissionColor', 'specularColor', 'coatColor', 'coatRoughness',
-               'transmission', 'opacity', 'normalCamera')
+               'transmission', 'opacity', 'normalCamera', 'subsurfaceRadius')
     aliases = _ARNOLD_FIELDS.get(spec.get('source_kind'), {})
     outputs = {aliases.get(name, name) for name in (targets[((args[4] >> 8) & 7) | ((args[4] >> 4) & 8)] for _, args in records)}
     pending = list(edits)
@@ -11375,7 +11497,7 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
     if graph:
         rtx_proj_layers.extend(graph)
         spec_src, spec_weight = None, 1.
-    # Ray candidates have UVs but no world projection context.
+    # Ray candidates support planar UVs but not arbitrary BSDF-dependent masks.
     def ray_graph(attr, dst):
         layers = gpu_input(attr, dst, *_source_node(shader, field(attr)))
         return layers if _ray_program(layers) else []
@@ -11437,7 +11559,12 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
             rtx_proj_layers.extend(graph)
         else:
             sss_col, sss_tex = _resolve_color_and_tex(shader, field('subsurfaceColor'), sss_col)
-    sss_radius = _resolve_rgb_mean(shader, field('subsurfaceRadius'), (1.0, 1.0, 1.0)) if sss_weight > 0.0 else _get_rgb(shader, field('subsurfaceRadius'), (1.0, 1.0, 1.0))
+    if sss_weight > 0.0 and bind_graph('subsurfaceRadius', 15):
+        sss_radius = (1., 1., 1.)
+    elif sss_weight > 0.0:
+        sss_radius = _resolve_rgb_mean(shader, field('subsurfaceRadius'), (1.,)*3)
+    else:
+        sss_radius = _get_rgb(shader, field('subsurfaceRadius'), (1.,)*3)
     sss_scale = max(0.0, _get_float(shader, field('subsurfaceScale'), 1.0))
     sss_aniso = max(-0.95, min(0.95, _get_float(shader, field('subsurfaceAnisotropy'), 0.0)))
     sss_type = int(_get_float(shader, 'subsurfaceType', 1.0))
@@ -12636,7 +12763,7 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
         return _extract_layered_toon(shader, allow_flat=True, uv1_nodes=uv1_nodes)
     if ntype == 'aiLayerShader':
         with osl_gpu.fallback():
-            return _extract_layer_shader(shader) or _layered_surface(shader, uv1_nodes, depth)
+            return _extract_layer_shader(shader, uv1_nodes) or _layered_surface(shader, uv1_nodes, depth)
     # Direct diagnostic/procedural node plugged into shadingEngine (e.g. aiAmbientOcclusion, aiCurvature, checker)
     if ntype in ('aiAmbientOcclusion', 'aiCurvature', 'aiTriplanar', 'aiNoise', 'aiCellNoise'):
         d_proj = _extract_world_proj_chain(shader)

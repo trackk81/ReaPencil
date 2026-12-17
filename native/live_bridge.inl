@@ -494,6 +494,10 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
             ~RestoreDir(){gViewerDir=old;}
         } restoreDir{phase==0?outputDir:gViewerDir};
         gViewerDir=outputDir;
+        // A standalone Live session has no viewport draw to populate this
+        // state. Resolve before selecting the shader and serializing the look.
+        if(phase==0 || phase==4 || phase==2 || phase==14)
+            resolveActiveVolFogParams(gVolFogResolved);
         if(phase==0){
             gViewerDir=folder;
             std::ofstream(gViewerDir/"lineLayout")<<sizeof(reatoon_rtx::RtxFrameParams);

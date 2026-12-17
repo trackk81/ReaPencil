@@ -1,6 +1,6 @@
-# ReaPencil 1.1.44 설치 및 점검
+# ReaPencil 1.1.48 설치 및 점검
 
-Maya와 Live를 다시 시작하면 새 셰이더가 적용됩니다. [OSL 입력 처리와 검증 범위](docs/release_1142.md)를 참고하세요.
+Maya와 Live를 다시 시작하면 새 셰이더가 적용됩니다. [프리뷰와 Live의 설정 동기화](docs/release_1148.md)와 [OSL 입력 처리와 검증 범위](docs/release_1142.md)를 참고하세요.
 
 지원되는 OSL과 Maya 절차형 재질은 RTX 프리뷰에서 직접 계산합니다. 자동 베이킹은 기본으로 꺼져 있습니다. [직접 계산 사용법](docs/release_1136.md)을 확인하세요.
 

@@ -132,3 +132,79 @@ def stage(info,cache,progress=None,cancel=None):
     except Exception:
         shutil.rmtree(folder,ignore_errors=True)
         raise
+
+# A pending pointer survives a Maya restart and sometimes a machine reboot.
+# Never treat the pointer, or a missing status file, as worker readiness.
+def process_stamp(pid):
+    """Windows creation time for a live PID, 0 if dead, None if unknown."""
+    import sys
+    if sys.platform!='win32':return None
+    import ctypes
+    from ctypes import wintypes as wt
+    k=ctypes.WinDLL('kernel32',use_last_error=True)
+    k.OpenProcess.argtypes=[wt.DWORD,wt.BOOL,wt.DWORD]
+    k.OpenProcess.restype=wt.HANDLE
+    k.WaitForSingleObject.argtypes=[wt.HANDLE,wt.DWORD]
+    k.WaitForSingleObject.restype=wt.DWORD
+    k.GetProcessTimes.argtypes=[wt.HANDLE]+[ctypes.POINTER(wt.FILETIME)]*4
+    k.CloseHandle.argtypes=[wt.HANDLE]
+    handle=k.OpenProcess(0x100000|0x1000,False,pid)  # synchronize, query limited information
+    if not handle:
+        return 0 if ctypes.get_last_error()==87 else None
+    try:
+        wait=k.WaitForSingleObject(handle,0)
+        if wait==0:return 0
+        if wait!=258:return None
+        times=[wt.FILETIME() for _ in range(4)]
+        if not k.GetProcessTimes(handle,*(ctypes.byref(t) for t in times)):return None
+        return (times[0].dwHighDateTime<<32)|times[0].dwLowDateTime
+    finally:
+        k.CloseHandle(handle)
+
+def pending_job(cache):
+    cache=Path(cache).resolve()
+    record=json.loads((cache/'pending.json').read_text(encoding='utf8'))
+    job=Path(record['job']).resolve()
+    if (job.name!='job.json' or job.parent.parent!=cache or
+        not job.parent.name.startswith('release-') or
+        Path(record['status']).resolve()!=job.with_name('status.json')):
+        raise ValueError('Unexpected update job path')
+    return record,job
+
+def pending_state(cache,current):
+    if not (Path(cache)/'pending.json').is_file():return None
+    try:
+        record,job=pending_job(cache)
+        status=job.with_name('status.json')
+        state=json.loads(status.read_text(encoding='utf8')) if status.is_file() else {}
+        if not isinstance(state,dict):return dict(state='interrupted')
+        phase=state.get('state')
+        if phase in ('installed','error','cancelled'):return state
+        if phase not in (None,'waiting_for_maya_exit','installing'):
+            return dict(state='interrupted')
+        if phase!='installing' and job.with_name('cancel').exists():return dict(state='cancelled')
+        data=json.loads(job.read_text(encoding='utf8'))
+        if data['previous_version']!=current:
+            # A manual installation superseded this job. The worker also
+            # checks the previous version on disk before replacing files.
+            return dict(state='installed' if data['version']==current else 'cancelled')
+        pid=record.get('worker_pid')
+        if not pid:
+            # Legacy helpers have no identity. Never auto-quit for these.
+            return dict(state='unconfirmed',version=data['version'])
+        if type(pid)!=int or not 0<pid<=0xffffffff:return dict(state='interrupted')
+        live=process_stamp(pid)
+        if live==0 or (live and record.get('created') and live!=record['created']):
+            # Check again in case the worker published its final result
+            # between the first read and the process check.
+            if status.is_file():
+                final=json.loads(status.read_text(encoding='utf8'))
+                if final.get('state') in ('installed','error','cancelled'):return final
+            return dict(state='interrupted',log=str(job.with_name('worker.log')))
+        if live is None:return dict(state='unconfirmed',version=data['version'])
+        if not phase:return dict(state='starting',version=data['version'])
+        if state.get('worker_pid')!=pid or state.get('version')!=data['version']:
+            return dict(state='unconfirmed',version=data['version'])
+        return state
+    except (ValueError,KeyError,TypeError,AttributeError,FileNotFoundError):
+        return dict(state='interrupted')

@@ -97,6 +97,11 @@ def _sync_line_controls_enabled(is_on):
 def set_option(name,enabled):
     from . import viewport_alpha,viewport_alpha_gpu,toon_viewport,viewport
     from . import line_parity
+    if name == toon_viewport.RTX_MAYA_BG_OPTION:
+        cmds.optionVar(intValue=(name, int(bool(enabled))))
+        toon_viewport._apply_rtx_options()
+        cmds.refresh(force=True)
+        return
     if name == line_parity.OPTION:
         cmds.optionVar(intValue=(name,int(bool(enabled))))
         line_parity.invalidate_maps()
@@ -543,8 +548,12 @@ def show():
         value=toon_viewport.rtx_selection_highlight_enabled(),
         changeCommand=lambda v: set_option(toon_viewport.RTX_SEL_HIGHLIGHT_OPTION, v)
     )
+    cmds.checkBox('reaPencilPreviewRtxMayaBackground',
+                  label=label('Show Maya background on transparent pixels', '투명 영역에 Maya 배경 표시'),
+                  value=toon_viewport.rtx_maya_background(),
+                  changeCommand=lambda v: set_option(toon_viewport.RTX_MAYA_BG_OPTION, v))
     rtx_spp=cmds.optionMenuGrp('reaPencilPreviewRtxSamplesControl',label=label('RTX target samples (progressive)','RTX 목표 수렴 샘플 수'))
-    for s in (64,128,256,512):cmds.menuItem(label=str(s))
+    for s in toon_viewport.RTX_SAMPLE_TARGETS:cmds.menuItem(label=str(s))
     cmds.optionMenuGrp(rtx_spp,e=True,value=str(toon_viewport.rtx_target_samples()))
     def _on_rtx_spp(*_):
         toon_viewport.set_rtx_target_samples(int(cmds.optionMenuGrp(rtx_spp,q=True,value=True)))

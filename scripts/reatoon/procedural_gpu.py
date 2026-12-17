@@ -8,12 +8,12 @@ import math
 
 from . import direct_settings
 
-TEXTURES = {'ramp', 'noise', 'fractal', 'grid', 'checker', 'cloth', 'bulge'}
+TEXTURES = {'ramp', 'noise', 'fractal', 'grid', 'checker', 'cloth', 'bulge', 'simplexNoise'}
 CURVES = {'remapColor', 'remapHsv', 'remapValue', 'aiRampRgb', 'aiRampFloat'}
 BRANCHES = {'multiplyDivide', 'blendColors', 'gammaCorrect', 'luminance', 'layeredTexture',
             'addDoubleLinear', 'multDoubleLinear', 'condition', 'setRange', 'reverse'}
 WORLD = {'aiNoise', 'aiCellNoise', 'aiAmbientOcclusion', 'aiCurvature', 'samplerInfo', 'aiFacingRatio'}
-SUPPORTED = TEXTURES | CURVES | BRANCHES | WORLD | {'file'}
+SUPPORTED = TEXTURES | CURVES | BRANCHES | WORLD | {'file', 'projection', 'aiDot'}
 _BLACK = (0., 0., 0.)
 _WHITE = (1., 1., 1.)
 _GRAY = (.5, .5, .5)
@@ -49,6 +49,32 @@ def _placement(tv, node):
     return _row((ru,rv,ou,ov, math.cos(frame),math.sin(frame),math.cos(rot),math.sin(rot),
                  f('translateFrameU'),f('translateFrameV'),f('coverageU',1.),f('coverageV',1.),
                  flags,f('noiseU'),f('noiseV')))
+
+
+def _projected_placement(matrix, placement):
+    """Fold an unbounded affine place2d before wrapping a planar ramp.
+
+    rpPlaceUv first tiles ordinary mesh UVs. Projected UVs must instead
+    repeat and rotate continuously in world space, then tile at the end.
+    Mirror, stagger, noise and clipped frames still need rpPlaceUv.
+    """
+    p = placement[0]
+    if p[10:15] != (1., 1., 3., 0., 0.):
+        return matrix, placement
+    if p[:10] == (1., 1., 0., 0., 1., 0., 1., 0., 0., 0.):
+        return matrix, placement
+    ru, rv, ou, ov, cf, sf, cr, sr, tx, ty = p[:10]
+    # Op 38 converts [-1,1] to [0,1] after this matrix. Double the
+    # centered translation here so the rotation pivot remains at UV .5.
+    du = ru * (1. - 2. * tx) + 2. * ou - 1.
+    dv = rv * (1. - 2. * ty) + 2. * ov - 1.
+    out = list(matrix)
+    for i in range(0, 16, 4):
+        x, y, _, w = matrix[i:i+4]
+        u = ru * (cf*x - sf*y) + w*du
+        v = rv * (sf*x + cf*y) + w*dv
+        out[i:i+2] = (cr*u - sr*v, sr*u + cr*v)
+    return out, _row((1., 1., 0., 0., 1., 0., 1., 0., 0., 0., 1., 1., 3.))
 
 
 def _curve(tv, node, name, connected):
@@ -140,6 +166,13 @@ def _compile(tv,node,nt,plug,dst,uv1_nodes,depth,stack):
     # Maya permits an *input* plug to drive another node. remapHsv.colorR
     # must read the upstream red channel, before the HSV transform.
     passthrough = nt in ('remapHsv','remapColor') and port in ('color','colorR','colorG','colorB')
+    point = nt == 'samplerInfo' and port.rstrip('XYZ') in ('pointWorld', 'pointObj')
+    if point:
+        space = port.rstrip('XYZ')
+        sw = ('', 'X', 'Y', 'Z').index(port[len(space):])
+        # Bit 1 requests a per-instance inverse matrix from osl_objects.
+        signal = 262144 | (2 if space == 'pointObj' else 0)
+        return [_row(tv._IDENTITY_MAT16, flags=(9<<24)|signal|(sw<<20)|((dst&7)<<8)|((dst&8)<<4))]
     sw = _swizzle('outC'+port[1:] if passthrough else port)
     uv = int(tv._subgraph_uses_uv1(node,uv1_nodes)) << 23
     destination = ((dst&7)<<8) | ((dst&8)<<4)
@@ -189,6 +222,30 @@ def _compile(tv,node,nt,plug,dst,uv1_nodes,depth,stack):
         return branch('color', components='RGB') + block(26)
     if nt=='reverse':
         return branch('input',components='XYZ')+[_row(flags=(2<<24)|(sw<<20)|destination)]
+    if nt == 'aiDot':
+        proc = tv._extract_world_proj_chain(node, out_plug=plug, parameters_only=True)
+        if not proc or proc.get('dyn_flags') != 131072:
+            raise ValueError('expected normal and direction')
+        return [_row(proc['mat16'], flags=(9<<24)|131072|destination)]
+    if nt == 'projection':
+        if (f('projType') != 1 or not flag('wrap') or port not in ('outColor', 'outColorR', 'outColorG', 'outColorB')
+                or rgb('colorGain',_WHITE) != _WHITE or rgb('colorOffset') != _BLACK
+                or flag('invert')):
+            raise ValueError('expected wrapped planar projection with default color balance')
+        image, output = tv._source_node(node,'image')
+        if not image or tv._om_type(image) not in TEXTURES or output != 'outColor':
+            raise ValueError('expected procedural projection image')
+        rows = branch('image')
+        if rows[0][6] >> 24 != 32 or len(rows) != 1 + ((rows[0][6] >> 12) & 255):
+            raise ValueError('expected one procedural texture')
+        matrix = tv.cmds.getAttr(node+'.placementMatrix')
+        if not matrix or len(matrix) != 16:
+            raise ValueError('invalid placement matrix')
+        header = rows[0]
+        rows[0] = (*header[:6],header[6]|destination|(sw<<20),header[7])
+        if tv._om_type(image) == 'ramp':
+            matrix, rows[1] = _projected_placement(matrix, rows[1])
+        return [_row(matrix,flags=38<<24)] + rows
     if nt in WORLD:
         if nt in ('samplerInfo','aiFacingRatio'):
             if nt=='samplerInfo' and port not in ('facingRatio','flippedNormal'):
@@ -312,6 +369,15 @@ def _compile(tv,node,nt,plug,dst,uv1_nodes,depth,stack):
         kind = 4
         params = (*rgb('uColor',_WHITE),0.,*rgb('vColor',_GRAY),0.,f('uWidth',.75),f('vWidth',.75),
                   f('uWave'),f('vWave'),f('widthSpread'),f('brightSpread'),f('randomness'))
+    elif nt=='simplexNoise':
+        if f('noiseType') or (f('distortionRatio') and (f('distortionU') or f('distortionV'))):
+            raise ValueError('unsupported simplex variant')
+        # Kind 5 shares placement and gain with fractal. Positive a.w
+        # identifies a simplex lattice and supplies the octave count.
+        kind = 5
+        params = (f('amplitude',1.), f('ratio',.5), 0., max(1,min(32,round(f('octaves',3.)))),
+                  f('threshold'),f('frequencyRatio',2.),f('scale',1.),f('frequency',1.),
+                  max(1.e-6,f('gamma',1.)))
     elif nt in ('fractal','noise'):
         kind = 5
         noise = nt=='noise'
@@ -333,6 +399,75 @@ def _compile(tv,node,nt,plug,dst,uv1_nodes,depth,stack):
     else:
         raise ValueError(nt)
     return prefix+block(kind,params,data,color=rgb('defaultColor',_GRAY),tex=tex,knots=len(connected))
+
+
+def light_pattern(tv, node, transform, rotation):
+    """Encode a single light-space pattern using authored parameters only."""
+    kind = tv._om_type(node)
+    knots = []
+    if kind == 'remapHsv':
+        source, port = tv._source_node(node, 'color')
+        if not source or tv._om_type(source) != 'simplexNoise' or port != 'outColor':
+            return None
+        # Simplex is grayscale. A zero saturation at zero makes hue immaterial.
+        connected = []
+        saturation = _curve(tv, node, 'saturation', connected)
+        value = _curve(tv, node, 'value', connected)
+        if (connected or not saturation or not value or saturation[0][0][:2] != (0.,0.)
+                or any(row[2] != 1 for row in value)):
+            return None
+        lo, hi, out_lo, out_hi = (tv._get_float(node,k,v) for k,v in
+            (('inputMin',0.),('inputMax',1.),('outputMin',0.),('outputMax',1.)))
+        if hi <= lo:
+            return None
+        for row in value:
+            x, y = row[0][:2]
+            knots.append((lo+x*(hi-lo),) + (out_lo+y*(out_hi-out_lo),)*3)
+        node, kind = source, 'simplexNoise'
+    if kind not in ('ramp','simplexNoise'):
+        return None
+    rows = tv._gpu_chain(node,'outColor',0,None)
+    if not rows or rows[0][6] >> 24 != 32 or rows[0][6] & 2048 or len(rows)<3:
+        return None
+    params, placement, correction = (r[0] for r in rows[:3])
+    if kind == 'simplexNoise':
+        data = [transform, (*rotation,len(knots),0.), (-1.,1.,0.,0.),
+                params[4:8],params[:4],params[8:12],(*rows[0][1],1.)]
+    else:
+        if params[0] not in (0,1,2,3,4,5,7) or params[6] or len(rows)<4:
+            return None
+        knots = [row[0][:4] for row in rows[3:]]
+        data = [transform, (*rotation,len(knots),correction[8]), params[:4],
+                (*params[4:7], float(any(params[8:11]))),correction[:4],correction[4:8],
+                (*rows[0][1],1.)]
+    data.extend(placement[i:i+4] for i in range(0,16,4))
+    data.extend(knots)
+    if kind == 'ramp' and any(params[8:11]):
+        data.extend((params[8:12], params[12:16]))
+    return data
+
+
+def light_program(tv, node, transform, rotation):
+    """Negative knot count means a list of offset, alpha and blend mode triples."""
+    if tv._om_type(node) != 'layeredTexture':
+        return light_pattern(tv,node,transform,rotation)
+    ids = sorted((i for i in tv.cmds.getAttr(node+'.inputs',multiIndices=True) or []
+                  if tv._get_bool(node,'inputs[%d].isVisible'%i,True)),reverse=True)
+    if not ids:
+        return None
+    data = [(0.,)*4, (0.,0.,-len(ids),0.)] + [None]*len(ids)
+    for pos,i in enumerate(ids):
+        key = 'inputs[%d].'%i
+        child, port = tv._source_node(node,key+'color')
+        if not child or port != 'outColor' or tv._source_node(node,key+'alpha')[0]:
+            return None
+        pattern = light_pattern(tv,child,transform,rotation)
+        if not pattern:
+            return None
+        data[2+pos] = (len(data),tv._get_float(node,key+'alpha',1.),
+                       tv._get_float(node,key+'blendMode',1.),0.)
+        data.extend(pattern)
+    return data
 
 
 def unavailable(tv,node,nt):

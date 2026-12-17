@@ -107,8 +107,55 @@ float3 rpHsvToRgb(float3 hsv) {
     return hsv.z*lerp(1.0.xxx,rgb,saturate(hsv.y));
 }
 
+// 2D simplex lattice. Generate a gradient per corner, never a UV tile.
+float rpSimplexCorner(int2 cell, float2 d) {
+    uint h = (uint)cell.x * 374761393u + (uint)cell.y * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h ^= (h >> 16u);
+    float angle = (h & 65535u) * (TWO_PI / 65536.0f);
+    float w = max(.5f - dot(d,d), 0.0f);
+    w *= w;
+    return w * w * dot(d, float2(cos(angle),sin(angle)));
+}
+
+float rpSimplex2D(float2 q, float4 a, float4 b, float4 c) {
+    const float F = .3660254038f, G = .2113248654f;
+    float2 p = q * b.z * b.w;
+    float weight = 1, total = 0, sum = 0;
+    [loop] for (uint octave=0; octave<(uint)a.w; ++octave) {
+        int2 cell = (int2)floor(p + (p.x+p.y)*F);
+        float2 d = p - cell + (cell.x+cell.y)*G;
+        int2 stepCell = d.x>d.y ? int2(1,0) : int2(0,1);
+        float n = rpSimplexCorner(cell,d)
+                + rpSimplexCorner(cell+stepCell,d-stepCell+G)
+                + rpSimplexCorner(cell+1,d-1+2*G);
+        sum += n * weight;
+        total += weight;
+        weight *= a.y;
+        p *= b.y;
+    }
+    float v = (.5f + 49.0f * sum / max(total, 1.e-6f)) * a.x + b.x;
+    return pow(saturate(v),c.x);
+}
+
+// The layered toon path used _eval_2d_maya_ramp_np before direct shading.
+// Preserve its wave direction and seeded value noise analytically at the hit.
+float rpToonNoiseKnot(uint2 cell) {
+    uint h = cell.x * 374761393u + cell.y * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return ((h ^ (h >> 16u)) & 0xffffffu) * (2.0 / 16777215.0) - 1.0;
+}
+
+float rpToonRampNoise(float2 uv, float frequency) {
+    float2 xy = uv * (4.0 + 8.0 * max(0.0, frequency));
+    uint2 ij = asuint((int2)floor(xy));
+    float2 t = smoothstep(0.0, 1.0, frac(xy));
+    return lerp(lerp(rpToonNoiseKnot(ij), rpToonNoiseKnot(ij + uint2(1,0)), t.x),
+                lerp(rpToonNoiseKnot(ij + uint2(0,1)), rpToonNoiseKnot(ij + 1u), t.x), t.y);
+}
+
 float4 rpProcedure(RtxWorldProjLayer pl, uint index, uint end, float2 uv, float4 src,
-                   inout RPGraphStack stack) {
+                   inout RPGraphStack stack, bool toon = false) {
     uint kind=pl.flags&127u, count=(pl.flags>>12u)&255u;
     if (count > end-index-1u) return float4(pl.color,1);
     float4 a=projParamVec(pl.worldToProjUv,0u), b=projParamVec(pl.worldToProjUv,1u);
@@ -209,15 +256,18 @@ float4 rpProcedure(RtxWorldProjLayer pl, uint index, uint end, float2 uv, float4
     float4 meta=projParamVec(adjustment,2u);
     float4 result=0;
     if (kind==1u) {
-        if (any(a.zw)) q=rpWrapUv(q-a.zw*sin(q.yx*TWO_PI));
+        if (any(a.zw)) {
+            float2 wave = a.zw * sin(q.yx * TWO_PI);
+            q = toon ? q + wave : rpWrapUv(q - wave);
+        }
         float2 p=q-.5;
         float t=q.y;
         if (a.x==1) t=q.x;
         if (a.x==2) t=(q.x+q.y)*.5;
         if (a.x==3) t=dot(p,p)<1.e-16 ? 0 : frac(.5+atan2(p.x,p.y)/TWO_PI);
-        if (a.x==4) t=length(p)*1.414;
+        if (a.x==4) t=length(p)*1.41421356;
         if (a.x==5) t=max(abs(p.x),abs(p.y))*2;
-        if (b.x!=0) t+=b.x*gradNoise2D(q*(1+20*b.y));
+        if (b.x!=0) t+=b.x*(toon ? rpToonRampNoise(q,b.y) : gradNoise2D(q*(1+20*b.y)));
         float3 col=rpCurve(index+3,count-2,saturate(t),true,stack);
 #if !defined(RP_COMPACT)
         if (a.x==6 || a.x==8) {
@@ -263,6 +313,8 @@ float4 rpProcedure(RtxWorldProjLayer pl, uint index, uint end, float2 uv, float4
         if (dist.x<1 && (over || dist.y>=1)) color=a.rgb*light.x;
         else if (dist.y<1) color=b.rgb*light.y;
         result=float4(color,dot(color,float3(.3,.59,.11)));
+    } else if (kind==5u && a.w>0) {
+        result=rpSimplex2D(q,a,b,c).xxxx;
     } else if (kind==5u) {
         bool unused;
         float v=evalMayaFractal2D(q,float4(1,1,0,0),float4(1,0,a.xy),b,c,unused);

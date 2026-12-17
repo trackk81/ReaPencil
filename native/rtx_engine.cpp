@@ -8183,7 +8183,11 @@ struct RtxEngine::Impl {
         // Advance spatiotemporal RNG/QMC seed on every moving/playback frame (sampleIdx == 0)
         // so DLSS-RR and volumetric fog temporal accumulation always integrate fresh decorrelated samples!
         if (sampleIdx == 0u) {
-            activeTemporalSeed = temporalFrameCounter++;
+            // Static native renders should not depend on how many times the
+            // Maya panel was resized before its first converged frame. Keep
+            // temporal sampling decorrelated for motion and reconstruction.
+            activeTemporalSeed = (params.inInteraction || useTemporalUpscale)
+                ? temporalFrameCounter++ : 0u;
         }
 
         // Prepare exact per-vertex & per-instance previous-frame motion-vector state BEFORE FrameCB fill!

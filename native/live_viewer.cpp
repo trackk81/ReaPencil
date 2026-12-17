@@ -189,6 +189,21 @@ static bool invert4x4d(const double m[16],double inv[16]){
     for(int r=0;r<4;++r)for(int c=0;c<4;++c)inv[r*4+c]=a[r][4+c];
     return true;
 }
+// Keep scale in cached poses for matrix interpolation. Shader camera axes
+// and camera-cut dot products need unit vectors, as in the Maya viewport.
+static void normalizeCameraBasis(RtxFrameParams& fp){
+    auto normalize=[](float v[3],float x,float y,float z){
+        const double len=std::sqrt(double(v[0])*v[0]+double(v[1])*v[1]+double(v[2])*v[2]);
+        if(len>1.e-8 && std::isfinite(len)){
+            for(int i=0;i<3;++i)v[i]=float(v[i]/len);
+        }else{
+            v[0]=x;v[1]=y;v[2]=z;
+        }
+    };
+    normalize(fp.camRight,1,0,0);
+    normalize(fp.camUp,0,1,0);
+    normalize(fp.camFwd,0,0,-1);
+}
 static RtxFrameParams interpolateCameraParams(const RtxFrameParams& a,const RtxFrameParams& b,float alpha){
     if(alpha<=1e-4f)return a;
     if(alpha>=1.0f-1e-4f)return b;
@@ -339,9 +354,18 @@ struct RigidOsl {
     std::map<uint32_t,uint32_t> meshByMaterial;
     bool indexed=false;
 
+    // Keep in sync with osl_objects.matrix_slots. A raw samplerInfo.pointObj
+    // carries an inverse matrix even when the material has no OSL program.
+    static constexpr bool objectFlags(uint32_t flags){
+        const auto op=flags>>24;
+        return op==31 || op==34 || (op==30 && (flags&1u)) ||
+               (op==9 && (flags&262146u)==262146u);
+    }
     static bool objectLayer(const RtxWorldProjLayer& layer){
-        const auto op=layer.flags>>24;
-        return op==31 || op==34 || (op==30 && (layer.flags&1u));
+        static_assert(objectFlags((9u<<24)|(2u<<20)|262146u)); // pointObjY
+        static_assert(!objectFlags((9u<<24)|(2u<<20)|262144u)); // pointWorldY
+        static_assert(!objectFlags((9u<<24)|131072u)); // directional mask
+        return objectFlags(layer.flags);
     }
     void bind(const Path& dir,const ObjectEdits& objects,const RtxSceneUpload& base,const Look& look){
         actors.clear();
@@ -418,6 +442,26 @@ struct RigidOsl {
 static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,bool testNative,std::ofstream& log){
     sessionDir=dir;shown=current;renderAspect=double(w)/h;
     renderSettings=test?RenderSettings{}:loadRenderSettings();
+    // Maya owns the initial look. Keep playback, frame generation and export
+    // controls local to the viewer. Each writer publishes by atomic rename.
+    const auto incoming=dir/"previewQuality", claimed=dir/"previewQuality.read";
+    const auto outgoing=dir/"liveQuality", staged=dir/"liveQuality.tmp";
+    uint64_t qualityVersion=0;
+    auto readPreviewQuality=[&](){
+        if(!MoveFileExW(incoming.c_str(),claimed.c_str(),MOVEFILE_REPLACE_EXISTING))return false;
+        RenderSettings next=renderSettings;
+        std::ifstream in(claimed);
+        uint64_t version=0;
+        if(!(in>>next.upscaler>>next.dlssMode>>next.denoiseMode>>next.pausedTargetSamples>>version))return false;
+        qualityVersion=version;
+        next=sanitizeRenderSettings(next);
+        if(next==renderSettings)return false;
+        renderSettings=next;
+        log<<"Preview quality "<<next.upscaler<<" "<<next.dlssMode<<" "<<next.denoiseMode<<" "<<next.pausedTargetSamples<<std::endl;
+        return true;
+    };
+    readPreviewQuality();
+    bool publishQuality=false;
     if(testNative){
         // Evaluate one OSL screen step at the output pixel pitch when
         // comparing derivatives. Regular Live and test keep their defaults.
@@ -512,6 +556,8 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,bool 
     bool fsrFgProbed=(renderSettings.upscaler==1u);
     if(!test){
         settingsWindow.create(app,hwnd,&renderSettings,&renderInfo,true,[&](bool needsReset){
+            // Increasing the target does not need a render reset, but is still an edit.
+            publishQuality=true;
             if(needsReset){renderSettingsReset=true;dirty=true;}
             paintBar(hwnd);
         });
@@ -716,6 +762,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,bool 
     if(!std::filesystem::exists(dir/"lineLayout"))
         std::ofstream(dir/"lineLayout")<<sizeof(RtxFrameParams);
     int initialFrame=first;
+    const bool captureConverged = test && std::filesystem::exists(dir/"captureConverged");
     bool still=bool(std::ifstream(dir/"still")>>initialFrame);
     if(still){
         current=std::clamp(initialFrame,first,last);
@@ -788,6 +835,18 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,bool 
         auto start=Clock::now();
         if(start>=checkSync){
             checkSync=start+std::chrono::milliseconds(lines?12:30);
+            if(!test&&publishQuality){
+                std::ofstream out(staged);
+                out<<renderSettings.upscaler<<" "<<renderSettings.dlssMode<<" "
+                   <<renderSettings.denoiseMode<<" "<<renderSettings.pausedTargetSamples<<" "<<qualityVersion;
+                out.close();
+                if(out&&MoveFileExW(staged.c_str(),outgoing.c_str(),MOVEFILE_REPLACE_EXISTING))publishQuality=false;
+            }
+            if(!test&&!publishQuality&&readPreviewQuality()){
+                renderSettingsReset=true;
+                dirty=true;
+                settingsWindow.refresh();
+            }
             int nextScene=0,committed=0;
             if(readState(dir/"sceneVersion")>>nextScene>>committed && nextScene>sceneVersion){
                 sceneVersion=nextScene;
@@ -1303,6 +1362,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,bool 
                     RtxFrameParams fCam=liveCameras.count(selectedCamera)?camSampleF(liveCameras):cameras.at(selectedCamera);
                     const auto& fLens=liveLenses.count(selectedCamera)?camSampleF(liveLenses):fCam;
 
+                    normalizeCameraBasis(fCam);
                     bool cameraCut=!hasPrevCam;
                     if(hasPrevCam){
                         float fwdDot=prevCamFwd[0]*fCam.camFwd[0]+prevCamFwd[1]*fCam.camFwd[1]+prevCamFwd[2]*fCam.camFwd[2];
@@ -1647,6 +1707,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,bool 
         fp.dofApertureRadius=0;fp.dofFocusDist=0;
         CAMERA(camFovY);CAMERA(camNear);CAMERA(camFar);
         #undef CAMERA
+        normalizeCameraBasis(fp);
         fp.hasInvViewProjRel=fp.hasViewProjMatrices=true;
         const uint32_t remainingPaused=(pausedSamples<int(renderSettings.pausedTargetSamples))
             ?(renderSettings.pausedTargetSamples-uint32_t(pausedSamples)):1u;
@@ -1730,7 +1791,8 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,bool 
             renderInfo.displayW=cw;renderInfo.displayH=ch;
             renderInfo.accumSamples=engine.sampleCount();
             renderInfo.usedCpuFallback=!frame.valid;
-            if(test && (compareExact||current==first||current==180||current==last)){
+            const bool converged = !running && pausedSamples + int(stepSpp) >= int(renderSettings.pausedTargetSamples);
+            if(test && (!captureConverged || converged) && (compareExact||current==first||current==180||current==last)){
                 auto path=dir/((vectorLines?std::string("vector_"):lines?std::string("lines_"):std::string())+(selectedCamera?"cam"+std::to_string(selectedCamera)+"_":std::string())+std::to_string(revision)+"_fx"+std::to_string(fxVersion)+"_"+std::to_string(current)+".rgba");
                 if(!std::filesystem::exists(path))image=path;
             }
@@ -1852,6 +1914,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,bool 
                     std::chrono::system_clock::now().time_since_epoch()).count()<<std::endl;
             }
         }
+        if(captureConverged&&!image.empty())log<<"Captured samples "<<engine.sampleCount()<<std::endl;
         if(test&&lines&&!image.empty())log<<"GPU line frame "<<current<<" present_ms "<<std::chrono::duration<double,std::milli>(Clock::now()-measure).count()<<std::endl;
         shown=current;
         auto end=Clock::now();

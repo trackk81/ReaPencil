@@ -93,6 +93,56 @@ int main() {
     assert(f.select(false)==P::Surface);
     m.opacityTexIdx=0x40000000;m.projLayerStart=UINT32_MAX;f.materials({m});
     assert(f.select(true)==P::Full);
+    // Projected ramp -> remapHsv, placed image alpha -> remapColor,
+    // raw image alpha -> remapColor and a standard ramp in one scene.
+    {
+        std::vector<RtxMaterial> mats;
+        std::vector<RtxWorldProjLayer> layers;
+        auto append=[&](std::initializer_list<uint32_t> sequence) {
+            RtxMaterial toon{};
+            toon.flags=256;
+            toon.opacityTexIdx=0x40000001;
+            toon.transProjLayer=-1;
+            toon.projLayerStart=uint32_t(layers.size());
+            layers.emplace_back(); // preceding layer, not part of opacity
+            for(uint32_t header:sequence) {
+                layers.emplace_back().flags=header;
+                if(header>>24==32)for(unsigned n=(header>>12)&255u;n;--n)
+                    layers.emplace_back().flags=33u<<24;
+            }
+            toon.projLayerCount=uint32_t(layers.size())-toon.projLayerStart;
+            mats.push_back(toon);
+        };
+        append({0x26000000,0x2000d001,0x2000658b});
+        append({0x20402006,0x2000658a});
+        append({0x08400001,0x2000658a});
+        append({0x20003581});
+        f.materials(mats);
+        f.layers(layers.data(),layers.size());
+        assert(!f.rampsOnly() && f.uvOpacity() && f.select(true)==P::Uv);
+        assert(f.select(true,mesh)==P::Direct && f.select(true,fog)==P::Mapped);
+        // Editing only a header or a single knot must reselect safely.
+        auto reject=[&](size_t index,uint32_t flag) {
+            auto original=layers[index].flags;
+            layers[index].flags=flag;
+            f.layers(layers.data(),layers.size());
+            assert(f.select(true)==P::Direct);
+            layers[index].flags=original;
+        };
+        reject(1,0x26000001); // unknown projection flags
+        reject(2,0x2000d006); // projected file
+        reject(3,0x21000001); // connected knot
+        reject(16,0x2000658a); // remapColor in HSV slot
+        reject(16,0x2000650b); // wrong destination
+        reject(16,0x2000758b); // remap data crosses into next material
+        reject(mats[1].projLayerStart+1,0x20002006); // not the alpha channel
+        reject(mats[2].projLayerStart+1,0x08400801); // unexpected graph flags
+        f.layers(layers.data(),layers.size());
+        --mats[0].projLayerCount;
+        f.materials(mats);assert(f.select(true)==P::Direct);
+        ++mats[0].projLayerCount;
+        f.materials(mats);assert(f.select(true)==P::Uv);
+    }
     // Corrupt, short and stale cache entries must not be handed to a driver.
     namespace fs=std::filesystem;
     auto tmp=fs::temp_directory_path()/("rp-test-"+std::to_string(GetCurrentProcessId()));

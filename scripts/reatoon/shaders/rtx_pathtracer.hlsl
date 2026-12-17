@@ -1026,13 +1026,15 @@ float4 evalWorldProjLayer(
         // Real-time samplerInfo.pointWorld / pointObj linear coordinate LUT (dot(worldPos, v0.xyz) + v0.w)
         float4 v0 = projParamVec(pl.worldToProjUv, 0u);
         float coord = dot(worldPos, v0.xyz) + v0.w;
-        pCol = sampleLut1D(pl.projTexIdx, saturate(coord));
+        // Raw pointObj/pointWorld is signed and unbounded before remapValue.
+        pCol = pl.projTexIdx < 0 ? mul(pl.worldToProjUv, float4(worldPos, 1.0f))
+                                 : sampleLut1D(pl.projTexIdx, saturate(coord));
         pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
     } else if ((pl.flags & 131072u) != 0u) {
         // Real-time aiDot(aiStateVector.N, targetDir) world-space normal directional mask
         float4 v0 = projParamVec(pl.worldToProjUv, 0u);
         float nd = dot(normalize(N), v0.xyz);
-        pCol = sampleLut1D(pl.projTexIdx, saturate(nd * 0.5f + 0.5f));
+        pCol = pl.projTexIdx < 0 ? nd.xxxx : sampleLut1D(pl.projTexIdx, saturate(nd * 0.5f + 0.5f));
         pVal = dot(pCol.rgb, float3(0.2126f, 0.7152f, 0.0722f));
     } else if ((pl.flags & 65536u) != 0u) {
         // samplerInfo.flippedNormal (0 = front face, 1 = back face)
@@ -1161,27 +1163,31 @@ struct RPSurfaceDerivs {
 
 // Spot filters use the changing light projection, not a sampled image of
 // the pattern. Load authored parameters by integer index without filtering.
-float3 rpGoboRamp(uint slot, float2 uv) {
-    Texture2D<float4> params = gTextures[NonUniformResourceIndex(slot)];
-    float4 tr = params.Load(int3(0,0,0)), ctrl = params.Load(int3(1,0,0));
-    float4 a = params.Load(int3(2,0,0)), b = params.Load(int3(3,0,0));
-    float4x4 place = transpose(float4x4(params.Load(int3(7,0,0)), params.Load(int3(8,0,0)),
-                                         params.Load(int3(9,0,0)), params.Load(int3(10,0,0))));
+float3 rpGoboPattern(Texture2D<float4> params, uint base, float2 uv) {
+    float4 tr = params.Load(int3(base+0,0,0)), ctrl = params.Load(int3(base+1,0,0));
+    float4 a = params.Load(int3(base+2,0,0)), b = params.Load(int3(base+3,0,0));
+    float4x4 place = transpose(float4x4(params.Load(int3(base+7,0,0)), params.Load(int3(base+8,0,0)),
+                                         params.Load(int3(base+9,0,0)), params.Load(int3(base+10,0,0))));
     bool outside;
     float2 q = rpPlaceUv(rpRotateUv(uv * tr.xy + tr.zw, ctrl.xy), place, outside);
-    if (outside) return params.Load(int3(6,0,0)).rgb;
-    if (any(a.zw)) q = rpWrapUv(q - a.zw*sin(q.yx*TWO_PI));
+    if (outside) return params.Load(int3(base+6,0,0)).rgb;
+    // A negative type supplies simplex parameters and an optional value curve.
+    bool simplex = a.x < 0;
+    if (!simplex && any(a.zw)) q = rpWrapUv(q - a.zw*sin(q.yx*TWO_PI));
     float2 p = q-.5;
     float t = a.x == 1 ? q.x : a.x == 2 ? (q.x+q.y)*.5 : q.y;
     if (a.x == 3) t = dot(p,p)<1.e-16 ? 0 : frac(.5+atan2(p.x,p.y)/TWO_PI);
     if (a.x == 4) t = length(p)*1.41421356;
     if (a.x == 5) t = 2*max(abs(p.x),abs(p.y));
-    if (b.x != 0) t += b.x*gradNoise2D(q*(1+20*b.y));
+    if (simplex) {
+        t = rpSimplex2D(q,params.Load(int3(base+4,0,0)),b,params.Load(int3(base+5,0,0)));
+        if (ctrl.z == 0) return t.xxx;
+    } else if (b.x != 0) t += b.x*gradNoise2D(q*(1+20*b.y));
     t = saturate(t);
-    float4 left = params.Load(int3(11,0,0));
+    float4 left = params.Load(int3(base+11,0,0));
     float3 col = left.yzw;
     [loop] for (uint i=1; i<(uint)ctrl.z; ++i) {
-        float4 right = params.Load(int3(11+i,0,0));
+        float4 right = params.Load(int3(base+11+i,0,0));
         if (t < right.x) {
             float f = saturate((t-left.x)/max(1.e-8,right.x-left.x));
             if (a.y == 0) f=0;
@@ -1196,16 +1202,52 @@ float3 rpGoboRamp(uint slot, float2 uv) {
         left = right;
         col = right.yzw;
     }
+    if (simplex) return col;
+    if (a.x == 7 && ctrl.z == 4) {
+        float3 c0 = params.Load(int3(base+11,0,0)).yzw;
+        float3 c1 = params.Load(int3(base+12,0,0)).yzw;
+        float3 c2 = params.Load(int3(base+13,0,0)).yzw;
+        float3 c3 = params.Load(int3(base+14,0,0)).yzw;
+        col = lerp(lerp(c0,c1,q.x),lerp(c2,c3,q.x),q.y);
+    }
+    // Optional HSV controls follow the knots. Older ramp buffers have b.w = 0.
+    if (b.w != 0) {
+        float3 amount = params.Load(int3(base+11 + (uint)ctrl.z,0,0)).xyz;
+        float3 freq = 1 + 20 * params.Load(int3(base+12 + (uint)ctrl.z,0,0)).xyz;
+        col = rpHsvToRgb(rpRgbToHsv(col) + amount * float3(gradNoise2D(q * freq.x),
+                         gradNoise2D(q * freq.y + 17), gradNoise2D(q * freq.z + 43)));
+    }
     if ((uint)ctrl.w & 1u) col = 1-col;
-    return col*params.Load(int3(4,0,0)).rgb + params.Load(int3(5,0,0)).rgb;
+    return col*params.Load(int3(base+4,0,0)).rgb + params.Load(int3(base+5,0,0)).rgb;
+}
+
+float3 rpGoboRamp(uint slot, float2 uv) {
+    Texture2D<float4> params = gTextures[NonUniformResourceIndex(slot)];
+    // A negative knot count precedes an array of layer offsets and blend controls.
+    float count = params.Load(int3(1,0,0)).z;
+    uint n = count < 0 ? (uint)(-count) : 1u;
+    float3 color = 0;
+    [loop] for (uint i=0; i<n; ++i) {
+        float4 layer = count < 0 ? params.Load(int3(2+i,0,0)) : float4(0,1,0,0);
+        float3 value = rpGoboPattern(params,(uint)layer.x,uv);
+        uint mode = (uint)layer.z;
+        if (mode == 0u) color = value;
+        else if (mode == 2u) color *= layer.y;
+        else if (mode == 3u) color *= 1-layer.y;
+        else if (mode == 5u) color -= value*layer.y;
+        else if (mode == 10u) color *= 1+value*layer.y;
+        else if (mode == 11u) color *= 1-value*layer.y;
+        else color = applyMayaBlend(color,value,layer.y,mode);
+    }
+    return color;
 }
 
 float3 liveGraphOp(RtxWorldProjLayer pl, uint op, float4 inputColor);
 
 void evalUvInstruction(RtxWorldProjLayer pl, uint op, float2 graphUv, uint index, uint end,
-                       float facingRatio, inout float4 live, inout RPGraphStack stack) {
+                       float facingRatio, inout float4 live, inout RPGraphStack stack, bool toon = false) {
     if (op == 32u) {
-        live = rpProcedure(pl,index,end,graphUv,live,stack);
+        live = rpProcedure(pl,index,end,graphUv,live,stack,toon);
         if (pl.flags & 2048u) {
             // Release exactly the child expressions referenced by connected knots.
             uint n = min(4u,(uint)pl.alpha);
@@ -1243,7 +1285,17 @@ void evalUvInstruction(RtxWorldProjLayer pl, uint op, float2 graphUv, uint index
 }
 
 // Candidate and committed hits must use the same UV program and swizzles.
-float evalScalarGraph(uint start, uint end, uint target, float2 uv, uint3 ids, float2 bary, float facingRatio, bool transparency) {
+// Consume exactly one texture header following a planar projection prefix.
+// Callers still advance over its parameter rows via the standard op 32 count.
+bool rpPlanarTexture(float3 position, uint end, inout uint index, inout RtxWorldProjLayer pl, out float2 coord) {
+    coord = mul(pl.worldToProjUv, float4(position, 1)).xy * .5 + .5;
+    if (index + 1u >= end) return false;
+    ++index;
+    pl = gProjLayers[index];
+    return (pl.flags >> 24u) == 32u;
+}
+
+float evalScalarGraph(uint start, uint end, uint target, float2 uv, uint3 ids, float2 bary, float facingRatio, bool transparency, float3 worldPos) {
     float4 live = 1;
     RPGraphStack stack = (RPGraphStack)0;
     [loop] for (uint i = start; i < end; ++i) {
@@ -1254,7 +1306,23 @@ float evalScalarGraph(uint start, uint end, uint target, float2 uv, uint3 ids, f
                + unpackHalf2(gVertices[ids.y].uv1Half2)*bary.x + unpackHalf2(gVertices[ids.z].uv1Half2)*bary.y;
         uint op = pl.flags >> 24u;
         if (op == 33u) continue;
-#if defined(RP_RAMP_SHADOW)
+#if !defined(RP_RAMP_SHADOW) || (defined(RP_COMPACT) && !defined(RP_FILE_SHADOW))
+        if (op == 38u) {
+            if (!rpPlanarTexture(worldPos, end, i, pl, st)) return 1;
+            op = 32u;
+        }
+#endif
+#if defined(RP_RAMP_SHADOW) && defined(RP_COMPACT) && !defined(RP_FILE_SHADOW)
+        // PathFeatures::uvOpacity accepts only direct image reads, facing
+        // ratio, ramp/file headers and a terminal RGB or HSV remap. Keep
+        // evaluation shared with the full program, including its swizzles.
+        if (op == 9u) pl.flags |= 2049u;
+        else if (op == 32u) {
+            uint kind = pl.flags & 127u;
+            pl.flags = (pl.flags & ~127u) | (kind == 6u ? 6u : kind == 10u ? 10u : kind == 11u ? 11u : 1u);
+        }
+        evalUvInstruction(pl, op == 9u ? 9u : op == 8u ? 8u : 32u, st, i, end, facingRatio, live, stack);
+#elif defined(RP_RAMP_SHADOW)
         // Host validated the opacity instructions and variable knot counts.
         if (op == 9u) pl.flags |= 2049u;
 #if defined(RP_FILE_SHADOW)
@@ -1305,7 +1373,7 @@ float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary, float3 hit
             {
                 uint3 ids = uint3(i0,i1,i2);
                 op *= evalScalarGraph(start, m.projLayerStart + m.projLayerCount, 13u, uv, ids, bary,
-                                      rpRayFacing(ids,bary,w2o,rayDir), (m.opacityTexIdx & 0x20000000) != 0);
+                                      rpRayFacing(ids,bary,w2o,rayDir), (m.opacityTexIdx & 0x20000000) != 0, hitP);
             }
         } else
 #endif
@@ -1470,7 +1538,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
             if (gProjLayers[m.transProjLayer].flags >> 24u)
 #endif
                 pVal = evalScalarGraph(m.transProjLayer, m.projLayerStart+m.projLayerCount, 12u, hitUv, uint3(i0,i1,i2), b,
-                                       rpRayFacing(uint3(i0,i1,i2),b,q.CommittedWorldToObject3x4(),dir), false);
+                                       rpRayFacing(uint3(i0,i1,i2),b,q.CommittedWorldToObject3x4(),dir), false, hitPos);
 #if !defined(RP_UV_TRANSMISSION)
             else
                 evalWorldProjLayer(gProjLayers[m.transProjLayer], hitPos, shdN, isFront, hitUv, shdFr, shdRng, pVal);
@@ -1720,12 +1788,8 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
                     RtxToonData cTd = gToonData[cMatId];
                     float op = 1.0f;
                     if (cTd.opacitySource == 1 && cMat.opacityTexIdx >= 0) {
-                        float2 cb = q.CandidateTriangleBarycentrics();
-                        uint ci0 = gIndices[cTriIdx * 3u + 0u];
-                        uint ci1 = gIndices[cTriIdx * 3u + 1u];
-                        uint ci2 = gIndices[cTriIdx * 3u + 2u];
-                        float2 cuv = gVertices[ci0].uv * (1.0f - cb.x - cb.y) + gVertices[ci1].uv * cb.x + gVertices[ci2].uv * cb.y;
-                        op = saturate(sampleMatTex(cMat.opacityTexIdx, cuv).r);
+                        op = evalHitOpacity(cTriIdx, cOvr, q.CandidateTriangleBarycentrics(),
+                            ray.Origin + ray.Direction * q.CandidateTriangleRayT(), q.CandidateWorldToObject3x4(), ray.Direction);
                     } else if (cTd.opacitySource == 2 && cTd.projTexIdx >= 0) {
                         float3 cPos = origin + dir * q.CandidateTriangleRayT();
                         float2 cpuv = mul(cTd.projMatrix, float4(cPos, 1.0f)).xy;
@@ -2074,6 +2138,7 @@ EvalMat evaluateMaterial(
         coatW = saturate(coatW * sampleMatTex(m.coatTexIdx, baseUv).r);
     }
     float3 graphSss = m.sssColor;
+    float3 graphRadius = m.sssRadius;
     float3 graphEmission = m.emissionColor;
     float3 graphTransmission = m.transColor;
     float3 graphSpec = m.specColor;
@@ -2273,6 +2338,16 @@ EvalMat evaluateMaterial(
                     graphUv += f16tof32(heightPass == 1u ? steps : (steps >> 16u));
                     graphP += heightPass == 1u ? stepX : stepY;
                 }
+#if !defined(RP_FLAT)
+                // A planar prefix applies only to the following texture. Compute
+                // the UV at this hit (including neighbouring bump samples).
+                if (op == 38u) {
+                    uint index = m.projLayerStart + pi;
+                    if (!rpPlanarTexture(graphP, m.projLayerStart + m.projLayerCount, index, pl, graphUv)) break;
+                    ++pi;
+                    op = 32u;
+                }
+#endif
                 if (op == 9u) {
                     float value;
                     live = evalWorldProjLayer(pl,graphP,N,frontFace,graphUv,facingRatio,rng,value);
@@ -2313,6 +2388,7 @@ EvalMat evaluateMaterial(
                 if (dst == 3u) met = saturate(live.r);
                 if (dst == 4u) sW = saturate(live.r);
                 if (dst == 5u) graphSss = live.rgb;
+                if (dst == 15u) graphRadius = live.rgb;
                 if (dst == 6u) coatW = saturate(live.r);
                 if (dst == 7u) { graphEmission = live.rgb; graphEmits = true; }
                 if (dst == 8u) graphTransmission = live.rgb;
@@ -2382,7 +2458,7 @@ EvalMat evaluateMaterial(
         sCol *= sampleMatTex(m.sssTexIdx, baseUv).rgb;
     }
     em.sssCol = saturate(sCol);
-    em.sssMfp = max(m.sssRadius * max(m.sssScale, 0.0f), float3(0, 0, 0));
+    em.sssMfp = max(graphRadius * max(m.sssScale, 0.0f), float3(0, 0, 0));
     em.sssAniso = clamp(m.sssAniso, -0.95f, 0.95f);
     float effSssW = rawSssW * (1.0f - met) * (1.0f - em.transmission);
 
@@ -2865,11 +2941,16 @@ float evalQuadSoftShape(RtxLight lt, float su, float sv) {
     return isNorm ? (w / max(areaFrac, 0.12f)) : w;
 }
 
+float3 sampleLightColor(int slot, float2 uv) {
+    if (slot & 0x20000000) return rpGoboRamp(slot & 0x1fffffff, uv);
+    return sampleMatTex(slot, uv).rgb;
+}
+
 float3 evalQuadColorTex(RtxLight lt, float su, float sv) {
     if (lt.goboTexIdx < 0) return float3(1.0f, 1.0f, 1.0f);
     float u = saturate(su / max(2.0f * lt.extra.x, 1e-5f) + 0.5f);
     float v = saturate(sv / max(2.0f * lt.extra.y, 1e-5f) + 0.5f);
-    return max(sampleMatTex(lt.goboTexIdx, float2(u, v)).rgb, float3(0.0f, 0.0f, 0.0f));
+    return max(sampleLightColor(lt.goboTexIdx, float2(u, v)), float3(0.0f, 0.0f, 0.0f));
 }
 
 // Exact area-weighted triangle CDF sampler for Arnold aiMeshLight / mesh_light (type == 4u)
@@ -2909,7 +2990,7 @@ bool sampleMeshLight(RtxLight lt, float3 pos, float3 xi, out float3 outL, out fl
     float3 texCol = float3(1.0f, 1.0f, 1.0f);
     if (lt.goboTexIdx >= 0) {
         float2 uv = unpackHalf2(tri.uv0) * b0 + unpackHalf2(tri.uv1) * b1 + unpackHalf2(tri.uv2) * b2;
-        texCol = max(sampleMatTex(lt.goboTexIdx, uv).rgb, float3(0.0f, 0.0f, 0.0f));
+        texCol = max(sampleLightColor(lt.goboTexIdx, uv), float3(0.0f, 0.0f, 0.0f));
     }
     float totalArea = max(lt.extra.w, 1e-4f);
     bool isNorm = ((lt.flags & 4u) != 0u);
@@ -4502,7 +4583,8 @@ float4 evalToonSurface(RtxMaterial mat, RtxToonData td, float3 worldPos, float3 
 
     float outAlpha = saturate(mat.opacity);
     if (td.opacitySource == 1 && mat.opacityTexIdx >= 0) {
-        outAlpha = saturate(sampleMatTex(mat.opacityTexIdx, uv).r);
+        // Graph-backed opacity is computed in the ordered layer loop below.
+        if (!(mat.opacityTexIdx & 0x40000000)) outAlpha = saturate(sampleMatTex(mat.opacityTexIdx, uv).r);
     } else if (td.opacitySource == 2 && td.projTexIdx >= 0) {
         outAlpha = saturate(projSample.a);
     }
@@ -4562,9 +4644,11 @@ float4 evalToonSurface(RtxMaterial mat, RtxToonData td, float3 worldPos, float3 
         float maxLitNdotL = 0.0f;
 
         bool stackNeedsLights = false;
-        uint nLayers = min(mat.projLayerCount, 16u);
-        for (uint li = 0u; li < nLayers; ++li) {
-            uint mta = (gProjLayers[mat.projLayerStart + li].flags >> 4u) & 15u;
+        uint nLayers = mat.projLayerCount;
+        [loop] for (uint li = 0u; li < nLayers; ++li) {
+            uint flags = gProjLayers[mat.projLayerStart + li].flags;
+            if (flags >> 24u) continue;
+            uint mta = (flags >> 4u) & 15u;
             if (mta == 1u || mta == 2u || mta == 5u) {
                 stackNeedsLights = true;
                 break;
@@ -4598,10 +4682,37 @@ float4 evalToonSurface(RtxMaterial mat, RtxToonData td, float3 worldPos, float3 
 
         float ndotv = saturate(dot(N, V));
         float3 result = keyCol;
+        float4 signal = 0;
+        RPGraphStack toonStack = (RPGraphStack)0;
+        float3 graphColor = 1;
+        float graphMask = 1;
+        float graphRoughness = -1;
 
         [loop]
         for (uint li = 0u; li < nLayers; ++li) {
             RtxWorldProjLayer pl = gProjLayers[mat.projLayerStart + li];
+            // Nonzero ops are direct UV programs preceding a toon layer.
+            // Targets are key, layer color, mask, specular roughness and opacity.
+            uint op = pl.flags >> 24u;
+            if (op != 0u) {
+                float2 coord = (pl.flags & 0x800000u) ? uv1 : uv;
+                if (op == 38u) {
+                    uint index = mat.projLayerStart + li;
+                    if (!rpPlanarTexture(worldPos, mat.projLayerStart + nLayers, index, pl, coord)) break;
+                    ++li;
+                    op = 32u;
+                }
+                evalUvInstruction(pl, op, coord, mat.projLayerStart + li,
+                                  mat.projLayerStart + nLayers, ndotv, signal, toonStack, true);
+                if (op == 32u) li += (pl.flags >> 12u) & 255u;
+                uint dst = ((pl.flags >> 8u) & 7u) | ((pl.flags >> 4u) & 8u);
+                if (dst == 1u) result = signal.rgb;
+                else if (dst == 2u) graphColor = signal.rgb;
+                else if (dst == 3u) graphMask = signal.r;
+                else if (dst == 4u) graphRoughness = saturate(signal.r);
+                else if (dst == 13u) outAlpha = saturate(signal.r);
+                continue;
+            }
             uint blendOp = pl.flags & 15u;
             uint maskTypeA = (pl.flags >> 4u) & 15u;
             bool invertA = ((pl.flags & 256u) != 0u);
@@ -4644,6 +4755,7 @@ float4 evalToonSurface(RtxMaterial mat, RtxToonData td, float3 worldPos, float3 
                 tmpTd.specAnisotropy = v3.z;
                 tmpTd.specRotation = v3.w;
                 float layerRough = (td.projTarget == 2 && td.projTexIdx >= 0) ? projSample.r : pl.outsideVal;
+                if (graphRoughness >= 0) layerRough = graphRoughness;
                 if (count > 0u) {
                     [loop]
                     for (uint i = 0u; i < count; ++i) {
@@ -4684,7 +4796,9 @@ float4 evalToonSurface(RtxMaterial mat, RtxToonData td, float3 worldPos, float3 
             float maskB = 1.0f;
             if (combineOp != 0u) {
                 float2 uvB = maskBUv1 ? uv1 : uv;
-                if (maskBCell) {
+                if (pl.flags & 262144u) {
+                    maskB = graphMask;
+                } else if (maskBCell) {
                     float3 np = (abs(v3.y - 3.0f) < 0.5f ? float3(uvB, 0.0f) : worldPos) * v0.xyz + v1.xyz
                               + float3(v3.x, v3.x * 0.73f, v3.x * 1.31f);
                     float cn = evalArnoldCellNoise3D(np, (int)round(v0.w), (int)round(v2.w), v1.w, v2.x, v2.z, v2.y);
@@ -4710,7 +4824,10 @@ float4 evalToonSurface(RtxMaterial mat, RtxToonData td, float3 worldPos, float3 
             else if (combineOp == 7u) mask = min(maskA, maskB);
             mask = saturate(mask);
 
-            float3 layerCol = pl.color;
+            float3 layerCol = pl.color * graphColor;
+            graphColor = 1;
+            graphMask = 1;
+            graphRoughness = -1;
             if (pl.colorTexIdx >= 0) {
                 layerCol *= sampleMatTex(pl.colorTexIdx, colUv1 ? uv1 : uv).rgb;
             }
@@ -5221,7 +5338,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 uint mlIdx = (uint)(mat.pad2 + 0.5f);
                 if (mlIdx < gLightCount) {
                     RtxLight lt = gLights[mlIdx];
-                    float3 texCol = (lt.goboTexIdx >= 0) ? max(sampleMatTex(lt.goboTexIdx, hit.uv).rgb, float3(0.0f, 0.0f, 0.0f)) : float3(1.0f, 1.0f, 1.0f);
+                    float3 texCol = (lt.goboTexIdx >= 0) ? max(sampleLightColor(lt.goboTexIdx, hit.uv), float3(0.0f, 0.0f, 0.0f)) : float3(1.0f, 1.0f, 1.0f);
                     float totalArea = max(lt.extra.w, 1e-4f);
                     bool isNorm = ((lt.flags & 4u) != 0u);
                     float3 Le = lt.colorInt * texCol / (isNorm ? totalArea : 1.0f);

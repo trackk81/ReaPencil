@@ -6,6 +6,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class LiveViewerSettingsContractTests(unittest.TestCase):
+    def test_scaled_camera_dispatch_uses_unit_axes_without_changing_cached_poses(self):
+        viewer = (ROOT / 'native' / 'live_viewer.cpp').read_text(encoding='utf8')
+        for axis in ('camRight','camUp','camFwd'):
+            self.assertIn('normalize(fp.' + axis + ',', viewer)
+        # Camera cut detection uses a dot product, so the exported pose must
+        # be normalized before that comparison as well as before dispatch.
+        self.assertLess(viewer.index('normalizeCameraBasis(fCam);'), viewer.index('float fwdDot=prevCamFwd'))
+        self.assertLess(viewer.index('#undef CAMERA'), viewer.index('normalizeCameraBasis(fp);'))
+        self.assertLess(viewer.index('normalizeCameraBasis(fp);'), viewer.index('engine.renderFrame(fp,'))
+        interp = viewer[viewer.index('static RtxFrameParams interpolateCameraParams('):viewer.index('struct RigidOsl')]
+        self.assertNotIn('normalizeCameraBasis(', interp)
+
     def test_settings_header_exposes_render_controls_and_defaults(self):
         src = (ROOT / 'native' / 'live_settings.h').read_text(encoding='utf8')
         for token in (

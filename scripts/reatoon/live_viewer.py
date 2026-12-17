@@ -535,6 +535,24 @@ class Session:
         self._pending_state.setdefault('renderDefaults', time.monotonic())
         self._publish_state('renderDefaults')
 
+    @staticmethod
+    def _standard_srgb_view(data, size, k, limit, acescg):
+        """Use the analytical display path only for matching OCIO transforms."""
+        import numpy as np
+        knots = k * (np.power(1.0 + limit / k, np.linspace(0., 1., size)) - 1.0)
+        b, g, r = np.meshgrid(knots, knots, knots, indexing='ij', sparse=True)
+        if acescg:
+            r, g, b = (1.70505*r - .62179*g - .08326*b,
+                       -.13026*r + 1.14080*g - .01055*b,
+                       -.02400*r - .12897*g + 1.15297*b)
+        lut = np.frombuffer(data, dtype=np.float32).reshape(size, size, size, 4)
+        for i, linear in enumerate((r, g, b)):
+            v = np.clip(linear, 0., 1.)
+            srgb = np.where(v <= .0031308, v*12.92, 1.055*np.power(v, 1./2.4) - .055)
+            if not np.allclose(lut[..., i], srgb, atol=.002, rtol=0):
+                return False
+        return True
+
     def update_view_lut(self):
         def _cm_pref(flag, default):
             try:
@@ -617,7 +635,19 @@ class Session:
             rgba[..., 3] = 1.0
             baked = rgba.tobytes()
 
-        header = struct.pack('<IIIIff', magic, version, 1, size, shaper_k, shaper_max)
+        # Interpolating already-clipped display values bleeds red into
+        # saturated blues. The display/export shaders can transform linear
+        # RGB exactly. Preserve custom OCIO views and workspace changes.
+        acescg = rs_name.lower() == 'acescg'
+        if not hasattr(self, '_viewer_acescg'):
+            self._viewer_acescg = vp._is_acescg_workspace()
+        direct = (disp_name.lower() == 'srgb' and view_name.lower() == 'un-tone-mapped'
+                  and rs_name.lower() in ('acescg', 'scene-linear rec.709-srgb')
+                  and acescg == self._viewer_acescg
+                  and self._standard_srgb_view(baked, size, shaper_k, shaper_max, acescg))
+        if direct:
+            baked = b''
+        header = struct.pack('<IIIIff', magic, version, int(not direct), 0 if direct else size, shaper_k, shaper_max)
         temp.write_bytes(header + baked)
         self._pending_state.setdefault('viewLut', time.monotonic())
         self._publish_state('viewLut')
@@ -2380,6 +2410,8 @@ class Session:
                     (fn.name()=='defaultArnoldRenderOptions' and dst.partialName(useLongNames=True).split('[')[0]=='imagers')):
                 self.imager_reconnect=self.imager_changed=self.changed=True
             elif (node.hasFn(om.MFn.kLight) or fn.typeName in vp._LIGHT_NODE_TYPES or
+                    (fn.name() == 'defaultArnoldRenderOptions' and
+                     dst.partialName(useLongNames=True) == 'atmosphere') or
                     fn.name() in self.light_inputs):
                 self.map_refresh=True
                 self.light_due=time.monotonic()+.016
@@ -2858,6 +2890,11 @@ class Session:
                 self.live_lamps[handle.hashCode()]=handle
         self.light_handles.clear()
         self.light_inputs=set(vp._light_tex_nodes)
+        # Atmosphere is a DG input on Arnold's options, not a DAG lamp.
+        atmosphere = 'defaultArnoldRenderOptions.atmosphere'
+        if cmds.objExists(atmosphere):
+            self.light_inputs.update(cmds.listConnections(atmosphere, source=True,
+                                                         destination=False) or ())
         for light in lights:
             for source in cmds.listHistory(light,pruneDagObjects=True) or []:
                 if cmds.nodeType(source) not in vp._UNWATCHABLE_NODE_TYPES:
@@ -3036,6 +3073,50 @@ class Session:
                     self.light_due=time.monotonic()+.015
             self.changed = True
 
+    def sync_quality(self, initial=False):
+        # A revision prevents a delayed Viewer edit from undoing newer Maya
+        # settings. Never write back a change just read from the other side.
+        now = time.monotonic()
+        if initial:
+            self._quality_version = 0
+            self._last_quality = None
+        elif now < self._quality_check:
+            return
+        self._quality_check = now + 0.15
+        current = (vp.rtx_upscaler(), vp.upscale_quality(),
+                   vp.rtx_denoise_mode(), vp.rtx_target_samples())
+        if current != self._last_quality:
+            self._quality_version += 1
+            self.atomic_text('previewQuality', ' '.join(map(str, (*current, self._quality_version))))
+            self._last_quality = current
+            return
+        incoming = self.folder / 'liveQuality'
+        if not incoming.exists():
+            return
+        try:
+            path = incoming.replace(self.folder / 'liveQuality.read')
+            provider, scale, denoise, samples, version = map(int, path.read_text(encoding='ascii').split())
+        except (FileNotFoundError, PermissionError, ValueError):
+            return
+        if (version != self._quality_version or provider not in range(3) or scale not in range(6)
+                or denoise not in range(4) or samples not in vp.RTX_SAMPLE_TARGETS):
+            return
+        quality = provider, scale, denoise, samples
+        if quality == current:
+            return
+        scale_option = (vp.RTX_DLSS_MODE_OPTION, vp.RTX_FSR_QUALITY_OPTION,
+                        vp.RTX_XESS_QUALITY_OPTION)[provider]
+        for key, value in ((scale_option, scale), (vp.RTX_DENOISE_MODE_OPTION, denoise),
+                           (vp.RTX_DENOISE_OPTION, int(denoise != 0)), (vp.RTX_SAMPLES_OPTION, samples)):
+            cmds.optionVar(intValue=(key, value))
+        vp.set_rtx_upscaler(provider)  # apply the entire snapshot once
+        self._last_quality = quality
+        if not cmds.about(batch=True):
+            from . import preview_settings
+            if cmds.window(preview_settings.WINDOW, exists=True):
+                preview_settings.show()
+            cmds.refresh(force=True)
+
     def tick(self):
         if self.busy or self.folder is None:
             return
@@ -3047,6 +3128,11 @@ class Session:
                 cmds.warning(path.read_text(errors='replace')[-600:] if path.exists() else 'Live Viewer failed')
             self.close()
             return
+        if hasattr(self, '_quality_check'):
+            try:
+                self.sync_quality()
+            except (OSError, RuntimeError, ValueError) as exc:
+                cmds.warning('ReaPencil Live Quality: ' + str(exc))
         # During Maya playback the viewer already owns the cached frames.
         # A seek is safe here, even while geometry work is paused.
         try:
@@ -3185,6 +3271,8 @@ class Session:
         self.cameras,self.camera_ids=self.camera_list()
         self.write_cameras()
         self.atomic_text('aspect', str(self.aspect))
+        if not test:
+            self.sync_quality(initial=True)
         self.update_render_defaults()
         self.update_view_lut()
         from . import post_process as pp
