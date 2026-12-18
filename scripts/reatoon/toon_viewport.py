@@ -4016,31 +4016,44 @@ def _apply_place2d_sample(arr, params, out_w=None, out_h=None):
 
 
 def _maya_ramp_noise_2d(uu, vv, noise_amp, noise_freq):
-    """Fast pure-NumPy 2D smooth value noise matching Maya ramp.noise/noiseFreq without cmds.colorAtPoint DG stalls."""
-    # Maya ramp noise remains active at noiseFreq=0 (base ~4 cycles) and scales linearly with noiseFreq.
-    freq = np.float32(4.0 + max(0.0, float(noise_freq)) * 8.0)
-    px = uu * freq
-    py = vv * freq
+    """Fast pure-NumPy 2D Perlin gradient noise matching Arnold/MtoA ramp.noise/noiseFreq.
+
+    MtoA translates Maya ramp.noise / ramp.noiseFreq into Arnold's noise shader
+    (scale = 16 * noiseFreq, offset = 0.75, mode = scalar) feeding uv_transform.offset,
+    which produces unipolar [0, +noise_amp] (mean ~0.5 * noise_amp) smooth Perlin blobs.
+    """
+    freq = np.float32(16.0 * max(0.0, float(noise_freq)))
+    px = uu * freq + np.float32(0.75)
+    py = vv * freq + np.float32(0.75)
     ix = np.floor(px).astype(np.int32)
     iy = np.floor(py).astype(np.int32)
     fx = px - ix
     fy = py - iy
-    sx = fx * fx * (3.0 - 2.0 * fx)
-    sy = fy * fy * (3.0 - 2.0 * fy)
+    # Quintic Perlin fade: 6t^5 - 15t^4 + 10t^3
+    sx = fx * fx * fx * (fx * (fx * np.float32(6.0) - np.float32(15.0)) + np.float32(10.0))
+    sy = fy * fy * fy * (fy * (fy * np.float32(6.0) - np.float32(15.0)) + np.float32(10.0))
 
-    def _h2(x, y):
+    # 16 unit-circle gradient directions for smooth isotropic Perlin noise
+    _ang = np.arange(16, dtype=np.float32) * np.float32(2.0 * math.pi / 16.0)
+    _gx = np.cos(_ang)
+    _gy = np.sin(_ang)
+
+    def _gdot(x, y, dx, dy):
         h = (x.astype(np.uint32) * np.uint32(374761393)) + (y.astype(np.uint32) * np.uint32(668265263))
         h = (h ^ (h >> np.uint32(13))) * np.uint32(1274126177)
-        h = (h ^ (h >> np.uint32(16))) & np.uint32(0x00FFFFFF)
-        return (h.astype(np.float32) * np.float32(2.0 / 16777215.0)) - np.float32(1.0)
+        idx = (h ^ (h >> np.uint32(16))) & np.uint32(15)
+        return _gx[idx] * dx + _gy[idx] * dy
 
-    n00 = _h2(ix, iy)
-    n10 = _h2(ix + 1, iy)
-    n01 = _h2(ix, iy + 1)
-    n11 = _h2(ix + 1, iy + 1)
+    n00 = _gdot(ix, iy, fx, fy)
+    n10 = _gdot(ix + 1, iy, fx - np.float32(1.0), fy)
+    n01 = _gdot(ix, iy + 1, fx, fy - np.float32(1.0))
+    n11 = _gdot(ix + 1, iy + 1, fx - np.float32(1.0), fy - np.float32(1.0))
     nx0 = n00 + (n10 - n00) * sx
     nx1 = n01 + (n11 - n01) * sx
-    return (nx0 + (nx1 - nx0) * sy) * np.float32(noise_amp)
+    perlin = nx0 + (nx1 - nx0) * sy
+    # Map Perlin [-0.707, +0.707] -> unipolar [0, 1] matching Arnold scalar noise (~[0.10..0.90], mean 0.5)
+    n01_val = np.clip(np.float32(0.5) + np.float32(0.625) * perlin, np.float32(0.0), np.float32(1.0))
+    return n01_val * np.float32(noise_amp)
 
 
 def _eval_2d_maya_ramp_np(rtype, interp_mode, entries, p2d, rw, rh, u_wave=0.0, v_wave=0.0, noise_amp=0.0, noise_freq=0.5):
@@ -4104,6 +4117,11 @@ def _eval_2d_maya_ramp_np(rtype, interp_mode, entries, p2d, rw, rh, u_wave=0.0, 
         v_w = vv + np.float32(v_wave) * np.sin(uu * np.float32(2.0 * math.pi))
         uu, vv = u_w, v_w
 
+    if abs(noise_amp) > 1e-5:
+        n_off = _maya_ramp_noise_2d(uu, vv, noise_amp, noise_freq)
+        uu = np.mod(uu + n_off, np.float32(1.0)) if wu else np.clip(uu + n_off, np.float32(0.0), np.float32(1.0))
+        vv = np.mod(vv + n_off, np.float32(1.0)) if wv else np.clip(vv + n_off, np.float32(0.0), np.float32(1.0))
+
     if rtype == 0:      # V Ramp
         coord = vv
     elif rtype == 1:    # U Ramp
@@ -4116,9 +4134,6 @@ def _eval_2d_maya_ramp_np(rtype, interp_mode, entries, p2d, rw, rh, u_wave=0.0, 
         coord = np.maximum(np.abs(uu - 0.5), np.abs(vv - 0.5)) * 2.0
     else:               # 4=Circular Ramp (Maya radius reaches 1.0 at corners: hypot(du,dv) * sqrt(2))
         coord = np.hypot(uu - 0.5, vv - 0.5) * np.float32(math.sqrt(2.0))
-
-    if abs(noise_amp) > 1e-5:
-        coord = coord + _maya_ramp_noise_2d(uu, vv, noise_amp, noise_freq)
 
     coord = np.clip(coord, 0.0, 1.0)
     idx_f = np.clip(coord * 511.0, 0.0, 511.0).astype(np.int32)
@@ -4369,9 +4384,13 @@ def _extract_projection_2d(proj_node):
         else:
             m_p2d = m_so
 
-        # Evaluate raw un-transformed 2D ramp
+        # Evaluate raw un-transformed 2D ramp (preserving noise, uWave, vWave!)
         rtype = int(_get_float(img_src, 'type', 0.0))
         interp_mode = int(_get_float(img_src, 'interpolation', 1.0))
+        u_wave = _get_float(img_src, 'uWave', 0.0)
+        v_wave = _get_float(img_src, 'vWave', 0.0)
+        noise_amp = _get_float(img_src, 'noise', 0.0)
+        noise_freq = _get_float(img_src, 'noiseFreq', 0.5)
         indices = cmds.getAttr(f'{img_src}.colorEntryList', multiIndices=True) or []
         entries = []
         for idx in indices:
@@ -4379,44 +4398,46 @@ def _extract_projection_2d(proj_node):
             col = _get_rgb(img_src, f'colorEntryList[{idx}].color', (0.0, 0.0, 0.0))
             entries.append((pos, col))
         entries.sort(key=lambda e: e[0])
-        t = np.linspace(0.0, 1.0, 1024, dtype=np.float32)
-        lut = np.zeros((1024, 3), dtype=np.float32)
-        if entries:
-            lut[t <= entries[0][0]] = entries[0][1]
-            lut[t >= entries[-1][0]] = entries[-1][1]
-            for i in range(len(entries) - 1):
-                pa, ca_c = entries[i]
-                pb, cb_c = entries[i + 1]
-                mask = (t >= pa) & (t < pb)
-                if not np.any(mask):
-                    continue
-                if pb <= pa + 1e-7 or interp_mode == 0:
-                    lut[mask] = ca_c
-                else:
-                    u = (t[mask] - pa) / (pb - pa)
-                    if interp_mode == 2: u = u * u
-                    elif interp_mode == 3: u = 1.0 - (1.0 - u) * (1.0 - u)
-                    elif interp_mode == 4: u = 0.5 * (1.0 - np.cos(u * math.pi))
-                    ca_arr = np.asarray(ca_c, dtype=np.float32)
-                    cb_arr = np.asarray(cb_c, dtype=np.float32)
-                    lut[mask] = ca_arr[None, :] * (1.0 - u[:, None]) + cb_arr[None, :] * u[:, None]
-        if rtype == 1:      # U Ramp -> 1024 x 1
-            arr_2d = np.ones((1, 1024, 4), dtype=np.float32)
-            arr_2d[0, :, :3] = lut
-        elif rtype == 0:    # V Ramp -> 1 x 1024
-            arr_2d = np.ones((1024, 1, 4), dtype=np.float32)
-            arr_2d[:, 0, :3] = lut
+        has_2d_distort = (abs(noise_amp) > 1e-5 or abs(u_wave) > 1e-5 or abs(v_wave) > 1e-5)
+        if has_2d_distort or rtype not in (0, 1):
+            arr_2d = _eval_2d_maya_ramp_np(
+                rtype, interp_mode, entries, (1.0, 1.0, 0.0, 0.0, 0.0, 0.0, wu, wv),
+                DEFAULT_TEX_RES, DEFAULT_TEX_RES,
+                u_wave=u_wave, v_wave=v_wave, noise_amp=noise_amp, noise_freq=noise_freq,
+            )
         else:
-            w = h = DEFAULT_TEX_RES
-            u_g = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
-            v_g = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
-            if rtype == 2: coord = 0.5 * (u_g + v_g)
-            elif rtype == 3: coord = (np.arctan2(v_g - 0.5, u_g - 0.5) / (2.0 * math.pi)) % 1.0
-            else: coord = np.clip(np.hypot(u_g - 0.5, v_g - 0.5) * 2.0, 0.0, 1.0)
-            rgb = lut[np.clip(coord * 1023.0, 0.0, 1023.0).astype(np.int32)]
-            arr_2d = np.ones((h, w, 4), dtype=np.float32)
-            arr_2d[..., :3] = rgb
-        img_sig = ('raw_ramp', img_src, rtype, interp_mode, tuple((round(p, 5), tuple(round(x, 4) for x in c)) for p, c in entries))
+            t = np.linspace(0.0, 1.0, 1024, dtype=np.float32)
+            lut = np.zeros((1024, 3), dtype=np.float32)
+            if entries:
+                lut[t <= entries[0][0]] = entries[0][1]
+                lut[t >= entries[-1][0]] = entries[-1][1]
+                for i in range(len(entries) - 1):
+                    pa, ca_c = entries[i]
+                    pb, cb_c = entries[i + 1]
+                    mask = (t >= pa) & (t < pb)
+                    if not np.any(mask):
+                        continue
+                    if pb <= pa + 1e-7 or interp_mode == 0:
+                        lut[mask] = ca_c
+                    else:
+                        u = (t[mask] - pa) / (pb - pa)
+                        if interp_mode == 2: u = u * u
+                        elif interp_mode == 3: u = 1.0 - (1.0 - u) * (1.0 - u)
+                        elif interp_mode == 4: u = 0.5 * (1.0 - np.cos(u * math.pi))
+                        ca_arr = np.asarray(ca_c, dtype=np.float32)
+                        cb_arr = np.asarray(cb_c, dtype=np.float32)
+                        lut[mask] = ca_arr[None, :] * (1.0 - u[:, None]) + cb_arr[None, :] * u[:, None]
+            if rtype == 1:      # U Ramp -> 1024 x 1
+                arr_2d = np.ones((1, 1024, 4), dtype=np.float32)
+                arr_2d[0, :, :3] = lut
+            else:               # V Ramp -> 1 x 1024
+                arr_2d = np.ones((1024, 1, 4), dtype=np.float32)
+                arr_2d[:, 0, :3] = lut
+        img_sig = (
+            'raw_ramp', img_src, rtype, interp_mode,
+            round(u_wave, 4), round(v_wave, 4), round(noise_amp, 4), round(noise_freq, 4),
+            tuple((round(p, 5), tuple(round(x, 4) for x in c)) for p, c in entries),
+        )
     elif img_src:
         c_rgb, arr_2d, img_sig = _evaluate_color_source(img_src)
         if arr_2d is None:
@@ -11686,11 +11707,23 @@ def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
         return _extract_standard_surface(shader, uv1_nodes=uv1_nodes)
 
     if ntype == 'surfaceShader':
-        emis_col, emis_tex = _resolve_color_and_tex(shader, 'outColor', (0.0, 0.0, 0.0))
-        source, output = _source_node(shader, 'outColor')
-        if source and output == 'outColor' and emis_tex != -1 and cmds.nodeType(source) == 'file':
-            gain = _get_rgb(source, 'colorGain', (1., 1., 1.))
-            emis_col = tuple(c * g for c, g in zip(emis_col, gain))
+        ss_bc, ss_bt, ss_buv, ss_dt, ss_duv, ss_dbm, ss_da, ss_proj_layers = (
+            _resolve_base_color_with_world_proj(shader, uv1_nodes, attr='outColor')
+        )
+        if ss_proj_layers:
+            # Evaluate 3D projections / multi-UV layeredTexture / live graph through bCol -> unlit emission!
+            base_col_ss = ss_bc
+            base_tex_ss = ss_bt
+            emis_col = (1.0, 1.0, 1.0)
+            emis_tex = -1
+        else:
+            base_col_ss = (0.0, 0.0, 0.0)
+            base_tex_ss = -1
+            emis_col, emis_tex = ss_bc, ss_bt
+            source, output = _source_node(shader, 'outColor')
+            if source and output == 'outColor' and emis_tex != -1 and cmds.nodeType(source) == 'file':
+                gain = _get_rgb(source, 'colorGain', (1., 1., 1.))
+                emis_col = tuple(c * g for c, g in zip(emis_col, gain))
         op_tex_id = -1
         op_source = 0
         alpha_cutout = 0
@@ -11704,7 +11737,7 @@ def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
         return dict(
             toon_mode=2,
             base_weight=0.0,
-            base_color=(0.0, 0.0, 0.0),
+            base_color=base_col_ss,
             indirect_diffuse=0.0,
             shadow_color=(0.0, 0.0, 0.0),
             shadow_mix=0.0,
@@ -11722,7 +11755,7 @@ def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
             emission_weight=1.0,
             emission_color=emis_col,
             clamp_output=0,
-            base_tex_id=-1,
+            base_tex_id=base_tex_ss,
             shadow_tex_id=-1,
             base_ramp_id=-1,
             spec_ramp_id=-1,
@@ -11757,11 +11790,12 @@ def _extract_maya_standard_shader(shader, ntype, uv1_nodes=None):
             normal_tex_id=-1,
             normal_strength=1.0,
             pbr_maps_tex_id=-1,
-            rtx_base_uv_set=0,
-            rtx_detail_tex_id=-1,
-            rtx_detail_uv_set=0,
-            rtx_detail_bm=1,
-            rtx_detail_alpha=1.0,
+            rtx_base_uv_set=ss_buv,
+            rtx_detail_tex_id=ss_dt,
+            rtx_detail_uv_set=ss_duv,
+            rtx_detail_bm=ss_dbm,
+            rtx_detail_alpha=ss_da,
+            rtx_proj_layers=tuple(ss_proj_layers),
             source_kind='surfaceShader',
             source_node=shader,
         )

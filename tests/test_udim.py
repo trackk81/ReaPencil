@@ -163,6 +163,38 @@ class TestUdimHelpers(unittest.TestCase):
         self.assertIn('has_mixed_uv = (len(all_uvs) > 1)', tv_src)
         self.assertIn('0x200000 | (0x800000 if c_uv == 1 else 0) | (0x400000 if a_uv == 1 else 0)', tv_src)
 
+    def test_surface_shader_projection_and_arnold_ramp_noise(self):
+        tv = self.tv
+        # 1. Arnold/MtoA ramp.noise is unipolar [0, +noise_amp] with mean ~0.5 * noise_amp and scale = 16 * noiseFreq
+        u = np.linspace(0.0, 1.0, 128, endpoint=False, dtype=np.float32) + 0.5 / 128.0
+        uu, vv = np.meshgrid(u, u)
+        amp = 0.2298
+        n = tv._maya_ramp_noise_2d(uu, vv, amp, 1.0)
+        self.assertEqual(n.shape, (128, 128))
+        self.assertGreaterEqual(float(n.min()), 0.0)
+        self.assertLessEqual(float(n.max()), amp + 1e-5)
+        self.assertAlmostEqual(float(n.mean()), 0.5 * amp, delta=0.025)
+        # noiseFreq = 0 produces constant offset (matching MtoA scale 0 0 0, offset 0.75)
+        n0 = tv._maya_ramp_noise_2d(uu, vv, amp, 0.0)
+        self.assertAlmostEqual(float(n0.max() - n0.min()), 0.0, places=5)
+
+        # 2. V-Ramp with noise=0.23 shifts transition [0.666..0.751] down by +0.5*amp (~0.55..0.64) like Arnold aa_ramp4
+        entries = [(0.66605, (1.0, 1.0, 1.0)), (0.75092, (0.0, 0.0, 0.0))]
+        arr = tv._eval_2d_maya_ramp_np(
+            0, 1, entries, (1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1, 1),
+            128, 128, noise_amp=amp, noise_freq=1.0,
+        )
+        # At v=0.50 (row 64): solid white (1.0); at v=0.70 (row 90): solid black (0.0)
+        self.assertGreater(float(arr[64, :, 0].mean()), 0.95)
+        self.assertLess(float(arr[90, :, 0].mean()), 0.05)
+
+        # 3. surfaceShader routes 3D world-space projection layers through bCol -> unlit emission
+        root = Path(__file__).resolve().parents[1]
+        tv_src = (root / 'scripts' / 'reatoon' / 'toon_viewport.py').read_text(encoding='utf-8')
+        self.assertIn("_resolve_base_color_with_world_proj(shader, uv1_nodes, attr='outColor')", tv_src)
+        self.assertIn('rtx_proj_layers=tuple(ss_proj_layers)', tv_src)
+        self.assertIn('has_2d_distort = (abs(noise_amp) > 1e-5 or abs(u_wave) > 1e-5 or abs(v_wave) > 1e-5)', tv_src)
+
 
 if __name__ == '__main__':
     unittest.main()
