@@ -23,7 +23,7 @@ def prepare():
         (stage/name).unlink(missing_ok=True)
     entries=[]
     for folder in ('scripts','plug-ins','rendererDesc'):
-        entries.extend(p for p in (ROOT/folder).rglob('*') if p.is_file() and p.suffix in ('.py','.mel','.mll','.exe','.dll','.ogsfx','.ogsfh','.dxil','.hlsl','.hlsli','.xml') and p.name not in ASSET_ONLY_DLLS and '__pycache__' not in p.parts)
+        entries.extend(p for p in (ROOT/folder).rglob('*') if p.is_file() and p.suffix in ('.py','.mel','.mll','.exe','.dll','.ogsfx','.ogsfh','.dxil','.hlsl','.hlsli','.xml','.png','.osl','.h','.mtd') and p.name not in ASSET_ONLY_DLLS and '__pycache__' not in p.parts)
     entries.extend(ROOT/p for p in ['native/viewport_retained.cpp','native/viewport_retained227.cpp','native/viewport_fast.cpp','native/viewport_draw.cpp','native/viewport_preview_toon.cpp','native/live_ink.h','native/live_controls.h','native/live_viewer.cpp','native/live_packet.h','native/live_display.h','native/live_bridge.inl','native/rtx_engine.h','native/rtx_engine.cpp','native/render_view.cpp','native/mesh_export.cpp','native/cpu_profile_segments.h','native/cpu_brush.cpp','native/cpu_geometry.cpp','native/cpu_intersections.h','native/cpu_visibility.h',
         'tools/install.py','tools/package_portable.py','tools/publish_github.py','tools/build_native.ps1','tools/build_mesh_native.ps1','tools/build_brush_native.ps1','tools/build_cpu_native.ps1','tools/build_image_native.ps1','tools/build_toon.ps1',
         'distribution/README_PUBLIC.md','distribution/INSTALL_KO.md','distribution/INSTALL.cmd','distribution/CHECK.cmd','distribution/SETUP.py','distribution/CHECK.py',
@@ -41,8 +41,8 @@ def prepare():
         'native/live_settings.h', 'native/live_render.h', 'native/live_export.h', 'native/live_view_lut.h',
         'native/live_viewer.ico', 'native/live_viewer.rc',
         'docs/live-viewer.md',
-        'docs/release_1122.md', 'docs/release_1123.md', 'docs/release_1124.md', 'docs/release_1125.md', 'docs/release_1126.md', 'docs/release_1127.md', 'docs/release_1150.md', 'docs/release_1151.md', 'docs/release_1152.md', 'docs/release_1153.md', 'docs/release_1154.md', 'docs/release_1155.md',
-        'tests/test_osl_vm.py', 'tests/test_shader_graph_compiler.py', 'tests/test_toon_lighting_parity.py',
+        'docs/release_1122.md', 'docs/release_1123.md', 'docs/release_1124.md', 'docs/release_1125.md', 'docs/release_1126.md', 'docs/release_1127.md', 'docs/release_1150.md', 'docs/release_1151.md', 'docs/release_1152.md', 'docs/release_1153.md', 'docs/release_1154.md', 'docs/release_1155.md', 'docs/release_1156.md',
+        'tests/test_osl_vm.py', 'tests/test_shader_graph_compiler.py', 'tests/test_toon_lighting_parity.py', 'tests/test_brush_studio_integration.py',
         'tests/test_live_settings.py',
         'tools/compare_live_ink.py',
         'tests/test_gpu_line_engine.py',

@@ -1,0 +1,5 @@
+[node brush_unified_shadow]
+    maya.name STRING "aiBrushUnifiedShadow"
+    maya.classification STRING "shader/surface"
+    maya.id INT 0x000BB7D3
+    maya.swatch BOOL false

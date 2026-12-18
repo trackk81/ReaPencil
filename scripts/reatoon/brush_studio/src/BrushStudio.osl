@@ -1,0 +1,183 @@
+// Brush Studio 1.0, Arnold OSL. All RGB ports use scene-linear values.
+// Each dab owns a centre, direction, opacity, pressure, and colour. Dabs
+// are layered in a stable order on three projections of object space.
+void lay_paint(float s, float t, float baseangle, float ratio, float variability,
+               float dry, float soft, float seed, float footprint,
+               output vector offset, output color dye, output float ridges)
+{
+    float ca=cos(baseangle), sa=sin(baseangle);
+    float a=(ca*s+sa*t)/ratio, b=-sa*s+ca*t;
+    float ix=floor(a),iy=floor(b);
+    float best=-1, second=-1;
+    vector curr=0, under=0;
+    color ink=0, back=0;
+    float cover=0, backcover=0, line=0, underLine=0;
+    // Neighbouring segments overlap. Cut ends and split hairs depend on
+    // the stamp, not on the pixel, frame number or camera.
+    for(int j=-1;j<=1;j+=1) for(int i=-1;i<=1;i+=1){
+        point cell=point(ix+i,iy+j,seed);
+        color h=cellnoise(cell);
+        color r=cellnoise(cell+vector(81,49,103));
+        float x=a-(ix+i+.22+.56*h[0]), y=b-(iy+j+.22+.56*h[1]);
+        float bend=(h[2]-.5)*variability;
+        float across=y-x*bend+(.5-r[0])*.34*x*x;
+        float lengthwise=x+.14*bend*y;
+        if(abs(across)>1.12 || abs(lengthwise)>1.26) continue;
+        float thread=noise("uperlin",across*23.+r[2]*91.,lengthwise*.69+seed);
+        float tuft=noise("uperlin",across*7.+13.*h[1],lengthwise*.46+seed);
+        float rag=(thread-.5)*.48+(tuft-.5)*.94;
+        float sx=abs(lengthwise+rag*.36*dry)/(.78+.28*r[0]);
+        float sy=abs(across)/(.51+.33*r[1]-.07*lengthwise);
+        float shape=pow(sx,3.9)+pow(sy,2.8)+rag*dry*.23;
+        float blur=.04+soft*.55+footprint*1.5;
+        float opa=1.-smoothstep(1.-blur,1.+blur,shape);
+        if(opa<=0.)continue;
+        float id=r[2]-.087*shape;
+        vector off=vector(-x*ratio*ca+y*sa,-x*ratio*sa-y*ca,0);
+        color tone=cellnoise(cell+vector(9,-31,73))-color(.5);
+        if(id>best){
+            second=best; under=curr; back=ink; backcover=cover; underLine=line;
+            best=id; curr=off; ink=tone; cover=opa; line=rag;
+        }else if(id>second){
+            second=id; under=off; back=tone; backcover=opa; underLine=rag;
+        }
+    }
+    offset=mix(under*backcover,curr,cover);
+    dye=mix(back*backcover,ink,cover);
+    ridges=mix(underLine*backcover,line,cover);
+}
+
+shader BrushStudio(
+    color Pigment=color(.15,.38,.51),
+    float InputRoughness=.45,
+    float InputMetalness=0,
+    vector InputNormal=vector(0),
+    color ObjectMap=color(.5,.5,1),
+    float MapMix=0,
+    color Mask=color(1),
+    float Amount=1,
+    float BrushSize=.52,
+    float Aspect=2.15,
+    float Rotation=36,
+    float DirectionJitter=.85,
+    float Seed=17,
+    float Dryness=.77,
+    float Feather=.11,
+    float NormalPaint=.92,
+    float NormalRadius=0,
+    float PlaneJitter=.13,
+    float ColourJitter=.38,
+    float Temperature=.39,
+    float RoughnessPaint=.21,
+    float MetalPaint=0,
+    color TopTint=color(1.15,1.035,.84),
+    color BottomTint=color(.56,.68,1.18),
+    float Wash=.48,
+    float WashCentre=0,
+    float WashSpan=8,
+    float WashAngle=0,
+    float PaintedLight=0,
+    float SunYaw=-42,
+    float SunHeight=48,
+    color LightTint=color(1.,.78,.43),
+    color EdgeMap=color(0),
+    color CavityMap=color(0),
+    color Contact=color(1),
+    float Edges=.5,
+    float Cavities=.6,
+    color EdgeTint=color(1,.79,.48),
+    color CavityTint=color(.35,.28,.58),
+    int Inspect=0,
+    output color Paint=0,
+    output vector BrushNormal=vector(0),
+    output float FinishRoughness=0,
+    output float FinishMetalness=0,
+    output color DisplayColour=0,
+    output float PreviewWeight=0)
+{
+    float amount=clamp(Amount*luminance(Mask),0.,1.);
+    float bs=max(0.0001,BrushSize);
+    point pos=transform("object",P);
+    normal orig=N;
+    if(dot(InputNormal,InputNormal)>.00001)orig=normal(normalize(InputNormal));
+    vector on=vector(normalize(transform("object",orig)));
+    vector onRaw=on;
+    vector user=vector(ObjectMap[0]*2.-1.,ObjectMap[1]*2.-1.,ObjectMap[2]*2.-1.);
+    if(length(user)>.001 && MapMix>0.) {
+        if(dot(user,on)<0.)user=-user;
+        on=normalize(mix(on,normalize(user),clamp(MapMix,0.,1.)));
+    }
+    float fw=clamp(max(length(Dx(pos)),length(Dy(pos)))/bs,0.,1.);
+    float aa=1.-smoothstep(.3,1.,fw);
+    point q=pos/bs;
+    vector weights=vector(pow(abs(onRaw[0]),7.),pow(abs(onRaw[1]),7.),pow(abs(onRaw[2]),7.));
+    weights/=max(.001,weights[0]+weights[1]+weights[2]);
+    float theta=radians(Rotation);
+    // Tangential placement and softened joins between projection planes.
+    vector move=0,localoff=0;
+    color tint=0,k=0;
+    float ridge=0,rag=0;
+    for(int axis=0;axis<3;axis+=1){
+        float w=weights[axis];
+        if(w<.008)continue;
+        int x=(axis==0)?2:0;
+        int y=(axis==1)?2:1;
+        lay_paint(q[x],q[y],theta,max(.2,Aspect),DirectionJitter,Dryness,Feather,Seed+axis*117.,fw,localoff,k,rag);
+        vector anchor=0;
+        anchor[x]=localoff[0];anchor[y]=localoff[1];
+        anchor[axis]=-dot(anchor,onRaw)/onRaw[axis];
+        move+=w*anchor;
+        tint+=w*k;
+        ridge+=w*rag;
+    }
+    vector dx=Dx(pos),dy=Dy(pos);
+    vector crossD=cross(dx,dy);
+    float det=max(1.e-15,dot(crossD,crossD));
+    // Move along the actual surface to the centre of this stamp, using
+    // the local tangent Jacobian. Flat faces keep their own plane.
+    float ax=dot(cross(move*bs,dy),crossD)/det;
+    float ay=dot(cross(dx,move*bs),crossD)/det;
+    vector correction=Dx(onRaw)*ax+Dy(onRaw)*ay;
+    // A known local curvature is a stable approximation when normal
+    // differentials are unavailable in the host. Shift the tangent
+    // component of N to the actual dab centre, not the camera plane.
+    if(NormalRadius>.0001) {
+        vector delta=move*(bs/NormalRadius);
+        correction=delta;
+    }
+    float mag=length(correction);
+    if(mag>.43)correction*=.43/mag;
+    vector jitter=vector(tint[0],tint[1],tint[2]);
+    jitter-=on*dot(on,jitter);
+    vector changed=normalize(on+aa*NormalPaint*((1.-MapMix)*correction+PlaneJitter*jitter));
+    vector painted=normalize(mix(onRaw,changed,amount));
+    BrushNormal=vector(normalize(transform("object","common",normal(painted))));
+    float lightNoise=tint[0]+.45*tint[2]+.49*Dryness*ridge;
+    float warmth=tint[1]+.23*ridge;
+    color c=Pigment*max(color(.12),color(1.+aa*ColourJitter*lightNoise)
+                       +aa*Temperature*warmth*color(.59,.06,-.57));
+    c+=aa*Temperature*max(0.,warmth)*color(.022,.004,.008);
+    float angle=radians(WashAngle);
+    float elevation=(pos[1]*cos(angle)+pos[0]*sin(angle)-WashCentre)/max(WashSpan,.001)+.5;
+    float grad=smoothstep(0.,1.,elevation+.14*aa*lightNoise);
+    c*=mix(color(1),mix(BottomTint,TopTint,grad),Wash);
+    vector l=vector(sin(radians(SunYaw))*cos(radians(SunHeight)),sin(radians(SunHeight)),cos(radians(SunYaw))*cos(radians(SunHeight)));
+    float key=dot(BrushNormal,l);
+    float diff=.62+.23*smoothstep(-.17,-.02,key)+.34*smoothstep(.3,.41,key)+.24*smoothstep(.68,.79,key);
+    float glint=smoothstep(.93,.976,dot(BrushNormal,normalize(l-normalize(I))));
+    c=mix(c,c*diff+.14*LightTint*glint,PaintedLight);
+    float convex=clamp(luminance(EdgeMap)*(1.+.77*lightNoise),0.,1.);
+    float concave=clamp(max(luminance(CavityMap),1.-luminance(Contact))*(1.+.54*lightNoise),0.,1.);
+    c=mix(c,c*CavityTint,Cavities*concave);
+    c+=convex*Edges*EdgeTint*(.14+.3*luminance(c));
+    Paint=mix(Pigment,max(color(0.),c),amount);
+    FinishRoughness=clamp(InputRoughness+amount*aa*RoughnessPaint*(tint[2]+ridge*.25),0.,1.);
+    FinishMetalness=clamp(InputMetalness+amount*aa*MetalPaint*tint[0],0.,1.);
+    PreviewWeight=Inspect>0?1.:0.;
+    DisplayColour=Paint;
+    if(Inspect==1)DisplayColour=.5+.5*color(painted[0],painted[1],painted[2]);
+    else if(Inspect==2)DisplayColour=clamp(tint+.5+ridge*.2,0.,1.);
+    else if(Inspect==3)DisplayColour=color(grad);
+    else if(Inspect==4)DisplayColour=color(convex,0.,concave);
+    else if(Inspect==5)DisplayColour=color(amount);
+}

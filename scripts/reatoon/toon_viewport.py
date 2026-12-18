@@ -2692,6 +2692,9 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_set_post_process'):
         lib.rp_toon_set_post_process.argtypes = [c.POINTER(c.c_float), c.c_int]
         lib.rp_toon_set_post_process.restype = None
+    if hasattr(lib, 'rp_toon_set_outline_targets'):
+        lib.rp_toon_set_outline_targets.argtypes = [c.c_char_p]
+        lib.rp_toon_set_outline_targets.restype = None
     if hasattr(lib, 'rp_toon_get_post_process_status'):
         lib.rp_toon_get_post_process_status.argtypes = []
         lib.rp_toon_get_post_process_status.restype = c.c_char_p

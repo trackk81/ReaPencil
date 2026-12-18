@@ -38,6 +38,11 @@ def install(modules_dir=None, install_dir=None):
     files += list((ROOT / 'scripts').rglob('*.ogsfx'))
     files += list((ROOT / 'scripts').rglob('*.ogsfh'))
     files += list((ROOT / 'scripts').rglob('*.dxil'))
+    files += list((ROOT / 'scripts' / 'reatoon' / 'icons').glob('*.png'))
+    bs_dir = ROOT / 'scripts' / 'reatoon' / 'brush_studio'
+    if bs_dir.is_dir():
+        for ext in ('*.osl', '*.h', '*.dll', '*.mtd'):
+            files += list(bs_dir.rglob(ext))
     osl_tpl = ROOT / 'scripts' / 'reatoon' / 'shaders' / 'rtx_osl_eval.hlsl'
     if osl_tpl.is_file():
         files.append(osl_tpl)

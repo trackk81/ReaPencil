@@ -21,7 +21,9 @@ def undo(label):
 def names(key):
     from .post_process import DEFAULT_SETTINGS
     base = 'rp' + ''.join(word.capitalize() for word in key.split('_'))
-    return [base + s for s in ('RGB' if isinstance(DEFAULT_SETTINGS[key], list) else [''])]
+    val = DEFAULT_SETTINGS.get(key)
+    is_rgb = isinstance(val, list) and len(val) == 3 and all(isinstance(x, (int, float)) for x in val)
+    return [base + s for s in ('RGB' if is_rgb else [''])]
 
 
 def detach():
@@ -46,7 +48,7 @@ def bind(node):
     _node = node
     attrs = set(c.listAttr(node, userDefined=True) or [])
     for key in DEFAULT_SETTINGS:
-        if key != 'version' and attrs.issuperset(names(key)):
+        if key not in ('version', 'outline_targets') and attrs.issuperset(names(key)):
             _fields[key] = [node+'.'+a for a in names(key)]
     sel = om.MSelectionList()
     sel.add(node)

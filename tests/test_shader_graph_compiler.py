@@ -225,6 +225,11 @@ class TestUnifiedShaderGraphEvaluator(unittest.TestCase):
         self.assertIn('aiColorCorrect', osl_scene_extract._SHADING_TIME_NODE_SET)
         self.assertIn('remapValue', osl_scene_extract._SHADING_TIME_NODE_SET)
 
+        # Ensure Brush Studio network nodes with .message links from aiOslShader still fold static switches!
+        osl_ext_src = (ROOT / 'scripts' / 'reatoon' / 'osl_scene_extract.py').read_text(encoding='utf-8')
+        self.assertIn("src_plug.endswith('.message')", osl_ext_src)
+        self.assertIn("if nt in ('network', 'objectSet', 'transform'", osl_ext_src)
+
 
 if __name__ == '__main__':
     unittest.main()

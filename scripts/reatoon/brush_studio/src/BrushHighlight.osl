@@ -1,0 +1,88 @@
+// Brush Studio Sets | positive ink and independently placed specular glints.
+#include "BrushMarks.h"
+float bh_star(float x, float y, float size, float soft, float halo)
+{
+    // Four tapered rays with a white centre. Place one off-grid glint in each cell.
+    float ix=floor(x), iy=floor(y);
+    float sx=x-ix-.5+.23*(cellnoise(ix+23.,iy)-.5);
+    float sy=y-iy-.5+.23*(cellnoise(ix,iy+71.)-.5);
+    float r = max(.001,size*(.62+.38*cellnoise(ix-3.,iy)));
+    float a = max(abs(sx),abs(sy))/r;
+    float b = min(abs(sx),abs(sy))/r;
+    float d = hypot(a,b);
+    float aa = clamp(.58*soft/r,.002,.45);
+    float blade = .115*pow(max(0.,1.-a),3.)+.012;
+    float rays = (1.-smoothstep(blade-aa,blade+aa,b))*(1.-smoothstep(.68,1.,a));
+    float core = 1.-smoothstep(.115-aa,.20+aa,d);
+    return min(1., max(rays,core)+halo*exp(-4.*d*d))*(1.-smoothstep(.12,.42,soft));
+}
+
+shader BrushHighlight(
+    vector PaintedNormal=vector(0),
+    vector HatchDirection=vector(-.43836,.73135,.52244),
+    color Blocked=color(0),
+    float KeyShadow=1., float KeyStrength=1.,
+    float KeyVisible=1., float KeyParentVisible=1.,
+    float HighAmount=.87, float HighThreshold=.35, float HighFeather=.38,
+    float HighRim=.24, float HighSides=0., float HighSpacing=10., float HighSize=.32,
+    float HighAngle=45., float HighUnit=.045, float HighNormal=.38,
+    float HighSpark=.97, float HighFocus=18., float HighPitch=5.5,
+    float HighLength=.36, float HighHalo=.52,
+    int HighPattern=0, int HighSpace=0, int HighInspect=0,
+    output float Coverage=0)
+{
+    vector n=normalize(vector(N));
+    if (HighNormal>0. && length(PaintedNormal)>1.e-5)
+        n=normalize(mix(n,normalize(PaintedNormal),HighNormal));
+    vector l=normalize(HatchDirection), eye=-normalize(I);
+    float key=(KeyStrength>0. && KeyVisible>.5 && KeyParentVisible>.5) ? 1. : 0.;
+    float sun=key*(KeyShadow>.5 ? clamp(1.-Blocked[0],0.,1.) : 1.);
+    float nl=max(0.,dot(n,l));
+    float rim=1.-clamp(dot(n,eye),0.,1.);
+    // Rim preference changes dot size, never the side facing away from the sun.
+    float bright=nl*mix(1.,.42+1.18*rim,HighRim);
+    float falloff=smoothstep(HighThreshold,HighThreshold+HighFeather,bright);
+    float light=falloff*sun*smoothstep(0.,.055,nl);
+    float x=0.,y=0.;
+    if (HighSpace==0) {
+        point px=transform("raster",P);
+        x=px[0]/HighSpacing;
+        y=-px[1]/HighSpacing;
+    } else if (HighSpace==1) {
+        point q=transform("object",P)/HighUnit;
+        normal axis=transform("object",Ng);
+        // Dominant-plane mapping also covers floors and vertical side walls.
+        if (abs(axis[0])>max(abs(axis[1]),abs(axis[2]))) {x=-q[2];y=q[1];}
+        else if (abs(axis[1])>abs(axis[2])) {x=q[0];y=-q[2];}
+        else {x=q[0];y=q[1];}
+    } else {
+        x=u/HighUnit; y=v/HighUnit;
+    }
+    float angle=radians(HighAngle), ca=cos(angle), sa=sin(angle);
+    float fw=max(hypot(Dx(x),Dy(x)),hypot(Dx(y),Dy(y)));
+    if(HighSpace==0) fw=1./HighSpacing;
+    // Spare the cap of a cylinder without removing its specular stars. Maya Y up.
+    vector plain=normalize(vector(N));
+    float sides=1.-HighSides*smoothstep(.115,.45,abs(plain[1]));
+    float mark=0.;
+    float pressure=sqrt(light)*sides;
+    if(HighPattern==1 || HighPattern==2) {
+        float thickness=HighSize*pressure;
+        float line=bs_line(x,y,angle,thickness,.78,37.);
+        float crossink=0.;
+        if(HighPattern==2)
+            crossink=bs_line(x/1.14,y/1.14,angle+1.47,thickness*.84,.68,91.)*smoothstep(.16,.9,light);
+        mark=(line+crossink*(1.-line))*smoothstep(.0,.23,pressure);
+    } else {
+        mark=bs_stamp(HighPattern,x*ca+y*sa,y*ca-x*sa,HighSize*pressure,fw);
+    }
+    float dots=HighAmount*mark;
+    float gleam=0.;
+    if (HighSpark>0. && light>0.) {
+        float spec=pow(max(0.,dot(n,normalize(l+eye))),HighFocus);
+        float gate=smoothstep(.085,.76,spec)*smoothstep(.0,.42,light);
+        gleam=HighSpark*gate*bh_star(x/HighPitch,y/HighPitch,HighLength,fw/HighPitch,HighHalo);
+    }
+    Coverage=clamp((dots+(1.-dots)*gleam)*sun,0.,1.);
+    if (HighInspect==1) Coverage=light;
+}

@@ -1,0 +1,94 @@
+// Brush Studio Sets | dark ink in form and cast shadows.
+#include "BrushMarks.h"
+shader BrushHatch(
+    vector PaintedNormal=vector(0),
+    vector HatchDirection=vector(-.43836,.73135,.52244),
+    float HatchAmount=.94,
+    float HatchSpacing=.56,
+    float BrushUnit=.15,
+    float HatchWidth=.205,
+    float HatchAngle=36.,
+    float CrossAngle=-43.,
+    float HatchStart=.37,
+    float HatchSoftness=.22,
+    float CrossStart=-.10,
+    float CrossAmount=.84,
+    float HatchWobble=.84,
+    float FollowNormal=1.,
+    float RimWidth=0.,
+    color Blocked=color(0),
+    color Proximity=color(0),
+    float CastAmount=1.,
+    float CastCross=.85,
+    int HatchMode=0, int Pattern=2,
+    float KeyShadow=1.,
+    float KeyStrength=1.,
+    float KeyVisible=1.,
+    float KeyParentVisible=1.,
+    int HatchSpace=0,
+    int HatchInspect=0,
+    output float Coverage=0)
+{
+    vector geom=normalize(vector(N));
+    vector n=geom;
+    if(length(PaintedNormal)>.00001) n=normalize(mix(geom,normalize(PaintedNormal),FollowNormal));
+    vector light=normalize(HatchDirection);
+    float nl=clamp(dot(n,light),-1.,1.);
+    float soft=max(.001,HatchSoftness);
+    float shade=1.-smoothstep(HatchStart-soft,HatchStart+soft,nl);
+    float deep=(1.-smoothstep(CrossStart-soft,CrossStart+soft,nl))*shade;
+    float weight=1.-smoothstep(-.56,.43,nl);
+    // Both scalar masks are traced by Arnold ambient_occlusion, with its
+    // normal shader linked to the vector toward the directional light.
+    // Proximity adjusts pressure only. Blocked gates every cast line.
+    float cast=0., close=0.;
+    if(HatchMode>0) {
+        float enabled=(KeyShadow>.5 && KeyVisible>.5 && KeyParentVisible>.5 && KeyStrength>0. && dot(vector(Ng),light)>0.)?1.:0.;
+        cast=enabled*clamp(Blocked[0],0.,1.);
+        close=clamp(Proximity[0],0.,1.);
+        float c=CastAmount*cast;
+        float second=c*CastCross*(.23+.77*smoothstep(.05,.65,close));
+        if(HatchMode==1) {
+            shade=c;
+            deep=second;
+            weight=.37+.63*close;
+        } else {
+            shade=max(shade,c);
+            deep=max(deep,second);
+            weight=max(weight,c*(.37+.63*close));
+        }
+    }
+    float space=max(.00001,HatchSpacing*BrushUnit);
+    point pos=transform("object",P);
+    float x=pos[0]+.13*pos[2];
+    float y=pos[1]-.09*pos[2];
+    if(HatchSpace==1) {
+        vector ex=normalize(transform("camera","object",vector(1,0,0)));
+        vector ey=normalize(transform("camera","object",vector(0,1,0)));
+        x=dot(vector(pos),ex);
+        y=dot(vector(pos),ey);
+    }
+    if(HatchSpace==2) {x=u*BrushUnit*25.; y=v*BrushUnit*25.;}
+    if(HatchSpace==3) {x=pos[0]; y=-pos[2];}
+    float primary=0, secondary=0;
+    if(Pattern==1 || Pattern==2) {
+        if(shade>.0001)primary=shade*bs_line(x/space,y/space,radians(HatchAngle),HatchWidth*(.7+.56*weight),HatchWobble,7.);
+        if(Pattern==2 && deep*CrossAmount>.0001)secondary=deep*CrossAmount*bs_line(x/(1.12*space),y/(1.12*space),radians(CrossAngle),HatchWidth*(.57+.56*weight),HatchWobble,103.);
+    } else {
+        float ca=cos(radians(HatchAngle)), sa=sin(radians(HatchAngle));
+        float qx=(x*ca+y*sa)/space, qy=(y*ca-x*sa)/space;
+        float fw=max(hypot(Dx(qx),Dy(qx)),hypot(Dx(qy),Dy(qy)));
+        float size=HatchWidth*sqrt(clamp(shade,0.,1.))*(.78+.35*weight);
+        primary=bs_stamp(Pattern,qx,qy,size,fw)*smoothstep(0.,.16,shade);
+    }
+    float rim=0.;
+    if(RimWidth>0. && HatchMode!=1) {
+        float nv=abs(dot(geom,normalize(I)));
+        float j=noise("uperlin",pos/space);
+        rim=1.-smoothstep(.72*RimWidth,1.19*RimWidth,nv+RimWidth*HatchWobble*.6*(j-.5));
+    }
+    Coverage=clamp(HatchAmount*(1.-(1.-primary)*(1.-secondary)*(1.-rim)),0.,1.);
+    if(HatchInspect==2)Coverage=.5-.5*nl;
+    if(HatchInspect==3)Coverage=cast;
+    if(HatchInspect==4)Coverage=cast*close;
+}

@@ -1,0 +1,56 @@
+// A single-output fill mask for Brush Studio. Pigment and hatch remain separate.
+shader BrushPencil(
+    vector HatchDirection=vector(-.43836,.73135,.52244),
+    color Blocked=color(0), color Penumbra=color(0), color Lip=color(0),
+    float KeyShadow=1., float KeyStrength=1., float KeyVisible=1., float KeyParentVisible=1.,
+    float PencilAmount=1., float PencilRoughEdge=.89, float PencilTooth=.8,
+    float PencilGrainScale=1.22, float PencilBrushAngle=0.,
+    float PencilInkDensity=.82, float PencilEdgeInk=.92, int PencilSpace=0, int SingleBoundary=0,
+    output float Coverage=0)
+{
+    if (KeyStrength<=0. || KeyShadow<.5 || KeyVisible<.5 || KeyParentVisible<.5 ||
+        PencilInkDensity<=0.) return;
+    vector light=normalize(HatchDirection);
+    float h=dot(light,normalize(vector(N)));
+    float hard=max(clamp(Blocked[0],0.,1.),1.-smoothstep(-.025,.14,h));
+    if (PencilAmount<=0.) {
+        Coverage=hard*PencilInkDensity;
+        return;
+    }
+    float soft=max(clamp(Penumbra[0],0.,1.),1.-smoothstep(-.1,.28,h));
+    point q=transform("object",P);
+    float a=q[0]+.29*q[2], b=q[1]-.62*q[2];
+    if (PencilSpace==1) {
+        a=dot(vector(q),normalize(transform("camera","object",vector(1,0,0))));
+        b=dot(vector(q),normalize(transform("camera","object",vector(0,1,0))));
+    } else if (PencilSpace==2) {
+        a=4.*u; b=4.*v;
+    } else if (PencilSpace==3) {
+        a=q[0]; b=-q[2];
+    }
+    float ca=cos(radians(PencilBrushAngle)), sa=sin(radians(PencilBrushAngle));
+    float scale=max(.0001,PencilGrainScale);
+    float x=(ca*a+sa*b)/scale, y=(ca*b-sa*a)/scale;
+    // Broken broad shapes, narrow graphite lines and paper grain.
+    float patch=noise("perlin",x*3.8,y*6.1);
+    float flakes=noise("perlin",x*12.5+12.,y*23.);
+    float hair=noise("perlin",x*9.-2.,y*103.+77.);
+    float paper=noise("perlin",x*153.,y*166.);
+    float scribble=noise("perlin",(x+y)*6.,(x-y)*56.);
+    float band=smoothstep(.006,.22,soft)*(1.-smoothstep(.78,.994,soft));
+    float amount=SingleBoundary!=0?PencilAmount:1.;
+    float boundary=amount*PencilRoughEdge*(.31*patch+.31*flakes+.18*hair+.074*paper+.11*scribble);
+    float field=SingleBoundary!=0?soft:mix(hard,soft,sqrt(PencilRoughEdge));
+    float broken=smoothstep(.462,.538,field+boundary*(.36+.92*band));
+    float scuff=smoothstep(.29,.58,hair*.53+flakes*.48+patch*.18+paper*.35);
+    float fringe=smoothstep(.12,.42,field+.28*patch+.19*hair+.18*flakes);
+    float mask=max(broken,fringe*.35*scuff*PencilTooth*amount);
+    if (PencilEdgeInk>0.) {
+        float ridge=clamp(Lip[0],0.,1.);
+        float chips=smoothstep(.24,.41,ridge+.44*flakes+.24*hair+.31*patch);
+        mask=max(mask,amount*PencilEdgeInk*chips*smoothstep(.0,.11,ridge));
+    }
+    mask*=1.-amount*PencilTooth*scuff*(.025+.78*band);
+    mask*=1.-amount*PencilTooth*max(0.,.052*scribble+.074*paper+.04*patch);
+    Coverage=clamp((SingleBoundary!=0?mask:mix(hard,mask,PencilAmount))*PencilInkDensity,0.,1.);
+}

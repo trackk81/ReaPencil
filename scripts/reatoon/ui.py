@@ -3,8 +3,40 @@ from .i18n import tr
 import os
 import json
 import traceback
+from pathlib import Path
 from maya import cmds
 from . import maya_scene
+
+
+def _icon_path(name):
+    path = Path(__file__).resolve().parent / 'icons' / name
+    return path.as_posix() if path.is_file() else ''
+
+
+def _apply_menu_item_icon(item_name, icon_file):
+    """Attach a crisp multi-size QIcon directly to Maya's underlying QAction."""
+    if not item_name or not icon_file:
+        return
+    try:
+        from maya import OpenMayaUI
+        from PySide6 import QtCore, QtGui
+        from shiboken6 import wrapInstance
+        ptr = OpenMayaUI.MQtUtil.findMenuItem(item_name)
+        if not ptr:
+            return
+        action = wrapInstance(int(ptr), QtGui.QAction)
+        src = QtGui.QPixmap(icon_file)
+        if src.isNull():
+            return
+        icon = QtGui.QIcon()
+        for sz in (16, 20, 24, 32):
+            icon.addPixmap(
+                src.scaled(sz, sz, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+            )
+        action.setIcon(icon)
+        action.setIconVisibleInMenu(True)
+    except Exception:
+        pass
 
 WINDOW = "reaToonWindow"
 MENU = "reaToonMainMenu"
@@ -56,9 +88,22 @@ def install_menu(_attempt=0):
     remove_menu()
     cmds.menu(MENU, label=tr("ReaPencil"), parent=parent, tearOff=True)
     cmds.menuItem(label=tr("Open Line Window"), command=lambda *_: show())
-    from . import post_process, live_viewer
+    from . import post_process, live_viewer, brush_studio
     cmds.menuItem(label="라이브 뷰어", command=lambda *_: _safe(live_viewer.show))
-    cmds.menuItem(label=tr("Post-Processing…"), command=lambda *_: _safe(post_process.show))
+    pp_icon = _icon_path("post_processing.png")
+    pp_item = cmds.menuItem(
+        label=tr("Post-Processing…"),
+        command=lambda *_: _safe(post_process.show),
+        **({"image": pp_icon} if pp_icon else {}),
+    )
+    _apply_menu_item_icon(pp_item, pp_icon)
+    bs_icon = _icon_path("brush_studio.png")
+    bs_item = cmds.menuItem(
+        label=tr("Brush Studio"),
+        command=lambda *_: _safe(brush_studio.show),
+        **({"image": bs_icon} if bs_icon else {}),
+    )
+    _apply_menu_item_icon(bs_item, bs_icon)
     from . import menu_actions
     cmds.menuItem(label=tr("Pencil+ 장면 가져오기 / 이전"),command=lambda *_:_safe(menu_actions.import_pencil_scene))
     cmds.menuItem(label=tr("Add Selected Edges Node"), command=lambda *_: _safe(menu_actions.add_selected_edges))
@@ -169,8 +214,9 @@ def _upgrade_legacy():
 
 
 def close():
-    from . import line_editor
+    from . import line_editor, brush_studio
     line_editor.close()
+    brush_studio.close()
     if cmds.window(WINDOW, exists=True):
         cmds.deleteUI(WINDOW)
     if cmds.window('revToonCompatibilityReport', exists=True):

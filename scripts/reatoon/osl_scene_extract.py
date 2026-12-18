@@ -254,18 +254,24 @@ _SHADING_TIME_NODE_SET = frozenset((
 
 
 def _has_shading_time_upstream(node, depth=0):
-    """Return True if `node` or any upstream input node (up to depth 6) is a shading-time node."""
+    """Return True if `node` or any upstream data-input node (excluding .message links) is a shading-time node."""
     if not node or depth > 6 or cmds is None:
         return False
     nt = _node_type(node)
     if nt in _SHADING_TIME_NODE_SET:
         return True
     try:
-        srcs = cmds.listConnections(node, s=True, d=False) or []
+        pairs = cmds.listConnections(node, s=True, d=False, plugs=True, connections=True) or []
     except Exception:
         return False
     seen = set()
-    for sn in srcs:
+    for i in range(0, len(pairs), 2):
+        dst_plug = pairs[i]
+        src_plug = pairs[i + 1]
+        # Skip Maya metadata/ownership .message links (e.g. BrushStudio network.members <- BS_Dabs.message)
+        if src_plug.endswith('.message') or dst_plug.endswith('.message'):
+            continue
+        sn = src_plug.split('.', 1)[0]
         if not sn or sn in seen or sn == node:
             continue
         seen.add(sn)
@@ -377,7 +383,13 @@ def _eval_static_value_uncached(node, attr, default, depth):
         ch = _extract_channel(vc, src_attr)
         return True, (ch, ch, ch) if isinstance(ch, float) else ch
 
-    # Native Maya DG nodes (vectorProduct, multiplyDivide, plusMinusAverage, transform, etc.)
+    # Pass-through attribute containers (network, transform, objectSet, lights):
+    # follow only the specific source attribute rather than scanning unrelated plugs on the node!
+    if nt in ('network', 'objectSet', 'transform', 'directionalLight', 'pointLight', 'spotLight', 'areaLight'):
+        if src_attr:
+            return eval_static_value(src_node, src_attr, default, depth + 1)
+
+    # Native Maya DG nodes (vectorProduct, multiplyDivide, plusMinusAverage, etc.)
     # Only fold statically if NO shading-time node (e.g. aiOslShader, file, aiRange) feeds them!
     if _has_shading_time_upstream(src_node):
         return False, default

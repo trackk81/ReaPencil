@@ -365,6 +365,15 @@ struct MeshMaterialLookup {
 #define GL_LINK_STATUS 0x8B82
 #define GL_CLAMP_TO_EDGE 0x812F
 #endif
+#ifndef GL_RG32F
+#define GL_RG32F 0x8230
+#endif
+#ifndef GL_R8
+#define GL_R8 0x8229
+#endif
+#ifndef GL_TEXTURE3
+#define GL_TEXTURE3 0x84C3
+#endif
 #ifndef GL_BLEND_SRC_RGB
 #define GL_BLEND_DST_RGB 0x80C8
 #define GL_BLEND_SRC_RGB 0x80C9
@@ -1533,8 +1542,36 @@ struct PostProcessParams {
     float fogHeightFalloff = 0.0f;
     float fogColor[3] = { 0.62f, 0.76f, 0.94f };
     float fogAffectBackground = 0.0f;
+    // Brush Studio Outer Ink Outline (GPU JFA screen-space silhouette ink with per-object targeting)
+    int outlineEnabled = 0;
+    int outlineScope = 0;          // 0=selected targets only, 1=all visible scene meshes
+    float outlineWidth = 1.45f;    // px (0..12)
+    float outlineOffset = 2.0f;    // px gap (0..32)
+    float outlineOpacity = 0.92f;  // 0..1
+    float outlineSpacing = 2.8f;   // px (0..12)
+    float outlineWobble = 1.2f;    // px (0..12)
+    float outlineBreaks = 0.28f;   // 0..1
+    int outlinePasses = 2;         // 1..5
+    int outlineSeed = 17;          // 0..999
+    int outlineBoil = 0;           // 0=Still, 1=On ones, 2=On twos, 3=On threes
+    float outlineColor[3] = { 0.012f, 0.009f, 0.021f };
+    bool isActive() const {
+        return enabled != 0 || (outlineEnabled != 0 && outlineWidth > 1e-4f && outlineOpacity > 1e-4f);
+    }
 };
 static PostProcessParams gPostProcess;
+static std::vector<std::string> gOutlineTargetPaths;
+struct PostOutlineMeshGpu {
+    GLuint vao = 0;
+    GLuint vbo = 0;
+    GLuint ebo = 0;
+    uint32_t numPts = 0;
+    uint32_t numPolys = 0;
+    uint32_t indexCount = 0;
+    uint64_t objVertHash = 0;
+    uint64_t lastUsedFrame = 0;
+};
+static std::unordered_map<std::string, PostOutlineMeshGpu> gPostOutlineMeshCache;
 static bool gPlaybackOverlap = true;
 struct PlaybackSubmission {
     reatoon_rtx::RtxInteropFrame textures;
@@ -1583,6 +1620,32 @@ static GLint gPostFinLocFogParams1 = -1;  // x=baseHeight, y=heightFalloff, z=0,
 static GLint gPostFinLocFogColor = -1;    // rgb=fogColor, a=affectBackground
 static GLint gPostFinLocInvViewProj = -1;
 static GLint gPostFinLocCamPos = -1;
+static GLint gPostFinLocOutlineJfa = -1;
+static GLint gPostFinLocOutlineParams0 = -1; // x=active, y=width, z=gap, w=opacity
+static GLint gPostFinLocOutlineParams1 = -1; // x=spacing, y=wobble, z=breaks, w=passes
+static GLint gPostFinLocOutlineParams2 = -1; // x=seedEff, y=reach, z=viewportH, w=0
+static GLint gPostFinLocOutlineColor = -1;   // rgb=inkColor
+
+static GLuint gPostOutlineMaskProg = 0;
+static GLint gPostOlMaskLocMvp = -1;
+static GLint gPostOlMaskLocDepth = -1;
+static GLint gPostOlMaskLocHasDepth = -1;
+static GLuint gPostOutlineSeedProg = 0;
+static GLint gPostOlSeedLocMask = -1;
+static GLint gPostOlSeedLocDepth = -1;
+static GLint gPostOlSeedLocUseDepth = -1;
+static GLint gPostOlSeedLocSize = -1;
+static GLuint gPostOutlineJfaProg = 0;
+static GLint gPostOlJfaLocSrc = -1;
+static GLint gPostOlJfaLocStep = -1;
+static GLint gPostOlJfaLocSize = -1;
+
+static GLuint gPostOutlineMaskFbo = 0;
+static GLuint gPostOutlineMaskTex = 0;
+static GLuint gPostOutlineJfaFbo[2] = {};
+static GLuint gPostOutlineJfaTex[2] = {};
+static uint32_t gPostOutlineW = 0;
+static uint32_t gPostOutlineH = 0;
 
 static GLuint gPostSrcFbo = 0;
 static GLuint gPostSrcColorTex = 0;
@@ -6695,9 +6758,21 @@ static void releaseRtxGlResources() {
         if (gPostDownProg) { gGl.deleteProgram(gPostDownProg); gPostDownProg = 0; }
         if (gPostUpProg) { gGl.deleteProgram(gPostUpProg); gPostUpProg = 0; }
         if (gPostFinalProg) { gGl.deleteProgram(gPostFinalProg); gPostFinalProg = 0; }
+        if (gPostOutlineMaskProg) { gGl.deleteProgram(gPostOutlineMaskProg); gPostOutlineMaskProg = 0; }
+        if (gPostOutlineSeedProg) { gGl.deleteProgram(gPostOutlineSeedProg); gPostOutlineSeedProg = 0; }
+        if (gPostOutlineJfaProg) { gGl.deleteProgram(gPostOutlineJfaProg); gPostOutlineJfaProg = 0; }
         if (gPostSrcFbo && gGl.deleteFramebuffers) { gGl.deleteFramebuffers(1, &gPostSrcFbo); gPostSrcFbo = 0; }
+        if (gPostOutlineMaskFbo && gGl.deleteFramebuffers) { gGl.deleteFramebuffers(1, &gPostOutlineMaskFbo); gPostOutlineMaskFbo = 0; }
+        for (int ji = 0; ji < 2; ++ji) {
+            if (gPostOutlineJfaFbo[ji] && gGl.deleteFramebuffers) { gGl.deleteFramebuffers(1, &gPostOutlineJfaFbo[ji]); gPostOutlineJfaFbo[ji] = 0; }
+        }
         for (int mi = 0; mi < kPostBloomMips; ++mi) {
             if (gPostBloomFbo[mi] && gGl.deleteFramebuffers) { gGl.deleteFramebuffers(1, &gPostBloomFbo[mi]); gPostBloomFbo[mi] = 0; }
+        }
+        for (auto& kv : gPostOutlineMeshCache) {
+            if (kv.second.ebo) gGl.deleteBuffers(1, &kv.second.ebo);
+            if (kv.second.vbo) gGl.deleteBuffers(1, &kv.second.vbo);
+            if (kv.second.vao) gGl.deleteVertexArrays(1, &kv.second.vao);
         }
         for (auto& kv : gRtxSelWireCache) {
             if (kv.second.ebo) gGl.deleteBuffers(1, &kv.second.ebo);
@@ -6724,11 +6799,18 @@ static void releaseRtxGlResources() {
         gPostDownProg = 0;
         gPostUpProg = 0;
         gPostFinalProg = 0;
+        gPostOutlineMaskProg = 0;
+        gPostOutlineSeedProg = 0;
+        gPostOutlineJfaProg = 0;
         gPostSrcFbo = 0;
+        gPostOutlineMaskFbo = 0;
+        gPostOutlineJfaFbo[0] = gPostOutlineJfaFbo[1] = 0;
         for (int mi = 0; mi < kPostBloomMips; ++mi) gPostBloomFbo[mi] = 0;
     }
     gPostSrcW = gPostSrcH = 0;
     gPostSrcDepthFmt = 0;
+    gPostOutlineW = gPostOutlineH = 0;
+    gPostOutlineMeshCache.clear();
     gDofSrcW = gDofSrcH = 0;
     gDofSrcDepthFmt = 0;
     gDofCocW = gDofCocH = 0;
@@ -7340,7 +7422,8 @@ static bool ensureCameraDofGlPipeline() {
 
 static bool ensurePostProcessGlPipeline() {
     if (!ensureRtxGlPipeline()) return false;
-    if (gPostPrefilterProg && gPostDownProg && gPostUpProg && gPostFinalProg) return true;
+    if (gPostPrefilterProg && gPostDownProg && gPostUpProg && gPostFinalProg &&
+        gPostOutlineMaskProg && gPostOutlineSeedProg && gPostOutlineJfaProg) return true;
 
     const char* vsSrc =
         "#version 330 core\n"
@@ -7465,7 +7548,70 @@ static bool ensurePostProcessGlPipeline() {
         "uniform vec4 uFogColor;\n"     // rgb=color, a=affectBackground
         "uniform mat4 uInvViewProj;\n"
         "uniform vec4 uCamPos;\n"
+        "uniform sampler2D uOutlineJfaTex;\n"
+        "uniform vec4 uOutlineParams0;\n" // x=active, y=width, z=gap, w=opacity
+        "uniform vec4 uOutlineParams1;\n" // x=spacing, y=wobble, z=breaks, w=passes
+        "uniform vec4 uOutlineParams2;\n" // x=seedEff, y=reach, z=viewportH, w=0
+        "uniform vec4 uOutlineColor;\n"   // rgb=inkColor
         "out vec4 outColor;\n"
+        "float rpOlRand01(int x, int y, uint seed) {\n"
+        "    uint v = (uint(x) * 0x8da6b343u) ^ (uint(y) * 0xd8163841u) ^ (seed * 0xcb1ab31fu);\n"
+        "    v ^= v >> 16u; v *= 0x7feb352du;\n"
+        "    v ^= v >> 15u; v *= 0x846ca68bu;\n"
+        "    v ^= v >> 16u;\n"
+        "    return float(v >> 8u) * (1.0 / 16777216.0);\n"
+        "}\n"
+        "float rpOlGrain(float x, float y, float pitch, uint seed) {\n"
+        "    x /= pitch; y /= pitch;\n"
+        "    int ix = int(floor(x));\n"
+        "    int iy = int(floor(y));\n"
+        "    float fx = clamp(x - float(ix), 0.0, 1.0);\n"
+        "    float fy = clamp(y - float(iy), 0.0, 1.0);\n"
+        "    float a = fx * fx * (3.0 - 2.0 * fx);\n"
+        "    float b = fy * fy * (3.0 - 2.0 * fy);\n"
+        "    return mix(\n"
+        "        mix(rpOlRand01(ix, iy, seed), rpOlRand01(ix + 1, iy, seed), a),\n"
+        "        mix(rpOlRand01(ix, iy + 1, seed), rpOlRand01(ix + 1, iy + 1, seed), a),\n"
+        "        b\n"
+        "    );\n"
+        "}\n"
+        "float rpOlCoverage(float x, float y, float d) {\n"
+        "    float width = uOutlineParams0.y;\n"
+        "    float gap = uOutlineParams0.z;\n"
+        "    float opacity = uOutlineParams0.w;\n"
+        "    float spacing = uOutlineParams1.x;\n"
+        "    float wobble = uOutlineParams1.y;\n"
+        "    float loss = uOutlineParams1.z;\n"
+        "    int passes = clamp(int(uOutlineParams1.w + 0.5), 1, 5);\n"
+        "    uint baseSeed = uint(max(int(uOutlineParams2.x + 0.5), 0));\n"
+        "    float alpha = 0.0;\n"
+        "    for (int k = 0; k < 5; ++k) {\n"
+        "        if (k >= passes) break;\n"
+        "        uint key = baseSeed + uint(k) * 2917u;\n"
+        "        float u = 0.0, p = 1.0, fade = 1.0;\n"
+        "        if (wobble > 0.0 || loss > 0.0) {\n"
+        "            float longwave = rpOlGrain(x, y, 73.0, key + 5u) - 0.5;\n"
+        "            float middle = rpOlGrain(x, y, 19.0, key + 19u) - 0.5;\n"
+        "            float tooth = rpOlGrain(x, y, 4.8, key + 43u) - 0.5;\n"
+        "            float power = clamp(0.18 * wobble + 0.66 * loss, 0.0, 1.0);\n"
+        "            u = wobble * (k == 0 ? 0.54 : 1.0) * (2.05 * longwave + 0.97 * middle + 0.37 * tooth);\n"
+        "            p = 1.0 + power * (0.98 * (rpOlGrain(x, y, 29.0, key + 14u) - 0.5) + 0.65 * tooth);\n"
+        "            if (loss > 0.0) {\n"
+        "                float a = rpOlGrain(x, y, 43.0, key + 31u) * 0.76 + 0.24 * rpOlGrain(x, y, 12.0, key + 9u);\n"
+        "                float cut = loss * (k == 0 ? 0.37 : 0.88);\n"
+        "                float t = clamp((a - cut) / 0.18 + 0.5, 0.0, 1.0);\n"
+        "                fade = t * t * (3.0 - 2.0 * t);\n"
+        "            }\n"
+        "        }\n"
+        "        float centre = max(0.0, gap + width * 0.5 + float(k) * spacing + u);\n"
+        "        float pen = width * p * (k == 0 ? 1.0 : (0.79 - 0.065 * float(k))) * sqrt(fade);\n"
+        "        float delta = d - centre;\n"
+        "        float area = clamp(min(delta + 0.5, pen * 0.5) - max(delta - 0.5, -pen * 0.5), 0.0, 1.0);\n"
+        "        float amount = area * fade * opacity * (k == 0 ? 1.0 : (0.83 - 0.092 * float(k)));\n"
+        "        alpha += amount * (1.0 - alpha);\n"
+        "    }\n"
+        "    return alpha;\n"
+        "}\n"
         "vec3 acesTonemap(vec3 x) {\n"
         "    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;\n"
         "    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3(0.0), vec3(1.0));\n"
@@ -7603,6 +7749,24 @@ static bool ensurePostProcessGlPipeline() {
         "        else if (tm == 2) rgb = agxTonemap(rgb);\n"
         "        else if (tm == 3) rgb = filmicTonemap(rgb);\n"
         "    }\n"
+        "    // 4.5. Brush Studio Hand-Drawn Outer Ink Outline (exact BSOutline.dll coverage math on GPU JFA distance field)\n"
+        "    if (uOutlineParams0.x > 0.5) {\n"
+        "        ivec2 pxCoord = ivec2(gl_FragCoord.xy);\n"
+        "        vec2 seedPt = texelFetch(uOutlineJfaTex, pxCoord, 0).rg;\n"
+        "        if (seedPt.x > -1e4) {\n"
+        "            vec2 fp = vec2(pxCoord);\n"
+        "            float dist = length(fp - seedPt);\n"
+        "            if (dist < uOutlineParams2.y) {\n"
+        "                float ox = fp.x;\n"
+        "                float oy = max(uOutlineParams2.z - 1.0 - fp.y, 0.0);\n"
+        "                float olAlpha = rpOlCoverage(ox, oy, dist);\n"
+        "                if (olAlpha > 1e-4) {\n"
+        "                    rgb = mix(rgb, uOutlineColor.rgb, olAlpha);\n"
+        "                    outA = outA + olAlpha * (1.0 - outA);\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
         "    // 5. Vignette\n"
         "    if (uVigParams.x > 0.5 && uVigParams.y > 1e-4) {\n"
         "        vec2 d = (vUv - vec2(0.5)) * 2.0;\n"
@@ -7628,7 +7792,107 @@ static bool ensurePostProcessGlPipeline() {
         "    outColor = vec4(rgb, outA);\n"
         "}\n";
 
-    auto compileAndLink = [&](const char* fsCode, const char* tag) -> GLuint {
+    // Brush Outline Mask Shader (rasterizes selected target meshes with scene-depth occlusion)
+    const char* olMaskVsSrc =
+        "#version 330 core\n"
+        "layout(location = 0) in vec3 aPos;\n"
+        "uniform mat4 uMvp;\n"
+        "void main() {\n"
+        "    gl_Position = uMvp * vec4(aPos, 1.0);\n"
+        "}\n";
+    const char* olMaskFsSrc =
+        "#version 330 core\n"
+        "uniform sampler2D uSceneDepthTex;\n"
+        "uniform float uHasSceneDepth;\n"
+        "out float outMask;\n"
+        "void main() {\n"
+        "    if (uHasSceneDepth > 0.5) {\n"
+        "        float sceneZ = texelFetch(uSceneDepthTex, ivec2(gl_FragCoord.xy), 0).r;\n"
+        "        float tol = max((1.0 - sceneZ) * 0.008, 0.00025);\n"
+        "        if (sceneZ < 0.99999 && gl_FragCoord.z > sceneZ + tol) discard;\n"
+        "    }\n"
+        "    outMask = 1.0;\n"
+        "}\n";
+
+    // Brush Outline JFA Seed Init (subpixel half-coverage outer silhouette boundary seeds)
+    const char* olSeedFsSrc =
+        "#version 330 core\n"
+        "in vec2 vUv;\n"
+        "uniform sampler2D uMaskTex;\n"
+        "uniform sampler2D uDepthTex;\n"
+        "uniform float uUseDepthAsMask;\n"
+        "uniform vec2 uSize;\n"
+        "out vec2 outSeed;\n"
+        "float sampleMask(ivec2 p, ivec2 sz) {\n"
+        "    p = clamp(p, ivec2(0), sz - ivec2(1));\n"
+        "    if (uUseDepthAsMask > 0.5) {\n"
+        "        return (texelFetch(uDepthTex, p, 0).r < 0.99999) ? 1.0 : 0.0;\n"
+        "    }\n"
+        "    return texelFetch(uMaskTex, p, 0).r;\n"
+        "}\n"
+        "void main() {\n"
+        "    ivec2 sz = ivec2(uSize + vec2(0.5));\n"
+        "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+        "    float a = sampleMask(p, sz);\n"
+        "    if (a >= 0.5) {\n"
+        "        outSeed = vec2(-1e6, -1e6);\n"
+        "        return;\n"
+        "    }\n"
+        "    vec2 bestSeed = vec2(-1e5, -1e5);\n"
+        "    float bestD = 2.0;\n"
+        "    const ivec2 dirs[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));\n"
+        "    for (int j = 0; j < 4; ++j) {\n"
+        "        ivec2 nb = p + dirs[j];\n"
+        "        if (nb.x < 0 || nb.x >= sz.x || nb.y < 0 || nb.y >= sz.y) continue;\n"
+        "        float q = sampleMask(nb, sz);\n"
+        "        if (q < 0.5) continue;\n"
+        "        float d = clamp((0.5 - a) / max(1e-7, q - a), 0.0, 1.0);\n"
+        "        if (d < bestD) {\n"
+        "            bestD = d;\n"
+        "            bestSeed = vec2(p) + vec2(dirs[j]) * d;\n"
+        "        }\n"
+        "    }\n"
+        "    outSeed = bestSeed;\n"
+        "}\n";
+
+    // Brush Outline Jump Flood Step (exact 3x3 nearest-seed propagation)
+    const char* olJfaFsSrc =
+        "#version 330 core\n"
+        "in vec2 vUv;\n"
+        "uniform sampler2D uSeedTex;\n"
+        "uniform float uStep;\n"
+        "uniform vec2 uSize;\n"
+        "out vec2 outSeed;\n"
+        "void main() {\n"
+        "    ivec2 sz = ivec2(uSize + vec2(0.5));\n"
+        "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+        "    int st = max(int(uStep + 0.5), 1);\n"
+        "    vec2 fp = vec2(p);\n"
+        "    vec2 bestSeed = texelFetch(uSeedTex, p, 0).rg;\n"
+        "    if (bestSeed.x < -5e5) {\n"
+        "        outSeed = bestSeed;\n"
+        "        return;\n"
+        "    }\n"
+        "    float bestDist2 = (bestSeed.x > -1e4) ? dot(fp - bestSeed, fp - bestSeed) : 1e20;\n"
+        "    for (int dy = -1; dy <= 1; ++dy) {\n"
+        "        for (int dx = -1; dx <= 1; ++dx) {\n"
+        "            if (dx == 0 && dy == 0) continue;\n"
+        "            ivec2 q = p + ivec2(dx * st, dy * st);\n"
+        "            if (q.x < 0 || q.x >= sz.x || q.y < 0 || q.y >= sz.y) continue;\n"
+        "            vec2 cand = texelFetch(uSeedTex, q, 0).rg;\n"
+        "            if (cand.x <= -1e4) continue;\n"
+        "            vec2 dd = fp - cand;\n"
+        "            float d2 = dot(dd, dd);\n"
+        "            if (d2 < bestDist2) {\n"
+        "                bestDist2 = d2;\n"
+        "                bestSeed = cand;\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    outSeed = bestSeed;\n"
+        "}\n";
+
+    auto compileAndLinkCustom = [&](const char* customVs, const char* fsCode, const char* tag) -> GLuint {
         auto compile = [&](GLenum type, const char* src) -> GLuint {
             GLuint s = gGl.createShader(type);
             gGl.shaderSource(s, 1, &src, nullptr);
@@ -7647,7 +7911,7 @@ static bool ensurePostProcessGlPipeline() {
             }
             return s;
         };
-        GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
+        GLuint vs = compile(GL_VERTEX_SHADER, customVs);
         GLuint fs = compile(GL_FRAGMENT_SHADER, fsCode);
         if (!vs || !fs) {
             if (vs) gGl.deleteShader(vs);
@@ -7668,16 +7932,25 @@ static bool ensurePostProcessGlPipeline() {
         }
         return prog;
     };
+    auto compileAndLink = [&](const char* fsCode, const char* tag) -> GLuint {
+        return compileAndLinkCustom(vsSrc, fsCode, tag);
+    };
 
     GLuint pPre = compileAndLink(preFsSrc, "prefilter");
     GLuint pDown = pPre ? compileAndLink(downFsSrc, "down") : 0;
     GLuint pUp = pDown ? compileAndLink(upFsSrc, "up") : 0;
     GLuint pFin = pUp ? compileAndLink(finalFsSrc, "final") : 0;
-    if (!pPre || !pDown || !pUp || !pFin) {
+    GLuint pOlMask = pFin ? compileAndLinkCustom(olMaskVsSrc, olMaskFsSrc, "outlineMask") : 0;
+    GLuint pOlSeed = pOlMask ? compileAndLink(olSeedFsSrc, "outlineSeed") : 0;
+    GLuint pOlJfa = pOlSeed ? compileAndLink(olJfaFsSrc, "outlineJfa") : 0;
+    if (!pPre || !pDown || !pUp || !pFin || !pOlMask || !pOlSeed || !pOlJfa) {
         if (pPre) gGl.deleteProgram(pPre);
         if (pDown) gGl.deleteProgram(pDown);
         if (pUp) gGl.deleteProgram(pUp);
         if (pFin) gGl.deleteProgram(pFin);
+        if (pOlMask) gGl.deleteProgram(pOlMask);
+        if (pOlSeed) gGl.deleteProgram(pOlSeed);
+        if (pOlJfa) gGl.deleteProgram(pOlJfa);
         return false;
     }
 
@@ -7715,6 +7988,27 @@ static bool ensurePostProcessGlPipeline() {
     gPostFinLocFogColor = gGl.getUniformLocation(pFin, "uFogColor");
     gPostFinLocInvViewProj = gGl.getUniformLocation(pFin, "uInvViewProj");
     gPostFinLocCamPos = gGl.getUniformLocation(pFin, "uCamPos");
+    gPostFinLocOutlineJfa = gGl.getUniformLocation(pFin, "uOutlineJfaTex");
+    gPostFinLocOutlineParams0 = gGl.getUniformLocation(pFin, "uOutlineParams0");
+    gPostFinLocOutlineParams1 = gGl.getUniformLocation(pFin, "uOutlineParams1");
+    gPostFinLocOutlineParams2 = gGl.getUniformLocation(pFin, "uOutlineParams2");
+    gPostFinLocOutlineColor = gGl.getUniformLocation(pFin, "uOutlineColor");
+
+    gPostOutlineMaskProg = pOlMask;
+    gPostOlMaskLocMvp = gGl.getUniformLocation(pOlMask, "uMvp");
+    gPostOlMaskLocDepth = gGl.getUniformLocation(pOlMask, "uSceneDepthTex");
+    gPostOlMaskLocHasDepth = gGl.getUniformLocation(pOlMask, "uHasSceneDepth");
+
+    gPostOutlineSeedProg = pOlSeed;
+    gPostOlSeedLocMask = gGl.getUniformLocation(pOlSeed, "uMaskTex");
+    gPostOlSeedLocDepth = gGl.getUniformLocation(pOlSeed, "uDepthTex");
+    gPostOlSeedLocUseDepth = gGl.getUniformLocation(pOlSeed, "uUseDepthAsMask");
+    gPostOlSeedLocSize = gGl.getUniformLocation(pOlSeed, "uSize");
+
+    gPostOutlineJfaProg = pOlJfa;
+    gPostOlJfaLocSrc = gGl.getUniformLocation(pOlJfa, "uSeedTex");
+    gPostOlJfaLocStep = gGl.getUniformLocation(pOlJfa, "uStep");
+    gPostOlJfaLocSize = gGl.getUniformLocation(pOlJfa, "uSize");
     return true;
 }
 
@@ -14887,7 +15181,7 @@ public:
                 if (overlap && prev.textures.valid && gRtxGlValid && panelMatchesCached &&
                     prev.params.cameraViewId == fp.cameraViewId && prev.params.dlssMode == fp.dlssMode &&
                     prev.textures.color.width == uint32_t(vw) && prev.textures.color.height == uint32_t(vh) &&
-                    prev.lens.enabled == gFrameDof.enabled && prev.post.enabled == gPostProcess.enabled &&
+                    prev.lens.enabled == gFrameDof.enabled && prev.post.isActive() == gPostProcess.isActive() &&
                     (std::abs(std::abs(curTimelineVal - prev.time) - 1.0) < 1e-5 ||
                      (MAnimControl::playbackMode() == MAnimControl::kPlaybackLoop &&
                       ((prev.time == MAnimControl::maxTime().value() && curTimelineVal == MAnimControl::minTime().value()) ||
@@ -15770,7 +16064,7 @@ public:
     MStatus execute(const MDrawContext& context) override {
         if (context.getSelectionInfo() != nullptr) return MS::kSuccess;
         const auto& post = gShowingPrevious ? gDisplayedPost : gPostProcess;
-        if (!post.enabled) return MS::kSuccess;
+        if (!post.isActive()) return MS::kSuccess;
         if (!ensurePostProcessGlPipeline()) {
             gPostDiagStr = "pipeFail:" + gLastError;
             return MS::kSuccess;
@@ -15787,7 +16081,7 @@ public:
         const uint32_t uh = static_cast<uint32_t>(vh);
 
         // Save OpenGL state cleanly
-        GLint prevProg = 0, prevVao = 0, prevActiveTex = 0, prevTex0 = 0, prevTex1 = 0, prevTex2 = 0;
+        GLint prevProg = 0, prevVao = 0, prevActiveTex = 0, prevTex0 = 0, prevTex1 = 0, prevTex2 = 0, prevTex3 = 0;
         GLint prevReadFbo = 0, prevDrawFbo = 0;
         GLint prevViewport[4] = { 0, 0, vw, vh };
         GLint prevBlendSrcRgb = GL_SRC_ALPHA, prevBlendDstRgb = GL_ONE_MINUS_SRC_ALPHA;
@@ -15815,6 +16109,8 @@ public:
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex1);
         gGl.activeTexture(GL_TEXTURE2);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2);
+        gGl.activeTexture(GL_TEXTURE3);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex3);
 
         auto restoreAll = [&]() {
             gGl.bindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
@@ -15822,6 +16118,8 @@ public:
             glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
             gGl.bindVertexArray(static_cast<GLuint>(prevVao));
             gGl.useProgram(static_cast<GLuint>(prevProg));
+            gGl.activeTexture(GL_TEXTURE3);
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex3));
             gGl.activeTexture(GL_TEXTURE2);
             glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2));
             gGl.activeTexture(GL_TEXTURE1);
@@ -15839,12 +16137,18 @@ public:
             glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
         };
 
-        bool fogActive = (post.fogEnabled != 0) &&
+        const bool hdrEnabled = (post.enabled != 0);
+        bool fogActive = hdrEnabled && (post.fogEnabled != 0) &&
                          (post.fogDensity > 1e-5f || post.fogAffectBackground > 1e-4f);
+        bool outlineActive = (post.outlineEnabled != 0) &&
+                             (post.outlineWidth > 1e-4f) &&
+                             (post.outlineOpacity > 1e-4f) &&
+                             (post.outlineScope != 0 || !gOutlineTargetPaths.empty());
+        const bool needDepth = fogActive || outlineActive;
 
-        // Query exact source depth internal format when depth fog is enabled (supports both non-MSAA & MSAA 8x!)
+        // Query exact source depth internal format when depth fog or outer outline is enabled
         GLint srcDepthFmt = GL_DEPTH24_STENCIL8;
-        if (fogActive && prevReadFbo != 0 && gGl.getFramebufferAttachmentParameteriv) {
+        if (needDepth && prevReadFbo != 0 && gGl.getFramebufferAttachmentParameteriv) {
             while (glGetError() != GL_NO_ERROR) {}
             GLint objType = 0, objName = 0;
             gGl.getFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &objType);
@@ -15932,7 +16236,7 @@ public:
                 gPostSrcDepthFmt = depthFmt;
             }
         };
-        ensurePostSrcFbo(fogActive, srcDepthFmt);
+        ensurePostSrcFbo(needDepth, srcDepthFmt);
 
         if (prevScissor) glDisable(GL_SCISSOR_TEST);
         if (prevSrgb) glDisable(GL_FRAMEBUFFER_SRGB);
@@ -15958,7 +16262,10 @@ public:
             0.0f, 0.0f, 0.0f, 1.0f
         };
         float camPosW[3] = { 0.0f, 0.0f, 0.0f };
-        if (fogActive) {
+        bool hasSceneDepth = false;
+        MMatrix vpMtxForOutline;
+        bool hasVpMtx = false;
+        if (needDepth) {
             gGl.blitFramebuffer(ox, oy, ox + vw, oy + vh, 0, 0, vw, vh, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
             GLenum depErr = glGetError();
             if (depErr != GL_NO_ERROR && srcDepthFmt != GL_DEPTH_COMPONENT32F) {
@@ -15968,14 +16275,18 @@ public:
                 gGl.blitFramebuffer(ox, oy, ox + vw, oy + vh, 0, 0, vw, vh, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
                 depErr = glGetError();
             }
-            if (depErr != GL_NO_ERROR) {
-                fogActive = false;
+            if (depErr == GL_NO_ERROR) {
+                hasSceneDepth = true;
             } else {
-                MStatus stVp, stV;
-                MMatrix vpMtx = context.getMatrix(MFrameContext::kViewProjMtx, &stVp);
+                fogActive = false;
+            }
+            MStatus stVp, stV;
+            vpMtxForOutline = context.getMatrix(MFrameContext::kViewProjMtx, &stVp);
+            hasVpMtx = (stVp == MS::kSuccess);
+            if (fogActive) {
                 MMatrix vMtx = context.getMatrix(MFrameContext::kViewMtx, &stV);
-                if (stVp && stV) {
-                    MMatrix invVp = vpMtx.inverse();
+                if (hasVpMtx && stV) {
+                    MMatrix invVp = vpMtxForOutline.inverse();
                     MMatrix invV = vMtx.inverse();
                     for (int r = 0; r < 4; ++r) {
                         for (int c = 0; c < 4; ++c) {
@@ -15996,7 +16307,7 @@ public:
         glDepthMask(GL_FALSE);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
-        const bool bloomActive = (post.bloomEnabled != 0) && (post.bloomIntensity > 1e-4f);
+        const bool bloomActive = hdrEnabled && (post.bloomEnabled != 0) && (post.bloomIntensity > 1e-4f);
         if (bloomActive) {
             // Allocate/resize 5-level HDR Bloom pyramid (w/2 .. w/32)
             uint32_t mw = std::max(uw / 2u, 4u);
@@ -16062,6 +16373,213 @@ public:
             }
         }
 
+        // Pass C2: Brush Studio Outer Ink Outline (per-object matte -> GPU JFA Euclidean distance field)
+        GLuint outlineJfaResultTex = gPostSrcColorTex;
+        int outlineReachPx = 16;
+        if (outlineActive) {
+            const int olPasses = std::clamp(post.outlinePasses, 1, 5);
+            outlineReachPx = 3 + static_cast<int>(std::ceil(
+                post.outlineOffset + post.outlineWidth * 1.5f +
+                post.outlineSpacing * static_cast<float>(olPasses - 1) +
+                post.outlineWobble * 1.8f
+            ));
+            outlineReachPx = std::clamp(outlineReachPx, 4, 128);
+
+            if (!gPostOutlineMaskFbo) gGl.genFramebuffers(1, &gPostOutlineMaskFbo);
+            if (!gPostOutlineMaskTex) glGenTextures(1, &gPostOutlineMaskTex);
+            for (int ji = 0; ji < 2; ++ji) {
+                if (!gPostOutlineJfaFbo[ji]) gGl.genFramebuffers(1, &gPostOutlineJfaFbo[ji]);
+                if (!gPostOutlineJfaTex[ji]) glGenTextures(1, &gPostOutlineJfaTex[ji]);
+            }
+            if (gPostOutlineW != uw || gPostOutlineH != uh) {
+                gGl.activeTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, gPostOutlineMaskTex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, vw, vh, 0, GL_RED, GL_UNSIGNED_BYTE, nullptr);
+                gGl.bindFramebuffer(GL_FRAMEBUFFER, gPostOutlineMaskFbo);
+                gGl.framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gPostOutlineMaskTex, 0);
+
+                for (int ji = 0; ji < 2; ++ji) {
+                    glBindTexture(GL_TEXTURE_2D, gPostOutlineJfaTex[ji]);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RG32F, vw, vh, 0, GL_RG, GL_FLOAT, nullptr);
+                    gGl.bindFramebuffer(GL_FRAMEBUFFER, gPostOutlineJfaFbo[ji]);
+                    gGl.framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gPostOutlineJfaTex[ji], 0);
+                }
+                gPostOutlineW = uw;
+                gPostOutlineH = uh;
+            }
+
+            const bool useDepthAsMask = (post.outlineScope != 0);
+            int drawnTargets = 0;
+            if (!useDepthAsMask) {
+                glDisable(GL_BLEND);
+                glDisable(GL_DEPTH_TEST);
+                glDisable(GL_CULL_FACE);
+                gGl.bindFramebuffer(GL_FRAMEBUFFER, gPostOutlineMaskFbo);
+                glViewport(0, 0, vw, vh);
+                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+
+                if (hasVpMtx && !gOutlineTargetPaths.empty()) {
+                    gGl.useProgram(gPostOutlineMaskProg);
+                    gGl.activeTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, (hasSceneDepth && gPostSrcDepthTex) ? gPostSrcDepthTex : gPostSrcColorTex);
+                    gGl.uniform1i(gPostOlMaskLocDepth, 0);
+                    gGl.uniform1f(gPostOlMaskLocHasDepth, (hasSceneDepth && gPostSrcDepthTex) ? 1.0f : 0.0f);
+
+                    for (const std::string& dagPathStr : gOutlineTargetPaths) {
+                        MSelectionList sl;
+                        if (!sl.add(MString(dagPathStr.c_str()))) continue;
+                        MDagPath dp;
+                        if (!sl.getDagPath(0, dp)) continue;
+                        if (!dp.isValid() || !dp.isVisible()) continue;
+                        if (dp.apiType() != MFn::kMesh) {
+                            if (!dp.extendToShape() || dp.apiType() != MFn::kMesh) continue;
+                        }
+                        MStatus mst;
+                        MFnMesh fnMesh(dp, &mst);
+                        if (!mst) continue;
+                        const uint32_t nPts = static_cast<uint32_t>(std::max(0, fnMesh.numVertices(&mst)));
+                        const uint32_t nPolys = static_cast<uint32_t>(std::max(0, fnMesh.numPolygons(&mst)));
+                        if (!mst || nPts == 0u || nPolys == 0u) continue;
+                        const float* rawPts = fnMesh.getRawPoints(&mst);
+                        if (!mst || !rawPts) continue;
+
+                        uint64_t objHash = 0xcbf29ce484222325ULL;
+                        objHash = rtxHashMix64(objHash, (static_cast<uint64_t>(nPts) << 32) | nPolys);
+                        objHash = hashRawPointsFast(rawPts, nPts, objHash);
+
+                        auto& gpu = gPostOutlineMeshCache[dagPathStr];
+                        gpu.lastUsedFrame = gFrameCounter;
+                        if (!gpu.vao) {
+                            gGl.genVertexArrays(1, &gpu.vao);
+                            gGl.genBuffers(1, &gpu.vbo);
+                            gGl.genBuffers(1, &gpu.ebo);
+                        }
+                        gGl.bindVertexArray(gpu.vao);
+                        bool topoChanged = (gpu.numPts != nPts || gpu.numPolys != nPolys || gpu.indexCount == 0u);
+                        bool vertsChanged = topoChanged || (gpu.objVertHash != objHash);
+                        if (vertsChanged) {
+                            gGl.bindBuffer(GL_ARRAY_BUFFER, gpu.vbo);
+                            const GLsizeiptrRP vboBytes = static_cast<GLsizeiptrRP>(nPts) * 3 * sizeof(float);
+                            if (!topoChanged && gpu.numPts == nPts && gGl.bufferSubData) {
+                                gGl.bufferSubData(GL_ARRAY_BUFFER, 0, vboBytes, rawPts);
+                            } else {
+                                gGl.bufferData(GL_ARRAY_BUFFER, vboBytes, rawPts, GL_DYNAMIC_DRAW);
+                                gGl.enableVertexAttribArray(0);
+                                gGl.vertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+                            }
+                            gpu.objVertHash = objHash;
+                        }
+                        if (topoChanged) {
+                            MIntArray triCounts, triVerts;
+                            std::vector<uint32_t> triIdx;
+                            if (fnMesh.getTriangles(triCounts, triVerts) == MS::kSuccess) {
+                                const unsigned nTriVerts = triVerts.length();
+                                triIdx.resize(nTriVerts);
+                                for (unsigned ti = 0; ti < nTriVerts; ++ti) {
+                                    int v = triVerts[ti];
+                                    triIdx[ti] = (v >= 0 && static_cast<uint32_t>(v) < nPts) ? static_cast<uint32_t>(v) : 0u;
+                                }
+                            }
+                            gGl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER, gpu.ebo);
+                            gGl.bufferData(
+                                GL_ELEMENT_ARRAY_BUFFER,
+                                static_cast<GLsizeiptrRP>(triIdx.size() * sizeof(uint32_t)),
+                                triIdx.empty() ? nullptr : triIdx.data(),
+                                GL_STATIC_DRAW
+                            );
+                            gpu.numPts = nPts;
+                            gpu.numPolys = nPolys;
+                            gpu.indexCount = static_cast<uint32_t>(triIdx.size());
+                        }
+                        if (gpu.indexCount == 0u) continue;
+                        MMatrix worldMat = dp.inclusiveMatrix(&mst);
+                        if (!mst) worldMat.setToIdentity();
+                        MMatrix mvp = worldMat * vpMtxForOutline;
+                        float mvpF[16];
+                        for (int r = 0; r < 4; ++r) {
+                            for (int c = 0; c < 4; ++c) {
+                                mvpF[r * 4 + c] = static_cast<float>(mvp(r, c));
+                            }
+                        }
+                        gGl.uniformMatrix4fv(gPostOlMaskLocMvp, 1, GL_FALSE, mvpF);
+                        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(gpu.indexCount), GL_UNSIGNED_INT, nullptr);
+                        ++drawnTargets;
+                    }
+                    if (gPostOutlineMeshCache.size() > 256u) {
+                        for (auto it = gPostOutlineMeshCache.begin(); it != gPostOutlineMeshCache.end(); ) {
+                            if (gFrameCounter - it->second.lastUsedFrame > 600u) {
+                                if (it->second.ebo) gGl.deleteBuffers(1, &it->second.ebo);
+                                if (it->second.vbo) gGl.deleteBuffers(1, &it->second.vbo);
+                                if (it->second.vao) gGl.deleteVertexArrays(1, &it->second.vao);
+                                it = gPostOutlineMeshCache.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                    }
+                }
+                if (drawnTargets == 0) {
+                    outlineActive = false;
+                }
+            } else if (!hasSceneDepth || !gPostSrcDepthTex) {
+                outlineActive = false;
+            }
+
+            if (outlineActive) {
+                // JFA Seed Init -> gPostOutlineJfaTex[0]
+                glDisable(GL_BLEND);
+                gGl.bindFramebuffer(GL_FRAMEBUFFER, gPostOutlineJfaFbo[0]);
+                glViewport(0, 0, vw, vh);
+                gGl.activeTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, gPostOutlineMaskTex);
+                gGl.activeTexture(GL_TEXTURE1);
+                glBindTexture(GL_TEXTURE_2D, (hasSceneDepth && gPostSrcDepthTex) ? gPostSrcDepthTex : gPostOutlineMaskTex);
+                gGl.useProgram(gPostOutlineSeedProg);
+                gGl.uniform1i(gPostOlSeedLocMask, 0);
+                gGl.uniform1i(gPostOlSeedLocDepth, 1);
+                gGl.uniform1f(gPostOlSeedLocUseDepth, useDepthAsMask ? 1.0f : 0.0f);
+                gGl.uniform2f(gPostOlSeedLocSize, static_cast<float>(vw), static_cast<float>(vh));
+                gGl.bindVertexArray(gRtxGlVao);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+
+                // Jump Flood Ping-Pong passes (maxPow2 >= reach down to 1, plus 1-px refinement)
+                int maxStep = 1;
+                while (maxStep * 2 <= outlineReachPx && maxStep < 64) maxStep *= 2;
+                int srcIdx = 0;
+                gGl.useProgram(gPostOutlineJfaProg);
+                gGl.uniform1i(gPostOlJfaLocSrc, 0);
+                gGl.uniform2f(gPostOlJfaLocSize, static_cast<float>(vw), static_cast<float>(vh));
+                gGl.activeTexture(GL_TEXTURE0);
+                for (int step = maxStep; step >= 1; step /= 2) {
+                    const int dstIdx = 1 - srcIdx;
+                    gGl.bindFramebuffer(GL_FRAMEBUFFER, gPostOutlineJfaFbo[dstIdx]);
+                    glBindTexture(GL_TEXTURE_2D, gPostOutlineJfaTex[srcIdx]);
+                    gGl.uniform1f(gPostOlJfaLocStep, static_cast<float>(step));
+                    glDrawArrays(GL_TRIANGLES, 0, 3);
+                    srcIdx = dstIdx;
+                }
+                // Extra 1-px pass eliminates any rare JFA Voronoi corner error
+                {
+                    const int dstIdx = 1 - srcIdx;
+                    gGl.bindFramebuffer(GL_FRAMEBUFFER, gPostOutlineJfaFbo[dstIdx]);
+                    glBindTexture(GL_TEXTURE_2D, gPostOutlineJfaTex[srcIdx]);
+                    gGl.uniform1f(gPostOlJfaLocStep, 1.0f);
+                    glDrawArrays(GL_TRIANGLES, 0, 3);
+                    srcIdx = dstIdx;
+                }
+                outlineJfaResultTex = gPostOutlineJfaTex[srcIdx];
+            }
+        }
+
         // Pass D: Final Unified Post-Process Composite directly back into Maya's active viewport FBO!
         glDisable(GL_BLEND);
         gGl.bindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
@@ -16074,11 +16592,14 @@ public:
         glBindTexture(GL_TEXTURE_2D, bloomActive ? gPostBloomTex[0] : gPostSrcColorTex);
         gGl.activeTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_2D, (fogActive && gPostSrcDepthTex) ? gPostSrcDepthTex : gPostSrcColorTex);
+        gGl.activeTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_2D, outlineActive ? outlineJfaResultTex : gPostSrcColorTex);
 
         gGl.useProgram(gPostFinalProg);
         gGl.uniform1i(gPostFinLocColor, 0);
         gGl.uniform1i(gPostFinLocBloom, 1);
         gGl.uniform1i(gPostFinLocDepth, 2);
+        gGl.uniform1i(gPostFinLocOutlineJfa, 3);
         gGl.uniform2f(gPostFinLocTexel, 1.0f / static_cast<float>(vw), 1.0f / static_cast<float>(vh));
         // Normalize 5-mip additive energy by 0.25 so bloomIntensity=0.35..1.0 feels natural like Unreal!
         const float bloomScale = bloomActive ? (std::max(post.bloomIntensity, 0.0f) * 0.25f) : 0.0f;
@@ -16092,7 +16613,7 @@ public:
         const float expMul = std::pow(2.0f, std::clamp(post.exposure, -6.0f, 6.0f));
         gGl.uniform4f(
             gPostFinLocColorParams,
-            post.colorEnabled ? 1.0f : 0.0f,
+            (hdrEnabled && post.colorEnabled) ? 1.0f : 0.0f,
             static_cast<float>(std::clamp(post.toneMapMode, 0, 3)),
             expMul,
             std::clamp(post.contrast, 0.1f, 3.0f)
@@ -16109,7 +16630,7 @@ public:
         gGl.uniform4f(gPostFinLocGain, post.gain[0], post.gain[1], post.gain[2], 0.0f);
         gGl.uniform4f(
             gPostFinLocVigParams,
-            post.vignetteEnabled ? 1.0f : 0.0f,
+            (hdrEnabled && post.vignetteEnabled) ? 1.0f : 0.0f,
             std::clamp(post.vignetteIntensity, 0.0f, 1.0f),
             std::clamp(post.vignetteSmoothness, 0.05f, 1.0f),
             std::clamp(post.vignetteRoundness, 0.1f, 1.0f)
@@ -16117,9 +16638,9 @@ public:
         gGl.uniform4f(gPostFinLocVigColor, post.vignetteColor[0], post.vignetteColor[1], post.vignetteColor[2], 0.0f);
         gGl.uniform4f(
             gPostFinLocLensParams,
-            std::clamp(post.chromaticAberration, 0.0f, 2.0f),
-            std::clamp(post.sharpen, 0.0f, 2.0f),
-            std::clamp(post.grainIntensity, 0.0f, 1.0f),
+            hdrEnabled ? std::clamp(post.chromaticAberration, 0.0f, 2.0f) : 0.0f,
+            hdrEnabled ? std::clamp(post.sharpen, 0.0f, 2.0f) : 0.0f,
+            hdrEnabled ? std::clamp(post.grainIntensity, 0.0f, 1.0f) : 0.0f,
             std::clamp(post.grainSize, 0.5f, 4.0f)
         );
         const float tSeed = static_cast<float>(isPlaybackActive() ? (gFrameCounter % 1024u) : 1u);
@@ -16149,6 +16670,38 @@ public:
             gGl.uniformMatrix4fv(gPostFinLocInvViewProj, 1, GL_FALSE, invVpMat);
         }
         gGl.uniform4f(gPostFinLocCamPos, camPosW[0], camPosW[1], camPosW[2], 1.0f);
+        const int boilHold = std::clamp(post.outlineBoil, 0, 3);
+        const double curFrame = MAnimControl::currentTime().as(MTime::uiUnit());
+        const int boilStep = (boilHold > 0) ? static_cast<int>(std::floor((curFrame - 1.0) / static_cast<double>(boilHold))) : 0;
+        const int effOlSeed = std::max(0, post.outlineSeed + boilStep * 1033);
+        gGl.uniform4f(
+            gPostFinLocOutlineParams0,
+            outlineActive ? 1.0f : 0.0f,
+            std::clamp(post.outlineWidth, 0.0f, 12.0f),
+            std::clamp(post.outlineOffset, 0.0f, 32.0f),
+            std::clamp(post.outlineOpacity, 0.0f, 1.0f)
+        );
+        gGl.uniform4f(
+            gPostFinLocOutlineParams1,
+            std::clamp(post.outlineSpacing, 0.0f, 12.0f),
+            std::clamp(post.outlineWobble, 0.0f, 12.0f),
+            std::clamp(post.outlineBreaks, 0.0f, 1.0f),
+            static_cast<float>(std::clamp(post.outlinePasses, 1, 5))
+        );
+        gGl.uniform4f(
+            gPostFinLocOutlineParams2,
+            static_cast<float>(effOlSeed),
+            static_cast<float>(outlineReachPx),
+            static_cast<float>(vh),
+            0.0f
+        );
+        gGl.uniform4f(
+            gPostFinLocOutlineColor,
+            std::clamp(post.outlineColor[0], 0.0f, 4.0f),
+            std::clamp(post.outlineColor[1], 0.0f, 4.0f),
+            std::clamp(post.outlineColor[2], 0.0f, 4.0f),
+            0.0f
+        );
 
         gGl.bindVertexArray(gRtxGlVao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -18764,7 +19317,7 @@ public:
             // alpha outlines, post-DOF, or Post-Process so meshes + outlines + effects interpolate seamlessly together!
             const bool rtxHandlesAllScene = gRtxActiveThisFrame && gRtxHandlesAiToon;
             if (isPlayingNow && isInteractiveSetup && gRtxDlssFgMode != 0u &&
-                (gRtxUpscaler == 1u || !gRtxActiveThisFrame || (!rtxHandlesAllScene && (gHasAiToonBuckets || gHasNonToonObjects)) || volFogActive || gRtxEngine.hasVolumeMesh() || gAlphaMode || gUsePostDofThisFrame || gPostProcess.enabled != 0 || drawLinesBeforeFx)) {
+                (gRtxUpscaler == 1u || !gRtxActiveThisFrame || (!rtxHandlesAllScene && (gHasAiToonBuckets || gHasNonToonObjects)) || volFogActive || gRtxEngine.hasVolumeMesh() || gAlphaMode || gUsePostDofThisFrame || gPostProcess.isActive() || drawLinesBeforeFx)) {
                 if (ensureRtxEngineInitialized() && fullViewportFgMultiplierLimit() >= 2) {
                     gUseFullViewportFgThisFrame = true;
                 }
@@ -18880,7 +19433,7 @@ public:
             }
             if (gRtxActiveThisFrame && (volFogActive || gRtxEngine.hasVolumeMesh())) ops.push_back(&rtxVolFog);
             if (gUsePostDofThisFrame) ops.push_back(&cameraDof);
-            if (gPostProcess.enabled != 0) ops.push_back(&postProcess);
+            if (gPostProcess.isActive()) ops.push_back(&postProcess);
             if (gUseFullViewportFgThisFrame) ops.push_back(&fullViewportFg);
             // Cached viewport imagePlane detection & selection list (avoids 120ms full-scene VP2 traversal!):
             // - Free image planes live in the DAG (MItDag MFn::kImagePlane).
@@ -19061,7 +19614,7 @@ public:
                 ops.push_back(&rtxVolFog);
             }
             if (gUsePostDofThisFrame) ops.push_back(&cameraDof);
-            if (gPostProcess.enabled != 0) ops.push_back(&postProcess);
+            if (gPostProcess.isActive()) ops.push_back(&postProcess);
             if (gUseFullViewportFgThisFrame) ops.push_back(&fullViewportFg);
             gHasOverlayImagePlanes = false;
             {
@@ -19091,7 +19644,7 @@ public:
                 ops.push_back(&pencilLines);
             }
             if (gUsePostDofThisFrame) ops.push_back(&cameraDof);
-            if (gPostProcess.enabled != 0) ops.push_back(&postProcess);
+            if (gPostProcess.isActive()) ops.push_back(&postProcess);
             if (gUseFullViewportFgThisFrame) ops.push_back(&fullViewportFg);
             ops.push_back(&overlay);
             ops.push_back(&hud);
@@ -19108,7 +19661,7 @@ public:
             applyBackgroundClear(stdScene);
             ops.push_back(&stdScene);
             if (gUsePostDofThisFrame) ops.push_back(&cameraDof);
-            if (gPostProcess.enabled != 0) ops.push_back(&postProcess);
+            if (gPostProcess.isActive()) ops.push_back(&postProcess);
             if (gUseFullViewportFgThisFrame) ops.push_back(&fullViewportFg);
             ops.push_back(&hud);
             ops.push_back(&present);
@@ -19210,7 +19763,40 @@ extern "C" __declspec(dllexport) void rp_toon_set_post_process(const float* p, i
     gPostProcess.fogColor[1] = std::clamp(at(43, 0.76f), 0.0f, 4.0f);
     gPostProcess.fogColor[2] = std::clamp(at(44, 0.94f), 0.0f, 4.0f);
     gPostProcess.fogAffectBackground = std::clamp(at(45, 0.0f), 0.0f, 1.0f);
+    gPostProcess.outlineEnabled = (at(46, 0.0f) >= 0.5f) ? 1 : 0;
+    gPostProcess.outlineScope = (at(47, 0.0f) >= 0.5f) ? 1 : 0;
+    gPostProcess.outlineWidth = std::clamp(at(48, 1.45f), 0.0f, 12.0f);
+    gPostProcess.outlineOffset = std::clamp(at(49, 2.0f), 0.0f, 32.0f);
+    gPostProcess.outlineOpacity = std::clamp(at(50, 0.92f), 0.0f, 1.0f);
+    gPostProcess.outlineSpacing = std::clamp(at(51, 2.8f), 0.0f, 12.0f);
+    gPostProcess.outlineWobble = std::clamp(at(52, 1.2f), 0.0f, 12.0f);
+    gPostProcess.outlineBreaks = std::clamp(at(53, 0.28f), 0.0f, 1.0f);
+    gPostProcess.outlinePasses = std::clamp(static_cast<int>(std::round(at(54, 2.0f))), 1, 5);
+    gPostProcess.outlineSeed = std::clamp(static_cast<int>(std::round(at(55, 17.0f))), 0, 999);
+    gPostProcess.outlineBoil = std::clamp(static_cast<int>(std::round(at(56, 0.0f))), 0, 3);
+    gPostProcess.outlineColor[0] = std::clamp(at(57, 0.012f), 0.0f, 4.0f);
+    gPostProcess.outlineColor[1] = std::clamp(at(58, 0.009f), 0.0f, 4.0f);
+    gPostProcess.outlineColor[2] = std::clamp(at(59, 0.021f), 0.0f, 4.0f);
     if (std::memcmp(&prevPp, &gPostProcess, sizeof(PostProcessParams)) != 0) {
+        gPostProcessLastEditTime = std::chrono::steady_clock::now();
+    }
+}
+
+extern "C" __declspec(dllexport) void rp_toon_set_outline_targets(const char* joined_paths) {
+    std::vector<std::string> next;
+    if (joined_paths && *joined_paths) {
+        const char* p = joined_paths;
+        while (*p) {
+            const char* nl = std::strchr(p, '\n');
+            std::string entry = nl ? std::string(p, static_cast<size_t>(nl - p)) : std::string(p);
+            while (!entry.empty() && (entry.back() == '\r' || entry.back() == ' ')) entry.pop_back();
+            if (!entry.empty()) next.push_back(std::move(entry));
+            if (!nl) break;
+            p = nl + 1;
+        }
+    }
+    if (next != gOutlineTargetPaths) {
+        gOutlineTargetPaths = std::move(next);
         gPostProcessLastEditTime = std::chrono::steady_clock::now();
     }
 }

@@ -20,9 +20,12 @@ class TestPostProcessModel(unittest.TestCase):
         self.assertFalse(cfg['enabled'])
         self.assertEqual(cfg['version'], pp.SCHEMA_VERSION)
         packed = pp.pack_floats(cfg)
-        self.assertEqual(len(packed), 46)
+        self.assertEqual(len(packed), 60)
         self.assertEqual(packed[0], 0.0)
         self.assertEqual(packed[1], 1.0)
+        self.assertEqual(packed[46], 0.0)
+        self.assertAlmostEqual(packed[48], 1.45, places=4)
+        self.assertAlmostEqual(packed[49], 2.0, places=4)
         self.assertAlmostEqual(packed[2], 1.0)
         self.assertAlmostEqual(packed[12], 1.0)
         self.assertAlmostEqual(packed[13], 1.0)
@@ -56,7 +59,7 @@ class TestPostProcessModel(unittest.TestCase):
             cfg = pp.get_preset(key)
             self.assertTrue(cfg['enabled'])
             packed = pp.pack_floats(cfg)
-            self.assertEqual(len(packed), 46)
+            self.assertEqual(len(packed), 60)
             self.assertEqual(packed[0], 1.0)
 
     def test_depth_height_fog_pack_and_clamping(self):
