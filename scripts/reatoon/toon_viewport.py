@@ -64,6 +64,8 @@ _mesh_uv1_cache = {}   # (fp_name, uv_names_tuple) -> tuple of uv1 linked textur
 _animated_sg_inputs = {}
 _sg_upstream = {}  # Last complete shader traversal, separate from mesh displacement watchers.
 _node_to_sgs = {}      # upstream node name -> set of dependent SG names
+_sg_xform_drivers = {} # sg -> set of DAG transform names whose worldMatrix/TRS/visibility drive this SG
+_xform_to_sgs = {}     # DAG transform name -> set of dependent SG names (lights, place3dTexture parents, aim targets)
 _light_tex_nodes = set()  # upstream file/aiImage/color nodes feeding aiSkyDomeLight / light gobos
 _sky_dirty = False        # True when SkyDome HDRI / light texture changed (ultra-fast sky-only sync!)
 _dirty_sgs = set()     # SGs whose upstream attributes changed since last sync
@@ -97,6 +99,22 @@ _IGNORED_OBJECTSET_ATTRS = frozenset((
     'dagSetMembers', 'dnSetMembers', 'groupNodes', 'partition', 'memberWireframeColor',
     'annotation', 'usedBy', 'edgesOnlySet', 'editPointsOnlySet', 'facetsOnlySet',
     'renderableOnlySet', 'verticesOnlySet', 'isHistoricallyInteresting', 'caching', 'nodeState',
+))
+_XFORM_DRIVER_ATTRS = frozenset((
+    'translate', 'translateX', 'translateY', 'translateZ',
+    'rotate', 'rotateX', 'rotateY', 'rotateZ', 'rotateOrder',
+    'scale', 'scaleX', 'scaleY', 'scaleZ', 'shear', 'shearXY', 'shearXZ', 'shearYZ',
+    'rotatePivot', 'rotatePivotTranslate', 'scalePivot', 'scalePivotTranslate',
+    'rotateAxis', 'transMinusRotatePivot',
+    'matrix', 'worldMatrix', 'inverseMatrix', 'worldInverseMatrix',
+    'parentMatrix', 'parentInverseMatrix', 'xformMatrix', 'offsetParentMatrix',
+    'visibility',
+))
+_UPSTREAM_IGNORED_DEST_ATTRS = frozenset((
+    'message', 'members', 'dagSetMembers', 'dnSetMembers', 'groupNodes',
+    'partition', 'hyperLayout', 'materialInfo', 'instObjGroups', 'compInstObjGroups',
+    'renderLayerInfo', 'drawOverride', 'binMembership', 'swatch', 'hardwareShader',
+    'usedBy', 'annotation', 'memberWireframeColor', 'lightList', 'lights',
 ))
 _IGNORED_TRANSFORM_ATTRS = frozenset((
     'translate', 'translateX', 'translateY', 'translateZ',
@@ -171,7 +189,7 @@ _ARNOLD_EXTRA = tuple(_ARNOLD_FIELDS) + ('aiShadowMatte', 'aiWireframe', 'aiTwoS
 _TOON_NODE_TYPES = _ARNOLD_EXTRA + (
     'aiToon', 'aiStandardSurface', 'aiStandardVolume', 'aiLayerRgba', 'aiLayerShader', 'aiLayerFloat', 'aiMatte',
     'aiMixShader', 'aiFlat', 'aiRampRgb', 'aiRampFloat',
-    'aiOslShader', 'aiWriteFloat', 'aiWriteColor', 'aiWriteInt', 'aiWriteVector', 'aiWriteRgba',
+    'aiOslShader', 'aiBrushUnifiedShadow', 'aiWriteFloat', 'aiWriteColor', 'aiWriteInt', 'aiWriteVector', 'aiWriteRgba',
     'aiSkyDomeLight', 'aiAreaLight', 'aiMeshLight', 'aiPhotometricLight', 'spotLight', 'areaLight', 'aiGobo',
     'lambert', 'blinn', 'phong', 'phongE', 'standardSurface', 'surfaceShader',
     'aiStandIn', 'gpuCache', 'mayaUsdProxyShape', 'instancer', 'MASH_Waiter', 'MASH_Repro',
@@ -1703,7 +1721,26 @@ _drag_inputs = {
 _drag_types = set(_curve_attrs) | set(_drag_inputs)
 
 
+def _xform_snapshot(node):
+    """Fast OpenMaya snapshot of a shader-driving transform's worldMatrix + visibility."""
+    vals = []
+    try:
+        mp = _om_find_plug(node, 'worldMatrix')
+        if mp is not None and mp.isArray:
+            m_plug = mp.elementByLogicalIndex(0)
+            mat = om.MFnMatrixData(m_plug.asMObject()).matrix()
+            vals.extend(round(float(mat[i]), 6) for i in range(16))
+        vp = _om_find_plug(node, 'visibility')
+        if vp is not None:
+            vals.append(1 if vp.asBool() else 0)
+    except Exception:
+        pass
+    return tuple(vals)
+
+
 def _drag_snapshot(node, nt):
+    if nt == 'transform' and node in _xform_to_sgs:
+        return _xform_snapshot(node)
     if nt in _curve_attrs:
         return _curve_snapshot(node, _curve_attrs[nt])
     values = []
@@ -1821,7 +1858,7 @@ def _install_live_drag():
                                 continue
                             try:
                                 nt = cmds.nodeType(node)
-                                if nt in _drag_types:
+                                if nt in _drag_types or (nt == 'transform' and node in _xform_to_sgs):
                                     self.snapshots[node] = _drag_snapshot(node, nt)
                             except RuntimeError:
                                 pass
@@ -1850,7 +1887,7 @@ def _install_live_drag():
                     continue
                 try:
                     nt = cmds.nodeType(node)
-                    if nt not in _drag_types:
+                    if nt not in _drag_types and not (nt == 'transform' and node in _xform_to_sgs):
                         continue
                     sig = _drag_snapshot(node, nt)
                     previous = self.snapshots.get(node)
@@ -1939,6 +1976,8 @@ def release_gpu(*_, keep_cpu_cache=False):
     _sg_spec_cache.clear()
     _node_to_sgs.clear()
     _sg_upstream.clear()
+    _xform_to_sgs.clear()
+    _sg_xform_drivers.clear()
     _animated_sg_inputs.clear()
     _light_tex_nodes.clear()
     _live_hashes.clear()
@@ -2279,9 +2318,12 @@ def _attr_changed(msg, plug, other_plug=None, *_):
                 return
         elif om.MFnDependencyNode(node_obj).typeName == 'transform':
             # Allow custom shader-driving controller attributes on transform rigs (e.g. Post_CTRL),
-            # while ignoring standard DAG TRS/matrix/visibility edits.
+            # and allow TRS/matrix/visibility edits on transforms whose worldMatrix/visibility
+            # actually drives a shader (e.g. Brush Studio directional lights, place3dTexture parents).
             if not is_conn and attr_name in _IGNORED_TRANSFORM_ATTRS:
-                return
+                tname = om.MFnDependencyNode(node_obj).name()
+                if tname not in _xform_to_sgs or attr_name not in _XFORM_DRIVER_ATTRS:
+                    return
     except Exception:
         pass
     global _watchers_stale, _geom_dirty, _sky_dirty
@@ -2303,7 +2345,9 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             _schedule_vp_refresh(16)
         if (not is_conn and _drag_filter and _drag_filter.timer.isActive()
                 and ((ntype in _TOON_NODE_TYPES and ntype not in ('aiStandardSurface', 'standardSurface', 'aiStandardVolume'))
-                     or (ntype in ('network', 'objectSet', 'transform', 'aiOslShader', 'aiMixShader', 'aiSwitch', 'aiAmbientOcclusion', 'aiCurvature')
+                     or (ntype in ('network', 'objectSet', 'transform', 'aiOslShader', 'aiBrushUnifiedShadow', 'aiMixShader', 'aiSwitch', 'aiAmbientOcclusion', 'aiCurvature')
+                         and nname in _node_to_sgs)
+                     or ((ntype in _MAYA_LIGHT_TYPES or ntype in _LIGHT_NODE_TYPES)
                          and nname in _node_to_sgs))):
             _note_drag(nname)
         if ntype == 'mesh':
@@ -2329,7 +2373,8 @@ def _attr_changed(msg, plug, other_plug=None, *_):
                 # Unassigned shadingEngine (e.g. freshly created in Hypershade): skip viewport rebuild!
                 return
             mark_dirty()
-            if ntype in ('network', 'objectSet', 'transform', 'aiOslShader', 'aiMixShader', 'aiSwitch'):
+            if (ntype in ('network', 'objectSet', 'transform', 'aiOslShader', 'aiBrushUnifiedShadow', 'aiMixShader', 'aiSwitch')
+                    or ntype in _MAYA_LIGHT_TYPES or ntype in _LIGHT_NODE_TYPES):
                 _schedule_vp_refresh(16)
             else:
                 _schedule_vp_refresh()
@@ -2357,7 +2402,8 @@ def _attr_changed(msg, plug, other_plug=None, *_):
                 # Node only feeds unassigned shadingEngines: skip viewport rebuild!
                 return
             mark_dirty()
-            if ntype in ('network', 'objectSet', 'transform', 'aiOslShader', 'aiMixShader', 'aiSwitch'):
+            if (ntype in ('network', 'objectSet', 'transform', 'aiOslShader', 'aiBrushUnifiedShadow', 'aiMixShader', 'aiSwitch')
+                    or ntype in _MAYA_LIGHT_TYPES or ntype in _LIGHT_NODE_TYPES):
                 _schedule_vp_refresh(16)
             else:
                 _schedule_vp_refresh()
@@ -12362,7 +12408,7 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
         unwrapped = _osl_ext.unwrap_shader_node(shader)
         if unwrapped and unwrapped != shader:
             return _extract_shader_node(unwrapped, uv1_nodes=uv1_nodes, include_maya_standard=include_maya_standard, depth=depth)
-    if depth == 0 and ntype in ('aiMixShader', 'aiStandardSurface', 'aiOslShader', 'aiSwitch'):
+    if depth == 0 and ntype in ('aiMixShader', 'aiStandardSurface', 'aiOslShader', 'aiSwitch', 'aiBrushUnifiedShadow'):
         try:
             from . import osl_scene_extract as _osl_ext
             osl_chain = _osl_ext.extract_osl_chain(shader)
@@ -12502,6 +12548,14 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
             spec['rtx_proj_layers'] = [layer]
             spec['source_kind'] = ntype
             return spec
+    # General fallback: unwrap unknown third-party C++ Arnold shader wrapper nodes (e.g. custom closure mixers)
+    try:
+        from . import osl_scene_extract as _osl_ext
+        unwrapped = _osl_ext.unwrap_shader_node(shader)
+        if unwrapped and unwrapped != shader:
+            return _extract_shader_node(unwrapped, uv1_nodes=uv1_nodes, include_maya_standard=include_maya_standard, depth=depth + 1)
+    except Exception:
+        pass
     return None
 
 
@@ -12517,13 +12571,22 @@ def extract_shading_engine(sg, uv1_nodes=None, include_maya_standard=False):
         allowed = _ARNOLD_EXTRA + (
             'aiToon', 'aiStandardSurface', 'aiStandardVolume', 'aiFlat', 'aiMixShader',
             'aiMatte', 'aiLayerRgba', 'aiLayerShader',
-            'aiOslShader', 'aiWriteFloat', 'aiWriteColor', 'aiWriteInt', 'aiWriteVector', 'aiWriteRgba',
+            'aiOslShader', 'aiBrushUnifiedShadow', 'aiWriteFloat', 'aiWriteColor', 'aiWriteInt', 'aiWriteVector', 'aiWriteRgba',
             'aiAmbientOcclusion', 'aiCurvature', 'aiTriplanar', 'aiNoise', 'aiCellNoise',
         )
         if include_maya_standard:
             allowed = allowed + ('lambert', 'blinn', 'phong', 'phongE', 'standardSurface', 'surfaceShader')
-        if cand and cmds.nodeType(cand) in allowed:
-            shader = cand
+        if cand:
+            if cmds.nodeType(cand) in allowed:
+                shader = cand
+            else:
+                try:
+                    from . import osl_scene_extract as _osl_ext
+                    unw = _osl_ext.unwrap_shader_node(cand)
+                    if unw and unw != cand and cmds.nodeType(unw) in allowed:
+                        shader = cand
+                except Exception:
+                    pass
     if not shader or not cmds.objExists(shader):
         return None
     return _compile_material(sg, shader, uv1_nodes, include_maya_standard, {})
@@ -12548,39 +12611,115 @@ _UNWATCHABLE_SET_NAMES = frozenset(('defaultObjectSet', 'defaultLightSet'))
 
 
 def _register_sg_upstream(sg):
-    """Replace this SG's dependencies only after a complete traversal."""
+    """Replace this SG's dependencies only after a complete traversal.
+
+    Uses explicit incoming-plug BFS via OpenMaya 2 instead of MItDependencyGraph so dynamic
+    pass-through attributes on Maya `network` / `objectSet` / `aiOslShader` nodes (e.g. Brush
+    Studio `Postbox_Settings.HatchDirection <- BS_HatchDirection.output <- Postal_SunShape.worldMatrix`)
+    and ancestor DAG transforms of shader-driving lights / `place3dTexture` nodes are always tracked.
+    """
     upstream = set()
+    xform_drivers = set()
     animated = set()
     dep = _om_dep(sg)
     if dep is None:
         return
     try:
-        it_dg = om.MItDependencyGraph(
-            dep.object(), om.MFn.kInvalid,
-            om.MItDependencyGraph.kUpstream,
-            om.MItDependencyGraph.kDepthFirst,
-            om.MItDependencyGraph.kNodeLevel,
-        )
-        while not it_dg.isDone():
-            obj = it_dg.currentNode()
-            if obj.hasFn(om.MFn.kShape) and not obj.hasFn(om.MFn.kLight):
-                it_dg.prune()
-                it_dg.next()
-                continue
-            fn = om.MFnDependencyNode(obj)
-            un = fn.name()
-            upstream.add(un)
-            if fn.typeName.startswith('animCurveT'):
-                for plug in fn.findPlug('output', False).destinations():
-                    dest = om.MFnDependencyNode(plug.node()).name()
-                    attr = plug.partialName(useLongNames=True).split('[')[0]
-                    animated.add((dest, attr))
+        root_obj = dep.object()
+        visited = set()
+        queue = [root_obj]
+
+        def _watch_if_allowed(obj, fn, un):
             if fn.typeName in _TOON_NODE_TYPES or (
                 fn.typeName not in _UNWATCHABLE_NODE_TYPES
                 and not (fn.typeName == 'objectSet' and un in _UNWATCHABLE_SET_NAMES)
             ):
                 _watch_single_obj(obj)
-            it_dg.next()
+
+        def _enqueue_dag_ancestors(dag_obj):
+            if not dag_obj.hasFn(om.MFn.kDagNode):
+                return
+            try:
+                path = om.MDagPath.getAPathTo(dag_obj)
+            except RuntimeError:
+                return
+            if dag_obj.hasFn(om.MFn.kTransform):
+                tfn = om.MFnDependencyNode(dag_obj)
+                xform_drivers.add(tfn.name())
+            while path.length() > 1:
+                try:
+                    path.pop()
+                    anc_obj = path.node()
+                    if not anc_obj.hasFn(om.MFn.kTransform):
+                        continue
+                    afn = om.MFnDependencyNode(anc_obj)
+                    aname = afn.name()
+                    upstream.add(aname)
+                    xform_drivers.add(aname)
+                    _watch_if_allowed(anc_obj, afn, aname)
+                    ah = om.MObjectHandle(anc_obj).hashCode()
+                    if ah not in visited:
+                        queue.append(anc_obj)
+                except RuntimeError:
+                    break
+
+        while queue:
+            obj = queue.pop()
+            h = om.MObjectHandle(obj).hashCode()
+            if h in visited:
+                continue
+            visited.add(h)
+            fn = om.MFnDependencyNode(obj)
+            nt = fn.typeName
+            un = fn.name()
+            is_root_sg = obj.hasFn(om.MFn.kShadingEngine)
+            if not is_root_sg:
+                if obj.hasFn(om.MFn.kShape) and not obj.hasFn(om.MFn.kLight) and nt not in ('place3dTexture', 'locator'):
+                    continue
+                if nt in _UNWATCHABLE_NODE_TYPES or (nt == 'objectSet' and un in _UNWATCHABLE_SET_NAMES):
+                    continue
+            upstream.add(un)
+            if nt.startswith('animCurveT'):
+                try:
+                    for dplug in fn.findPlug('output', False).destinations():
+                        dest = om.MFnDependencyNode(dplug.node()).name()
+                        attr = dplug.partialName(useLongNames=True).split('[')[0]
+                        animated.add((dest, attr))
+                except RuntimeError:
+                    pass
+                continue
+            _watch_if_allowed(obj, fn, un)
+            if obj.hasFn(om.MFn.kLight) or nt in ('place3dTexture', 'locator'):
+                _enqueue_dag_ancestors(obj)
+            try:
+                conns = fn.getConnections()
+            except RuntimeError:
+                continue
+            for plug in conns:
+                if not plug.isDestination:
+                    continue
+                try:
+                    dest_attr = plug.partialName(useLongNames=True).split('.')[0].split('[')[0]
+                except RuntimeError:
+                    continue
+                if is_root_sg:
+                    if dest_attr not in _SG_SHADER_PLUGS:
+                        continue
+                elif dest_attr in _UPSTREAM_IGNORED_DEST_ATTRS:
+                    continue
+                src_plug = plug.source()
+                if src_plug.isNull:
+                    continue
+                src_obj = src_plug.node()
+                sh = om.MObjectHandle(src_obj).hashCode()
+                try:
+                    src_attr = src_plug.partialName(useLongNames=True).split('.')[0].split('[')[0]
+                except RuntimeError:
+                    src_attr = ''
+                if src_obj.hasFn(om.MFn.kDagNode) and src_attr in _XFORM_DRIVER_ATTRS:
+                    _enqueue_dag_ancestors(src_obj)
+                if sh not in visited:
+                    queue.append(src_obj)
     except Exception:
         return
     for name in _sg_upstream.get(sg, set()) - upstream:
@@ -12592,6 +12731,15 @@ def _register_sg_upstream(sg):
     for name in upstream:
         _node_to_sgs.setdefault(name, set()).add(sg)
     _sg_upstream[sg] = upstream
+    for name in _sg_xform_drivers.get(sg, set()) - xform_drivers:
+        groups = _xform_to_sgs.get(name)
+        if groups:
+            groups.discard(sg)
+            if not groups:
+                del _xform_to_sgs[name]
+    for name in xform_drivers:
+        _xform_to_sgs.setdefault(name, set()).add(sg)
+    _sg_xform_drivers[sg] = xform_drivers
     inputs = {(node, attr) for node, attr in animated if node in upstream}
     if inputs:
         _animated_sg_inputs[sg] = inputs
@@ -12977,6 +13125,7 @@ def _sync_scene(force=False):
             try:
                 full_sgs = set()
                 _osl_ext_mod = None
+                _osl_eval_memo = {}
                 for sg in dirty_active:
                     uv1_set = _last_sg_uv1_nodes.get(sg)
                     uv1_key = tuple(sorted(uv1_set)) if uv1_set else ()
@@ -12992,7 +13141,7 @@ def _sync_scene(force=False):
                             and sg not in _dirty_sgs_has_file):
                         if _osl_ext_mod is None:
                             from . import osl_scene_extract as _osl_ext_mod
-                        if _osl_ext_mod.fast_patch_osl_chain(cached_spec['_osl_chain']):
+                        if _osl_ext_mod.fast_patch_osl_chain(cached_spec['_osl_chain'], eval_memo=_osl_eval_memo):
                             cached_spec['osl_sig'] = cached_spec['_osl_chain']['signature']
                             updated_specs.append((sg, _sg_to_bucket_idx[sg], cached_spec))
                             continue

@@ -132,20 +132,20 @@ def generate():
             ('L','dist','outSpec += fS * wLi;', 'fD*wLi,fS*wLi')):
         call = f'vis = traceShadowTransmittanceRGB(shadowOrig, {direction}, {distance});'
         before, after = split(analytic, call)
-        analytic = before[:before.rindex('if ((lt.flags & 8u) != 0u)')] + after[after.index('if (any(vis > 0.0f))'):]
+        analytic = before[:before.rindex('if (!em.skipDirectShadow && (lt.flags & 8u) != 0u)')] + after[after.index('if (any(vis > 0.0f))'):]
         start = 'outDiff += fD * baseLi * wMisD;' if direction=='mlL' else 'outDiff += fD * wLi;'
         analytic = replace_span(analytic,start,end,
-            f'emitShadow({direction},{distance},(lt.flags&8u)?saturate(lt.shadowDensity):0,{terms});')
+            f'emitShadow({direction},{distance},(!em.skipDirectShadow && (lt.flags&8u))?saturate(lt.shadowDensity):0,{terms});')
     shared = pre + '#include "wave_queues.hlsli"\nvoid evalAnalyticalLightsSplit(' + analytic + 'float3 evalSssExitDirect(' + post
     direct, rest = split(light, 'rng, directD, directS);')
     direct += 'rng, directD, directS);'
     gather, rest = split(rest, '// 2. Direct SkyDome')
     sky, scatter = split(rest, '// 3. Indirect Bounce')
     sky = '// 2. Direct SkyDome' + sky
-    sky = split(sky,'float3 vis = skyCastShd ?')[0] + '''
+    sky = split(sky,'float3 vis = (skyCastShd && !em.skipDirectShadow) ?')[0] + '''
                         float w = skyCastShd ? misWeight(skyPdf,bsdfPdf) : 1;
                         float3 scale=throughput*skyRad*(ndotl*w/skyPdf);
-                        emitShadow(Lsky,1e15f,skyCastShd?1:0,fD*scale,fS*scale);
+                        emitShadow(Lsky,1e15f,(skyCastShd && !em.skipDirectShadow)?1:0,fD*scale,fS*scale);
                     }
                 }
             }'''

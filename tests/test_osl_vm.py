@@ -330,6 +330,139 @@ shader TestNestedIf(
         self.assertIn('fast_patch_osl_chain', tv_src)
         self.assertIn('base_mat_edited', tv_src)
 
+    def test_light_transform_and_dynamic_attr_upstream_tracking(self):
+        """Shader-driving light transforms (e.g. Brush Studio HatchDirection <- vectorProduct <- directionalLight)
+        must be discovered across dynamic network/OSL attrs and trigger live OSL fast patching."""
+        tv_src = (ROOT / 'scripts' / 'reatoon' / 'toon_viewport.py').read_text(encoding='utf-8')
+        self.assertIn('_xform_to_sgs', tv_src)
+        self.assertIn('_XFORM_DRIVER_ATTRS', tv_src)
+        self.assertIn('_UPSTREAM_IGNORED_DEST_ATTRS', tv_src)
+        self.assertIn('_enqueue_dag_ancestors', tv_src)
+        self.assertIn('tname not in _xform_to_sgs or attr_name not in _XFORM_DRIVER_ATTRS', tv_src)
+        self.assertIn("nt == 'transform' and node in _xform_to_sgs", tv_src)
+        self.assertIn('eval_memo=_osl_eval_memo', tv_src)
+
+        # Verify eval_memo deduplicates shared eval_static_value calls across SGs in fast_patch_osl_chain
+        calls = []
+        orig_uncached = osl_scene_extract._eval_static_value_uncached
+        orig_cmds = osl_scene_extract.cmds
+
+        def _fake_uncached(node, attr, default, depth):
+            calls.append((node, attr))
+            return True, (0.5, 0.5, 0.707)
+
+        prog = osl_vm.compile_osl_source(
+            'shader L(vector HatchDirection = vector(0, 1, 0), output color Out = 0) { Out = color(HatchDirection[0], HatchDirection[1], HatchDirection[2]); }'
+        )
+        chain_a = {
+            'base_shader': 'baseA',
+            'stages': [{
+                'prog': prog, 'mode': 0, 'flags': (prog.num_regs << 8) | 1,
+                'out_regs': (0, 255, 255, 255, 255, 255, 255, 0), 'bus_inputs': (),
+                'param_vals': ((0.0, 1.0, 0.0),), 'probes': (),
+                'overlay_color': (0.0, 0.0, 0.0, 0.0), 'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
+                '_patch_entries': ((0, ('eval', ('Shadow_WorldDirection', 'outColor'), False, False, (0.0, 1.0, 0.0))),),
+                '_probe_patches': (), '_overlay_patch': None,
+            }],
+            'signature': (), '_switch_checks': (),
+        }
+        chain_b = {
+            'base_shader': 'baseB',
+            'stages': [dict(chain_a['stages'][0])],
+            'signature': (), '_switch_checks': (),
+        }
+        osl_scene_extract._eval_static_value_uncached = _fake_uncached
+        osl_scene_extract.cmds = object()
+        try:
+            memo = {}
+            self.assertTrue(osl_scene_extract.fast_patch_osl_chain(chain_a, eval_memo=memo))
+            self.assertTrue(osl_scene_extract.fast_patch_osl_chain(chain_b, eval_memo=memo))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(chain_b['stages'][0]['param_vals'][0], (0.5, 0.5, 0.707))
+        finally:
+            osl_scene_extract._eval_static_value_uncached = orig_uncached
+            osl_scene_extract.cmds = orig_cmds
+
+    def test_unified_shadow_blend_parity_and_fallback(self):
+        """Synthesized BSUnifiedFillMix / BSUnifiedLineMix must match BrushStudio UnifiedShadow.cpp
+        closure weights exactly, pack skipDirectShadow into RtxOslBinding.flags, and unwrap unknown
+        custom C++ shader wrappers gracefully."""
+        import struct
+        prog_fill = osl_scene_extract._get_unified_mix_prog('fill')
+        prog_line = osl_scene_extract._get_unified_mix_prog('line')
+        self.assertIsNotNone(prog_fill)
+        self.assertIsNotNone(prog_line)
+
+        cases = [
+            (0.0, 0.0, 0.875, 1.0),
+            (1.0, 0.0, 0.875, 1.0),
+            (1.0, 1.0, 0.875, 1.0),
+            (1.0, 1.0, 0.875, 0.0),
+            (0.65, 0.4, 0.875, 1.0),
+            (0.8, 0.9, 0.0, 1.0),
+            (0.8, 0.9, 1.0, 1.0),
+            (0.35, 0.7, 0.5, 0.0),
+        ]
+        for edge_in, strokes_in, density_in, overlay_in in cases:
+            e = max(0.0, min(1.0, edge_in))
+            s = max(0.0, min(1.0, strokes_in)) if (e > 0.0 and overlay_in > 0.5) else 0.0
+            exp_line = e * s
+            exp_fill = (e - exp_line) * max(0.0, min(1.0, density_in))
+            exp_paint = 1.0 - exp_line - exp_fill
+
+            r_fill = osl_vm.eval_program_cpu(
+                prog_fill,
+                {'Edge': (edge_in,) * 3, 'Strokes': (strokes_in,) * 3,
+                 'Density': (density_in,) * 3, 'Overlay': (overlay_in,) * 3},
+            )['MixWeight'][0]
+            r_line = osl_vm.eval_program_cpu(
+                prog_line,
+                {'Edge': (edge_in,) * 3, 'Strokes': (strokes_in,) * 3,
+                 'Overlay': (overlay_in,) * 3},
+            )['MixWeight'][0]
+
+            # Sequential stage blend: first lerp(paint, fill, r_fill), then lerp(..., ink, r_line)
+            got_ink = r_line
+            got_fill = r_fill * (1.0 - r_line)
+            got_paint = (1.0 - r_fill) * (1.0 - r_line)
+            self.assertAlmostEqual(got_ink, exp_line, places=5, msg=f'ink mismatch for {cases}')
+            self.assertAlmostEqual(got_fill, exp_fill, places=5, msg=f'fill mismatch for {cases}')
+            self.assertAlmostEqual(got_paint, exp_paint, places=5, msg=f'paint mismatch for {cases}')
+
+        # Verify binding_flags is packed into RtxOslBinding.flags (uint32 word 2)
+        packed = osl_scene_extract.pack_osl_scene_buffers([{
+            'stages': [{
+                'prog': prog_line, 'mode': 1, 'flags': (prog_line.num_regs << 8),
+                'out_regs': (255, 255, 255, 255, 0, 255, 255, 0), 'bus_inputs': (),
+                'param_vals': ((0.0, 0.0, 0.0),) * len(prog_line.params), 'probes': (),
+                'overlay_color': (0.01, 0.01, 0.02, 1.0), 'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
+            }],
+            'binding_flags': 1,
+        }])
+        s_start, s_cnt, b_flags, _ = struct.unpack('<4I', packed['binding_bytes'])
+        self.assertEqual((s_start, s_cnt, b_flags), (0, 1, 1))
+
+        # Verify HLSL skipDirectShadow contract & JIT format version bump
+        osl_hlsl = (ROOT / 'scripts' / 'reatoon' / 'shaders' / 'rtx_osl_eval.hlsl').read_text(encoding='utf-8')
+        pt_hlsl = (ROOT / 'scripts' / 'reatoon' / 'shaders' / 'rtx_pathtracer.hlsl').read_text(encoding='utf-8')
+        self.assertIn('skipShadow = ((bind.flags & 1u) != 0u)', osl_hlsl)
+        self.assertIn('curLitScale + 2.0f', osl_hlsl)
+        self.assertIn('bool skipDirectShadow;', pt_hlsl)
+        self.assertIn('!em.skipDirectShadow', pt_hlsl)
+        from reatoon import osl_jit
+        self.assertNotEqual(osl_jit._JIT_FORMAT_VERSION, 'RP_OSL_JIT_V1')
+
+        # Verify general unknown custom C++ wrapper shader unwrap fallback
+        orig_nt = osl_scene_extract._node_type
+        orig_src = osl_scene_extract._src_plug
+        try:
+            osl_scene_extract._node_type = lambda n: {'myCustomDllShader': 'aiFutureCustomWrapper', 'baseSurf': 'aiStandardSurface'}.get(n, '')
+            osl_scene_extract._src_plug = lambda n, *attrs: ('baseSurf', 'outColor', 'baseSurf.outColor') if (n == 'myCustomDllShader' and 'legacy' in attrs) else (None, None, None)
+            self.assertEqual(osl_scene_extract.unwrap_shader_node('myCustomDllShader'), 'baseSurf')
+        finally:
+            osl_scene_extract._node_type = orig_nt
+            osl_scene_extract._src_plug = orig_src
+
 
 if __name__ == '__main__':
     unittest.main()

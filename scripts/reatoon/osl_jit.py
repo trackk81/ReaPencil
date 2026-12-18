@@ -31,7 +31,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from . import osl_vm
 
-_JIT_FORMAT_VERSION = "RP_OSL_JIT_V1"
+_JIT_FORMAT_VERSION = "RP_OSL_JIT_V2"
 
 _DXC_PATH_CACHE: Optional[str] = None
 _ACTIVE_JIT_KEY: Optional[str] = None

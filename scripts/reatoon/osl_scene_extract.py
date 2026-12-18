@@ -28,6 +28,56 @@ _PASSTHROUGH_SHADER_TYPES = frozenset((
     'aiPassthrough', 'aiRaySwitch',
 ))
 
+_KNOWN_TERMINAL_SHADERS = frozenset((
+    'aiStandardSurface', 'aiToon', 'aiOslShader', 'aiMixShader', 'aiSwitch',
+    'aiFlat', 'aiStandardVolume', 'aiLayerShader', 'aiLayerRgba', 'aiMatte',
+    'aiShadowMatte', 'aiWireframe', 'aiTwoSided', 'aiCarPaint', 'aiStandardHair',
+    'aiLambert', 'aiUtility', 'aiAmbientOcclusion', 'aiCurvature', 'aiTriplanar',
+    'aiNoise', 'aiCellNoise', 'aiAxfShader', 'aiMaterialXShader',
+    'aiBrushUnifiedShadow',
+    'lambert', 'blinn', 'phong', 'phongE', 'standardSurface', 'surfaceShader',
+))
+
+_UNIFIED_FILL_MIX_OSL = """
+shader BSUnifiedFillMix(
+    float Edge = 0.0,
+    float Strokes = 0.0,
+    float Density = 1.0,
+    float Overlay = 1.0,
+    output float MixWeight = 0.0
+) {
+    float e = clamp(Edge, 0.0, 1.0);
+    float s = (e > 0.0 && Overlay > 0.5) ? clamp(Strokes, 0.0, 1.0) : 0.0;
+    float line_w = e * s;
+    float fill_w = (e - line_w) * clamp(Density, 0.0, 1.0);
+    MixWeight = clamp(fill_w / max(1.0 - line_w, 0.00001), 0.0, 1.0);
+}
+"""
+
+_UNIFIED_LINE_MIX_OSL = """
+shader BSUnifiedLineMix(
+    float Edge = 0.0,
+    float Strokes = 0.0,
+    float Overlay = 1.0,
+    output float MixWeight = 0.0
+) {
+    float e = clamp(Edge, 0.0, 1.0);
+    float s = (e > 0.0 && Overlay > 0.5) ? clamp(Strokes, 0.0, 1.0) : 0.0;
+    MixWeight = clamp(e * s, 0.0, 1.0);
+}
+"""
+
+_UNIFIED_MIX_PROG_CACHE = {}
+
+
+def _get_unified_mix_prog(which):
+    prog = _UNIFIED_MIX_PROG_CACHE.get(which)
+    if prog is None:
+        src = _UNIFIED_FILL_MIX_OSL if which == 'fill' else _UNIFIED_LINE_MIX_OSL
+        prog = osl_vm.compile_osl_source(src)
+        _UNIFIED_MIX_PROG_CACHE[which] = prog
+    return prog
+
 _AO_NODE_TYPES = frozenset(('aiAmbientOcclusion',))
 _CURV_NODE_TYPES = frozenset(('aiCurvature',))
 
@@ -168,6 +218,9 @@ def _eval_maya_condition_op(a, b, op):
     return False
 
 
+_EVAL_STATIC_MEMO = None
+
+
 def eval_static_value(node, attr, default=(0.0, 0.0, 0.0), depth=0):
     """Evaluate a static/DG-computable Maya or Arnold utility plug.
 
@@ -177,6 +230,17 @@ def eval_static_value(node, attr, default=(0.0, 0.0, 0.0), depth=0):
     """
     if depth > 12 or not node or cmds is None:
         return False, default
+    memo = _EVAL_STATIC_MEMO
+    mkey = (node, attr) if memo is not None else None
+    if mkey is not None and mkey in memo:
+        return memo[mkey]
+    res = _eval_static_value_uncached(node, attr, default, depth)
+    if mkey is not None:
+        memo[mkey] = res
+    return res
+
+
+def _eval_static_value_uncached(node, attr, default, depth):
     src_node, src_attr, src_plug = _src_plug(node, attr)
     if not src_node:
         # Check child component connections (e.g. .X/.Y/.Z or .R/.G/.B)
@@ -297,8 +361,47 @@ def eval_static_scalar(node, attr, default=0.0):
     return (ok, float(v[0])) if ok else (False, float(default))
 
 
+def _eval_unified_shadow_gate(node, switch_checks=None):
+    """Evaluate BrushStudio `aiBrushUnifiedShadow` gate matching `UnifiedShadow.cpp`.
+
+    Active iff unified && pencil && master && (inspect <= 1) &&
+               (keyCast >= 0.5) && (keyStrength > 0.0) &&
+               (keyVisible >= 0.5) && (keyParent >= 0.5).
+    """
+    gates = (
+        ('unified',     'ge_half', 1.0),
+        ('pencil',      'ge_half', 1.0),
+        ('master',      'ge_half', 1.0),
+        ('inspect',     'le_one',  0.0),
+        ('keyCast',     'ge_half', 1.0),
+        ('keyStrength', 'gt_zero', 1.0),
+        ('keyVisible',  'ge_half', 1.0),
+        ('keyParent',   'ge_half', 1.0),
+    )
+    active = True
+    for attr, active_kind, dflt in gates:
+        ok, val = eval_static_scalar(node, attr, dflt)
+        if not ok:
+            val = _get_float_raw(node, attr, dflt)
+        if active_kind == 'ge_half':
+            cond = (val >= 0.5)
+            chk_kind = 'ge_half' if cond else 'lt_half'
+        elif active_kind == 'le_one':
+            cond = (int(round(val)) <= 1)
+            chk_kind = 'le_one' if cond else 'gt_one'
+        else:
+            cond = (val > 0.0)
+            chk_kind = 'gt_zero' if cond else 'le_zero'
+        if switch_checks is not None:
+            switch_checks.append((node, attr, chk_kind, val))
+        if not cond:
+            active = False
+    return active
+
+
 def unwrap_shader_node(node, depth=0, switch_checks=None):
-    """Unwrap passthrough AOV writers (`aiWriteFloat`, `aiWriteColor`, ...) and constant `aiMixShader` / `aiSwitch` switches."""
+    """Unwrap passthrough AOV writers (`aiWriteFloat`, `aiWriteColor`, ...), constant `aiMixShader` / `aiSwitch`
+    switches, gated-off `aiBrushUnifiedShadow` nodes, and unknown custom C++ shader wrapper nodes."""
     if not node or depth > 24:
         return node
     nt = _node_type(node)
@@ -335,6 +438,17 @@ def unwrap_shader_node(node, depth=0, switch_checks=None):
                 sn, _, _ = _src_plug(node, 'shader2')
                 if sn:
                     return unwrap_shader_node(sn, depth + 1, switch_checks=switch_checks)
+    if nt == 'aiBrushUnifiedShadow':
+        if not _eval_unified_shadow_gate(node, switch_checks=switch_checks):
+            sn, _, _ = _src_plug(node, 'legacy', 'paint')
+            if sn:
+                return unwrap_shader_node(sn, depth + 1, switch_checks=switch_checks)
+        return node
+    # General fallback for unknown custom C++ Arnold wrapper shaders: follow common closure/passthrough inputs
+    if nt and nt not in _KNOWN_TERMINAL_SHADERS:
+        sn, _, _ = _src_plug(node, 'legacy', 'input', 'beauty', 'passthrough', 'shader', 'shader1', 'base', 'paint', 'surface')
+        if sn and sn != node:
+            return unwrap_shader_node(sn, depth + 1, switch_checks=switch_checks)
     return node
 
 
@@ -884,24 +998,10 @@ def _stage_out_reg_is_color(prog, out_name):
     return (entry is not None) and (entry[1] in ('color', 'vector', 'point', 'normal'))
 
 
-def extract_osl_chain(root_shader):
-    """Analyze a Maya shader graph rooted at `root_shader` for general GPU OSL execution.
-
-    Returns None if the active (unwrapped) shader chain does not use any `aiOslShader`.
-    Otherwise returns a dict:
-      {
-        'base_shader': str,        # resolved underlying aiStandardSurface (or aiOslShader)
-        'stages': [ ... ],         # ordered bottom-to-top list of stage dicts (max 6)
-        'signature': tuple,        # hashable change-detection key
-      }
-    """
-    if not root_shader or cmds is None:
-        return None
-
-    # Walk outermost -> innermost `aiMixShader` overlays driven by OSL masks
-    switch_checks = []
-    overlays_top_down = []  # list of (mix_osl_node, mix_out_name, overlay_info, overlay_shader)
-    cur = unwrap_shader_node(root_shader, switch_checks=switch_checks)
+def _walk_mix_overlays(start_node, switch_checks):
+    """Walk outermost -> innermost OSL-driven `aiMixShader` overlays, returning `(inner_node, overlays_top_down)`."""
+    overlays_top_down = []
+    cur = unwrap_shader_node(start_node, switch_checks=switch_checks)
     visited = set()
     while cur and cur not in visited and len(overlays_top_down) < 12:
         visited.add(cur)
@@ -915,10 +1015,9 @@ def extract_osl_chain(root_shader):
         sh2 = unwrap_shader_node(sh2_raw, switch_checks=switch_checks) if sh2_raw else None
 
         if not mix_osl:
-            # Non-OSL mix node that wasn't constant-folded -> stop walking overlays
             break
 
-        # Special case: BrushStudio `BS_Preview` mixes `BS_Painted` (shader1) and `BS_Inspect` (shader2)
+        # BrushStudio `BS_Preview` mixes `BS_Painted` (shader1) and `BS_Inspect` (shader2)
         # using `BS_Dabs.PreviewWeight` where `BS_Dabs` is ALSO driving `BS_Painted`.
         if sh1 and _node_type(sh1) == 'aiStandardSurface':
             sh1_bc_osl, _ = _unwrap_osl_source_plug(sh1, 'baseColor')
@@ -937,6 +1036,151 @@ def extract_osl_chain(root_shader):
         if sh2:
             overlays_top_down.append((mix_osl, mix_out, _inspect_overlay_shader(sh2), sh2))
         cur = sh1
+    return cur, overlays_top_down
+
+
+def _append_overlay_specs(raw_stages, overlays_top_down):
+    for mix_osl, mix_out, ov_info, ov_shader in reversed(overlays_top_down):
+        prog = _resolve_osl_source_from_node(mix_osl)
+        if prog is None:
+            continue
+        r_mix = _find_output_reg(prog, mix_out)
+        if r_mix >= 96:
+            continue
+        is_col = _stage_out_reg_is_color(prog, mix_out)
+        raw_stages.append({
+            'osl_node': mix_osl,
+            'prog': prog,
+            'mode': int(ov_info['mode']),
+            'out_base': 255,
+            'out_norm': 255,
+            'out_rough': 255,
+            'out_metal': 255,
+            'out_mix_emit': r_mix,
+            'overlay_color': ov_info['overlay_color'],
+            'overlay_pbr': ov_info['overlay_pbr'],
+            'overlay_shader': ov_shader,
+            'flags': (2 if is_col else 0),
+            'bus_outputs': {},
+        })
+
+
+def extract_osl_chain(root_shader):
+    """Analyze a Maya shader graph rooted at `root_shader` for general GPU OSL execution.
+
+    Returns None if the active (unwrapped) shader chain does not use any `aiOslShader`.
+    Otherwise returns a dict:
+      {
+        'base_shader': str,        # resolved underlying aiStandardSurface (or aiOslShader)
+        'stages': [ ... ],         # ordered bottom-to-top list of stage dicts (max 8)
+        'binding_flags': int,      # bit 0 = skipDirectShadow (e.g. aiBrushUnifiedShadow)
+        'signature': tuple,        # hashable change-detection key
+      }
+    """
+    if not root_shader or cmds is None:
+        return None
+
+    # Walk outermost -> innermost `aiMixShader` overlays driven by OSL masks
+    switch_checks = []
+    cur, overlays_top_down = _walk_mix_overlays(root_shader, switch_checks)
+
+    binding_flags = 0
+    paint_overlays_top_down = []
+    unified_stages = []
+
+    # Native BrushStudio `aiBrushUnifiedShadow` support (mirrors UnifiedShadow.cpp exactly):
+    #   paint * (1 - line - fill) + fillShader * fill + inkShader * line  +  sg->skip_shadow = true
+    if cur and _node_type(cur) == 'aiBrushUnifiedShadow':
+        us_node = cur
+        binding_flags |= 1  # bit 0: skipDirectShadow on camera ray
+        paint_raw, _, _ = _src_plug(us_node, 'paint')
+        if paint_raw:
+            cur, paint_overlays_top_down = _walk_mix_overlays(paint_raw, switch_checks)
+        else:
+            cur = None
+
+        boundary_osl, boundary_out = _unwrap_osl_source_plug(us_node, 'boundary')
+        strokes_osl, strokes_out = _unwrap_osl_source_plug(us_node, 'strokes')
+        fill_raw, _, _ = _src_plug(us_node, 'fill')
+        ink_raw, _, _ = _src_plug(us_node, 'ink')
+        fill_sh = unwrap_shader_node(fill_raw, switch_checks=switch_checks) if fill_raw else None
+        ink_sh = unwrap_shader_node(ink_raw, switch_checks=switch_checks) if ink_raw else None
+
+        prog_boundary = _resolve_osl_source_from_node(boundary_osl) if boundary_osl else None
+        prog_strokes = _resolve_osl_source_from_node(strokes_osl) if strokes_osl else None
+        if prog_boundary is not None:
+            # Stage A: evaluate unified boundary OSL into inter-stage bus (no-op overlay: out_mix_emit=255)
+            unified_stages.append({
+                'osl_node': boundary_osl,
+                'prog': prog_boundary,
+                'mode': 1,
+                'out_base': 255, 'out_norm': 255, 'out_rough': 255, 'out_metal': 255,
+                'out_mix_emit': 255,
+                'overlay_color': (0.0, 0.0, 0.0, 0.0),
+                'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
+                'flags': 0,
+                'bus_outputs': {},
+            })
+            if prog_strokes is not None:
+                # Stage B: evaluate unified strokes OSL into inter-stage bus (no-op overlay)
+                unified_stages.append({
+                    'osl_node': strokes_osl,
+                    'prog': prog_strokes,
+                    'mode': 1,
+                    'out_base': 255, 'out_norm': 255, 'out_rough': 255, 'out_metal': 255,
+                    'out_mix_emit': 255,
+                    'overlay_color': (0.0, 0.0, 0.0, 0.0),
+                    'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
+                    'flags': 0,
+                    'bus_outputs': {},
+                })
+            # Stage C: apply fill closure with w_fill = fill / max(1 - line, 1e-5)
+            if fill_sh:
+                prog_fill = _get_unified_mix_prog('fill')
+                fill_ov = _inspect_overlay_shader(fill_sh)
+                syn_bus = [('Edge', boundary_osl, boundary_out)]
+                if prog_strokes is not None:
+                    syn_bus.append(('Strokes', strokes_osl, strokes_out))
+                unified_stages.append({
+                    'osl_node': None,
+                    'prog': prog_fill,
+                    'mode': int(fill_ov['mode']),
+                    'out_base': 255, 'out_norm': 255, 'out_rough': 255, 'out_metal': 255,
+                    'out_mix_emit': _find_output_reg(prog_fill, 'MixWeight'),
+                    'overlay_color': fill_ov['overlay_color'],
+                    'overlay_pbr': fill_ov['overlay_pbr'],
+                    'overlay_shader': fill_sh,
+                    'flags': 0,
+                    'bus_outputs': {},
+                    'synthetic_bus_links': syn_bus,
+                    'synthetic_param_links': (
+                        ('Density', us_node, 'density', 1.0),
+                        ('Overlay', us_node, 'overlay', 1.0),
+                    ),
+                })
+            # Stage D: apply ink closure with w_ink = line = edge * strokes
+            if ink_sh and prog_strokes is not None:
+                prog_line = _get_unified_mix_prog('line')
+                ink_ov = _inspect_overlay_shader(ink_sh)
+                unified_stages.append({
+                    'osl_node': None,
+                    'prog': prog_line,
+                    'mode': int(ink_ov['mode']),
+                    'out_base': 255, 'out_norm': 255, 'out_rough': 255, 'out_metal': 255,
+                    'out_mix_emit': _find_output_reg(prog_line, 'MixWeight'),
+                    'overlay_color': ink_ov['overlay_color'],
+                    'overlay_pbr': ink_ov['overlay_pbr'],
+                    'overlay_shader': ink_sh,
+                    'flags': 0,
+                    'bus_outputs': {},
+                    'synthetic_bus_links': (
+                        ('Edge', boundary_osl, boundary_out),
+                        ('Strokes', strokes_osl, strokes_out),
+                    ),
+                    'synthetic_param_links': (
+                        ('Overlay', us_node, 'overlay', 1.0),
+                    ),
+                })
 
     # Inspect the base shader (`cur`) for direct or channel-connected `aiOslShader`
     base_node = cur
@@ -997,77 +1241,88 @@ def extract_osl_chain(root_shader):
                     'bus_outputs': {},
                 }
 
-    if base_stage_spec is None and not overlays_top_down:
+    if base_stage_spec is None and not overlays_top_down and not paint_overlays_top_down and not unified_stages:
         return None
 
-    # Build ordered bottom-to-top stage list (base first, then overlays from innermost to outermost)
+    # Build ordered bottom-to-top stage list: base -> paint overlays -> unified shadow -> outer overlays
     raw_stages = []
     if base_stage_spec is not None:
         raw_stages.append(base_stage_spec)
-
-    for mix_osl, mix_out, ov_info, ov_shader in reversed(overlays_top_down):
-        prog = _resolve_osl_source_from_node(mix_osl)
-        if prog is None:
-            continue
-        r_mix = _find_output_reg(prog, mix_out)
-        if r_mix >= 96:
-            continue
-        is_col = _stage_out_reg_is_color(prog, mix_out)
-        raw_stages.append({
-            'osl_node': mix_osl,
-            'prog': prog,
-            'mode': int(ov_info['mode']),
-            'out_base': 255,
-            'out_norm': 255,
-            'out_rough': 255,
-            'out_metal': 255,
-            'out_mix_emit': r_mix,
-            'overlay_color': ov_info['overlay_color'],
-            'overlay_pbr': ov_info['overlay_pbr'],
-            'overlay_shader': ov_shader,
-            'flags': (2 if is_col else 0),
-            'bus_outputs': {},
-        })
+    _append_overlay_specs(raw_stages, paint_overlays_top_down)
+    raw_stages.extend(unified_stages)
+    _append_overlay_specs(raw_stages, overlays_top_down)
 
     if not raw_stages:
         return None
 
-    # Cap to GPU shader's 6-stage budget per material binding
-    raw_stages = raw_stages[:6]
+    # Cap to GPU shader's 8-stage budget per material binding
+    raw_stages = raw_stages[:8]
 
-    # Discover inter-stage OSL-to-OSL bus dependencies (e.g. BS_Dabs.BrushNormal -> BS_Lines.PaintedNormal)
+    # Discover inter-stage OSL-to-OSL bus dependencies (e.g. BS_Dabs.BrushNormal -> BS_Lines.PaintedNormal,
+    # or BS_UnifiedEdge.Coverage / BS_UnifiedStrokes.Coverage -> BSUnifiedFillMix / BSUnifiedLineMix)
     stage_by_node = {}
     for si, st in enumerate(raw_stages):
-        stage_by_node[st['osl_node']] = si
+        if st.get('osl_node'):
+            stage_by_node[st['osl_node']] = si
 
-    bus_lookup = {}  # (producer_osl_node, out_param_name) -> bus_slot (0..7)
+    bus_lookup = {}  # (producer_osl_node, out_param_name) -> bus_slot (0..3)
     next_bus_slot = 0
+
+    def _alloc_bus_edge(prod_node, prod_out, consumer_idx):
+        nonlocal next_bus_slot
+        if not prod_node or prod_node not in stage_by_node or stage_by_node[prod_node] >= consumer_idx:
+            return
+        key = (prod_node, prod_out)
+        if key not in bus_lookup and next_bus_slot < 4:
+            prod_st = raw_stages[stage_by_node[prod_node]]
+            if len(prod_st['bus_outputs']) < 2:
+                reg = _find_output_reg(prod_st['prog'], prod_out)
+                if reg < 96:
+                    bus_lookup[key] = next_bus_slot
+                    prod_st['bus_outputs'][prod_out] = (next_bus_slot, reg)
+                    next_bus_slot += 1
+
     for si, st in enumerate(raw_stages):
-        osl_node = st['osl_node']
+        osl_node = st.get('osl_node')
         prog = st['prog']
-        for p in prog.params:
-            maya_attr = _match_maya_osl_attr(osl_node, p.name)
-            if not maya_attr:
-                continue
-            prod_node, prod_out = _unwrap_osl_source_plug(osl_node, maya_attr)
-            if prod_node and prod_node in stage_by_node and stage_by_node[prod_node] < si:
-                key = (prod_node, prod_out)
-                if key not in bus_lookup and next_bus_slot < 8:
-                    prod_st = raw_stages[stage_by_node[prod_node]]
-                    if len(prod_st['bus_outputs']) < 2:
-                        reg = _find_output_reg(prod_st['prog'], prod_out)
-                        if reg < 96:
-                            bus_lookup[key] = next_bus_slot
-                            prod_st['bus_outputs'][prod_out] = (next_bus_slot, reg)
-                            next_bus_slot += 1
+        if osl_node:
+            for p in prog.params:
+                maya_attr = _match_maya_osl_attr(osl_node, p.name)
+                if not maya_attr:
+                    continue
+                prod_node, prod_out = _unwrap_osl_source_plug(osl_node, maya_attr)
+                _alloc_bus_edge(prod_node, prod_out, si)
+        for _, prod_node, prod_out in st.get('synthetic_bus_links', ()):
+            _alloc_bus_edge(prod_node, prod_out, si)
 
     # Finalize stage params, probes, bus inputs, and compact signature
     final_stages = []
-    sig_parts = [base_node or '']
+    sig_parts = [base_node or '', int(binding_flags)]
     for st in raw_stages:
-        param_vals, probes, bus_inputs, patch_entries, probe_patches = _extract_osl_stage_params(
-            st['osl_node'], st['prog'], bus_lookup
-        )
+        if st.get('osl_node'):
+            param_vals, probes, bus_inputs, patch_entries, probe_patches = _extract_osl_stage_params(
+                st['osl_node'], st['prog'], bus_lookup
+            )
+        else:
+            prog = st['prog']
+            param_vals = [list(p.default_rgb) for p in prog.params]
+            probes = []
+            bus_inputs = []
+            patch_entries = []
+            probe_patches = []
+            slot_by_name = {p.name: p.slot for p in prog.params}
+            for pname, prod_node, prod_out in st.get('synthetic_bus_links', ()):
+                pslot = slot_by_name.get(pname)
+                key = (prod_node, prod_out)
+                if pslot is not None and key in bus_lookup and len(bus_inputs) < 4:
+                    bus_inputs.append((pslot, bus_lookup[key]))
+            for pname, src_node, src_attr, dflt in st.get('synthetic_param_links', ()):
+                pslot = slot_by_name.get(pname)
+                if pslot is not None:
+                    reader = _compile_om_reader(src_node, src_attr, True, (dflt, dflt, dflt))
+                    v3 = _eval_compiled_reader(reader)
+                    param_vals[pslot] = [v3[0], v3[1], v3[2]]
+                    patch_entries.append((pslot, reader))
         # Pack up to 2 bus outputs (must occupy consecutive bus slots busSlot0 and busSlot0+1)
         bus_items = sorted(st['bus_outputs'].values(), key=lambda x: x[0])
         r_bus0, r_bus1, bus_slot0 = 255, 255, 0
@@ -1123,12 +1378,13 @@ def extract_osl_chain(root_shader):
     return {
         'base_shader': base_node,
         'stages': final_stages,
+        'binding_flags': int(binding_flags),
         'signature': tuple(sig_parts),
         '_switch_checks': tuple(compiled_switches),
     }
 
 
-def fast_patch_osl_chain(osl_chain):
+def fast_patch_osl_chain(osl_chain, eval_memo=None):
     """Sub-millisecond in-place parameter/probe/overlay refresh for an already extracted OSL chain.
 
     Returns True if the shader graph topology & switch states are unchanged and all live values
@@ -1136,8 +1392,18 @@ def fast_patch_osl_chain(osl_chain):
     toggled (e.g. BrushEnabled / HatchEnabled / ShadowEnabled / HighlightEnabled / Inspect)
     so the caller falls back to full `extract_osl_chain()`.
     """
+    global _EVAL_STATIC_MEMO
     if not osl_chain or cmds is None:
         return False
+    prev_memo = _EVAL_STATIC_MEMO
+    _EVAL_STATIC_MEMO = eval_memo if eval_memo is not None else {}
+    try:
+        return _fast_patch_osl_chain_impl(osl_chain)
+    finally:
+        _EVAL_STATIC_MEMO = prev_memo
+
+
+def _fast_patch_osl_chain_impl(osl_chain):
     switches = osl_chain.get('_switch_checks')
     if switches is None:
         return False
@@ -1161,8 +1427,20 @@ def fast_patch_osl_chain(osl_chain):
             return False
         if sw_kind == 'gt_half' and cur_v <= 0.5:
             return False
+        if sw_kind == 'ge_half' and cur_v < 0.5:
+            return False
+        if sw_kind == 'lt_half' and cur_v >= 0.5:
+            return False
+        if sw_kind == 'le_one' and int(round(cur_v)) > 1:
+            return False
+        if sw_kind == 'gt_one' and int(round(cur_v)) <= 1:
+            return False
+        if sw_kind == 'gt_zero' and cur_v <= 0.0:
+            return False
+        if sw_kind == 'le_zero' and cur_v > 0.0:
+            return False
 
-    sig_parts = [osl_chain.get('base_shader') or '']
+    sig_parts = [osl_chain.get('base_shader') or '', int(osl_chain.get('binding_flags', 0))]
     for st in osl_chain.get('stages') or ():
         prog = st['prog']
         pvals = [list(p.default_rgb) for p in prog.params]
@@ -1309,7 +1587,8 @@ def pack_osl_scene_buffers(bindings_list, jit_id_map=None):
             stage_count += 1
             b_stage_count += 1
 
-        binding_chunks.append(_FMT_BINDING.pack(b_stage_start, b_stage_count, 0, 0))
+        b_flags = int(chain.get('binding_flags', 0)) & 0xFFFFFFFF
+        binding_chunks.append(_FMT_BINDING.pack(b_stage_start, b_stage_count, b_flags, 0))
         binding_count += 1
 
     return {

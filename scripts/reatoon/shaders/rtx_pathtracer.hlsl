@@ -1712,6 +1712,7 @@ struct EvalMat {
     float sssAniso;
     bool thinWalled;
     bool unlit;
+    bool skipDirectShadow;
 };
 
 float3 applyMayaBlend(float3 baseCol, float3 topCol, float alpha, uint mode) {
@@ -2026,6 +2027,7 @@ EvalMat evaluateMaterial(
         em.emission *= sampleMatTex(m.emissionTexIdx, baseUv).rgb;
     }
     em.unlit = ((m.flags & 8u) != 0u) || (m.baseWeight <= 1e-4f && sW <= 1e-4f && met <= 1e-4f && em.coatWeight <= 1e-4f && em.transmission <= 1e-4f && rawSssW <= 1e-4f);
+    em.skipDirectShadow = false;
     if (!graphEmits && em.unlit && m.projLayerCount > 0u && m.emissionTexIdx < 0 && m.emissionWeight > 0.0f) {
         em.emission *= bColClamped;
     }
@@ -2885,7 +2887,7 @@ void evalAnalyticalLightsSplit(
                 float3 fS = specT * sScale;
                 if (luminance(fD + fS) <= 1e-7f) continue;
                 float3 vis = float3(1.0f, 1.0f, 1.0f);
-                if ((lt.flags & 8u) != 0u) {
+                if (!em.skipDirectShadow && (lt.flags & 8u) != 0u) {
                     vis = traceShadowTransmittanceRGB(shadowOrig, mlL, mlDist);
                     vis = lerp(float3(1.0f, 1.0f, 1.0f), vis, saturate(lt.shadowDensity));
                 }
@@ -3041,7 +3043,7 @@ void evalAnalyticalLightsSplit(
         if (luminance(fD + fS) <= 1e-7f) continue;
 
         float3 vis = float3(1.0f, 1.0f, 1.0f);
-        if ((lt.flags & 8u) != 0u) {
+        if (!em.skipDirectShadow && (lt.flags & 8u) != 0u) {
             vis = traceShadowTransmittanceRGB(shadowOrig, L, dist);
             vis = lerp(float3(1.0f, 1.0f, 1.0f), vis, saturate(lt.shadowDensity));
         }
@@ -5203,7 +5205,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 if (oBase.a >= 0.0f) {
                     float4 oNR = gOslNormRough[tid.xy];
                     float4 oEM = gOslEmitMetal[tid.xy];
-                    float litScale = saturate(oBase.a);
+                    bool oslSkipShadow = (oBase.a >= 1.5f);
+                    float litScale = saturate(oslSkipShadow ? (oBase.a - 2.0f) : oBase.a);
+                    em.skipDirectShadow = oslSkipShadow;
                     em.baseCol = oBase.rgb;
                     em.metalness = saturate(oEM.a);
                     em.diffAlbedo = em.baseCol * mat.baseWeight * litScale;
@@ -5419,7 +5423,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     float3 fS = specT * gSkySpecScale;
                     if (luminance(fD + fS) > 1e-7f) {
                         bool skyCastShd = ((gSkyCameraVis & 2u) != 0u);
-                        float3 vis = skyCastShd ? traceShadowTransmittanceRGB(shadowOrig, Lsky, 1e15f) : float3(1.0f, 1.0f, 1.0f);
+                        float3 vis = (skyCastShd && !em.skipDirectShadow) ? traceShadowTransmittanceRGB(shadowOrig, Lsky, 1e15f) : float3(1.0f, 1.0f, 1.0f);
                         if (any(vis > 0.0f)) {
                             float w = skyCastShd ? misWeight(skyPdf, bsdfPdf) : 1.0f;
                             float3 skyScale = throughput * skyRad * vis * (ndotl * w / skyPdf);

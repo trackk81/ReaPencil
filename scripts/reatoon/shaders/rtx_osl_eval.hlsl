@@ -973,7 +973,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     float3 bus0 = float3(0, 0, 0), bus1 = float3(0, 0, 0), bus2 = float3(0, 0, 0), bus3 = float3(0, 0, 0);
 
     RtxOslBinding bind = gOslBindings[mat.oslBindingIdx];
-    uint nStages = min(bind.stageCount, 6u);
+    uint nStages = min(bind.stageCount, 8u);
 
     [loop]
     for (uint si = 0u; si < nStages; ++si) {
@@ -1078,16 +1078,18 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
         }
     }
 
+    bool skipShadow = ((bind.flags & 1u) != 0u);
     // Temporal running-mean refinement across static progressive samples 0..7
     // (smooths AO/Curvature probes & sub-pixel AA, then rtx_engine.cpp skips oslPso at 0.00ms for samples >= 8!)
     if (sampleNum > 0u && !fastInteractive) {
         float4 prevBase = gOslOutBaseLit[tid.xy];
         float4 prevNR = gOslOutNormRough[tid.xy];
         if (prevBase.a >= 0.0f && dot(prevNR.xyz, curNormal) > 0.5f) {
+            float prevLitScale = (prevBase.a >= 1.5f) ? (prevBase.a - 2.0f) : prevBase.a;
             float4 prevEM = gOslOutEmitMetal[tid.xy];
             float w = 1.0f / (float)(sampleNum + 1u);
             curBase = lerp(prevBase.rgb, curBase, w);
-            curLitScale = lerp(prevBase.a, curLitScale, w);
+            curLitScale = lerp(prevLitScale, curLitScale, w);
             float3 blendN = lerp(prevNR.xyz, curNormal, w);
             curNormal = (dot(blendN, blendN) > 1e-4f) ? normalize(blendN) : curNormal;
             curRough = lerp(prevNR.a, curRough, w);
@@ -1096,7 +1098,8 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
         }
     }
 
-    gOslOutBaseLit[tid.xy] = float4(curBase, curLitScale);
+    float packedLitScale = skipShadow ? (curLitScale + 2.0f) : curLitScale;
+    gOslOutBaseLit[tid.xy] = float4(curBase, packedLitScale);
     gOslOutNormRough[tid.xy] = float4(curNormal, curRough);
     gOslOutEmitMetal[tid.xy] = float4(curEmit, curMetal);
 }
