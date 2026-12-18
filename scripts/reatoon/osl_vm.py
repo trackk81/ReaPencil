@@ -798,7 +798,14 @@ def compile_oso_to_vm(oso_text: str, code_hash: str = "") -> CompiledOslProgram:
             elif op == "compassign" and len(args) >= 3:
                 _emit(OP_COMPASSIGN, d_reg, d_fn(args[2]), _op_of(args[1]))
             elif op in ("point", "vector", "normal", "color") and len(args) >= 4:
-                _emit(OP_MAKE_VEC3, d_reg, d_fn(args[1]), d_fn(args[2]), d_fn(args[3]))
+                if len(args) >= 5 and symbols.get(args[1]) and symbols[args[1]].vtype == "string":
+                    _emit(OP_MAKE_VEC3, d_reg, d_fn(args[2]), d_fn(args[3]), d_fn(args[4]))
+                    fsp = SPACE_IDS.get(_str_val(args[1]), 0)
+                    if fsp != 0:
+                        t_op = OP_TRANSFORM_N if op == "normal" else OP_TRANSFORM_V
+                        _emit(t_op, d_reg, d_reg, sub_op=(fsp << 4) | 0)
+                else:
+                    _emit(OP_MAKE_VEC3, d_reg, d_fn(args[1]), d_fn(args[2]), d_fn(args[3]))
             elif op in ("transform", "transformv", "transformn") and len(args) >= 4:
                 fsp = SPACE_IDS.get(_str_val(args[1]), 0)
                 tsp = SPACE_IDS.get(_str_val(args[2]), 0)
@@ -909,9 +916,13 @@ def compile_oso_to_vm(oso_text: str, code_hash: str = "") -> CompiledOslProgram:
             if len(args) == 2:
                 _emit(OP_ASSIGN, dst, _op_of(args[1]), sub_op=1)
             elif len(args) >= 4:
-                # 4-arg form may have leading space string e.g. point "object" x y z
-                if symbols.get(args[1]) and symbols[args[1]].vtype == "string":
+                # 5-arg form has leading coordinate space string: e.g. point dst "camera" 0 0 0
+                if len(args) >= 5 and symbols.get(args[1]) and symbols[args[1]].vtype == "string":
                     _emit(OP_MAKE_VEC3, dst, _op_of(args[2]), _op_of(args[3]), _op_of(args[4]))
+                    fsp = SPACE_IDS.get(_str_val(args[1]), 0)
+                    if fsp != 0 and op != "color":
+                        t_op = OP_TRANSFORM_P if op == "point" else (OP_TRANSFORM_N if op == "normal" else OP_TRANSFORM_V)
+                        _emit(t_op, dst, dst, sub_op=(fsp << 4) | 0)
                 else:
                     _emit(OP_MAKE_VEC3, dst, _op_of(args[1]), _op_of(args[2]), _op_of(args[3]))
             _emit_derivs(op, args)
@@ -1290,9 +1301,32 @@ def eval_program_cpu(
         elif op == OP_BITXOR:
             f = float(int(va[0]) ^ int(vb[0]))
             regs[dst] = [f, f, f]
-        elif op in (OP_TRANSFORM_P, OP_TRANSFORM_V, OP_TRANSFORM_N):
-            # Identity in unit-space CPU reference test
+        elif op == OP_TRANSFORM_P:
+            fsp = (sub >> 4) & 0xF
+            tsp = sub & 0xF
+            cam_pos = g_vals.get("cam_pos", (0.0, 0.0, 0.0))
+            wx, wy, wz = va[0], va[1], va[2]
+            if fsp == 2:
+                wx, wy, wz = cam_pos[0] + wx, cam_pos[1] + wy, cam_pos[2] - wz
+            if tsp == 2:
+                wx, wy, wz = wx - cam_pos[0], wy - cam_pos[1], -(wz - cam_pos[2])
+            regs[dst] = [wx, wy, wz]
+        elif op in (OP_TRANSFORM_V, OP_TRANSFORM_N):
             regs[dst] = [va[0], va[1], va[2]]
+        elif op == OP_TEXTURE:
+            tid = int(round(va[0]))
+            sample_fn = g_vals.get("sample_tex")
+            if tid >= 0 and callable(sample_fn):
+                tu = vb[0]
+                tv = (1.0 - vc[0]) if sub in (0, 1) else vc[0]
+                s4 = sample_fn(tid, tu, tv)
+                if sub in (1, 3):
+                    a_v = float(s4[3]) if len(s4) >= 4 else float(s4[0])
+                    regs[dst] = [a_v, a_v, a_v]
+                else:
+                    regs[dst] = [float(s4[0]), float(s4[1]), float(s4[2])]
+            else:
+                regs[dst] = [0.0, 0.0, 0.0]
         elif op == OP_CELLNOISE:
             dim = sub & 3
             is_col = bool((sub >> 2) & 1)

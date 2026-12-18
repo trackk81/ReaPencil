@@ -4646,13 +4646,19 @@ struct RtxEngine::Impl {
         rBindless.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
         rBindless.OffsetInDescriptorsFromTableStart = 0;
 
-        D3D12_DESCRIPTOR_RANGE1 rLightLink = {};
-        rLightLink.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        rLightLink.NumDescriptors = 13; // t9=gLightLinkMasks .. t18=gPrevInstanceWorld, t19..t21=gOsl*
-        rLightLink.BaseShaderRegister = 9;
-        rLightLink.RegisterSpace = 0;
-        rLightLink.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
-        rLightLink.OffsetInDescriptorsFromTableStart = 0;
+        D3D12_DESCRIPTOR_RANGE1 rLightLink[2] = {};
+        rLightLink[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        rLightLink[0].NumDescriptors = 13; // t9=gLightLinkMasks .. t18=gPrevInstanceWorld, t19..t21=gOsl*
+        rLightLink[0].BaseShaderRegister = 9;
+        rLightLink[0].RegisterSpace = 0;
+        rLightLink[0].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+        rLightLink[0].OffsetInDescriptorsFromTableStart = 0;
+        rLightLink[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        rLightLink[1].NumDescriptors = 8; // t27..t34 = gOslInstrs..gObjToWorld (unified opacity/graph VM!)
+        rLightLink[1].BaseShaderRegister = 27;
+        rLightLink[1].RegisterSpace = 0;
+        rLightLink[1].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+        rLightLink[1].OffsetInDescriptorsFromTableStart = kDescOslInstrs - kDescLightLinkMasks;
 
         D3D12_ROOT_PARAMETER1 ptParams[13] = {};
         ptParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -4676,8 +4682,8 @@ struct RtxEngine::Impl {
         ptParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
         ptParams[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        ptParams[4].DescriptorTable.NumDescriptorRanges = 1;
-        ptParams[4].DescriptorTable.pDescriptorRanges = &rLightLink;
+        ptParams[4].DescriptorTable.NumDescriptorRanges = 2;
+        ptParams[4].DescriptorTable.pDescriptorRanges = rLightLink;
         ptParams[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
         D3D12_STATIC_SAMPLER_DESC samps[2] = {};

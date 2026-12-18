@@ -11,6 +11,7 @@ import os
 import struct
 
 from . import osl_vm
+from . import shader_graph_compiler as _sgc
 
 try:
     import maya.cmds as cmds
@@ -240,11 +241,49 @@ def eval_static_value(node, attr, default=(0.0, 0.0, 0.0), depth=0):
     return res
 
 
+_SHADING_TIME_NODE_SET = frozenset((
+    'aiOslShader', 'aiAmbientOcclusion', 'aiCurvature', 'file', 'aiImage',
+    'aiNoise', 'aiCellNoise', 'aiTriplanar', 'aiFacingRatio', 'samplerInfo',
+    'ramp', 'aiRampRgb', 'aiRampFloat', 'fractal', 'noise',
+    'aiRange', 'aiColorCorrect', 'aiClamp', 'aiLayerRgba', 'aiComposite',
+    'aiPow', 'aiAbs', 'aiMin', 'aiMax', 'aiShuffle', 'aiRgbToFloat',
+    'aiFloatToRgba', 'aiComplement', 'projection', 'layeredTexture',
+    'remapValue', 'remapColor', 'remapHsv', 'setRange', 'clamp', 'reverse',
+    'blendColors', 'gammaCorrect', 'luminance', 'floatMath', 'colorMath',
+))
+
+
+def _has_shading_time_upstream(node, depth=0):
+    """Return True if `node` or any upstream input node (up to depth 6) is a shading-time node."""
+    if not node or depth > 6 or cmds is None:
+        return False
+    nt = _node_type(node)
+    if nt in _SHADING_TIME_NODE_SET:
+        return True
+    try:
+        srcs = cmds.listConnections(node, s=True, d=False) or []
+    except Exception:
+        return False
+    seen = set()
+    for sn in srcs:
+        if not sn or sn in seen or sn == node:
+            continue
+        seen.add(sn)
+        snt = _node_type(sn)
+        if snt in ('defaultColorMgtGlobals', 'colorManagementGlobals', 'place2dTexture', 'place3dTexture', 'time', 'nodeGraphEditorInfo'):
+            continue
+        if snt in _SHADING_TIME_NODE_SET:
+            return True
+        if depth < 6 and _has_shading_time_upstream(sn, depth + 1):
+            return True
+    return False
+
+
 def _eval_static_value_uncached(node, attr, default, depth):
     src_node, src_attr, src_plug = _src_plug(node, attr)
     if not src_node:
         # Check child component connections (e.g. .X/.Y/.Z or .R/.G/.B)
-        sub_sets = (('R', 'G', 'B'), ('X', 'Y', 'Z'))
+        sub_sets = (('R', 'G', 'B'), ('r', 'g', 'b'), ('X', 'Y', 'Z'))
         for comps in sub_sets:
             c0 = f'{node}.{attr}{comps[0]}'
             if cmds.objExists(c0):
@@ -266,9 +305,7 @@ def _eval_static_value_uncached(node, attr, default, depth):
 
     nt = _node_type(src_node)
     # Shading-time nodes cannot be folded statically
-    if nt in ('aiOslShader', 'aiAmbientOcclusion', 'aiCurvature', 'file', 'aiImage',
-              'aiNoise', 'aiCellNoise', 'aiTriplanar', 'aiFacingRatio', 'samplerInfo',
-              'ramp', 'aiRampRgb', 'aiRampFloat', 'fractal', 'noise'):
+    if nt in _SHADING_TIME_NODE_SET:
         return False, default
 
     # Arnold utility nodes that Maya DG does NOT evaluate itself:
@@ -340,8 +377,10 @@ def _eval_static_value_uncached(node, attr, default, depth):
         ch = _extract_channel(vc, src_attr)
         return True, (ch, ch, ch) if isinstance(ch, float) else ch
 
-    # Native Maya DG nodes (vectorProduct, multiplyDivide, plusMinusAverage, transform, blendColors, etc.)
-    # Maya computes their exact live value via cmds.getAttr(src_plug)!
+    # Native Maya DG nodes (vectorProduct, multiplyDivide, plusMinusAverage, transform, etc.)
+    # Only fold statically if NO shading-time node (e.g. aiOslShader, file, aiRange) feeds them!
+    if _has_shading_time_upstream(src_node):
+        return False, default
     try:
         raw = cmds.getAttr(src_plug)
         if isinstance(raw, (list, tuple)) and len(raw) == 1 and isinstance(raw[0], (list, tuple)):
@@ -776,6 +815,8 @@ def _compile_probe_patch(probe_node, target_param_slot):
 
 def _eval_compiled_probe(compiled):
     ptype = compiled[0]
+    if ptype == 'static':
+        return compiled[1]
     slot = compiled[1]
     if ptype == 0:
         _, _, r_samp, r_spr, r_fall, r_near, r_far, r_inv, r_self, r_w, r_b, r_n = compiled
@@ -867,8 +908,8 @@ def _eval_compiled_overlay(compiled):
     return 1, (c3[0], c3[1], c3[2], 1.0), (0.0, 0.0, 0.0, 0.0)
 
 
-def _extract_osl_stage_params(osl_node, prog, bus_lookup):
-    """Read all input params, connected AO/Curvature probes, and inter-stage bus links for one `aiOslShader`.
+def _extract_osl_stage_params(osl_node, prog, bus_lookup, tex_uploader=None):
+    """Read all input params, connected AO/Curvature/Texture/Triplanar probes, and inter-stage bus links for one `aiOslShader`.
 
     Also returns pre-compiled OpenMaya MPlug `_patch_entries` + `_probe_patches` for <0.2ms live slider patching!
     """
@@ -895,13 +936,26 @@ def _extract_osl_stage_params(osl_node, prog, bus_lookup):
                     if cp is not None:
                         probe_patches.append(cp)
                     continue
-            # 2. Connected output from an earlier OSL stage (inter-stage bus, e.g. BrushNormal -> PaintedNormal)?
+            # 2. Connected output from an earlier OSL stage or compiled graph pre-stage (inter-stage bus)?
+            if (osl_node, maya_attr) in bus_lookup:
+                if len(bus_inputs) < 4:
+                    bus_inputs.append((p.slot, bus_lookup[(osl_node, maya_attr)]))
+                continue
             osl_src, osl_out = _unwrap_osl_source_plug(osl_node, maya_attr)
             if osl_src and (osl_src, osl_out) in bus_lookup:
                 if len(bus_inputs) < 4:
                     bus_inputs.append((p.slot, bus_lookup[(osl_src, osl_out)]))
                 continue
-            # 3. Connected static/DG utility node (vectorProduct, condition, aiMultiply, light matrix, etc.)?
+            # 3. Direct 2D texture (`file`/`aiImage`), `aiRange(file|aiImage)`, or `aiTriplanar(aiImage|file)` probe?
+            if tex_uploader is not None and len(probes) < 6:
+                tpr = _sgc.extract_direct_texture_probe(
+                    sn, sa, p.slot, _node_type, _src_plug, _get_float_raw, _get_vec3_raw, tex_uploader
+                )
+                if tpr is not None:
+                    probes.append(tpr)
+                    probe_patches.append(('static', tpr))
+                    continue
+            # 4. Connected static/DG utility node (vectorProduct, condition, aiMultiply, light matrix, etc.)?
             ok, val3 = eval_static_value(osl_node, maya_attr, p.default_rgb)
             if ok:
                 param_vals[p.slot] = [val3[0], val3[1], val3[2]]
@@ -1065,15 +1119,16 @@ def _append_overlay_specs(raw_stages, overlays_top_down):
         })
 
 
-def extract_osl_chain(root_shader):
-    """Analyze a Maya shader graph rooted at `root_shader` for general GPU OSL execution.
+def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None):
+    """Analyze a Maya shader graph rooted at `root_shader` for unified GPU OSL/Graph execution.
 
     Returns None if the active (unwrapped) shader chain does not use any `aiOslShader`.
     Otherwise returns a dict:
       {
         'base_shader': str,        # resolved underlying aiStandardSurface (or aiOslShader)
         'stages': [ ... ],         # ordered bottom-to-top list of stage dicts (max 8)
-        'binding_flags': int,      # bit 0 = skipDirectShadow (e.g. aiBrushUnifiedShadow)
+        'binding_flags': int,      # bit 0 = skipDirectShadow, bit 1 = hasOslOpacity
+        'opacity_stage_idx': int,  # stage index (0..7) for mode==3 opacity cutout stage
         'signature': tuple,        # hashable change-detection key
       }
     """
@@ -1182,10 +1237,12 @@ def extract_osl_chain(root_shader):
                     ),
                 })
 
-    # Inspect the base shader (`cur`) for direct or channel-connected `aiOslShader`
+    # Inspect the base shader (`cur`) for direct or channel-connected `aiOslShader` (+ post-OSL channels + opacity cutout!)
     base_node = cur
     base_nt = _node_type(base_node) if base_node else ''
     base_stage_spec = None
+    post_channel_stage_spec = None
+    opacity_stage_spec = None
 
     if base_nt == 'aiOslShader':
         prog = _resolve_osl_source_from_node(base_node)
@@ -1207,13 +1264,15 @@ def extract_osl_chain(root_shader):
             }
     elif base_nt == 'aiStandardSurface':
         chan_map = {}  # channel -> (osl_node, out_name)
-        for ch_key, attr_name in (
-            ('base', 'baseColor'),
-            ('norm', 'normalCamera'),
-            ('rough', 'specularRoughness'),
-            ('metal', 'metalness'),
-            ('emit', 'emissionColor'),
-        ):
+        post_chan_plugs = []  # (ch_key, base_node, attr_name, default_rgb) for post-OSL utility graphs (e.g. multiplyDivide(OSL) -> emissionColor)
+        _CHAN_DEFS = (
+            ('base', 'baseColor', (0.8, 0.8, 0.8)),
+            ('norm', 'normalCamera', (0.0, 0.0, 1.0)),
+            ('rough', 'specularRoughness', (0.2, 0.2, 0.2)),
+            ('metal', 'metalness', (0.0, 0.0, 0.0)),
+            ('emit', 'emissionColor', (0.0, 0.0, 0.0)),
+        )
+        for ch_key, attr_name, dflt_rgb in _CHAN_DEFS:
             onode, oattr = _unwrap_osl_source_plug(base_node, attr_name)
             if onode:
                 chan_map[ch_key] = (onode, oattr)
@@ -1240,17 +1299,216 @@ def extract_osl_chain(root_shader):
                     'flags': 1,  # bit0: normal is world-space
                     'bus_outputs': {},
                 }
+                # Check remaining channels for post-OSL or dynamic shading-time graphs (e.g. Violet_Shadow_Bitumen multiplyDivide -> emissionColor!)
+                for ch_key, attr_name, dflt_rgb in _CHAN_DEFS:
+                    if ch_key == 'norm':
+                        continue
+                    if ch_key in chan_map and chan_map[ch_key][0] == primary_osl:
+                        continue
+                    sn_c, _, _ = _src_plug(base_node, attr_name)
+                    if sn_c and _has_shading_time_upstream(sn_c):
+                        post_chan_plugs.append((ch_key, base_node, attr_name, dflt_rgb))
+                if post_chan_plugs:
+                    compiled_post = _sgc.compile_maya_graph_to_vm(
+                        post_chan_plugs,
+                        node_type_fn=_node_type,
+                        src_plug_fn=_src_plug,
+                        get_float_fn=_get_float_raw,
+                        get_vec3_fn=_get_vec3_raw,
+                        eval_static_fn=eval_static_value,
+                        compile_reader_fn=_compile_om_reader,
+                        extract_probe_fn=_extract_probe_node,
+                        compile_probe_patch_fn=_compile_probe_patch,
+                        tex_uploader=tex_uploader,
+                        ramp_uploader=ramp_uploader,
+                        shader_name='UnifiedPostChannelGraph',
+                    )
+                    if compiled_post is not None:
+                        p_prog = compiled_post['prog']
+                        def _post_reg(k):
+                            return _find_output_reg(p_prog, k) if k in p_prog.output_regs else 255
+                        post_channel_stage_spec = {
+                            'osl_node': None,
+                            'prog': p_prog,
+                            'mode': 0,
+                            'out_base': _post_reg('base'),
+                            'out_norm': 255,
+                            'out_rough': _post_reg('rough'),
+                            'out_metal': _post_reg('metal'),
+                            'out_mix_emit': _post_reg('emit'),
+                            'overlay_color': (0.0, 0.0, 0.0, 0.0),
+                            'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
+                            'flags': 1,
+                            'bus_outputs': {},
+                            'precompiled_graph': compiled_post,
+                        }
+        # Unified opacity cutout inspection: handles BOTH aiOslShader on opacity (e.g. Aozora_LeafBreak)
+        # AND arbitrary Maya/Arnold shading graphs on opacity (e.g. aiRange(file.outAlpha) on OSL materials)!
+        op_osl, op_osl_out = _unwrap_osl_source_plug(base_node, 'opacity')
+        if not op_osl:
+            op_osl, op_osl_out = _unwrap_osl_source_plug(base_node, 'opacityR')
+        if op_osl:
+            op_prog = _resolve_osl_source_from_node(op_osl)
+            if op_prog is not None:
+                r_op = _find_output_reg(op_prog, op_osl_out)
+                if r_op < 96:
+                    opacity_stage_spec = {
+                        'osl_node': op_osl,
+                        'prog': op_prog,
+                        'mode': 3,  # unified opacity cutout stage
+                        'out_base': 255, 'out_norm': 255, 'out_rough': 255, 'out_metal': 255,
+                        'out_mix_emit': r_op,
+                        'overlay_color': (0.0, 0.0, 0.0, 0.0),
+                        'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
+                        'flags': (2 if _stage_out_reg_is_color(op_prog, op_osl_out) else 0),
+                        'bus_outputs': {},
+                    }
+        elif (base_stage_spec is not None or overlays_top_down or paint_overlays_top_down or unified_stages) and tex_uploader is not None:
+            op_src, op_attr, _ = _src_plug(base_node, 'opacity', 'opacityR')
+            if op_src and _has_shading_time_upstream(op_src):
+                # Fast direct probe path (`file`/`aiImage`/`aiRange(file)`/`aiTriplanar(aiImage)`) -> 1-instruction stage
+                # that also enables hardware shadow-ray cutout (`evalOslOpacityProbeFast`)!
+                direct_op_pr = _sgc.extract_direct_texture_probe(
+                    op_src, op_attr, 0, _node_type, _src_plug, _get_float_raw, _get_vec3_raw, tex_uploader
+                )
+                if direct_op_pr is not None:
+                    vb = _sgc.VmGraphBuilder(shader_name='UnifiedProbeOpacity')
+                    p0 = vb.add_param('Mask', 'color', (1.0, 1.0, 1.0))
+                    r0 = vb.alloc_reg()
+                    vb.emit(osl_vm.OP_ASSIGN, r0, p0, sub_op=1)
+                    vb.output_regs['Opacity'] = (r0, 'color')
+                    op_prog = vb.finalize()
+                    opacity_stage_spec = {
+                        'osl_node': None,
+                        'prog': op_prog,
+                        'mode': 3,
+                        'out_base': 255, 'out_norm': 255, 'out_rough': 255, 'out_metal': 255,
+                        'out_mix_emit': r0,
+                        'overlay_color': (0.0, 0.0, 0.0, 0.0),
+                        'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
+                        'flags': 2,
+                        'bus_outputs': {},
+                        'precompiled_graph': {
+                            'prog': op_prog,
+                            'param_vals': ((1.0, 1.0, 1.0),),
+                            'probes': (direct_op_pr,),
+                            'patch_entries': (),
+                            'probe_patches': (('static', direct_op_pr),),
+                            'osl_deps': (),
+                        },
+                    }
+                else:
+                    compiled_op = _sgc.compile_maya_graph_to_vm(
+                        [('Opacity', base_node, 'opacity', (1.0, 1.0, 1.0))],
+                        node_type_fn=_node_type,
+                        src_plug_fn=_src_plug,
+                        get_float_fn=_get_float_raw,
+                        get_vec3_fn=_get_vec3_raw,
+                        eval_static_fn=eval_static_value,
+                        compile_reader_fn=_compile_om_reader,
+                        extract_probe_fn=_extract_probe_node,
+                        compile_probe_patch_fn=_compile_probe_patch,
+                        tex_uploader=tex_uploader,
+                        ramp_uploader=ramp_uploader,
+                        shader_name='UnifiedOpacityGraph',
+                    )
+                    if compiled_op is not None:
+                        op_prog = compiled_op['prog']
+                        r_op = _find_output_reg(op_prog, 'Opacity')
+                        if r_op < 96:
+                            opacity_stage_spec = {
+                                'osl_node': None,
+                                'prog': op_prog,
+                                'mode': 3,
+                                'out_base': 255, 'out_norm': 255, 'out_rough': 255, 'out_metal': 255,
+                                'out_mix_emit': r_op,
+                                'overlay_color': (0.0, 0.0, 0.0, 0.0),
+                                'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
+                                'flags': 2,
+                                'bus_outputs': {},
+                                'precompiled_graph': compiled_op,
+                            }
 
-    if base_stage_spec is None and not overlays_top_down and not paint_overlays_top_down and not unified_stages:
+    if base_stage_spec is None and opacity_stage_spec is None and not overlays_top_down and not paint_overlays_top_down and not unified_stages:
         return None
 
-    # Build ordered bottom-to-top stage list: base -> paint overlays -> unified shadow -> outer overlays
+    # Build ordered bottom-to-top stage list: base -> post-channel -> paint overlays -> unified shadow -> outer overlays -> opacity
     raw_stages = []
     if base_stage_spec is not None:
         raw_stages.append(base_stage_spec)
+    if post_channel_stage_spec is not None:
+        raw_stages.append(post_channel_stage_spec)
     _append_overlay_specs(raw_stages, paint_overlays_top_down)
     raw_stages.extend(unified_stages)
     _append_overlay_specs(raw_stages, overlays_top_down)
+
+    # General unified graph pre-stage discovery: if ANY OSL stage has an input parameter driven by
+    # a complex shading-time Maya/Arnold DAG (not AO/Curvature, not static, not direct tex/triplanar probe,
+    # not an earlier OSL stage), compile that upstream DAG into a pre-stage feeding the OSL param via bus!
+    if tex_uploader is not None and len(raw_stages) < 7:
+        existing_osl_nodes = {st.get('osl_node') for st in raw_stages if st.get('osl_node')}
+        pre_plugs = []  # (out_name, osl_node, maya_attr, default_rgb)
+        for st in raw_stages:
+            onode = st.get('osl_node')
+            if not onode:
+                continue
+            for p in st['prog'].params:
+                ma = _match_maya_osl_attr(onode, p.name)
+                if not ma:
+                    continue
+                sn, sa, _ = _src_plug(onode, ma)
+                if not sn:
+                    continue
+                nt = _node_type(sn)
+                if nt in _AO_NODE_TYPES or nt in _CURV_NODE_TYPES:
+                    continue
+                u_osl, _ = _unwrap_osl_source_plug(onode, ma)
+                if u_osl and u_osl in existing_osl_nodes:
+                    continue
+                if _sgc.extract_direct_texture_probe(sn, sa, p.slot, _node_type, _src_plug, _get_float_raw, _get_vec3_raw, tex_uploader) is not None:
+                    continue
+                ok_st, _ = eval_static_value(onode, ma, p.default_rgb)
+                if ok_st:
+                    continue
+                if nt in _sgc._SHADING_TIME_NODE_TYPES and len(pre_plugs) < 2:
+                    pre_plugs.append((f'Pre_{len(pre_plugs)}', onode, ma, p.default_rgb))
+        if pre_plugs:
+            compiled_pre = _sgc.compile_maya_graph_to_vm(
+                pre_plugs,
+                node_type_fn=_node_type,
+                src_plug_fn=_src_plug,
+                get_float_fn=_get_float_raw,
+                get_vec3_fn=_get_vec3_raw,
+                eval_static_fn=eval_static_value,
+                compile_reader_fn=_compile_om_reader,
+                extract_probe_fn=_extract_probe_node,
+                compile_probe_patch_fn=_compile_probe_patch,
+                tex_uploader=tex_uploader,
+                ramp_uploader=ramp_uploader,
+                shader_name='UnifiedInputGraph',
+            )
+            if compiled_pre is not None:
+                raw_stages.insert(0, {
+                    'osl_node': None,
+                    'prog': compiled_pre['prog'],
+                    'mode': 1,  # no-op bus producer (out_mix_emit=255)
+                    'out_base': 255, 'out_norm': 255, 'out_rough': 255, 'out_metal': 255,
+                    'out_mix_emit': 255,
+                    'overlay_color': (0.0, 0.0, 0.0, 0.0),
+                    'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
+                    'flags': 0,
+                    'bus_outputs': {},
+                    'precompiled_graph': compiled_pre,
+                    'pre_plug_targets': [(out_name, onode, ma) for out_name, onode, ma, _ in pre_plugs],
+                })
+
+    opacity_stage_idx = 0
+    if opacity_stage_spec is not None:
+        if len(raw_stages) >= 8:
+            raw_stages = raw_stages[:7]
+        opacity_stage_idx = len(raw_stages)
+        raw_stages.append(opacity_stage_spec)
+        binding_flags |= 2  # bit 1: hasOslOpacity (stage index stored in RtxOslBinding.pad)
 
     if not raw_stages:
         return None
@@ -1259,14 +1517,24 @@ def extract_osl_chain(root_shader):
     raw_stages = raw_stages[:8]
 
     # Discover inter-stage OSL-to-OSL bus dependencies (e.g. BS_Dabs.BrushNormal -> BS_Lines.PaintedNormal,
-    # or BS_UnifiedEdge.Coverage / BS_UnifiedStrokes.Coverage -> BSUnifiedFillMix / BSUnifiedLineMix)
+    # BS_UnifiedEdge.Coverage / BS_UnifiedStrokes.Coverage -> BSUnifiedFillMix / BSUnifiedLineMix,
+    # or UnifiedInputGraph pre-stage -> OSL input parameters)
     stage_by_node = {}
     for si, st in enumerate(raw_stages):
         if st.get('osl_node'):
             stage_by_node[st['osl_node']] = si
 
-    bus_lookup = {}  # (producer_osl_node, out_param_name) -> bus_slot (0..3)
+    bus_lookup = {}  # (producer_osl_node, out_param_name) OR (consumer_osl_node, maya_attr) -> bus_slot (0..3)
     next_bus_slot = 0
+
+    for st in raw_stages:
+        for out_name, dst_osl, dst_ma in st.get('pre_plug_targets', ()):
+            if next_bus_slot < 4 and len(st['bus_outputs']) < 2:
+                reg = _find_output_reg(st['prog'], out_name)
+                if reg < 96:
+                    bus_lookup[(dst_osl, dst_ma)] = next_bus_slot
+                    st['bus_outputs'][out_name] = (next_bus_slot, reg)
+                    next_bus_slot += 1
 
     def _alloc_bus_edge(prod_node, prod_out, consumer_idx):
         nonlocal next_bus_slot
@@ -1294,15 +1562,33 @@ def extract_osl_chain(root_shader):
                 _alloc_bus_edge(prod_node, prod_out, si)
         for _, prod_node, prod_out in st.get('synthetic_bus_links', ()):
             _alloc_bus_edge(prod_node, prod_out, si)
+        cg_bus = st.get('precompiled_graph')
+        if cg_bus is not None:
+            for _, dep_osl, dep_out in cg_bus.get('osl_deps', ()):
+                _alloc_bus_edge(dep_osl, _normalize_osl_output_attr(dep_osl, dep_out), si)
 
     # Finalize stage params, probes, bus inputs, and compact signature
     final_stages = []
-    sig_parts = [base_node or '', int(binding_flags)]
+    sig_parts = [base_node or '', int(binding_flags), int(opacity_stage_idx)]
     for st in raw_stages:
         if st.get('osl_node'):
             param_vals, probes, bus_inputs, patch_entries, probe_patches = _extract_osl_stage_params(
-                st['osl_node'], st['prog'], bus_lookup
+                st['osl_node'], st['prog'], bus_lookup, tex_uploader=tex_uploader
             )
+        elif st.get('precompiled_graph') is not None:
+            cg = st['precompiled_graph']
+            param_vals = [list(pv) for pv in cg['param_vals']]
+            probes = list(cg['probes'])
+            bus_inputs = []
+            patch_entries = list(cg['patch_entries'])
+            probe_patches = list(cg['probe_patches'])
+            for pslot, dep_osl, dep_out in cg.get('osl_deps', ()):
+                norm_out = _normalize_osl_output_attr(dep_osl, dep_out)
+                key = (dep_osl, norm_out)
+                if key not in bus_lookup:
+                    key = (dep_osl, dep_out)
+                if key in bus_lookup and len(bus_inputs) < 4:
+                    bus_inputs.append((pslot, bus_lookup[key]))
         else:
             prog = st['prog']
             param_vals = [list(p.default_rgb) for p in prog.params]
@@ -1379,6 +1665,7 @@ def extract_osl_chain(root_shader):
         'base_shader': base_node,
         'stages': final_stages,
         'binding_flags': int(binding_flags),
+        'opacity_stage_idx': int(opacity_stage_idx),
         'signature': tuple(sig_parts),
         '_switch_checks': tuple(compiled_switches),
     }
@@ -1440,7 +1727,11 @@ def _fast_patch_osl_chain_impl(osl_chain):
         if sw_kind == 'le_zero' and cur_v > 0.0:
             return False
 
-    sig_parts = [osl_chain.get('base_shader') or '', int(osl_chain.get('binding_flags', 0))]
+    sig_parts = [
+        osl_chain.get('base_shader') or '',
+        int(osl_chain.get('binding_flags', 0)),
+        int(osl_chain.get('opacity_stage_idx', 0)),
+    ]
     for st in osl_chain.get('stages') or ():
         prog = st['prog']
         pvals = [list(p.default_rgb) for p in prog.params]
@@ -1588,7 +1879,8 @@ def pack_osl_scene_buffers(bindings_list, jit_id_map=None):
             b_stage_count += 1
 
         b_flags = int(chain.get('binding_flags', 0)) & 0xFFFFFFFF
-        binding_chunks.append(_FMT_BINDING.pack(b_stage_start, b_stage_count, b_flags, 0))
+        b_op_idx = int(chain.get('opacity_stage_idx', 0)) & 0xFFFFFFFF
+        binding_chunks.append(_FMT_BINDING.pack(b_stage_start, b_stage_count, b_flags, b_op_idx))
         binding_count += 1
 
     return {

@@ -287,6 +287,30 @@ Texture2D<float4> gOslBaseLit : register(t19);
 Texture2D<float4> gOslNormRough : register(t20);
 Texture2D<float4> gOslEmitMetal : register(t21);
 
+// Unified OSL / Graph VM buffers (t27..t34, bound via rLightLink[1] for per-candidate-hit opacity cutout!)
+struct RtxOslInstr { uint opDst; uint a; uint b; uint c; };
+struct RtxOslProbe {
+    uint type; uint flags; uint samples; uint targetParamSlot;
+    float4 param0; float4 param1; float4 colorWhite; float4 colorBlack;
+};
+struct RtxOslStage {
+    uint instrStart; uint instrCount; uint constStart; uint paramStart;
+    uint probeStart; uint probeCount; uint mode; uint flags;
+    uint outRegs0; uint outRegs1; uint busInPacked0; uint busInPacked1;
+    float4 overlayColor; float4 overlayPbr;
+};
+struct RtxOslBinding { uint stageStart; uint stageCount; uint flags; uint pad; };
+struct RtxOslMat3x4 { float4 r0; float4 r1; float4 r2; };
+
+StructuredBuffer<RtxOslInstr> gOslInstrs : register(t27);
+StructuredBuffer<float4> gOslConsts : register(t28);
+StructuredBuffer<float4> gOslParams : register(t29);
+StructuredBuffer<RtxOslProbe> gOslProbes : register(t30);
+StructuredBuffer<RtxOslStage> gOslStages : register(t31);
+StructuredBuffer<RtxOslBinding> gOslBindings : register(t32);
+StructuredBuffer<RtxOslMat3x4> gOslObjInvWorld : register(t33);
+StructuredBuffer<RtxOslMat3x4> gOslObjToWorld : register(t34);
+
 bool isLightLinked(uint objId, uint lightIdx) {
     if (gLightLinkObjCount == 0u || objId >= gLightLinkObjCount) return true;
     uint wordIdx = objId * 8u + (lightIdx >> 5u);
@@ -1197,7 +1221,205 @@ float evalScalarGraph(uint start, uint end, uint target, float2 uv, uint3 ids, f
     return 1;
 }
 
-float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary) {
+// --- Compact Unified OSL / Graph Opacity Evaluator (shared by primary, shadow, bounce, & wavefront rays!) ---
+uint oslOp_HashInt3(int3 p) {
+    uint h = (uint)p.x * 1619u + (uint)p.y * 31337u + (uint)p.z * 6971u + 1013904223u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return h ^ (h >> 16u);
+}
+float oslOp_HashFloat3(int3 p) { return (float)(oslOp_HashInt3(p) & 0x00FFFFFFu) * (1.0f / 16777216.0f); }
+float3 oslOp_CellNoise3(float3 p, bool isCol) {
+    int3 ip = (int3)floor(p);
+    float r = oslOp_HashFloat3(ip);
+    if (!isCol) return float3(r, r, r);
+    return float3(r, oslOp_HashFloat3(ip + int3(17, 31, 53)), oslOp_HashFloat3(ip + int3(67, 89, 113)));
+}
+float oslOp_PerlinGrad(int3 g, float3 d) {
+    uint h = oslOp_HashInt3(g) & 15u;
+    float u = (h < 8u) ? d.x : d.y;
+    float v = (h < 4u) ? d.y : ((h == 12u || h == 14u) ? d.x : d.z);
+    return (((h & 1u) == 0u) ? u : -u) + (((h & 2u) == 0u) ? v : -v);
+}
+float oslOp_Perlin3(float3 p) {
+    int3 ip = (int3)floor(p);
+    float3 f = p - (float3)ip;
+    float3 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    float x00 = lerp(oslOp_PerlinGrad(ip + int3(0,0,0), f - float3(0,0,0)), oslOp_PerlinGrad(ip + int3(1,0,0), f - float3(1,0,0)), u.x);
+    float x10 = lerp(oslOp_PerlinGrad(ip + int3(0,1,0), f - float3(0,1,0)), oslOp_PerlinGrad(ip + int3(1,1,0), f - float3(1,1,0)), u.x);
+    float x01 = lerp(oslOp_PerlinGrad(ip + int3(0,0,1), f - float3(0,0,1)), oslOp_PerlinGrad(ip + int3(1,0,1), f - float3(1,0,1)), u.x);
+    float x11 = lerp(oslOp_PerlinGrad(ip + int3(0,1,1), f - float3(0,1,1)), oslOp_PerlinGrad(ip + int3(1,1,1), f - float3(1,1,1)), u.x);
+    return lerp(lerp(x00, x10, u.y), lerp(x01, x11, u.y), u.z);
+}
+float3 oslOp_NoiseEval(float3 p, uint dim, uint kind, bool isCol) {
+    if (kind == 2u || kind == 5u) return oslOp_CellNoise3(p, isCol);
+    bool uns = (kind == 1u || kind == 4u);
+    float3 q = (dim <= 2u) ? float3(p.xy, 0.0f) : p;
+    float v0 = oslOp_Perlin3(q);
+    if (uns) v0 = 0.5f + 0.5f * v0;
+    if (!isCol) return float3(v0, v0, v0);
+    float v1 = oslOp_Perlin3(q + float3(31.7f, 17.3f, 11.1f));
+    float v2 = oslOp_Perlin3(q + float3(63.1f, 47.9f, 29.3f));
+    if (uns) { v1 = 0.5f + 0.5f * v1; v2 = 0.5f + 0.5f * v2; }
+    return float3(v0, v1, v2);
+}
+float3 oslOp_EvalTex2DProbe(RtxOslProbe pr, float2 uv) {
+    int texId = (int)pr.samples;
+    if (texId < 0) return float3(1, 1, 1);
+    float2 st = uv;
+    if ((pr.flags & 32u) != 0u) st = st.yx;
+    if ((pr.flags & 64u) != 0u) st.x = 1.0f - st.x;
+    if ((pr.flags & 128u) != 0u) st.y = 1.0f - st.y;
+    float rot = pr.colorWhite.w;
+    if (abs(rot) > 1e-5f) {
+        float2 d = st - 0.5f; float cr = cos(rot), sr = sin(rot);
+        st = float2(d.x * cr - d.y * sr, d.x * sr + d.y * cr) + 0.5f;
+    }
+    st = st * pr.param0.xy + pr.param0.zw;
+    float4 s = gTextures[NonUniformResourceIndex(texId)].SampleLevel(gLinearWrap, st, 0.0f);
+    float3 val;
+    if ((pr.flags & 1u) != 0u) {
+        float a = ((pr.flags & 2u) != 0u) ? (1.0f - s.a) : s.a;
+        val = float3(a, a, a) * pr.colorWhite.rgb + pr.colorBlack.rgb;
+    } else {
+        val = s.rgb * pr.colorWhite.rgb + pr.colorBlack.rgb;
+        uint sw = (pr.flags >> 8u) & 7u;
+        if (sw == 1u) val = val.rrr; else if (sw == 2u) val = val.ggg; else if (sw == 3u) val = val.bbb; else if (sw == 4u) val = s.aaa;
+    }
+    if ((pr.flags & 4u) != 0u) {
+        float inMin = pr.param1.x, inMax = pr.param1.y, outMin = pr.param1.z, outMax = pr.param1.w;
+        float3 t = ((pr.flags & 8u) != 0u)
+            ? smoothstep(float3(inMin, inMin, inMin), float3(inMax, inMax, inMax), val)
+            : saturate((val - inMin) / max(inMax - inMin, 1e-6f));
+        float bias = pr.colorBlack.w;
+        if (abs(bias - 0.5f) > 1e-4f) t = pow(max(t, float3(1e-6f, 1e-6f, 1e-6f)), log(clamp(bias, 0.001f, 0.999f)) / log(0.5f));
+        val = lerp(float3(outMin, outMin, outMin), float3(outMax, outMax, outMax), t);
+    }
+    return val;
+}
+float3 oslOp_EvalTriplanarProbe(RtxOslProbe pr, float3 hitPos, float3 hitN, float3x4 w2o, float3x4 o2w) {
+    int texId = (int)pr.samples;
+    if (texId < 0) return float3(0.5f, 0.5f, 0.5f);
+    uint cspace = pr.flags & 3u;
+    float3 p = (cspace == 1u) ? mul(w2o, float4(hitPos, 1.0f)) : hitPos;
+    float3 n = (cspace == 1u) ? normalize(mul(hitN, (float3x3)o2w)) : hitN;
+    p = p * pr.param0.xyz + pr.param1.xyz;
+    float3 an = abs(n);
+    float maxN = max(an.x, max(an.y, an.z));
+    float3 w = max(an - (maxN - max(pr.param0.w, 1e-4f)), float3(0, 0, 0));
+    w /= max(w.x + w.y + w.z, 1e-6f);
+    float3 accum = float3(0, 0, 0);
+    bool useA = ((pr.flags & 8u) != 0u);
+    if (w.x > 1e-4f) { float4 s = gTextures[NonUniformResourceIndex(texId)].SampleLevel(gLinearWrap, float2(p.z, p.y), 0.0f); accum += (useA ? s.aaa : s.rgb) * w.x; }
+    if (w.y > 1e-4f) { float4 s = gTextures[NonUniformResourceIndex(texId)].SampleLevel(gLinearWrap, float2(p.x, p.z), 0.0f); accum += (useA ? s.aaa : s.rgb) * w.y; }
+    if (w.z > 1e-4f) { float4 s = gTextures[NonUniformResourceIndex(texId)].SampleLevel(gLinearWrap, float2(p.x, p.y), 0.0f); accum += (useA ? s.aaa : s.rgb) * w.z; }
+    return accum * pr.colorBlack.rgb;
+}
+float3 oslOp_ReadOp(uint idx, float3 regs[12], uint paramStart, uint constStart, uint ovCnt, uint ovSlot0, float3 ovVal0, float3 P, float3 N, float3 I, float2 uv) {
+    if (idx < 96u) return (idx < 12u) ? regs[idx] : float3(0, 0, 0);
+    if (idx < 192u) {
+        uint slot = idx - 96u;
+        if (ovCnt > 0u && slot == ovSlot0) return ovVal0;
+        return gOslParams[paramStart + slot].xyz;
+    }
+    if (idx < 256u) {
+        uint g = idx - 192u;
+        if (g == 0u) return P;
+        if (g == 1u || g == 2u) return N;
+        if (g == 3u) return I;
+        if (g == 4u) return uv.xxx;
+        if (g == 5u) return uv.yyy;
+        return float3(0, 0, 0);
+    }
+    return gOslConsts[constStart + (idx - 256u)].xyz;
+}
+float evalOslOpacityProbeFast(RtxOslStage stg, float3 P, float3 N, float2 uv, float3x4 o2w, float3x4 w2o) {
+    if (stg.probeCount == 0u) return 1.0f;
+    RtxOslProbe pr = gOslProbes[stg.probeStart];
+    float3 pv = (pr.type == 2u) ? oslOp_EvalTex2DProbe(pr, uv)
+              : ((pr.type == 3u) ? oslOp_EvalTriplanarProbe(pr, P, N, w2o, o2w) : float3(1, 1, 1));
+    return saturate(dot(pv, float3(0.2126f, 0.7152f, 0.0722f)));
+}
+float evalOslOpacityStage(RtxOslStage stg, float3 P, float3 N, float3 I, float2 uv, float3x4 o2w, float3x4 w2o) {
+    uint ovCnt = 0u, ovSlot0 = 0xFFFFu;
+    float3 ovVal0 = float3(1, 1, 1);
+    if (stg.probeCount > 0u) {
+        RtxOslProbe pr = gOslProbes[stg.probeStart];
+        ovSlot0 = pr.targetParamSlot;
+        ovVal0 = (pr.type == 2u) ? oslOp_EvalTex2DProbe(pr, uv)
+               : ((pr.type == 3u) ? oslOp_EvalTriplanarProbe(pr, P, N, w2o, o2w) : float3(1, 1, 1));
+        ovCnt = 1u;
+    }
+    float3 regs[12];
+    [unroll] for (uint ri = 0u; ri < 12u; ++ri) regs[ri] = float3(0, 0, 0);
+    uint pc = 0u;
+    const uint nIns = min(stg.instrCount, 96u);
+    [loop]
+    for (uint vmStep = 0u; vmStep < 128u && pc < nIns; ++vmStep) {
+        RtxOslInstr ins = gOslInstrs[stg.instrStart + pc];
+        uint op = ins.opDst & 0xFFu;
+        uint dst = (ins.opDst >> 8u) & 0xFFu;
+        uint sub = (ins.opDst >> 16u) & 0xFFu;
+        pc++;
+        if (op == 0u) continue;
+        if (op == 54u) break;
+        if (op == 52u) { pc = ins.a; continue; }
+        float3 va = oslOp_ReadOp(ins.a, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv);
+        if (op == 53u) { if (abs(va.x) < 0.5f) pc = ins.b; continue; }
+        float3 res = float3(0, 0, 0);
+        [branch]
+        switch (op) {
+            case 1u: res = (sub == 1u) ? va : va.xxx; break;
+            case 2u: res = va + oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv); break;
+            case 3u: res = va - oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv); break;
+            case 4u: res = va * oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv); break;
+            case 5u: { float3 vb = oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv); res = float3(abs(vb.x)>1e-12f?va.x/vb.x:0, abs(vb.y)>1e-12f?va.y/vb.y:0, abs(vb.z)>1e-12f?va.z/vb.z:0); break; }
+            case 6u: res = -va; break;
+            case 8u: { int ci = clamp((int)round(oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv).x), 0, 2); float cv = (ci==0)?va.x:((ci==1)?va.y:va.z); res = float3(cv,cv,cv); break; }
+            case 10u: res = float3(va.x, oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv).x, oslOp_ReadOp(ins.c, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv).x); break;
+            case 11u: res = abs(va); break;
+            case 17u: res = pow(max(va, float3(1e-7f,1e-7f,1e-7f)), oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv)); break;
+            case 30u: res = min(va, oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv)); break;
+            case 31u: res = max(va, oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv)); break;
+            case 32u: res = clamp(va, oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv), oslOp_ReadOp(ins.c, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv)); break;
+            case 33u: res = lerp(va, oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv), oslOp_ReadOp(ins.c, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv)); break;
+            case 34u: res = step(va, oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv)); break;
+            case 35u: res = smoothstep(va, oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv), oslOp_ReadOp(ins.c, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv)); break;
+            case 39u: { float l = length(va - oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv)); res = float3(l,l,l); break; }
+            case 55u: {
+                uint fsp = (sub >> 4u) & 0xFu, tsp = sub & 0xFu;
+                float3 wp = (fsp == 1u) ? mul(o2w, float4(va, 1.0f)) : ((fsp == 2u) ? (gCamPos + gCamRight * va.x + gCamUp * va.y - gCamFwd * va.z) : va);
+                if (tsp == 1u) res = mul(w2o, float4(wp, 1.0f));
+                else if (tsp == 2u) { float3 d = wp - gCamPos; res = float3(dot(d, gCamRight), dot(d, gCamUp), -dot(d, gCamFwd)); }
+                else res = wp;
+                break;
+            }
+            case 59u: {
+                uint dim = sub & 3u; bool isCol = (((sub >> 2u) & 1u) != 0u); uint kind = (sub >> 3u) & 7u;
+                float3 coord = (dim == 1u) ? float3(va.x, 0, 0) : ((dim == 2u) ? float3(va.x, oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv).x, 0) : va);
+                res = oslOp_NoiseEval(coord, dim, kind, isCol);
+                break;
+            }
+            case 60u: {
+                int tid = (int)round(va.x);
+                if (tid >= 0) {
+                    float uC = oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv).x;
+                    float vC = oslOp_ReadOp(ins.c, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv).x;
+                    float4 s = gTextures[NonUniformResourceIndex(tid)].SampleLevel(gLinearWrap, float2(uC, (sub >= 2u) ? vC : (1.0f - vC)), 0.0f);
+                    res = ((sub & 1u) != 0u) ? s.aaa : s.rgb;
+                }
+                break;
+            }
+            default: break;
+        }
+        if (dst < 12u) regs[dst] = res;
+    }
+    uint rOut = stg.outRegs1 & 0xFFu;
+    if (rOut >= 12u) return 1.0f;
+    float3 ov3 = regs[rOut];
+    return saturate(((stg.flags & 2u) != 0u) ? dot(ov3, float3(0.2126f, 0.7152f, 0.0722f)) : ov3.x);
+}
+
+float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary, float3 rayDir, float3x4 o2w, float3x4 w2o, bool fullOslVm) {
     uint matId = (overrideMatPlus1 > 0u) ? (overrideMatPlus1 - 1u) : (gTriMat[triIdx] & 0xFFFFu);
     RtxMaterial m = gMaterials[matId];
     float op = m.opacity;
@@ -1205,12 +1427,29 @@ float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary) {
         uint i0 = gIndices[triIdx * 3u + 0u];
         uint i1 = gIndices[triIdx * 3u + 1u];
         uint i2 = gIndices[triIdx * 3u + 2u];
-        float2 uv = gVertices[i0].uv * (1.0f - bary.x - bary.y) + gVertices[i1].uv * bary.x + gVertices[i2].uv * bary.y;
-        if (m.opacityTexIdx & 0x40000000)
+        float b0 = 1.0f - bary.x - bary.y;
+        float2 uv = gVertices[i0].uv * b0 + gVertices[i1].uv * bary.x + gVertices[i2].uv * bary.y;
+        if ((m.opacityTexIdx & 0x20000000) != 0 && m.oslBindingIdx >= 0) {
+            RtxOslBinding cBind = gOslBindings[m.oslBindingIdx];
+            if ((cBind.flags & 2u) != 0u && cBind.pad < cBind.stageCount) {
+                float3 p0 = mul(o2w, float4(gVertices[i0].pos, 1.0f));
+                float3 p1 = mul(o2w, float4(gVertices[i1].pos, 1.0f));
+                float3 p2 = mul(o2w, float4(gVertices[i2].pos, 1.0f));
+                float3 hitP = p0 * b0 + p1 * bary.x + p2 * bary.y;
+                float3 gN = cross(p1 - p0, p2 - p0);
+                float gLen = length(gN);
+                float3 hitN = (gLen > 1e-10f) ? (gN / gLen) : float3(0, 1, 0);
+                RtxOslStage stg = gOslStages[cBind.stageStart + cBind.pad];
+                op *= fullOslVm
+                    ? evalOslOpacityStage(stg, hitP, hitN, rayDir, uv, o2w, w2o)
+                    : evalOslOpacityProbeFast(stg, hitP, hitN, uv, o2w, w2o);
+            }
+        } else if (m.opacityTexIdx & 0x40000000) {
             op *= evalScalarGraph(m.projLayerStart + (m.opacityTexIdx & 0x3fffffff), m.projLayerStart + m.projLayerCount,
                                   13u, uv, uint3(i0,i1,i2), bary);
-        else
+        } else {
             op *= saturate(sampleMatTex(m.opacityTexIdx, uv).r);
+        }
     }
     return saturate(op);
 }
@@ -1254,7 +1493,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
         while (q.Proceed()) {
             if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
                 uint triIdx = gInstanceFirstTri[q.CandidateInstanceID()] + q.CandidatePrimitiveIndex();
-                float op = evalHitOpacity(triIdx, q.CandidateInstanceContributionToHitGroupIndex(), q.CandidateTriangleBarycentrics());
+                float op = evalHitOpacity(triIdx, q.CandidateInstanceContributionToHitGroupIndex(), q.CandidateTriangleBarycentrics(), dir, q.CandidateObjectToWorld3x4(), q.CandidateWorldToObject3x4(), false);
                 if (op >= 0.995f) {
                     q.CommitNonOpaqueTriangleHit();
                     return float3(0.0f, 0.0f, 0.0f);
@@ -1564,8 +1803,11 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
                         q.CommitNonOpaqueTriangleHit();
                     }
                 } else {
-                    float op = evalHitOpacity(cTriIdx, cOvr, q.CandidateTriangleBarycentrics());
-                    if (op >= 0.995f || (op > 0.005f && rand01(rng) < op)) {
+                    float op = evalHitOpacity(cTriIdx, cOvr, q.CandidateTriangleBarycentrics(), dir, q.CandidateObjectToWorld3x4(), q.CandidateWorldToObject3x4(), true);
+                    float opRand = (mask == 0x01u)
+                        ? ((float)(pcgHash((cTriIdx * 668265263u) ^ (gSampleIndex * 26699u) ^ asuint(dir.x) ^ (asuint(dir.y) * 1973u) ^ (asuint(dir.z) * 9277u)) & 0x00FFFFFFu) * (1.0f / 16777216.0f))
+                        : rand01(rng);
+                    if (op >= 0.995f || (op > 0.005f && opRand < op)) {
                         q.CommitNonOpaqueTriangleHit();
                     }
                 }
@@ -4160,7 +4402,7 @@ float traceToonShadowFast(float3 origin, float3 dir, float maxDist = 1e15f) {
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             uint cTriIdx = gInstanceFirstTri[q.CandidateInstanceID()] + q.CandidatePrimitiveIndex();
-            float op = evalHitOpacity(cTriIdx, q.CandidateInstanceContributionToHitGroupIndex(), q.CandidateTriangleBarycentrics());
+            float op = evalHitOpacity(cTriIdx, q.CandidateInstanceContributionToHitGroupIndex(), q.CandidateTriangleBarycentrics(), dir, q.CandidateObjectToWorld3x4(), q.CandidateWorldToObject3x4(), false);
             if (op >= 0.35f) {
                 q.CommitNonOpaqueTriangleHit();
             }

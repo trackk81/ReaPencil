@@ -753,13 +753,14 @@ void runOslVmProgramSram(
                 res = oslNoiseEval(coord, dim, kind, isCol);
                 break;
             }
-            case 60u: { // OP_TEXTURE
+            case 60u: { // OP_TEXTURE (sub 0/1 = OSL 1-v, sub 2/3 = Maya direct v; odd = alpha)
                 int texId = (int)round(va.x);
                 if (texId >= 0) {
                     float3 vb = readOslOp(ins.b, lane, stg.paramStart, stg.constStart, ov, ctx);
                     float3 vc = readOslOp(ins.c, lane, stg.paramStart, stg.constStart, ov, ctx);
-                    float4 s = gTextures[NonUniformResourceIndex(texId)].SampleLevel(gLinearWrap, float2(vb.x, 1.0f - vc.x), 0.0f);
-                    res = (sub == 1u) ? s.aaa : s.rgb;
+                    float vCoord = (sub >= 2u) ? vc.x : (1.0f - vc.x);
+                    float4 s = gTextures[NonUniformResourceIndex(texId)].SampleLevel(gLinearWrap, float2(vb.x, vCoord), 0.0f);
+                    res = ((sub & 1u) != 0u) ? s.aaa : s.rgb;
                 }
                 break;
             }
@@ -780,6 +781,203 @@ void runOslVmProgramSram(
         }
         gsRegs[dst][lane] = res;
     }
+}
+
+// --- Unified Probe Type 2: 2D Texture (`file` / `aiImage`) + optional `aiRange` remap/smoothstep ---
+float3 evalTexture2DProbe(RtxOslProbe pr, float2 uv) {
+    int texId = (int)pr.samples;
+    if (texId < 0) return float3(1.0f, 1.0f, 1.0f);
+    float2 st = uv;
+    if ((pr.flags & 32u) != 0u) st = st.yx;
+    if ((pr.flags & 64u) != 0u) st.x = 1.0f - st.x;
+    if ((pr.flags & 128u) != 0u) st.y = 1.0f - st.y;
+    float rot = pr.colorWhite.w;
+    if (abs(rot) > 1e-5f) {
+        float2 d = st - 0.5f;
+        float cr = cos(rot), sr = sin(rot);
+        st = float2(d.x * cr - d.y * sr, d.x * sr + d.y * cr) + 0.5f;
+    }
+    st = st * pr.param0.xy + pr.param0.zw;
+    float4 s = gTextures[NonUniformResourceIndex(texId)].SampleLevel(gLinearWrap, st, 0.0f);
+    float3 val;
+    if ((pr.flags & 1u) != 0u) {
+        float a = ((pr.flags & 2u) != 0u) ? (1.0f - s.a) : s.a;
+        val = float3(a, a, a) * pr.colorWhite.rgb + pr.colorBlack.rgb;
+    } else {
+        val = s.rgb * pr.colorWhite.rgb + pr.colorBlack.rgb;
+        uint sw = (pr.flags >> 8u) & 7u;
+        if (sw == 1u) val = val.rrr;
+        else if (sw == 2u) val = val.ggg;
+        else if (sw == 3u) val = val.bbb;
+        else if (sw == 4u) val = s.aaa;
+    }
+    if ((pr.flags & 4u) != 0u) {
+        float inMin = pr.param1.x, inMax = pr.param1.y;
+        float outMin = pr.param1.z, outMax = pr.param1.w;
+        float3 t = ((pr.flags & 8u) != 0u)
+            ? smoothstep(float3(inMin, inMin, inMin), float3(inMax, inMax, inMax), val)
+            : saturate((val - inMin) / max(inMax - inMin, 1e-6f));
+        float bias = pr.colorBlack.w;
+        if (abs(bias - 0.5f) > 1e-4f) {
+            float expV = log(clamp(bias, 0.001f, 0.999f)) / log(0.5f);
+            t = pow(max(t, float3(1e-6f, 1e-6f, 1e-6f)), expV);
+        }
+        val = lerp(float3(outMin, outMin, outMin), float3(outMax, outMax, outMax), t);
+    }
+    return val;
+}
+
+// --- Unified Probe Type 3: Arnold `aiTriplanar` (3-axis world/object blend) ---
+float3 evalTriplanarProbe(RtxOslProbe pr, float3 hitPos, float3 hitShadN, float3x4 hitW2O, float3x4 hitO2W) {
+    int texId = (int)pr.samples;
+    if (texId < 0) return float3(0.5f, 0.5f, 0.5f);
+    uint cspace = pr.flags & 3u;
+    float3 p = (cspace == 1u) ? mulPoint3x4(hitW2O, hitPos) : hitPos;
+    float3 n = (cspace == 1u) ? normalize(mulNormal3x4(hitO2W, hitShadN)) : hitShadN;
+    p = p * pr.param0.xyz + pr.param1.xyz;
+    float3 an = abs(n);
+    float maxN = max(an.x, max(an.y, an.z));
+    float blend = max(pr.param0.w, 1e-4f);
+    float3 w = max(an - (maxN - blend), float3(0.0f, 0.0f, 0.0f));
+    w /= max(w.x + w.y + w.z, 1e-6f);
+    float3 accum = float3(0.0f, 0.0f, 0.0f);
+    bool useA = ((pr.flags & 8u) != 0u);
+    if (w.x > 1e-4f) {
+        float2 uvX = float2(p.z, p.y);
+        float4 sx = gTextures[NonUniformResourceIndex(texId)].SampleLevel(gLinearWrap, uvX, 0.0f);
+        accum += (useA ? sx.aaa : sx.rgb) * w.x;
+    }
+    if (w.y > 1e-4f) {
+        float2 uvY = float2(p.x, p.z);
+        float4 sy = gTextures[NonUniformResourceIndex(texId)].SampleLevel(gLinearWrap, uvY, 0.0f);
+        accum += (useA ? sy.aaa : sy.rgb) * w.y;
+    }
+    if (w.z > 1e-4f) {
+        float2 uvZ = float2(p.x, p.y);
+        float4 sz = gTextures[NonUniformResourceIndex(texId)].SampleLevel(gLinearWrap, uvZ, 0.0f);
+        accum += (useA ? sz.aaa : sz.rgb) * w.z;
+    }
+    return accum * pr.colorBlack.rgb;
+}
+
+// --- Register-local Opacity Cutout VM (safe inside divergent RayQuery non-opaque candidate loop!) ---
+float3 readLocalOp(uint idx, float3 regs[24], uint paramStart, uint constStart, OslParamOverrides ov, OslExecCtx ctx) {
+    if (idx < 96u) return (idx < 24u) ? regs[idx] : float3(0, 0, 0);
+    if (idx < 192u) return readOslParam(idx - 96u, paramStart, ov);
+    if (idx < 256u) {
+        uint g = idx - 192u;
+        if (g == 0u) return ctx.P;
+        if (g == 1u) return ctx.N;
+        if (g == 2u) return ctx.Ng;
+        if (g == 3u) return ctx.I;
+        if (g == 4u) return ctx.uv.xxx;
+        if (g == 5u) return ctx.uv.yyy;
+        return float3(0, 0, 0);
+    }
+    return gOslConsts[constStart + (idx - 256u)].xyz;
+}
+
+float evalOslOpacityStageLocal(RtxOslStage stg, OslExecCtx ctx) {
+    OslParamOverrides ov;
+    ov.count = 0u;
+    ov.s0 = ov.s1 = ov.s2 = ov.s3 = ov.s4 = ov.s5 = ov.s6 = ov.s7 = 0xFFFFu;
+    ov.v0 = ov.v1 = ov.v2 = ov.v3 = ov.v4 = ov.v5 = ov.v6 = ov.v7 = float3(0, 0, 0);
+    uint nProbes = min(stg.probeCount, 6u);
+    [loop]
+    for (uint pri = 0u; pri < nProbes; ++pri) {
+        RtxOslProbe pr = gOslProbes[stg.probeStart + pri];
+        if (pr.targetParamSlot < 64u) {
+            float3 pv = float3(1, 1, 1);
+            if (pr.type == 2u) pv = evalTexture2DProbe(pr, ctx.uv);
+            else if (pr.type == 3u) pv = evalTriplanarProbe(pr, ctx.P, ctx.N, ctx.w2o, ctx.o2w);
+            addParamOverride(ov, pr.targetParamSlot, pv);
+        }
+    }
+    float3 regs[24];
+    [unroll] for (uint ri = 0u; ri < 24u; ++ri) regs[ri] = float3(0, 0, 0);
+    uint pc = 0u;
+    const uint nIns = min(stg.instrCount, 512u);
+    [loop]
+    for (uint vmStep = 0u; vmStep < 1024u && pc < nIns; ++vmStep) {
+        RtxOslInstr ins = gOslInstrs[stg.instrStart + pc];
+        uint op = ins.opDst & 0xFFu;
+        uint dst = (ins.opDst >> 8u) & 0xFFu;
+        uint sub = (ins.opDst >> 16u) & 0xFFu;
+        pc++;
+        if (op == 0u) continue;
+        if (op == 54u) break;
+        if (op == 52u) { pc = ins.a; continue; }
+        float3 va = readLocalOp(ins.a, regs, stg.paramStart, stg.constStart, ov, ctx);
+        if (op == 53u) { if (abs(va.x) < 0.5f) pc = ins.b; continue; }
+        float3 res = float3(0, 0, 0);
+        [branch]
+        switch (op) {
+            case 1u: res = (sub == 1u) ? va : va.xxx; break;
+            case 2u: res = va + readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx); break;
+            case 3u: res = va - readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx); break;
+            case 4u: res = va * readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx); break;
+            case 5u: { float3 vb = readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx); res = float3(abs(vb.x)>1e-12f?va.x/vb.x:0, abs(vb.y)>1e-12f?va.y/vb.y:0, abs(vb.z)>1e-12f?va.z/vb.z:0); break; }
+            case 6u: res = -va; break;
+            case 8u: { int ci = clamp((int)round(readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx).x), 0, 2); float cv = (ci==0)?va.x:((ci==1)?va.y:va.z); res = float3(cv,cv,cv); break; }
+            case 10u: res = float3(va.x, readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx).x, readLocalOp(ins.c, regs, stg.paramStart, stg.constStart, ov, ctx).x); break;
+            case 11u: res = abs(va); break;
+            case 12u: res = floor(va); break;
+            case 16u: res = sqrt(max(va, float3(0,0,0))); break;
+            case 17u: res = pow(max(va, float3(1e-7f,1e-7f,1e-7f)), readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx)); break;
+            case 30u: res = min(va, readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx)); break;
+            case 31u: res = max(va, readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx)); break;
+            case 32u: res = clamp(va, readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx), readLocalOp(ins.c, regs, stg.paramStart, stg.constStart, ov, ctx)); break;
+            case 33u: res = lerp(va, readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx), readLocalOp(ins.c, regs, stg.paramStart, stg.constStart, ov, ctx)); break;
+            case 34u: res = step(va, readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx)); break;
+            case 35u: res = smoothstep(va, readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx), readLocalOp(ins.c, regs, stg.paramStart, stg.constStart, ov, ctx)); break;
+            case 36u: { float d = dot(va, readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx)); res = float3(d,d,d); break; }
+            case 38u: { float l = length(va); res = float3(l,l,l); break; }
+            case 39u: { float l = length(va - readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx)); res = float3(l,l,l); break; }
+            case 40u: { float l = length(va); res = (l > 1e-8f) ? (va / l) : float3(0,0,0); break; }
+            case 41u: { float lm = dot(va, float3(0.2126f, 0.7152f, 0.0722f)); res = float3(lm,lm,lm); break; }
+            case 42u: { float3 vb = readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx); float eq = (sub==1u)?((va.x==vb.x&&va.y==vb.y&&va.z==vb.z)?1:0):((va.x==vb.x)?1:0); res = float3(eq,eq,eq); break; }
+            case 43u: { float3 vb = readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx); float ne = (sub==1u)?((va.x!=vb.x||va.y!=vb.y||va.z!=vb.z)?1:0):((va.x!=vb.x)?1:0); res = float3(ne,ne,ne); break; }
+            case 44u: { float c = (va.x < readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx).x)?1:0; res = float3(c,c,c); break; }
+            case 45u: { float c = (va.x <= readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx).x)?1:0; res = float3(c,c,c); break; }
+            case 46u: { float c = (va.x > readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx).x)?1:0; res = float3(c,c,c); break; }
+            case 47u: { float c = (va.x >= readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx).x)?1:0; res = float3(c,c,c); break; }
+            case 48u: { float c = (abs(va.x) < 0.5f)?1:0; res = float3(c,c,c); break; }
+            case 55u: res = worldToSpaceP(spaceToWorldP(va, (sub >> 4u) & 0xFu, ctx.o2w), sub & 0xFu, ctx.w2o); break;
+            case 56u: res = worldToSpaceV(spaceToWorldV(va, (sub >> 4u) & 0xFu, ctx.o2w), sub & 0xFu, ctx.w2o, ctx.P); break;
+            case 57u: res = transformSpaceN(va, (sub >> 4u) & 0xFu, sub & 0xFu, ctx.o2w, ctx.w2o); break;
+            case 58u: {
+                uint dim = sub & 3u;
+                bool isCol = (((sub >> 2u) & 1u) != 0u);
+                float3 coord = (dim == 1u) ? float3(va.x, 0, 0) : ((dim == 2u) ? float3(va.x, readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx).x, 0) : va);
+                res = oslCellNoise3(coord, isCol);
+                break;
+            }
+            case 59u: {
+                uint dim = sub & 3u;
+                bool isCol = (((sub >> 2u) & 1u) != 0u);
+                uint kind = (sub >> 3u) & 7u;
+                float3 coord = (dim == 1u) ? float3(va.x, 0, 0) : ((dim == 2u) ? float3(va.x, readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx).x, 0) : va);
+                res = oslNoiseEval(coord, dim, kind, isCol);
+                break;
+            }
+            case 60u: {
+                int tid = (int)round(va.x);
+                if (tid >= 0) {
+                    float uC = readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx).x;
+                    float vC = readLocalOp(ins.c, regs, stg.paramStart, stg.constStart, ov, ctx).x;
+                    float4 s = gTextures[NonUniformResourceIndex(tid)].SampleLevel(gLinearWrap, float2(uC, (sub >= 2u) ? vC : (1.0f - vC)), 0.0f);
+                    res = ((sub & 1u) != 0u) ? s.aaa : s.rgb;
+                }
+                break;
+            }
+            default: break;
+        }
+        if (dst < 24u) regs[dst] = res;
+    }
+    uint rOut = stg.outRegs1 & 0xFFu;
+    if (rOut >= 24u) return 1.0f;
+    float3 ov3 = regs[rOut];
+    return saturate(((stg.flags & 2u) != 0u) ? dot(ov3, float3(0.2126f, 0.7152f, 0.0722f)) : ov3.x);
 }
 
 // @@OSL_JIT_FUNCTIONS@@
@@ -830,9 +1028,57 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
         ray.Direction = rayDir;
         ray.TMin = 1e-3f;
         ray.TMax = 1e20f;
-        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-        q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x01u, ray);
-        q.Proceed();
+        const bool opaqueOnly = ((gSceneFlags & 1u) == 0u);
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+        q.TraceRayInline(gScene, opaqueOnly ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE, 0x01u, ray);
+        if (opaqueOnly) {
+            q.Proceed();
+        } else {
+            while (q.Proceed()) {
+                if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+                    uint cTriIdx = gInstanceFirstTri[q.CandidateInstanceID()] + q.CandidatePrimitiveIndex();
+                    uint cOvr = q.CandidateInstanceContributionToHitGroupIndex();
+                    uint cMatId = (cOvr > 0u) ? (cOvr - 1u) : (gTriMatIds[cTriIdx] & 0xFFFFu);
+                    RtxMaterial cMat = gMaterials[cMatId];
+                    float op = cMat.opacity;
+                    if (cMat.opacityTexIdx >= 0) {
+                        uint ci0 = gIndices[cTriIdx * 3u + 0u];
+                        uint ci1 = gIndices[cTriIdx * 3u + 1u];
+                        uint ci2 = gIndices[cTriIdx * 3u + 2u];
+                        float2 cb = q.CandidateTriangleBarycentrics();
+                        float cb0 = 1.0f - cb.x - cb.y;
+                        RtxVertex cv0 = gVertices[ci0], cv1 = gVertices[ci1], cv2 = gVertices[ci2];
+                        float2 cuv = cv0.uv * cb0 + cv1.uv * cb.x + cv2.uv * cb.y;
+                        if ((cMat.opacityTexIdx & 0x20000000) != 0 && cMat.oslBindingIdx >= 0) {
+                            RtxOslBinding cBind = gOslBindings[cMat.oslBindingIdx];
+                            if ((cBind.flags & 2u) != 0u && cBind.pad < cBind.stageCount) {
+                                OslExecCtx cCtx = (OslExecCtx)0;
+                                cCtx.o2w = q.CandidateObjectToWorld3x4();
+                                cCtx.w2o = q.CandidateWorldToObject3x4();
+                                float3 cp0 = mul(cCtx.o2w, float4(cv0.pos, 1.0f));
+                                float3 cp1 = mul(cCtx.o2w, float4(cv1.pos, 1.0f));
+                                float3 cp2 = mul(cCtx.o2w, float4(cv2.pos, 1.0f));
+                                cCtx.P = cp0 * cb0 + cp1 * cb.x + cp2 * cb.y;
+                                float3 cgN = cross(cp1 - cp0, cp2 - cp0);
+                                float cgLen = length(cgN);
+                                cCtx.Ng = (cgLen > 1e-10f) ? (cgN / cgLen) : float3(0, 1, 0);
+                                cCtx.N = cCtx.Ng;
+                                cCtx.I = rayDir;
+                                cCtx.uv = cuv;
+                                op *= evalOslOpacityStageLocal(gOslStages[cBind.stageStart + cBind.pad], cCtx);
+                            }
+                        } else if ((cMat.opacityTexIdx & 0x40000000) == 0) {
+                            op *= saturate(gTextures[NonUniformResourceIndex(cMat.opacityTexIdx)].SampleLevel(gLinearWrap, cuv, 0.0f).r);
+                        }
+                    }
+                    uint opHash = pcgHash((cTriIdx * 668265263u) ^ (gSampleIndex * 26699u) ^ asuint(rayDir.x) ^ (asuint(rayDir.y) * 1973u) ^ (asuint(rayDir.z) * 9277u));
+                    float opRand = (float)(opHash & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+                    if (op >= 0.995f || (op > 0.005f && opRand < op)) {
+                        q.CommitNonOpaqueTriangleHit();
+                    }
+                }
+            }
+        }
         if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
             didHit = true;
             hitT = q.CommittedRayT();
@@ -974,10 +1220,13 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
 
     RtxOslBinding bind = gOslBindings[mat.oslBindingIdx];
     uint nStages = min(bind.stageCount, 8u);
+    bool anySurfaceStage = false;
 
     [loop]
     for (uint si = 0u; si < nStages; ++si) {
         RtxOslStage stg = gOslStages[bind.stageStart + si];
+        if (stg.mode == 3u) continue; // Opacity cutout stage already evaluated during RayQuery!
+        anySurfaceStage = true;
 
         OslParamOverrides ov;
         ov.count = 0u;
@@ -1000,15 +1249,22 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             }
         }
 
-        // Evaluate connected Arnold probe nodes (aiAmbientOcclusion / aiCurvature) into register overrides
+        // Evaluate connected Arnold probe nodes (0=AO, 1=Curvature, 2=Tex2D+Range, 3=Triplanar) into register overrides
         uint nProbes = min(stg.probeCount, 6u);
         [loop]
         for (uint pri = 0u; pri < nProbes; ++pri) {
             RtxOslProbe pr = gOslProbes[stg.probeStart + pri];
             if (pr.targetParamSlot < 64u) {
-                float3 pVal = (pr.type == 0u)
-                    ? evalArnoldAOProbe(pr, hitPos, hitShadN, hitGeomN, hitObjId, hitT, fastInteractive, rng)
-                    : evalArnoldCurvatureProbe(pr, hitPos, hitShadN, hitGeomN, hitObjId, hitT, fastInteractive, rng);
+                float3 pVal = float3(1.0f, 1.0f, 1.0f);
+                if (pr.type == 0u) {
+                    pVal = evalArnoldAOProbe(pr, hitPos, hitShadN, hitGeomN, hitObjId, hitT, fastInteractive, rng);
+                } else if (pr.type == 1u) {
+                    pVal = evalArnoldCurvatureProbe(pr, hitPos, hitShadN, hitGeomN, hitObjId, hitT, fastInteractive, rng);
+                } else if (pr.type == 2u) {
+                    pVal = evalTexture2DProbe(pr, hitUv);
+                } else if (pr.type == 3u) {
+                    pVal = evalTriplanarProbe(pr, hitPos, hitShadN, hitW2O, hitO2W);
+                }
                 addParamOverride(ov, pr.targetParamSlot, pVal);
             }
         }
@@ -1053,7 +1309,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             }
             if (rRough < MAX_SRAM_REGS) curRough = saturate(gsRegs[rRough][localIdx].x);
             if (rMetal < MAX_SRAM_REGS) curMetal = saturate(gsRegs[rMetal][localIdx].x);
-            if (rMixEm < MAX_SRAM_REGS) curEmit = max(gsRegs[rMixEm][localIdx], float3(0, 0, 0));
+            if (rMixEm < MAX_SRAM_REGS) curEmit = max(gsRegs[rMixEm][localIdx], float3(0, 0, 0)) * mat.emissionWeight;
         } else if (stg.mode == 1u) {
             float cov = 0.0f;
             if (rMixEm < MAX_SRAM_REGS) {
@@ -1076,6 +1332,14 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             curMetal = lerp(curMetal, stg.overlayPbr.y, cov);
             curEmit *= (1.0f - cov);
         }
+    }
+
+    if (!anySurfaceStage) {
+        // Opacity-only OSL binding: let rtx_pathtracer keep full PBR/textured surface evaluation!
+        gOslOutBaseLit[tid.xy] = float4(0.0f, 0.0f, 0.0f, -1.0f);
+        gOslOutNormRough[tid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        gOslOutEmitMetal[tid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
     }
 
     bool skipShadow = ((bind.flags & 1u) != 0u);

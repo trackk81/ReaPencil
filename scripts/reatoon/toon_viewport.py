@@ -12397,6 +12397,65 @@ _SURFACE_BRANCHES = set(_ARNOLD_EXTRA) | {'aiStandardSurface','aiFlat','aiMixSha
     'aiMatte','aiLayerShader','standardSurface','lambert','blinn','phong','phongE','surfaceShader'}
 
 
+def _osl_upload_maya_texture(tex_node):
+    """Upload a Maya `file` or Arnold `aiImage` node into the shared bindless GPU texture table (cached)."""
+    if not tex_node or not cmds.objExists(tex_node):
+        return -1
+    path, cs, _ = _get_node_texture_path_and_cs(tex_node)
+    if not path:
+        return -1
+    eff_path = _resolve_node_tile_path(tex_node, path)
+    if not eff_path:
+        return -1
+    cache_key = ('osl_tex', eff_path, cs, _is_acescg_workspace())
+    if cache_key in _tex_cache:
+        return int(_tex_cache[cache_key][0])
+    arr = _read_image_path_rgba(eff_path, cs, _is_acescg_workspace())
+    if arr is None:
+        return -1
+    return int(_upload_texture_array(arr, cache_key))
+
+
+def _osl_upload_maya_ramp(ramp_node):
+    """Bake and upload a 1D LUT texture for Maya `ramp` or Arnold `aiRampRgb`/`aiRampFloat`."""
+    if not ramp_node or not cmds.objExists(ramp_node):
+        return -1
+    nt = cmds.nodeType(ramp_node)
+    try:
+        entries = []
+        if nt == 'ramp':
+            idxs = cmds.getAttr(f'{ramp_node}.colorEntryList', multiIndices=True) or []
+            for idx in idxs:
+                pos = float(cmds.getAttr(f'{ramp_node}.colorEntryList[{idx}].position'))
+                col = cmds.getAttr(f'{ramp_node}.colorEntryList[{idx}].color')[0]
+                entries.append((pos, float(col[0]), float(col[1]), float(col[2])))
+        elif nt in ('aiRampRgb', 'aiRampFloat'):
+            idxs = cmds.getAttr(f'{ramp_node}.ramp', multiIndices=True) or []
+            for idx in idxs:
+                pos = float(cmds.getAttr(f'{ramp_node}.ramp[{idx}].ramp_Position'))
+                if nt == 'aiRampFloat':
+                    fv = float(cmds.getAttr(f'{ramp_node}.ramp[{idx}].ramp_FloatValue'))
+                    entries.append((pos, fv, fv, fv))
+                else:
+                    col = cmds.getAttr(f'{ramp_node}.ramp[{idx}].ramp_Color')[0]
+                    entries.append((pos, float(col[0]), float(col[1]), float(col[2])))
+        if not entries:
+            return -1
+        entries.sort(key=lambda e: e[0])
+        sig = ('osl_ramp_1d', nt, tuple((round(e[0], 5), round(e[1], 5), round(e[2], 5), round(e[3], 5)) for e in entries))
+        if sig in _tex_cache:
+            return int(_tex_cache[sig][0])
+        t = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+        xp = np.array([e[0] for e in entries], dtype=np.float32)
+        lut = np.ones((1, 256, 4), dtype=np.float32)
+        for ch in range(3):
+            fp = np.array([e[ch + 1] for e in entries], dtype=np.float32)
+            lut[0, :, ch] = np.interp(t, xp, fp)
+        return int(_upload_texture_array(lut, sig))
+    except Exception:
+        return -1
+
+
 def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, depth=0):
     if not shader or not cmds.objExists(shader):
         return None
@@ -12411,7 +12470,11 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
     if depth == 0 and ntype in ('aiMixShader', 'aiStandardSurface', 'aiOslShader', 'aiSwitch', 'aiBrushUnifiedShadow'):
         try:
             from . import osl_scene_extract as _osl_ext
-            osl_chain = _osl_ext.extract_osl_chain(shader)
+            osl_chain = _osl_ext.extract_osl_chain(
+                shader,
+                tex_uploader=_osl_upload_maya_texture,
+                ramp_uploader=_osl_upload_maya_ramp,
+            )
         except Exception:
             osl_chain = None
         if osl_chain is not None:
@@ -12468,6 +12531,7 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
                         _gi_bc = None
                         _gi_rg = None
                         _gi_mt = None
+                        _gi_em = None
                         if _or0[0] < 96 and _or0[0] in _r2n:
                             _bc = _ev0.get(_r2n[_or0[0]])
                             if _bc:
@@ -12480,7 +12544,11 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
                             _mt = _ev0.get(_r2n[_or0[3]])
                             if _mt:
                                 _gi_mt = max(0.0, min(1.0, float(_mt[0])))
-                        _cached_gi = (_gi_bc, _gi_rg, _gi_mt)
+                        if _or0[4] < 96 and _or0[4] in _r2n:
+                            _em = _ev0.get(_r2n[_or0[4]])
+                            if _em:
+                                _gi_em = (max(0.0, float(_em[0])), max(0.0, float(_em[1])), max(0.0, float(_em[2])))
+                        _cached_gi = (_gi_bc, _gi_rg, _gi_mt, _gi_em)
                         if len(_OSL_GI_FALLBACK_CACHE) > 256:
                             _OSL_GI_FALLBACK_CACHE.clear()
                         _OSL_GI_FALLBACK_CACHE[_gk] = _cached_gi
@@ -12490,8 +12558,28 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
                         base_spec['spec_roughness'] = _cached_gi[1]
                     if _cached_gi[2] is not None:
                         base_spec['pbr_metalness'] = _cached_gi[2]
+                    if len(_cached_gi) > 3 and _cached_gi[3] is not None:
+                        base_spec['emission_color'] = _cached_gi[3]
+                    elif _cached_gi[0] is not None and len(osl_chain.get('stages', ())) > 1:
+                        _st1 = osl_chain['stages'][1]
+                        if _st1.get('mode') == 0 and _st1['out_regs'][4] < 96 and _st1['prog'].shader_name == 'UnifiedPostChannelGraph':
+                            from . import osl_vm as _osl_vm
+                            _p1 = _st1['prog']
+                            _pv1 = _st1['param_vals']
+                            _ov1 = {pd.name: _pv1[pd.slot] for pd in _p1.params if pd.slot < len(_pv1)}
+                            for _pslot, _bslot in _st1.get('bus_inputs', ()):
+                                if _bslot == 0 and 0 <= _pslot < len(_p1.params):
+                                    _ov1[_p1.params[_pslot].name] = _cached_gi[0]
+                            _ev1 = _osl_vm.eval_program_cpu(_p1, _ov1)
+                            _r2n1 = {r: nm for nm, (r, _) in _p1.output_regs.items()}
+                            _em1 = _ev1.get(_r2n1.get(_st1['out_regs'][4], ''))
+                            if _em1:
+                                base_spec['emission_color'] = (max(0.0, float(_em1[0])), max(0.0, float(_em1[1])), max(0.0, float(_em1[2])))
             except Exception:
                 pass
+            if osl_chain.get('binding_flags', 0) & 2:
+                base_spec['opacity_tex_id'] = 0x20000000
+                base_spec['pbr_scalar_opacity'] = 1.0
             base_spec['_osl_chain'] = osl_chain
             base_spec['osl_sig'] = osl_chain['signature']
             base_spec['source_kind'] = 'aiOslShader'

@@ -31,7 +31,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from . import osl_vm
 
-_JIT_FORMAT_VERSION = "RP_OSL_JIT_V2"
+_JIT_FORMAT_VERSION = "RP_OSL_JIT_V3"
 
 _DXC_PATH_CACHE: Optional[str] = None
 _ACTIVE_JIT_KEY: Optional[str] = None
@@ -534,15 +534,18 @@ class _HlslEmitter:
             call = f"oslNoiseEval({coord}, {dim}u, {kind}u, {'true' if is_col else 'false'})"
             return [f"{d} = {call}.x;" if sc else f"{d} = {call};"]
         if op == osl_vm.OP_TEXTURE:
+            v_expr = self.rd_f(c_op) if sub in (2, 3) else f"(1.0f - {self.rd_f(c_op)})"
+            is_alpha = sub in (1, 3)
             if sc:
+                ch_s = "a" if is_alpha else "r"
                 return [
                     f"{{ int _tid = (int)round({self.rd_f(a)}); "
-                    f"{d} = (_tid >= 0) ? gTextures[NonUniformResourceIndex(_tid)].SampleLevel(gLinearWrap, float2({self.rd_f(b)}, 1.0f - {self.rd_f(c_op)}), 0.0f).a : 0.0f; }}"
+                    f"{d} = (_tid >= 0) ? gTextures[NonUniformResourceIndex(_tid)].SampleLevel(gLinearWrap, float2({self.rd_f(b)}, {v_expr}), 0.0f).{ch_s} : 0.0f; }}"
                 ]
-            ch = "aaa" if sub == 1 else "rgb"
+            ch = "aaa" if is_alpha else "rgb"
             return [
                 f"{{ int _tid = (int)round({self.rd_f(a)}); "
-                f"{d} = (_tid >= 0) ? gTextures[NonUniformResourceIndex(_tid)].SampleLevel(gLinearWrap, float2({self.rd_f(b)}, 1.0f - {self.rd_f(c_op)}), 0.0f).{ch} : float3(0.0f, 0.0f, 0.0f); }}"
+                f"{d} = (_tid >= 0) ? gTextures[NonUniformResourceIndex(_tid)].SampleLevel(gLinearWrap, float2({self.rd_f(b)}, {v_expr}), 0.0f).{ch} : float3(0.0f, 0.0f, 0.0f); }}"
             ]
         if op == osl_vm.OP_HYPOT:
             if sc:
