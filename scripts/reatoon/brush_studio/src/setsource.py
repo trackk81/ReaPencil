@@ -70,6 +70,17 @@ def _owner(osl, version):
 def inspect(sg):
     """Follow message links and shader inputs, never names. Works with imported prefixes."""
     result = dict.fromkeys(("brush", "hatch", "shadow", "lines", "dabs", "light"))
+    # If this SG is currently wrapped in-place by a Brush Studio Material layer, inspect its clean source shader.
+    mat_owner = _node(sg + ".bsMatBinding")
+    if mat_owner:
+        orig_mat = _node(mat_owner + ".bsOrigShader")
+        orig_slot = c.getAttr(mat_owner + ".bsOrigSlot") if c.objExists(mat_owner + ".bsOrigSlot") else "surfaceShader"
+        if orig_mat and c.objExists(orig_mat):
+            kind = c.nodeType(orig_mat)
+            if kind not in _SUPPORTED:
+                raise ValueError("지원하지 않는 재질입니다. " + orig_mat + " (" + kind + ")")
+            result.update(slot=orig_slot, material=orig_mat, unlit=kind in ("surfaceShader", "aiMatte", "aiFlat"))
+            return result
     for slot in ("aiSurfaceShader", "surfaceShader"):
         mat = _node(sg + "." + slot)
         if mat:

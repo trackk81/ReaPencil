@@ -114,7 +114,8 @@ class TestBrushStudioIntegration(unittest.TestCase):
             "'Swirl Flow'", "'소용돌이 흐름'", "'Wet Gloss'", "'젖은 광택'",
             'm.brush_preset', 'm.set_impasto_value', 'm.set_brush_space',
             "'BrushSpace'", "'좌표 기준'", "'실제 크기 (오브젝트)'",
-            'class _ShaderPickerDialog', 'AddShaderBtn', 'def add_by_shader(',
+            'class _ShaderPickerDialog', 'AddShaderBtn', 'MaterialList',
+            'def add_material(', 'def remove_material(',
         ):
             self.assertIn(token, panel_src)
 
@@ -124,7 +125,8 @@ class TestBrushStudioIntegration(unittest.TestCase):
 
         model_src = (ROOT / 'scripts' / 'reatoon' / 'brush_studio' / 'src' / 'setmodel.py').read_text(encoding='utf-8')
         for sym in ('def brush_preset(', 'def set_impasto_value(', 'def set_brush_space(',
-                    'def scene_shaders(', 'def selected_shader_meshes(', 'def meshes_of_shaders('):
+                    'def scene_shaders(', 'def selected_shader_nodes(', 'def add_materials(',
+                    'def remove_materials(', 'def materials(', 'def material_clashes('):
             self.assertIn(sym, model_src)
 
     def test_osl_layered_texture_and_remap_hsv_support(self):

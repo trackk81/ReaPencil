@@ -382,13 +382,173 @@ def _canonical_sg(sg):
     return sg
 
 
+def _mat_binding_owner(sg):
+    return _get(sg, 'bsMatBinding')
+
+
+def _is_material_layer(owner):
+    return bool(owner and c.objExists(owner + '.bsIsMaterial') and c.getAttr(owner + '.bsIsMaterial'))
+
+
+def material_layers(s):
+    """Return Material-column binding owners attached to set `s`."""
+    return [o for o in _layers(ctrl(s)) if _is_material_layer(o)]
+
+
+def materials(s):
+    """Return list of dicts for each Material bound directly to set `s`."""
+    out = []
+    for owner in material_layers(s):
+        sg = _get(owner, 'bsSG')
+        orig = _get(owner, 'bsOrigShader')
+        if not sg or not c.objExists(sg):
+            continue
+        sh_name = orig if (orig and c.objExists(orig)) else sg
+        sh_type = c.nodeType(sh_name) if c.objExists(sh_name) else ''
+        out.append({
+            'owner': owner,
+            'sg': sg,
+            'shader': sh_name,
+            'type': sh_type,
+            'count': len(_sg_meshes(sg)),
+        })
+    return out
+
+
+def material_clashes(s, sg_list):
+    """Find other sets whose Materials column already wraps any SG in `sg_list`."""
+    wanted = set(sg_list or ())
+    if not wanted:
+        return {}
+    found = {}
+    for other in sets():
+        if other == s:
+            continue
+        overlap = [entry['sg'] for entry in materials(other) if entry['sg'] in wanted]
+        if overlap:
+            found[other] = overlap
+    return found
+
+
+def add_materials(s, targets, transfer=False):
+    """Bind shaders or shadingEngines directly to set `s` (in-place SG wrap, zero mesh reassignment)."""
+    n = ctrl(s)
+    target_sgs = []
+    seen_sg = set()
+    for t in (targets or ()):
+        if not t or not c.objExists(t):
+            continue
+        nt = c.nodeType(t)
+        if nt == 'shadingEngine':
+            sgs = [t]
+        else:
+            sgs = list(dict.fromkeys(c.listConnections(t, s=False, d=True, type='shadingEngine') or []))
+            # Also find any SG currently wrapped by a Material binding whose bsOrigShader is `t`
+            t_short = t.split('|')[-1]
+            for sg in c.ls(type='shadingEngine') or []:
+                mo = _mat_binding_owner(sg)
+                if mo and _get(mo, 'bsOrigShader') == t_short and sg not in sgs:
+                    sgs.append(sg)
+        for sg in sgs:
+            canon = _canonical_sg(sg)
+            if canon == 'initialParticleSE' or _get(canon, 'bsBinding'):
+                continue
+            if canon not in seen_sg:
+                seen_sg.add(canon)
+                target_sgs.append(canon)
+    if not target_sgs:
+        raise ValueError('추가할 셰이더 또는 셰이딩 그룹을 찾지 못했습니다.')
+
+    existing_sgs = {entry['sg'] for entry in materials(s)}
+    wanted = [sg for sg in target_sgs if sg not in existing_sgs]
+    if not wanted:
+        return dict(set=s, added=[], skipped=target_sgs, failed=[])
+
+    for other, overlap in material_clashes(s, wanted).items():
+        if not transfer:
+            raise ValueError(title(other) + '에 이미 등록된 재질입니다.')
+        remove_materials(other, overlap)
+
+    added, failed = [], []
+    for sg in wanted:
+        try:
+            info = source.inspect(sg)
+            orig_shader = info['material']
+            slot = info['slot']
+            owner = c.createNode('network', name='BS_MatBinding', skipSelect=True)
+            c.connectAttr(owner + '.message', n + '.bsLayers', nextAvailable=True)
+            c.addAttr(owner, ln='bsIsMaterial', at='bool', dv=True, hidden=True)
+            brush.info(owner, 'bsOrigSlot', slot)
+            _ref(owner, 'bsSG', sg)
+            _ref(owner, 'bsSource', sg)
+            _ref(owner, 'bsOrigShader', orig_shader)
+            if not c.objExists(sg + '.bsMatBinding'):
+                c.addAttr(sg, ln='bsMatBinding', at='message', hidden=True)
+            c.connectAttr(owner + '.message', sg + '.bsMatBinding', force=True)
+
+            label = 'BS_Mat_' + re.sub('[^A-Za-z0-9_]', '_', orig_shader.split('|')[-1])
+            mat = source.clone(info, label, owner=owner)
+            _ref(owner, 'bsMat', mat)
+            graph.build(n, mat, sg, slot, owner, unlit=info.get('unlit', False))
+            if c.objExists(n + '.PencilEnabled'):
+                graph.add_pencil(n, owner)
+                if c.objExists(n + '.PencilUnified'):
+                    unified.register()
+                    unified.wrap(graph, n, owner)
+            if c.objExists(n + '.HighlightEnabled'):
+                graph.add_highlight(n, owner, mat, sg)
+            if c.objExists(n + '.OutlineEnabled'):
+                outline.wrap(graph, n, owner, sg)
+            added.append(sg)
+        except (ValueError, RuntimeError, TypeError) as exc:
+            failed.append(dict(sg=sg, reason=str(exc).strip()))
+    return dict(set=s, added=added, skipped=[sg for sg in target_sgs if sg in existing_sgs], failed=failed)
+
+
+def remove_materials(s, sg_or_owners):
+    """Unwrap Material bindings from set `s` and cleanly restore original shaders on each SG."""
+    wanted = set(sg_or_owners or ())
+    if not wanted:
+        return s
+    for owner in list(material_layers(s)):
+        sg = _get(owner, 'bsSG')
+        orig = _get(owner, 'bsOrigShader')
+        if owner not in wanted and sg not in wanted and orig not in wanted:
+            continue
+        slot = c.getAttr(owner + '.bsOrigSlot') if c.objExists(owner + '.bsOrigSlot') else 'surfaceShader'
+        if sg and c.objExists(sg) and orig and c.objExists(orig):
+            plug = sg + '.' + slot
+            if c.objExists(plug):
+                brush.link(orig + '.outColor', plug)
+        if sg and c.objExists(sg + '.bsMatBinding'):
+            src = brush.source(sg + '.bsMatBinding')
+            if src:
+                try:
+                    c.disconnectAttr(src, sg + '.bsMatBinding')
+                except Exception:
+                    pass
+        nodes = [x for x in [_get(owner, 'bsMat'), *_owned(owner), owner] if x and c.objExists(x)]
+        if nodes:
+            c.delete(list(dict.fromkeys(nodes)))
+    return s
+
+
+def material_member_meshes(s):
+    """All mesh shapes currently affected by Material bindings in set `s`."""
+    meshes = set()
+    for entry in materials(s):
+        if c.objExists(entry['sg']):
+            meshes.update(_sg_meshes(entry['sg']))
+    return sorted(meshes)
+
+
 def scene_shaders(current_set=None):
     """List surface shaders in the scene that are assigned to at least one mesh.
 
     Groups Brush Studio wrapped SGs back under their original shader so users can
-    add all meshes sharing one material in a single click.
+    bind a shader directly into the Materials column in one click.
     """
-    in_set = set(members(current_set)) if current_set else set()
+    bound_sgs = {entry['sg'] for entry in materials(current_set)} if current_set else set()
     grouped = {}
     for sg in c.ls(type='shadingEngine') or []:
         if sg == 'initialParticleSE':
@@ -397,27 +557,32 @@ def scene_shaders(current_set=None):
         if not ms:
             continue
         canon_sg = _canonical_sg(sg)
-        shader = _sg_surface_shader(canon_sg) or canon_sg
+        mo = _mat_binding_owner(canon_sg)
+        if mo:
+            shader = _get(mo, 'bsOrigShader') or canon_sg
+        else:
+            shader = _sg_surface_shader(canon_sg) or canon_sg
         if not shader or not c.objExists(shader):
             continue
         nt = c.nodeType(shader)
         entry = grouped.get(shader)
         if entry is None:
-            entry = {'shader': shader, 'type': nt, 'sgs': set(), 'meshes': set()}
+            entry = {'shader': shader, 'type': nt, 'sgs': set(), 'canon_sgs': set(), 'meshes': set()}
             grouped[shader] = entry
         entry['sgs'].add(sg)
-        entry['sgs'].add(canon_sg)
+        entry['canon_sgs'].add(canon_sg)
         entry['meshes'].update(ms)
     items = []
     for entry in grouped.values():
         ms = sorted(entry['meshes'])
+        csgs = sorted(entry['canon_sgs'])
         items.append({
             'shader': entry['shader'],
             'type': entry['type'],
-            'sgs': sorted(entry['sgs']),
+            'sgs': csgs,
             'meshes': ms,
             'count': len(ms),
-            'in_set': sum(1 for p in ms if p in in_set),
+            'in_set': sum(1 for g in csgs if g in bound_sgs),
         })
     items.sort(key=lambda r: (r['shader'] in ('lambert1', 'standardSurface1', 'initialShadingGroup'), -r['count'], r['shader'].lower()))
     return items
@@ -430,54 +595,51 @@ def shaders_of_meshes(mesh_paths):
     for mp in shapes(mesh_paths):
         for sg in c.listConnections(mp, s=False, d=True, type='shadingEngine') or []:
             canon_sg = _canonical_sg(sg)
-            sh = _sg_surface_shader(canon_sg) or canon_sg
+            mo = _mat_binding_owner(canon_sg)
+            sh = (_get(mo, 'bsOrigShader') if mo else _sg_surface_shader(canon_sg)) or canon_sg
             if sh and sh not in seen:
                 seen.add(sh)
                 found.append(sh)
     return found
 
 
-def selected_shader_meshes():
-    """If the current Maya selection contains shader or shadingEngine nodes,
-    return `(shader_names, mesh_paths)` for all meshes assigned to them."""
+def selected_shader_nodes():
+    """Return shader / shadingEngine nodes directly selected in Maya (Hypershade / Outliner)."""
     sel = c.ls(sl=True, long=True) or []
-    if not sel:
-        return [], []
-    shader_nodes = []
-    sgs = set()
+    found = []
     for node in sel:
         if not c.objExists(node):
             continue
         nt = c.nodeType(node)
         if nt == 'shadingEngine':
-            shader_nodes.append(node)
-            sgs.add(node)
+            if node != 'initialParticleSE':
+                found.append(node)
             continue
-        # Check if node is a shader connected to any shadingEngine (directly or via Brush Studio source)
-        dst_sgs = c.listConnections(node, s=False, d=True, type='shadingEngine') or []
-        if dst_sgs:
-            shader_nodes.append(node)
-            sgs.update(dst_sgs)
-            continue
-        # Also catch shaders currently wrapped by Brush Studio (original SG has bsSource -> owner -> bsSG)
-        if nt in source._SUPPORTED:
-            for sg in c.ls(type='shadingEngine') or []:
-                canon = _canonical_sg(sg)
-                if _sg_surface_shader(canon) == node.split('|')[-1]:
-                    shader_nodes.append(node)
-                    sgs.add(sg)
-                    sgs.add(canon)
-    if not sgs:
+        if nt in source._SUPPORTED or (c.listConnections(node, s=False, d=True, type='shadingEngine') or []):
+            found.append(node)
+    return list(dict.fromkeys(found))
+
+
+def selected_shader_meshes():
+    """Backward-compatible helper returning `(shader_nodes, mesh_paths)` for selected shaders."""
+    shader_nodes = selected_shader_nodes()
+    if not shader_nodes:
         return [], []
-    # Include any Brush Studio wrapped SGs whose bsSource is in sgs
-    all_sgs = set(sgs)
-    for sg in c.ls(type='shadingEngine') or []:
-        if _canonical_sg(sg) in sgs:
-            all_sgs.add(sg)
+    sgs = set()
+    for node in shader_nodes:
+        if c.nodeType(node) == 'shadingEngine':
+            sgs.add(node)
+        else:
+            sgs.update(c.listConnections(node, s=False, d=True, type='shadingEngine') or [])
+            short = node.split('|')[-1]
+            for sg in c.ls(type='shadingEngine') or []:
+                mo = _mat_binding_owner(sg)
+                if mo and _get(mo, 'bsOrigShader') == short:
+                    sgs.add(sg)
     meshes = set()
-    for sg in all_sgs:
+    for sg in sgs:
         meshes.update(_sg_meshes(sg))
-    return list(dict.fromkeys(shader_nodes)), sorted(meshes)
+    return shader_nodes, sorted(meshes)
 
 
 def meshes_of_shaders(shader_names):
@@ -681,7 +843,7 @@ def add(s, paths, transfer=False):
         if not transfer:
             raise ValueError(title(other)+'에 이미 등록된 메시입니다.')
         remove(other,overlap)
-    cache={_get(b,'bsSource'):_get(b,'bsSG') for b in _layers(n)}
+    cache={_get(b,'bsSource'):_get(b,'bsSG') for b in _layers(n) if not _is_material_layer(b)}
     batch=defaultdict(list)
     for path in wanted:
         for group,parts in slots(path):
@@ -760,9 +922,9 @@ def add_partial(s, paths, transfer=False):
     existing = set(members(s))
     wanted = sorted(requested-existing)
     previous = {p: a for a, overlap in clashes(s, wanted).items() for p in overlap}
-    old = {other: {_get(o,'bsSG'): _get(o,'bsSource') for o in _layers(ctrl(other))}
+    old = {other: {_get(o,'bsSG'): _get(o,'bsSource') for o in _layers(ctrl(other)) if not _is_material_layer(o)}
            for other in set(previous.values())}
-    cache = {_get(o,'bsSource'): _get(o,'bsSG') for o in _layers(n)}
+    cache = {_get(o,'bsSource'): _get(o,'bsSG') for o in _layers(n) if not _is_material_layer(o)}
     labels, invalid, plan, failed = {}, {}, {}, []
     for path in wanted:
         material = ''
@@ -815,6 +977,8 @@ def _owned(n):
 
 def _release(n):
     for owner in _layers(n):
+        if _is_material_layer(owner):
+            continue
         sg=_get(owner,'bsSG')
         if sg and c.sets(sg,q=True):
             continue
@@ -827,7 +991,7 @@ def remove(s,paths):
     wanted=sorted(set(shapes(paths)) & set(members(s)))
     if not wanted:
         return s
-    old={_get(b,'bsSG'):_get(b,'bsSource') for b in _layers(n)}
+    old={_get(b,'bsSG'):_get(b,'bsSource') for b in _layers(n) if not _is_material_layer(b)}
     batch=defaultdict(list)
     for path in wanted:
         for group,parts in slots(path):
@@ -846,6 +1010,7 @@ def remove(s,paths):
 def delete(s):
     n=ctrl(s)
     remove(s,members(s))
+    remove_materials(s,[o for o in material_layers(s)])
     _release(n)
     if _layers(n):
         raise ValueError('셋 밖에서 이 재질을 사용 중입니다. 해당 메시의 재질을 먼저 바꿔 주세요.')

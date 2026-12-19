@@ -60,7 +60,7 @@ QPushButton {border:1px solid #4a4d53;background:#404349;min-height:26px;border-
 QPushButton:hover {background:#50555e;border-color:#656b76;}
 QPushButton:pressed {background:#313339;}
 QPushButton:disabled {color:#80838b;background:#35373c;border-color:#404348;}
-QPushButton#plus {font-size:17px;}
+QPushButton#plus,QPushButton#AddShaderBtn {font-size:17px;}
 QPushButton#arrow {border:none;background:transparent;color:#7ec8e3;font-size:15px;font-weight:700;min-height:24px;padding:0;}
 QPushButton#arrow:hover {color:#b8ebff;background:#363a42;border-radius:3px;}
 QPushButton#arrow:disabled {color:#555a63;background:transparent;}
@@ -314,17 +314,21 @@ class SetsWindow(W.QWidget):
         head.addWidget(self.convert_button)
         head.addWidget(button(_lbl('Refresh','새로고침'),self.refresh,_lbl('Refresh sets and meshes in this scene','씬의 셋과 메시 목록 갱신')))
         body.addLayout(head)
-        lists=layout(False,gap=10)
+        lists=layout(False,gap=8)
         body.addLayout(lists)
-        for side in range(2):
+        col_specs = [
+            (_lbl('Sets','셋'), 10),
+            (_lbl('Objects','오브젝트'), 10),
+            (_lbl('Materials','재질'), 10),
+        ]
+        for side, (col_title, col_weight) in enumerate(col_specs):
             col=layout(True,gap=5)
-            lists.addLayout(col,5 if side==0 else 7)
-            h=layout(False)
-            h.addWidget(label(_lbl('Sets','셋') if side==0 else _lbl('Meshes','소속 메시'),'sub'))
+            lists.addLayout(col,col_weight)
+            h=layout(False,gap=4)
+            h.addWidget(label(col_title,'sub'))
             num=label('0','count')
             h.addWidget(num)
             h.addStretch()
-            h.addWidget(label(_lbl('Double-click  ·  ','더블클릭  ·  ')+(_lbl('Rename','이름 변경') if side==0 else _lbl('Select','씬에서 선택')),'tip'))
             col.addLayout(h)
             w=W.QListWidget()
             w.setMinimumHeight(112)
@@ -335,34 +339,48 @@ class SetsWindow(W.QWidget):
             col.addWidget(w)
             r=layout(False,gap=4)
             col.addLayout(r)
-            if not side:
+            if side==0:
                 self.setlist,self.setcount=w,num
                 w.setObjectName('SetList')
+                w.setToolTip(_lbl('Double-click to rename set','더블클릭하여 셋 이름 변경'))
                 w.currentRowChanged.connect(self.pick)
                 w.itemDoubleClicked.connect(lambda *_:self.rename_set())
                 self.plus=button('+',self.new_set,_lbl('Add empty set','빈 셋 추가'))
-                self.minus=button('−',self.erase,_lbl('Delete set and restore original materials','셋 삭제 및 기존 재질 복원'),37)
-                self.up=button('↑',lambda:self.shift(-1),_lbl('Move set up','셋 위로'),37)
-                self.down=button('↓',lambda:self.shift(1),_lbl('Move set down','셋 아래로'),37)
-                for x in (self.plus,self.minus,self.up,self.down):
+                self.minus=button('−',self.erase,_lbl('Delete set and restore original materials','셋 삭제 및 기존 재질 복원'),30)
+                self.up=button('↑',lambda:self.shift(-1),_lbl('Move set up','셋 위로'),30)
+                self.down=button('↓',lambda:self.shift(1),_lbl('Move set down','셋 아래로'),30)
+                self.plus.setObjectName('plus')
+                r.addWidget(self.plus,1)
+                for x in (self.minus,self.up,self.down):
                     x.setObjectName('plus')
                     r.addWidget(x)
-            else:
+            elif side==1:
                 self.meshlist,self.meshcount=w,num
                 w.setObjectName('MeshList')
+                w.setToolTip(_lbl('Double-click to select object in Maya','더블클릭하여 Maya에서 오브젝트 선택'))
                 w.setSelectionMode(W.QAbstractItemView.ExtendedSelection)
                 w.itemDoubleClicked.connect(lambda *_:self.select_mesh())
                 w.itemSelectionChanged.connect(self.buttons)
-                self.addbtn=button(_lbl('＋  Add Obj','＋  오브젝트 추가'),self.add_mesh,_lbl('Add selected meshes in Maya','Maya에서 선택한 오브젝트(메시) 추가'))
-                self.addshaderbtn=button(_lbl('＋  Add Shader','＋  셰이더 추가'),self.add_by_shader,_lbl('Add all meshes using selected shader(s), or pick shaders from a list','선택한 셰이더가 적용된 모든 메시를 추가하거나 셰이더 목록에서 선택합니다.'))
-                self.addshaderbtn.setObjectName('AddShaderBtn')
-                self.pickbtn=button(_lbl('Select','선택'),self.select_mesh,_lbl('Select listed or chosen meshes in Maya','목록에서 고른 메시 또는 전체를 씬에서 선택'))
-                self.subbtn=button('−',self.remove_mesh,_lbl('Remove selected meshes from set','목록에서 고른 메시를 셋에서 제외'),36)
+                self.addbtn=button('+',self.add_mesh,_lbl('Add selected objects in Maya','Maya에서 선택한 오브젝트 추가'))
+                self.subbtn=button('−',self.remove_mesh,_lbl('Remove selected objects from set','목록에서 고른 오브젝트를 셋에서 제외'),34)
+                self.addbtn.setObjectName('plus')
                 self.subbtn.setObjectName('plus')
-                r.addWidget(self.addbtn,4)
-                r.addWidget(self.addshaderbtn,4)
-                r.addWidget(self.pickbtn,2)
+                r.addWidget(self.addbtn,1)
                 r.addWidget(self.subbtn)
+            else:
+                self.matlist,self.matcount=w,num
+                w.setObjectName('MaterialList')
+                w.setToolTip(_lbl('Double-click to select shader in Maya','더블클릭하여 Maya에서 재질 선택'))
+                w.setSelectionMode(W.QAbstractItemView.ExtendedSelection)
+                w.itemDoubleClicked.connect(lambda *_:self.select_material())
+                w.itemSelectionChanged.connect(self.buttons)
+                self.addmatbtn=button('+',self.add_material,_lbl('Add selected shader(s) or pick from scene materials','선택한 셰이더를 추가하거나 씬 재질 목록에서 선택'))
+                self.addmatbtn.setObjectName('AddShaderBtn')
+                self.submatbtn=button('−',self.remove_material,_lbl('Remove selected materials from set and restore original shaders','선택한 재질을 셋에서 제외하고 원본 셰이더로 복원'),34)
+                self.submatbtn.setObjectName('plus')
+                r.addWidget(self.addmatbtn,1)
+                r.addWidget(self.submatbtn)
+        self.mat_entries=[]
         body.setStretch(1,1)
         self.failure_panel(body)
         tabs=layout(False,gap=3)
@@ -583,6 +601,10 @@ class SetsWindow(W.QWidget):
         try:
             from reatoon import post_process
             targets=list(self.paths) if self.paths else []
+            if self.setname:
+                for p in m.material_member_meshes(self.setname):
+                    if p not in targets:
+                        targets.append(p)
             title=m.title(self.setname) if self.setname else None
             post_process.open_outline_section(add_targets=targets, enable=True, set_name=title)
         except Exception as exc:
@@ -855,9 +877,9 @@ class SetsWindow(W.QWidget):
         self.up.setEnabled(active and row>0)
         self.down.setEnabled(active and row<len(self.names)-1)
         self.addbtn.setEnabled(active)
-        self.addshaderbtn.setEnabled(active)
+        self.addmatbtn.setEnabled(active)
         self.subbtn.setEnabled(bool(self.meshlist.selectedItems()))
-        self.pickbtn.setEnabled(bool(self.meshlist.count()))
+        self.submatbtn.setEnabled(bool(self.matlist.selectedItems()))
 
     def queue(self,*_):
         if not self.closing and not self.sliding:
@@ -948,6 +970,16 @@ class SetsWindow(W.QWidget):
                 item.setData(Qt.UserRole,path)
                 item.setToolTip(path)
                 self.meshlist.addItem(item)
+            self.matlist.clear()
+            self.mat_entries=m.materials(self.setname) if self.node else []
+            self.matcount.setText(str(len(self.mat_entries)))
+            for entry in self.mat_entries:
+                item=W.QListWidgetItem(entry['shader'])
+                item.setData(Qt.UserRole,entry)
+                item.setToolTip('%s (%s)\n%s' % (
+                    entry['shader'], entry['type'],
+                    _lbl('%d meshes assigned','%d개 메시 연결됨') % entry['count']))
+                self.matlist.addItem(item)
             for i,switch in enumerate(self.switches):
                 switch.setEnabled(bool(self.node))
                 plug=self.node and self.node+'.'+m.FLAGS[i]
@@ -1036,8 +1068,8 @@ class SetsWindow(W.QWidget):
         pages=_pages()
         if not self.node:
             msg=_lbl('Click + on the left to add a set, or import existing effects.','왼쪽 + 로 셋을 만들거나 기존 효과를 가져오세요.')
-        elif not self.paths:
-            msg=_lbl('Select meshes in Maya, then click + Add Selected on the right.','Maya에서 메시를 고른 뒤 오른쪽 + 선택 추가를 누르세요.')
+        elif not self.paths and not self.mat_entries:
+            msg=_lbl('Add Objects or Materials to this set using the + buttons above.','위 + 버튼으로 오브젝트 또는 재질을 이 셋에 추가하세요.')
         elif not self.switches[i].isChecked():
             msg=_lbl('Enable the switch on the %s tab to edit its settings.','%s 탭의 스위치를 켜면 아래 설정을 편집할 수 있습니다.')%pages[i]
         else:
@@ -1195,29 +1227,26 @@ class SetsWindow(W.QWidget):
         return d.clickedButton()==yes
 
     def erase(self):
-        if self.setname and (not self.paths or self.confirm(
-                _lbl('Delete set "%s" and restore previous materials on its meshes?','%s 셋을 삭제하고 메시의 이전 재질을 복원할까요?')%m.title(self.setname), _lbl('Delete Set','셋 삭제'))):
+        if self.setname and ((not self.paths and not self.mat_entries) or self.confirm(
+                _lbl('Delete set "%s" and restore previous materials?','%s 셋을 삭제하고 이전 재질을 복원할까요?')%m.title(self.setname), _lbl('Delete Set','셋 삭제'))):
             self.perform(m.delete,self.setname)
 
     def add_mesh(self):
         paths=m.selection()
         if not paths:
-            self.error(_lbl('Select meshes or groups in Maya to add.','Maya에서 추가할 메시 또는 그룹을 선택하세요.'))
+            self.error(_lbl('Select meshes or groups in Maya to add.','Maya에서 추가할 오브젝트(메시)를 선택하세요.'))
             return
         self.add_paths(paths)
 
-    def add_by_shader(self):
+    def add_material(self):
         if not self.setname:
             return
-        # 1. Fast path: if shader / shadingEngine nodes are directly selected (e.g. in Hypershade), add all their meshes immediately.
-        sel_shaders, direct_paths = m.selected_shader_meshes()
-        if sel_shaders:
-            if not direct_paths:
-                self.error(_lbl('No meshes are assigned to the selected shader(s).','선택한 셰이더에 할당된 메시가 없습니다.'))
-                return
-            self.add_paths(direct_paths)
+        # 1. Fast path: if shader / shadingEngine nodes are directly selected in Maya, bind them directly to Materials.
+        sel_nodes = m.selected_shader_nodes()
+        if sel_nodes:
+            self._bind_materials(sel_nodes)
             return
-        # 2. Picker dialog: searchable list of all scene shaders with mesh counts (pre-highlights shaders of any selected meshes).
+        # 2. Picker dialog: searchable list of all scene shaders (pre-highlights shaders of any selected viewport meshes).
         entries = m.scene_shaders(self.setname)
         if not entries:
             self.error(_lbl('No shaded meshes found in the scene.','씬에서 셰이더가 할당된 메시를 찾지 못했습니다.'))
@@ -1226,9 +1255,48 @@ class SetsWindow(W.QWidget):
         dlg = _ShaderPickerDialog(entries, preselect=preselect, parent=self)
         if dlg.exec() != W.QDialog.Accepted:
             return
-        paths = dlg.selected_mesh_paths()
-        if paths:
-            self.add_paths(paths)
+        sgs = dlg.selected_sgs()
+        if sgs:
+            self._bind_materials(sgs)
+
+    def _bind_materials(self, targets):
+        # Resolve target SGs to check cross-set conflicts before moving.
+        sgs = []
+        for t in targets:
+            if not t or not c.objExists(t):
+                continue
+            if c.nodeType(t) == 'shadingEngine':
+                sgs.append(m._canonical_sg(t))
+            else:
+                for g in (c.listConnections(t, s=False, d=True, type='shadingEngine') or []):
+                    sgs.append(m._canonical_sg(g))
+        overlap = m.material_clashes(self.setname, sgs)
+        if overlap:
+            message = _lbl('Move material(s) from %s into the current set?','%s에 이미 등록된 재질을 현재 셋으로 이동할까요?') % (' · '.join(m.title(n) for n in overlap))
+            if not self.confirm(message, _lbl('Move','이동')):
+                return
+        res = self.perform(m.add_materials, self.setname, targets, True)
+        if res and res.get('failed'):
+            reasons = '; '.join('%s: %s' % (f['sg'], f['reason']) for f in res['failed'][:3])
+            self.error(reasons)
+
+    def selected_materials(self):
+        return [a.data(Qt.UserRole) for a in self.matlist.selectedItems()]
+
+    def remove_material(self):
+        picked = self.selected_materials()
+        if picked:
+            self.perform(m.remove_materials, self.setname, [e['owner'] for e in picked])
+
+    def select_material(self):
+        picked = self.selected_materials() or self.mat_entries
+        shaders = [e['shader'] for e in picked if c.objExists(e['shader'])]
+        if shaders:
+            try:
+                c.select(list(dict.fromkeys(shaders)), replace=True, noExpand=True)
+            except Exception as exc:
+                self.refresh()
+                self.error(exc)
 
     def add_paths(self,paths):
         overlap=m.clashes(self.setname,paths)
@@ -1295,8 +1363,8 @@ class _ShaderPickerDialog(W.QDialog):
 
         root = layout(True, self, 8, 12)
         tip = label(_lbl(
-            'Select one or more shaders to add all meshes assigned to them.',
-            '셰이더를 선택하면 해당 셰이더가 적용된 모든 메시가 한 번에 추가됩니다.'), 'tip')
+            'Select one or more materials to bind directly to the Materials list.',
+            '재질(셰이더)을 선택하면 재질 목록에 1개로 등록되어 연결된 모든 오브젝트에 적용됩니다.'), 'tip')
         tip.setWordWrap(True)
         root.addWidget(tip)
 
@@ -1332,7 +1400,7 @@ class _ShaderPickerDialog(W.QDialog):
             in_s = entry['in_set']
             suffix = _lbl('%d meshes','%d개 메시') % cnt
             if in_s:
-                suffix += _lbl(' (%d in set)',' (셋에 %d개)') % in_s
+                suffix += _lbl(' (in set)',' (셋에 등록됨)')
             text = '%s   ·   %s   ·   %s' % (entry['shader'], entry['type'], suffix)
             item = W.QListWidgetItem(text)
             item.setData(Qt.UserRole, entry)
@@ -1353,6 +1421,18 @@ class _ShaderPickerDialog(W.QDialog):
             match = (not q) or (q in entry['shader'].lower()) or (q in entry['type'].lower())
             item.setHidden(not match)
 
+    def selected_sgs(self):
+        sgs = []
+        seen = set()
+        for item in self.listw.selectedItems():
+            if not item.isHidden():
+                entry = item.data(Qt.UserRole)
+                for g in entry.get('sgs', ()):
+                    if g not in seen:
+                        seen.add(g)
+                        sgs.append(g)
+        return sgs
+
     def selected_mesh_paths(self):
         meshes = set()
         for item in self.listw.selectedItems():
@@ -1362,10 +1442,10 @@ class _ShaderPickerDialog(W.QDialog):
         return sorted(meshes)
 
     def _update_ok(self):
-        paths = self.selected_mesh_paths()
-        self.ok_btn.setEnabled(bool(paths))
-        if paths:
-            self.ok_btn.setText(_lbl('Add (%d meshes)','추가 (%d개 메시)') % len(paths))
+        items = [it for it in self.listw.selectedItems() if not it.isHidden()]
+        self.ok_btn.setEnabled(bool(items))
+        if items:
+            self.ok_btn.setText(_lbl('Add (%d)','추가 (%d개)') % len(items))
         else:
             self.ok_btn.setText(_lbl('Add','추가'))
 
