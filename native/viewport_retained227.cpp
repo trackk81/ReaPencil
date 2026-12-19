@@ -1,6 +1,7 @@
 // Retained GPU line implementation under validation; CPU rendering is independent.
 #define NOMINMAX
 #include <windows.h>
+#include <GL/gl.h>
 #include <cstdint>
 #include <thread>
 #include <atomic>
@@ -12,6 +13,7 @@
 #include <maya/MShaderManager.h>
 #include <maya/MGlobal.h>
 #include <maya/MDagPath.h>
+#include <maya/MItDag.h>
 #include <maya/MFrameContext.h>
 #include <maya/MSelectionMask.h>
 #include <maya/MFnCamera.h>
@@ -32,6 +34,7 @@
 #include <sstream>
 #include <string>
 #include <cmath>
+#include <cctype>
 using namespace MHWRender;
 struct ProfileRange {size_t first,count,slow;int64_t owner;};
 struct ProfileData {std::vector<ProfileRange> ranges;std::vector<double> world;std::vector<int64_t> ids,flags;std::vector<float> normals,fixed;};
@@ -485,7 +488,7 @@ static const MDepthStencilState* alphaDepthWrite=nullptr;
 static const MRasterizerState* lineRaster=nullptr;
 static const MDepthStencilState* lineDepth=nullptr;
 static const MDepthStencilState* lineDepthManual=nullptr;
-static void preDraw(MDrawContext& context,const MRenderItemList&,MShaderInstance* shader){
+static void preDrawCore(MDrawContext& context,MShaderInstance* shader){
     MString destination;auto destinationKind=context.renderingDestination(destination);
     const char* destChars=destination.asChar();
     ++drawDestinations[std::to_string(int(destinationKind))+":"+destChars];
@@ -559,11 +562,17 @@ static void preDraw(MDrawContext& context,const MRenderItemList&,MShaderInstance
         : (alphaDepthPhase==1 ? (alphaShader?alphaDepthWrite:lineDepth) : (checkCenterDepth && hasDepth?lineDepthManual:lineDepth));
     manager->setBlendState(alphaDepthPhase!=0?alphaDepthBlend:lineBlend);manager->setRasterizerState(lineRaster);manager->setDepthStencilState(chosenDepth);
 }
-static void postDraw(MDrawContext& context,const MRenderItemList&,MShaderInstance*){
+static void postDrawCore(MDrawContext& context){
     auto manager=context.getStateManager();if(!manager||stateStack.empty())return;
     auto old=stateStack.back();stateStack.pop_back();
     manager->setBlendState(old.blend);manager->setRasterizerState(old.raster);manager->setDepthStencilState(old.depth);
     MStateManager::releaseBlendState(old.blend);MStateManager::releaseRasterizerState(old.raster);MStateManager::releaseDepthStencilState(old.depth);
+}
+static void preDraw(MDrawContext& context,const MRenderItemList&,MShaderInstance* shader){
+    preDrawCore(context,shader);
+}
+static void postDraw(MDrawContext& context,const MRenderItemList&,MShaderInstance*){
+    postDrawCore(context);
 }
 extern "C" __declspec(dllexport) int rt_view_projection(double* p,int* w,int* h){
     for(int r=0;r<4;r++)for(int c=0;c<4;c++)p[r*4+c]=vp(r,c);*w=vw;*h=vh;return vw>0;
@@ -645,8 +654,14 @@ extern "C" __declspec(dllexport) int rt_add_alpha_depth(const double* p,const fl
  if(!rt_add_alpha(p,uv,count,mask,id))return 0;auto& g=*groups.back();for(size_t i=3;i<g.a.size();i+=4)g.a[i]=0;return 1;
 }
 extern "C" __declspec(dllexport) void rt_end(){submittedGroups=groups;legacyCurrent=legacyPending;legacyPending.reset();++version;}
+struct DirectStream {
+    std::string glslName;
+    int dim=3;
+    MVertexBuffer* vb=nullptr;
+};
 struct GPUGroup {
     std::vector<std::pair<MString,MVertexBuffer*>> streams;
+    std::vector<DirectStream> directStreams;
     std::vector<std::unique_ptr<MVertexBuffer>> vertices;
     std::unique_ptr<MIndexBuffer> indices;
     std::shared_ptr<MShaderInstance> shaderOwner;
@@ -769,6 +784,281 @@ static void updateCoordinates(const MFrameContext& context){
     profileView=view;profileProjection=projection;profileW=vw;profileH=vh;profileRevision=version;profileBoundsStamp=profileBoundsVersion;
 }
 
+// Minimal OpenGL Core Profile function loader for direct MUserRenderOperation line draw pass
+// (completely independent of Maya VP2 Show > Locators exclusion filter).
+struct RetainedGlProcs {
+    bool tried=false, loaded=false;
+    void (APIENTRY* genVertexArrays)(GLsizei, GLuint*)=nullptr;
+    void (APIENTRY* deleteVertexArrays)(GLsizei, const GLuint*)=nullptr;
+    void (APIENTRY* bindVertexArray)(GLuint)=nullptr;
+    void (APIENTRY* bindBuffer)(GLenum, GLuint)=nullptr;
+    void (APIENTRY* enableVertexAttribArray)(GLuint)=nullptr;
+    void (APIENTRY* disableVertexAttribArray)(GLuint)=nullptr;
+    void (APIENTRY* vertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*)=nullptr;
+    GLint (APIENTRY* getAttribLocation)(GLuint, const char*)=nullptr;
+    void (APIENTRY* getProgramiv)(GLuint, GLenum, GLint*)=nullptr;
+    void (APIENTRY* getActiveAttrib)(GLuint, GLuint, GLsizei, GLsizei*, GLint*, GLenum*, char*)=nullptr;
+    GLint (APIENTRY* getUniformLocation)(GLuint, const char*)=nullptr;
+    void (APIENTRY* uniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat*)=nullptr;
+    void (APIENTRY* uniform2f)(GLint, GLfloat, GLfloat)=nullptr;
+    bool ensure(){
+        if(tried)return loaded;
+        tried=true;
+        auto load=[](const char* name)->void*{
+            void* p=reinterpret_cast<void*>(wglGetProcAddress(name));
+            if(!p){HMODULE gl=GetModuleHandleA("opengl32.dll");if(gl)p=reinterpret_cast<void*>(GetProcAddress(gl,name));}
+            return p;
+        };
+        genVertexArrays=reinterpret_cast<decltype(genVertexArrays)>(load("glGenVertexArrays"));
+        deleteVertexArrays=reinterpret_cast<decltype(deleteVertexArrays)>(load("glDeleteVertexArrays"));
+        bindVertexArray=reinterpret_cast<decltype(bindVertexArray)>(load("glBindVertexArray"));
+        bindBuffer=reinterpret_cast<decltype(bindBuffer)>(load("glBindBuffer"));
+        enableVertexAttribArray=reinterpret_cast<decltype(enableVertexAttribArray)>(load("glEnableVertexAttribArray"));
+        disableVertexAttribArray=reinterpret_cast<decltype(disableVertexAttribArray)>(load("glDisableVertexAttribArray"));
+        vertexAttribPointer=reinterpret_cast<decltype(vertexAttribPointer)>(load("glVertexAttribPointer"));
+        getAttribLocation=reinterpret_cast<decltype(getAttribLocation)>(load("glGetAttribLocation"));
+        getProgramiv=reinterpret_cast<decltype(getProgramiv)>(load("glGetProgramiv"));
+        getActiveAttrib=reinterpret_cast<decltype(getActiveAttrib)>(load("glGetActiveAttrib"));
+        getUniformLocation=reinterpret_cast<decltype(getUniformLocation)>(load("glGetUniformLocation"));
+        uniformMatrix4fv=reinterpret_cast<decltype(uniformMatrix4fv)>(load("glUniformMatrix4fv"));
+        uniform2f=reinterpret_cast<decltype(uniform2f)>(load("glUniform2f"));
+        loaded=(genVertexArrays&&deleteVertexArrays&&bindVertexArray&&bindBuffer&&
+                enableVertexAttribArray&&disableVertexAttribArray&&vertexAttribPointer&&
+                getAttribLocation&&getProgramiv&&getActiveAttrib&&getUniformLocation&&
+                uniformMatrix4fv&&uniform2f);
+        return loaded;
+    }
+};
+static RetainedGlProcs gRetGl;
+static GLuint gDirectDrawVao=0;
+static bool gDirectDrawMode=false;
+
+static MObjectHandle findRetainedHelperNode(){
+    if(displayOwner.isValid()&&displayOwner.isAlive())return displayOwner;
+    MStatus st;
+    MItDag it(MItDag::kDepthFirst,MFn::kInvalid,&st);
+    for(;st&&!it.isDone();it.next()){
+        MObject obj=it.currentItem();
+        if(!obj.hasFn(MFn::kPluginLocatorNode))continue;
+        MFnDependencyNode fn(obj);
+        if(fn.typeName()=="reaToonViewport"){
+            displayOwner=MObjectHandle(obj);
+            return displayOwner;
+        }
+    }
+    return MObjectHandle();
+}
+
+static bool prepareRetainedFrameCore(const MFrameContext& context,const MObjectHandle& owner,bool& outLegacyFallback){
+    outLegacyFallback=false;
+    if(!owner.isValid()||!owner.isAlive())return false;
+    ++gDrawFrameId;
+    MStatus status;
+    auto enabled=MFnDependencyNode(owner.object()).findPlug("linePreviewEnabled",true,&status).asBool();
+    MString panel;context.renderingDestination(panel);int allowed=1;
+    if(!gActiveOverridePanel.empty() && gActiveOverridePanel==panel.asChar()){
+        allowed=1;
+    }else{
+        MGlobal::executePythonCommand(MString("import reatoon.preview_renderers as p; int(p.allowed('")+panel+"'))",allowed,false,false);
+    }
+    enabled=enabled&&allowed;
+    if(!status||!enabled){
+        if(displayOwner==owner)displayOwner=MObjectHandle();
+        int anyActive=0;
+        MGlobal::executePythonCommand("import reatoon.preview_renderers as p; int(p.any_active())",anyActive,false,false);
+        if(!anyActive){
+            frameCache.reset();
+            groups.clear();submittedGroups.clear();
+            legacyCurrent.reset();legacyPending.reset();
+            gRetainedDirty=true;
+            MGlobal::executePythonCommand("import reatoon.preview_renderers as p; p.schedule_release_gpu()",false,false);
+        }
+        return false;
+    }
+    int x,y;context.getViewportDimensions(x,y,vw,vh);vp=context.getMatrix(MFrameContext::kViewProjMtx);
+    if(gRetainedDirty || !frameCache || !retainedMode){
+        auto path=context.getCurrentCameraPath();MString destination;context.renderingDestination(destination);std::ostringstream code;
+        code<<"import reatoon.retained_viewport as r; r.prepare('"<<path.fullPathName().asChar()<<"',"<<double(vw)/std::max(vh,1)<<","<<int(MRenderer::theRenderer()->drawAPI())<<",'"<<destination.asChar()<<"')";
+        status=MGlobal::executePythonCommand(code.str().c_str(),false,false);
+        if(!status){frameCache.reset();return false;}
+        if(!retainedMode){frameCache.reset();outLegacyFallback=true;return false;}
+    }
+    uploadSheetAtlas();uploadScopes();uploadProfiles();uploadAlpha();uploadBrushMaps();
+    auto manager=MRenderer::theRenderer()->getShaderManager();
+    if(!frameCache || frameCache->revision!=version){
+        auto next=std::make_shared<GPUFrame>();
+        for(auto& slot:submittedGroups){
+            if(!slot)throw std::runtime_error("Invalid retained group reuse");
+            auto& g=*slot;
+            if(g.uploaded){next->groups.push_back(g.uploaded);continue;}
+            unsigned n=unsigned(g.positions.size()/3);if(!n)continue;
+            auto shaderOwner=acquireGroupShader(manager,g);
+            auto* shader=shaderOwner.get();
+            auto block=std::make_shared<GPUGroup>();auto& gpu=*block;gpu.shaderOwner=std::move(shaderOwner);gpu.shader=shader;gpu.alpha=g.alpha;gpu.style=g.style;gpu.box=g.box;gpu.count=n;gpu.revision=version;gpu.profile=std::move(g.profile);gpu.slowCount=std::count_if(gpu.profile.flags.begin(),gpu.profile.flags.end(),[](int64_t f){return !(f&(512|1024));});
+            MVertexBufferDescriptorList descriptors;shader->requiredVertexBuffers(descriptors);
+            for(int i=0;i<descriptors.length();i++){
+                MVertexBufferDescriptor descriptor;descriptors.getDescriptor(i,descriptor);
+                bool mappedUV=descriptor.semanticName()=="TEXCOORD7";
+                bool position=descriptor.semantic()==MGeometry::kPosition;
+                bool coordinate=!position && descriptor.dimension()==1;
+                bool neighbor=!position && descriptor.dimension()==3;
+                std::vector<float> zero(coordinate?n:0,0);
+                if(coordinate)for(size_t k=0;k<gpu.profile.flags.size();k++)if(gpu.profile.flags[k]&512){zero[k*2]=-1;zero[k*2+1]=float(styles[g.style].angles[0]);}
+                if(coordinate)for(size_t k=0;k<gpu.profile.flags.size();k++)if(gpu.profile.flags[k]&1024){zero[k*2]=gpu.profile.fixed[k*2];zero[k*2+1]=gpu.profile.fixed[k*2+1];}
+                if(coordinate)gpu.profileValues=zero;
+                if(mappedUV && g.mapUV.empty())g.mapUV.resize(size_t(n)*4,0);
+                const auto& values=mappedUV?g.mapUV:(coordinate?zero:(neighbor?g.neighbors:(position?g.positions:g.a)));
+                auto buffer=std::make_unique<MVertexBuffer>(descriptor);
+                auto data=buffer->acquire(n,true);if(!data)throw std::runtime_error("Vertex allocation failed");
+                if(values.size()!=size_t(n)*descriptor.dimension())throw std::runtime_error("Shader stream dimension mismatch");
+                std::memcpy(data,values.data(),values.size()*sizeof(float));buffer->commit(data);
+                MString name=mappedUV?"mapUV":(coordinate?"strokeU":(neighbor?"inNeighbor":(position?"positions":"normalA")));
+                std::string glslName=mappedUV?"mapUV":(coordinate?"strokeU":(neighbor?"inNeighbor":(position?"inPosition":"normalA")));
+                if(coordinate)gpu.profileBuffer=buffer.get();
+                gpu.streams.emplace_back(name,buffer.get());
+                gpu.directStreams.push_back({glslName,int(descriptor.dimension()),buffer.get()});
+                gpu.vertices.push_back(std::move(buffer));
+            }
+            auto ib=std::make_unique<MIndexBuffer>(MGeometry::kUnsignedInt32);
+            auto ids=static_cast<unsigned*>(ib->acquire(n,true));if(!ids)throw std::runtime_error("Index allocation failed");
+            for(unsigned i=0;i<n;i++)ids[i]=i;ib->commit(ids);
+            gpu.indices=std::move(ib);g.uploaded=block;next->groups.push_back(std::move(block));
+            std::vector<float>().swap(g.mapUV);std::vector<float>().swap(g.neighbors);std::vector<float>().swap(g.positions);std::vector<float>().swap(g.a);
+        }
+        next->revision=version;frameCache=std::move(next);groups.clear();
+        MGlobal::executePythonCommand("import reatoon.viewport as v; v._retained_probe_ready=True",false,false);
+    }
+    updateCoordinates(context);
+    if(frameCache && frameCache->styleRevision!=styleVersion){
+        for(auto& kv:shaderCache){auto& entry=kv.second;if(!entry.shader||entry.style>=styles.size())continue;
+            auto& s=styles[entry.style];auto* sh=entry.shader.get();
+            profileUniforms(sh,s);brushUniforms(sh,s);mapUniforms(sh,s);
+            sh->setParameter("lineColor",s.color);sh->setParameter("lineWidth",s.width);
+            sh->setParameter("widthDepthReduction",s.depth);sh->setParameter("alphaDepthReduction",s.alphaDepth);
+            if(entry.alpha>=0 && size_t(entry.alpha)<alphaMasks.size()){MTextureAssignment a;a.texture=alphaMasks[entry.alpha].texture;sh->setParameter("alphaTexture",a);sh->setParameter("lineOpacity",s.brushOpacity);}
+            entry.styleRev=styleVersion;
+        }
+        frameCache->styleRevision=styleVersion;
+    }
+    return frameCache && !frameCache->groups.empty();
+}
+
+static GLint resolveDirectAttribLocation(GLuint prog,const std::string& target){
+    GLint loc=gRetGl.getAttribLocation(prog,target.c_str());
+    if(loc>=0)return loc;
+    GLint count=0;
+    gRetGl.getProgramiv(prog,0x8B89/*GL_ACTIVE_ATTRIBUTES*/,&count);
+    std::string tLower=target;
+    for(char& c:tLower)c=char(std::tolower(static_cast<unsigned char>(c)));
+    for(GLint i=0;i<count;++i){
+        char buf[256]={};GLsizei len=0;GLint sz=0;GLenum ty=0;
+        gRetGl.getActiveAttrib(prog,static_cast<GLuint>(i),255,&len,&sz,&ty,buf);
+        std::string nm(buf,len);
+        std::string lnm=nm;
+        for(char& c:lnm)c=char(std::tolower(static_cast<unsigned char>(c)));
+        if(lnm.find(tLower)!=std::string::npos){
+            GLint fl=gRetGl.getAttribLocation(prog,nm.c_str());
+            if(fl>=0)return fl;
+        }
+    }
+    return -1;
+}
+
+// Direct MUserRenderOperation draw pass for retained GPU pencil lines.
+// Bypasses Maya VP2 Show > Locators exclusion completely while preserving all OGSFX line/brush/alpha/depth shaders!
+// Returns: 1 = drew groups, 0 = nothing to draw, -1 = legacy/unsupported fallback needed.
+extern "C" __declspec(dllexport) int rt_draw_retained_pass(void* drawContextPtr,int phase){
+    if(!drawContextPtr)return -1;
+    auto* renderer=MRenderer::theRenderer();
+    if(!renderer || renderer->drawAPI()!=kOpenGLCoreProfile)return -1;
+    if(!gRetGl.ensure())return -1;
+    auto* ctx=static_cast<MDrawContext*>(drawContextPtr);
+    if(ctx->getSelectionInfo())return 0;
+    gDirectDrawMode=true;
+    try{
+        auto owner=findRetainedHelperNode();
+        if(!owner.isValid()||!owner.isAlive())return 0;
+        bool legacyFallback=false;
+        if(!prepareRetainedFrameCore(*ctx,owner,legacyFallback)){
+            return legacyFallback?-1:0;
+        }
+        int prevPhase=alphaDepthPhase;
+        alphaDepthPhase=phase;
+
+        MMatrix vpMtx=ctx->getMatrix(MFrameContext::kViewProjMtx);
+        MMatrix viewMtx=ctx->getMatrix(MFrameContext::kViewMtx);
+        float vpF[16],viewF[16];
+        for(int r=0;r<4;++r)for(int c=0;c<4;++c){vpF[r*4+c]=float(vpMtx(r,c));viewF[r*4+c]=float(viewMtx(r,c));}
+        int vx=0,vy=0,vpw=1,vph=1;
+        ctx->getViewportDimensions(vx,vy,vpw,vph);
+
+        if(!gDirectDrawVao)gRetGl.genVertexArrays(1,&gDirectDrawVao);
+        GLint prevVao=0,prevArr=0,prevElem=0;
+        glGetIntegerv(0x85B5/*GL_VERTEX_ARRAY_BINDING*/,&prevVao);
+        glGetIntegerv(0x8894/*GL_ARRAY_BUFFER_BINDING*/,&prevArr);
+        glGetIntegerv(0x8895/*GL_ELEMENT_ARRAY_BUFFER_BINDING*/,&prevElem);
+
+        std::vector<GLint> enabledLocs;
+        enabledLocs.reserve(8);
+        for(auto& gPtr:frameCache->groups){
+            if(!gPtr||!gPtr->shader||!gPtr->indices||gPtr->count==0)continue;
+            auto& g=*gPtr;
+            if(phase==1 && g.alpha<0)continue;
+            if(!g.shader->bind(*ctx))continue;
+            preDrawCore(*ctx,g.shader);
+            if(g.shader->activatePass(*ctx,0)){
+                GLint curProg=0;
+                glGetIntegerv(0x8B8D/*GL_CURRENT_PROGRAM*/,&curProg);
+                if(curProg>0){
+                    GLuint prog=static_cast<GLuint>(curProg);
+                    GLint locVP=gRetGl.getUniformLocation(prog,"viewProjection");
+                    if(locVP>=0)gRetGl.uniformMatrix4fv(locVP,1,GL_FALSE,vpF);
+                    GLint locWV=gRetGl.getUniformLocation(prog,"worldView");
+                    if(locWV>=0)gRetGl.uniformMatrix4fv(locWV,1,GL_FALSE,viewF);
+                    GLint locVS=gRetGl.getUniformLocation(prog,"viewportSize");
+                    if(locVS>=0)gRetGl.uniform2f(locVS,float(vpw),float(vph));
+
+                    gRetGl.bindVertexArray(gDirectDrawVao);
+                    enabledLocs.clear();
+                    bool hasPos=false;
+                    for(const auto& st:g.directStreams){
+                        if(!st.vb)continue;
+                        const GLuint* vboPtr=static_cast<const GLuint*>(st.vb->resourceHandle());
+                        if(!vboPtr||!*vboPtr)continue;
+                        GLint loc=resolveDirectAttribLocation(prog,st.glslName);
+                        if(loc<0)continue;
+                        gRetGl.bindBuffer(0x8892/*GL_ARRAY_BUFFER*/,*vboPtr);
+                        gRetGl.enableVertexAttribArray(static_cast<GLuint>(loc));
+                        gRetGl.vertexAttribPointer(static_cast<GLuint>(loc),st.dim,GL_FLOAT,GL_FALSE,0,nullptr);
+                        enabledLocs.push_back(loc);
+                        if(st.glslName=="inPosition")hasPos=true;
+                    }
+                    const GLuint* iboPtr=static_cast<const GLuint*>(g.indices->resourceHandle());
+                    if(hasPos && iboPtr && *iboPtr){
+                        gRetGl.bindBuffer(0x8893/*GL_ELEMENT_ARRAY_BUFFER*/,*iboPtr);
+                        glDrawElements(g.alpha>=0?GL_TRIANGLES:GL_LINES,static_cast<GLsizei>(g.count),GL_UNSIGNED_INT,nullptr);
+                    }
+                    for(GLint loc:enabledLocs)gRetGl.disableVertexAttribArray(static_cast<GLuint>(loc));
+                }
+            }
+            postDrawCore(*ctx);
+            g.shader->unbind(*ctx);
+        }
+
+        gRetGl.bindVertexArray(static_cast<GLuint>(prevVao));
+        gRetGl.bindBuffer(0x8892/*GL_ARRAY_BUFFER*/,static_cast<GLuint>(prevArr));
+        gRetGl.bindBuffer(0x8893/*GL_ELEMENT_ARRAY_BUFFER*/,static_cast<GLuint>(prevElem));
+        alphaDepthPhase=prevPhase;
+        return 1;
+    }catch(const std::exception& e){
+        coordinateDebug=e.what();
+        return -1;
+    }catch(...){
+        coordinateDebug="Unknown native exception in rt_draw_retained_pass";
+        return -1;
+    }
+}
+
 class Draw:public MPxSubSceneOverride {
     MObjectHandle object;
     std::shared_ptr<GPUFrame> resources;
@@ -809,88 +1099,33 @@ public:
     void updateFrame(MSubSceneContainer& container,const MFrameContext& context){
         if(context.getSelectionInfo())return;
         if(!object.isValid()||!object.isAlive())return;
-        ++gDrawFrameId;
-        MStatus status;auto enabled=MFnDependencyNode(object.object()).findPlug("linePreviewEnabled",true,&status).asBool();
-        MString panel;context.renderingDestination(panel);int allowed=1;
-        if(!gActiveOverridePanel.empty() && gActiveOverridePanel==panel.asChar()){
-            allowed=1;
-        }else{
-            MGlobal::executePythonCommand(MString("import reatoon.preview_renderers as p; int(p.allowed('")+panel+"'))",allowed,false,false);
-        }
-        enabled=enabled&&allowed;
-        auto iterator=container.getIterator();
-        while(auto item=iterator->next())item->enable(status&&enabled);
-        iterator->destroy();
-        if(!status||!enabled){
+        MString panel;context.renderingDestination(panel);
+        // When ReaPencil Preview draws lines directly via MUserRenderOperation (rt_draw_retained_pass),
+        // suppress subscene MRenderItems on that panel so Maya's MSceneRender never double-draws them.
+        if(gDirectDrawMode && retainedMode && !gActiveOverridePanel.empty() && gActiveOverridePanel==panel.asChar()){
+            auto iterator=container.getIterator();
+            while(auto item=iterator->next())item->enable(false);
+            iterator->destroy();
             fallbacks.clear();
-            if(displayOwner==object)displayOwner=MObjectHandle();
-            int anyActive=0;
-            MGlobal::executePythonCommand("import reatoon.preview_renderers as p; int(p.any_active())",anyActive,false,false);
-            if(!anyActive){
-                clear(container);
-                frameCache.reset();
-                groups.clear();submittedGroups.clear();
-                legacyCurrent.reset();
-                legacyPending.reset();
-                gRetainedDirty=true;
-                MGlobal::executePythonCommand("import reatoon.preview_renderers as p; p.schedule_release_gpu()",false,false);
-            }
+            if(!displayOwner.isValid()||!displayOwner.isAlive())displayOwner=object;
             return;
         }
         if(!displayOwner.isValid()||!displayOwner.isAlive())displayOwner=object;
         if(displayOwner!=object){clear(container);fallbacks.clear();return;}
-        int x,y;context.getViewportDimensions(x,y,vw,vh);vp=context.getMatrix(MFrameContext::kViewProjMtx);
-        if(gRetainedDirty || !frameCache || !retainedMode){
-            auto path=context.getCurrentCameraPath();MString destination;context.renderingDestination(destination);std::ostringstream code;
-            code<<"import reatoon.retained_viewport as r; r.prepare('"<<path.fullPathName().asChar()<<"',"<<double(vw)/std::max(vh,1)<<","<<int(MRenderer::theRenderer()->drawAPI())<<",'"<<destination.asChar()<<"')";
-            status=MGlobal::executePythonCommand(code.str().c_str(),false,false);
-            if(!status){clear(container);fallbacks.clear();return;}
-            if(!retainedMode){clear(container);frameCache.reset();fallbacks[destination.asChar()]=legacyCurrent;return;}
+        bool legacyFallback=false;
+        bool ready=prepareRetainedFrameCore(context,object,legacyFallback);
+        if(legacyFallback){
+            clear(container);fallbacks[panel.asChar()]=legacyCurrent;return;
+        }
+        if(!ready){
+            auto iterator=container.getIterator();
+            while(auto item=iterator->next())item->enable(false);
+            iterator->destroy();
+            fallbacks.clear();
+            return;
         }
         fallbacks.clear();
-        uploadSheetAtlas();uploadScopes();uploadProfiles();uploadAlpha();uploadBrushMaps();
-        auto manager=MRenderer::theRenderer()->getShaderManager();
-        if(!frameCache || frameCache->revision!=version){
-            auto next=std::make_shared<GPUFrame>();
-            for(auto& slot:submittedGroups){
-                if(!slot)throw std::runtime_error("Invalid retained group reuse");
-                auto& g=*slot;
-                if(g.uploaded){next->groups.push_back(g.uploaded);continue;}
-                unsigned n=unsigned(g.positions.size()/3);if(!n)continue;
-                auto shaderOwner=acquireGroupShader(manager,g);
-                auto* shader=shaderOwner.get();
-                auto block=std::make_shared<GPUGroup>();auto& gpu=*block;gpu.shaderOwner=std::move(shaderOwner);gpu.shader=shader;gpu.alpha=g.alpha;gpu.style=g.style;gpu.box=g.box;gpu.count=n;gpu.revision=version;gpu.profile=std::move(g.profile);gpu.slowCount=std::count_if(gpu.profile.flags.begin(),gpu.profile.flags.end(),[](int64_t f){return !(f&(512|1024));});
-                MVertexBufferDescriptorList descriptors;shader->requiredVertexBuffers(descriptors);
-                for(int i=0;i<descriptors.length();i++){
-                    MVertexBufferDescriptor descriptor;descriptors.getDescriptor(i,descriptor);
-                    bool mappedUV=descriptor.semanticName()=="TEXCOORD7";
-                    bool position=descriptor.semantic()==MGeometry::kPosition;
-                    bool coordinate=!position && descriptor.dimension()==1;
-                    bool neighbor=!position && descriptor.dimension()==3;
-                    std::vector<float> zero(coordinate?n:0,0);
-                    if(coordinate)for(size_t k=0;k<gpu.profile.flags.size();k++)if(gpu.profile.flags[k]&512){zero[k*2]=-1;zero[k*2+1]=float(styles[g.style].angles[0]);}
-                    if(coordinate)for(size_t k=0;k<gpu.profile.flags.size();k++)if(gpu.profile.flags[k]&1024){zero[k*2]=gpu.profile.fixed[k*2];zero[k*2+1]=gpu.profile.fixed[k*2+1];}
-                    if(coordinate)gpu.profileValues=zero;
-                    if(mappedUV && g.mapUV.empty())g.mapUV.resize(size_t(n)*4,0);
-                    const auto& values=mappedUV?g.mapUV:(coordinate?zero:(neighbor?g.neighbors:(position?g.positions:g.a)));
-                    auto buffer=std::make_unique<MVertexBuffer>(descriptor);
-                    auto data=buffer->acquire(n,true);if(!data)throw std::runtime_error("Vertex allocation failed");
-                    if(values.size()!=size_t(n)*descriptor.dimension())throw std::runtime_error("Shader stream dimension mismatch");
-                    std::memcpy(data,values.data(),values.size()*sizeof(float));buffer->commit(data);
-                    MString name=mappedUV?"mapUV":(coordinate?"strokeU":(neighbor?"inNeighbor":(position?"positions":"normalA")));if(coordinate)gpu.profileBuffer=buffer.get();gpu.streams.emplace_back(name,buffer.get());gpu.vertices.push_back(std::move(buffer));
-                }
-                auto ib=std::make_unique<MIndexBuffer>(MGeometry::kUnsignedInt32);
-                auto ids=static_cast<unsigned*>(ib->acquire(n,true));if(!ids)throw std::runtime_error("Index allocation failed");
-                for(unsigned i=0;i<n;i++)ids[i]=i;ib->commit(ids);
-                gpu.indices=std::move(ib);g.uploaded=block;next->groups.push_back(std::move(block));
-                std::vector<float>().swap(g.mapUV);std::vector<float>().swap(g.neighbors);std::vector<float>().swap(g.positions);std::vector<float>().swap(g.a);
-            }
-            next->revision=version;frameCache=std::move(next);groups.clear();
-        }
-        updateCoordinates(context);
         if(resources!=frameCache){
-            // Incremental render-item update: only replace groups whose GPUGroup pointer actually changed.
-            // (Consolidation is explicitly disabled on all reaPencil items via setWantConsolidation(false).)
             resources=frameCache;
             size_t newCount=resources->groups.size();
             for(size_t j=newCount;j<boundGroups.size();++j){
@@ -912,19 +1147,10 @@ public:
                 if(!setGeometryForRenderItem(*item,streams,*g.indices,&g.box))throw std::runtime_error("Shader geometry binding failed");
                 boundGroups[j]=resources->groups[j];
             }
-            MGlobal::executePythonCommand("import reatoon.viewport as v; v._retained_probe_ready=True",false,false);
         }
-        if(resources->styleRevision!=styleVersion){
-            for(auto& kv:shaderCache){auto& entry=kv.second;if(!entry.shader||entry.style>=styles.size())continue;
-                auto& s=styles[entry.style];auto* sh=entry.shader.get();
-                profileUniforms(sh,s);brushUniforms(sh,s);mapUniforms(sh,s);
-                sh->setParameter("lineColor",s.color);sh->setParameter("lineWidth",s.width);
-                sh->setParameter("widthDepthReduction",s.depth);sh->setParameter("alphaDepthReduction",s.alphaDepth);
-                if(entry.alpha>=0 && size_t(entry.alpha)<alphaMasks.size()){MTextureAssignment a;a.texture=alphaMasks[entry.alpha].texture;sh->setParameter("alphaTexture",a);sh->setParameter("lineOpacity",s.brushOpacity);}
-                entry.styleRev=styleVersion;
-            }
-            resources->styleRevision=styleVersion;
-        }
+        auto iterator=container.getIterator();
+        while(auto item=iterator->next())item->enable(true);
+        iterator->destroy();
     }
     ~Draw()=default;
 };
@@ -934,6 +1160,8 @@ MStatus initializePlugin(MObject obj){
     return MDrawRegistry::registerSubSceneOverrideCreator(classification,registrant,Draw::create);
 }
 MStatus uninitializePlugin(MObject){
+    if(gDirectDrawVao && gRetGl.deleteVertexArrays){gRetGl.deleteVertexArrays(1,&gDirectDrawVao);gDirectDrawVao=0;}
+    gDirectDrawMode=false;
     frameCache.reset();displayOwner=MObjectHandle();
     MStateManager::releaseBlendState(alphaDepthBlend);MStateManager::releaseDepthStencilState(alphaDepthWrite);alphaDepthBlend=nullptr;alphaDepthWrite=nullptr;
     MStateManager::releaseBlendState(lineBlend);MStateManager::releaseRasterizerState(lineRaster);MStateManager::releaseDepthStencilState(lineDepth);MStateManager::releaseDepthStencilState(lineDepthManual);

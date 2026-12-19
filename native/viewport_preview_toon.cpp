@@ -3193,6 +3193,13 @@ static RetainedDirtyFn resolveRetainedSetDirty() {
     return reinterpret_cast<RetainedDirtyFn>(GetProcAddress(mod, "rt_set_dirty"));
 }
 
+typedef int (*RetainedDrawPassFn)(void*, int);
+static RetainedDrawPassFn resolveRetainedDrawPass() {
+    HMODULE mod = GetModuleHandleW(L"reaPencilDraw227.mll");
+    if (!mod) return nullptr;
+    return reinterpret_cast<RetainedDrawPassFn>(GetProcAddress(mod, "rt_draw_retained_pass"));
+}
+
 static void releaseTextures() {
     auto renderer = MRenderer::theRenderer();
     auto texMgr = renderer ? renderer->getTextureManager() : nullptr;
@@ -6624,52 +6631,33 @@ static bool refreshPencilLineHelpersCache() {
     return gPencilLineHelpersCache.length() > 0;
 }
 
-class PencilLinesPass : public MSceneRender {
+class PencilLinesPass : public MUserRenderOperation {
 public:
-    PencilLinesPass() : MSceneRender("ReaPencil_pencil_lines") {}
+    PencilLinesPass() : MUserRenderOperation("ReaPencil_pencil_lines") {}
     const MCameraOverride* cameraOverride() override {
         return gHasMainCam ? &gMainCam : nullptr;
     }
-    void preRender() override {
-        if (auto fn = resolveAlphaPhase()) fn(0);
-    }
-    const MSelectionList* objectSetOverride() override {
-        return &gPencilLineHelpersCache;
-    }
-    MSceneFilterOption renderFilterOverride() override { return kRenderNonShadedItems; }
-    MClearOperation& clearOperation() override {
-        mClearOperation.setMask(MClearOperation::kClearNone);
-        return mClearOperation;
+    MStatus execute(const MDrawContext& context) override {
+        if (context.getSelectionInfo() != nullptr) return MS::kSuccess;
+        if (auto fn = resolveRetainedDrawPass()) {
+            fn(const_cast<MDrawContext*>(&context), 0);
+        }
+        return MS::kSuccess;
     }
 };
 
-class AlphaDepthPass : public MSceneRender {
-    MSelectionList helperSel;
+class AlphaDepthPass : public MUserRenderOperation {
 public:
-    AlphaDepthPass() : MSceneRender("ReaPencil_alpha_depth") {}
+    AlphaDepthPass() : MUserRenderOperation("ReaPencil_alpha_depth") {}
     const MCameraOverride* cameraOverride() override {
         return gHasMainCam ? &gMainCam : nullptr;
     }
-    void preRender() override {
-        helperSel.clear();
-        MItDag it(MItDag::kDepthFirst);
-        for (; !it.isDone(); it.next()) {
-            MFnDependencyNode fn(it.currentItem());
-            if (fn.typeName() == "reaToonViewport") {
-                MDagPath path;
-                if (it.getPath(path)) helperSel.add(path);
-            }
+    MStatus execute(const MDrawContext& context) override {
+        if (context.getSelectionInfo() != nullptr) return MS::kSuccess;
+        if (auto fn = resolveRetainedDrawPass()) {
+            fn(const_cast<MDrawContext*>(&context), 1);
         }
-        if (auto fn = resolveAlphaPhase()) fn(1);
-    }
-    void postRender() override {
-        if (auto fn = resolveAlphaPhase()) fn(0);
-    }
-    const MSelectionList* objectSetOverride() override { return &helperSel; }
-    MSceneFilterOption renderFilterOverride() override { return kRenderNonShadedItems; }
-    MClearOperation& clearOperation() override {
-        mClearOperation.setMask(MClearOperation::kClearNone);
-        return mClearOperation;
+        return MS::kSuccess;
     }
 };
 
@@ -18475,7 +18463,8 @@ public:
         const bool drawGrid = ((vpExcl & MFrameContext::kExcludeGrid) == 0ull);
         const bool drawCams = ((vpExcl & MFrameContext::kExcludeCameras) == 0ull);
         const bool drawLights = ((vpExcl & MFrameContext::kExcludeLights) == 0ull);
-        const bool drawLocs = ((vpExcl & MFrameContext::kExcludeLocators) == 0ull);
+        // Hide scene locators in Q (Select) mode for a cleaner viewport while keeping W/E/R native selection/gizmos intact.
+        const bool drawLocs = ((vpExcl & MFrameContext::kExcludeLocators) == 0ull) && !gSelectOnlyToolActive;
         const bool drawJoints = ((vpExcl & MFrameContext::kExcludeJoints) == 0ull);
         const bool drawCurves = ((vpExcl & MFrameContext::kExcludeNurbsCurves) == 0ull);
 
@@ -19081,6 +19070,10 @@ public:
             ops.clear();
             applyBackgroundClear(stdScene);
             ops.push_back(&stdScene);
+            if (refreshPencilLineHelpersCache()) {
+                gPencilLinesDrawnThisFrame = true;
+                ops.push_back(&pencilLines);
+            }
             ops.push_back(&hud);
             ops.push_back(&present);
             return MS::kSuccess;
@@ -19340,6 +19333,10 @@ public:
             gRtxActiveThisFrame = false;
             applyBackgroundClear(stdScene);
             ops.push_back(&stdScene);
+            if (refreshPencilLineHelpersCache()) {
+                gPencilLinesDrawnThisFrame = true;
+                ops.push_back(&pencilLines);
+            }
             ops.push_back(&hud);
             ops.push_back(&present);
             return MS::kSuccess;
@@ -19496,11 +19493,16 @@ public:
                     }
                 }
                 if (gAlphaMode) ops.push_back(&alphaDepth);
-                if (gLinesBeforeEffects && refreshPencilLineHelpersCache()) {
+                const bool subHasLines = refreshPencilLineHelpersCache();
+                if (gLinesBeforeEffects && subHasLines) {
                     gPencilLinesDrawnThisFrame = true;
                     ops.push_back(&pencilLines);
                 }
                 if (gVolFogResolved.mode != 0u || gRtxEngine.hasVolumeMesh()) ops.push_back(&rtxVolFog);
+                if (!gLinesBeforeEffects && subHasLines) {
+                    gPencilLinesDrawnThisFrame = true;
+                    ops.push_back(&pencilLines);
+                }
                 if (gHasOverlayImagePlanes) ops.push_back(&imagePlanePass);
                 if (hasActiveSelection) ops.push_back(&rtxSelectionWire);
                 if (!gWireOnShadedThisFrame && gRtxSelectionHighlight && !(gModelingToolActive && !gHasSelectedMeshComponents)) {
@@ -19531,7 +19533,9 @@ public:
         }
 
         gPencilLinesDrawnThisFrame = false;
-        const bool drawLinesBeforeFx = gLinesBeforeEffects && refreshPencilLineHelpersCache();
+        const bool hasPencilLineHelpers = refreshPencilLineHelpersCache();
+        const bool drawLinesBeforeFx = gLinesBeforeEffects && hasPencilLineHelpers;
+        const bool drawLinesAfterFx = !gLinesBeforeEffects && hasPencilLineHelpers;
         resolveActiveVolFogParams(gVolFogResolved);
         const bool volFogActive = (gVolFogResolved.mode != 0u);
         bool hasProxyOrInstancer = !gRtxActiveProxyNodes.empty() || hasAnyVisibleInstancer();
@@ -19743,6 +19747,10 @@ public:
             if (gUsePostDofThisFrame) ops.push_back(&cameraDof);
             if (gPostProcess.isActive()) ops.push_back(&postProcess);
             if (gUseFullViewportFgThisFrame) ops.push_back(&fullViewportFg);
+            if (drawLinesAfterFx) {
+                gPencilLinesDrawnThisFrame = true;
+                ops.push_back(&pencilLines);
+            }
             // Cached viewport imagePlane detection & selection list (avoids 120ms full-scene VP2 traversal!):
             // - Free image planes live in the DAG (MItDag MFn::kImagePlane).
             // - Camera-attached image planes (e.g. filmgates) are DG nodes connected to cameraShape.imagePlane[*],
@@ -19810,7 +19818,7 @@ public:
                                 if (isPluginLoc) {
                                     MFnDependencyNode fnLoc(obj);
                                     typeNameStr = fnLoc.typeName();
-                                    if (gLinesBeforeEffects && typeNameStr == "reaToonViewport") continue;
+                                    if (typeNameStr == "reaToonViewport") continue;
                                 }
                                 MDagPath dp;
                                 if (itO.getPath(dp) && dp.isValid()) {
@@ -19924,6 +19932,10 @@ public:
             if (gUsePostDofThisFrame) ops.push_back(&cameraDof);
             if (gPostProcess.isActive()) ops.push_back(&postProcess);
             if (gUseFullViewportFgThisFrame) ops.push_back(&fullViewportFg);
+            if (drawLinesAfterFx) {
+                gPencilLinesDrawnThisFrame = true;
+                ops.push_back(&pencilLines);
+            }
             gHasOverlayImagePlanes = false;
             {
                 MStatus ipSt;
@@ -19954,6 +19966,10 @@ public:
             if (gUsePostDofThisFrame) ops.push_back(&cameraDof);
             if (gPostProcess.isActive()) ops.push_back(&postProcess);
             if (gUseFullViewportFgThisFrame) ops.push_back(&fullViewportFg);
+            if (drawLinesAfterFx) {
+                gPencilLinesDrawnThisFrame = true;
+                ops.push_back(&pencilLines);
+            }
             ops.push_back(&overlay);
             ops.push_back(&hud);
             ops.push_back(&present);
@@ -19968,9 +19984,17 @@ public:
             }
             applyBackgroundClear(stdScene);
             ops.push_back(&stdScene);
+            if (drawLinesBeforeFx) {
+                gPencilLinesDrawnThisFrame = true;
+                ops.push_back(&pencilLines);
+            }
             if (gUsePostDofThisFrame) ops.push_back(&cameraDof);
             if (gPostProcess.isActive()) ops.push_back(&postProcess);
             if (gUseFullViewportFgThisFrame) ops.push_back(&fullViewportFg);
+            if (drawLinesAfterFx) {
+                gPencilLinesDrawnThisFrame = true;
+                ops.push_back(&pencilLines);
+            }
             ops.push_back(&hud);
             ops.push_back(&present);
         }

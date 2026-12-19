@@ -925,7 +925,7 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=512)
                     acc = np.clip(acc, 0.0, 1.0)
                 res = ((float(acc[0]), float(acc[1]), float(acc[2]), float(aa)), None)
 
-    elif ename == "mix_rgba":
+    elif ename in ("mix_rgba", "mix_rgb", "mix_float"):
         a_v, a_t = _eval_param_rgba("input1", (0.0, 0.0, 0.0, 1.0))
         b_v, b_t = _eval_param_rgba("input2", (1.0, 1.0, 1.0, 1.0))
         m_v, m_t = _eval_param_float("mix", 0.5)
@@ -941,6 +941,126 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=512)
         else:
             t = max(0.0, min(1.0, m_v))
             res = (tuple(a_v[i] * (1.0 - t) + b_v[i] * t for i in range(4)), None)
+
+    elif ename == "ambient_occlusion":
+        # Open surfaces evaluate to 'white' (unoccluded) in Arnold AO; crevices get real GI shadows from DXR!
+        # Falling through to (0,0,0) would invert via complement(AO) to 1.0 and multiply entire surfaces to black.
+        res = _eval_param_rgba("white", (1.0, 1.0, 1.0, 1.0))
+
+    elif ename == "curvature":
+        res = ((0.0, 0.0, 0.0, 1.0), None)
+
+    elif ename in ("facing_ratio", "fresnel"):
+        res = ((0.5, 0.5, 0.5, 1.0), None)
+
+    elif ename in ("noise", "cell_noise", "fractal"):
+        if _has("color1") and _has("color2"):
+            c1_v, _ = _eval_param_rgba("color1", (0.0, 0.0, 0.0, 1.0))
+            c2_v, _ = _eval_param_rgba("color2", (1.0, 1.0, 1.0, 1.0))
+            res = (tuple(0.5 * (c1_v[i] + c2_v[i]) for i in range(4)), None)
+        else:
+            res = ((0.5, 0.5, 0.5, 1.0), None)
+
+    elif ename == "color_jitter":
+        res = _eval_param_rgba("input", (0.5, 0.5, 0.5, 1.0))
+
+    elif ename in ("divide", "min", "max", "pow"):
+        a_v, a_t = _eval_param_rgba("input1" if _has("input1") else "base", (1.0, 1.0, 1.0, 1.0))
+        b_v, b_t = _eval_param_rgba("input2" if _has("input2") else "exponent", (1.0, 1.0, 1.0, 1.0))
+        if a_t is not None or b_t is not None:
+            sh = a_t.shape[:2] if a_t is not None else b_t.shape[:2]
+            ga = _to_grid(a_v, a_t, sh)
+            gb = _to_grid(b_v, b_t, sh)
+            if ename == "divide":
+                out = ga / np.where(np.abs(gb) > 1e-5, gb, 1e-5)
+            elif ename == "min":
+                out = np.minimum(ga, gb)
+            elif ename == "max":
+                out = np.maximum(ga, gb)
+            else:
+                out = np.power(np.maximum(ga, 0.0), gb)
+            out = out.astype(np.float32)
+            mean = out.mean(axis=(0, 1))
+            res = ((float(mean[0]), float(mean[1]), float(mean[2]), float(mean[3])), out)
+        else:
+            if ename == "divide":
+                res = (tuple(a_v[i] / (b_v[i] if abs(b_v[i]) > 1e-5 else 1e-5) for i in range(4)), None)
+            elif ename == "min":
+                res = (tuple(min(a_v[i], b_v[i]) for i in range(4)), None)
+            elif ename == "max":
+                res = (tuple(max(a_v[i], b_v[i]) for i in range(4)), None)
+            else:
+                res = (tuple((max(a_v[i], 0.0) ** b_v[i]) for i in range(4)), None)
+
+    elif ename == "clamp":
+        cv, tx = _eval_param_rgba("input", (0.0, 0.0, 0.0, 1.0))
+        lo = float(arnold.AiNodeGetFlt(node, "min")) if _has("min") else 0.0
+        hi = float(arnold.AiNodeGetFlt(node, "max")) if _has("max") else 1.0
+        if tx is not None:
+            out = np.clip(tx, lo, hi).astype(np.float32)
+            mean = out.mean(axis=(0, 1))
+            res = ((float(mean[0]), float(mean[1]), float(mean[2]), float(mean[3])), out)
+        else:
+            res = (tuple(max(lo, min(hi, cv[i])) for i in range(4)), None)
+
+    elif ename in ("float_to_rgb", "float_to_rgba"):
+        rv, rt = _eval_param_float("r", 0.0)
+        gv, gt = _eval_param_float("g", 0.0)
+        bv, bt = _eval_param_float("b", 0.0)
+        av, at = _eval_param_float("a", 1.0) if ename == "float_to_rgba" else (1.0, None)
+        ref = next((t for t in (rt, gt, bt, at) if t is not None), None)
+        if ref is not None:
+            sh = ref.shape[:2]
+            out = np.empty((sh[0], sh[1], 4), dtype=np.float32)
+            for ci, (sv, st) in enumerate(((rv, rt), (gv, gt), (bv, bt), (av, at))):
+                out[..., ci] = _match_2d(st, sh)[..., 0] if st is not None else sv
+            mean = out.mean(axis=(0, 1))
+            res = ((float(mean[0]), float(mean[1]), float(mean[2]), float(mean[3])), out)
+        else:
+            res = ((rv, gv, bv, av), None)
+
+    elif ename == "rgb_to_rgba":
+        cv, tx = _eval_param_rgba("input", (0.0, 0.0, 0.0, 1.0))
+        av, at = _eval_param_float("a", 1.0)
+        if tx is not None or at is not None:
+            sh = tx.shape[:2] if tx is not None else at.shape[:2]
+            out = _to_grid(cv, tx, sh).copy()
+            out[..., 3] = _match_2d(at, sh)[..., 0] if at is not None else av
+            mean = out.mean(axis=(0, 1))
+            res = ((float(mean[0]), float(mean[1]), float(mean[2]), float(mean[3])), out)
+        else:
+            res = ((cv[0], cv[1], cv[2], av), None)
+
+    elif ename == "rgba_to_float":
+        cv, tx = _eval_param_rgba("input", (0.0, 0.0, 0.0, 1.0))
+        mode = str(arnold.AiNodeGetStr(node, "mode") or "r").lower() if _has("mode") else "r"
+        ch_map = {"r": 0, "g": 1, "b": 2, "a": 3}
+        if mode in ch_map:
+            res = _pick_channel(cv, tx, ch_map[mode])
+        else:
+            if tx is not None:
+                if mode == "min":
+                    v = np.minimum(np.minimum(tx[..., 0], tx[..., 1]), tx[..., 2])
+                elif mode == "max":
+                    v = np.maximum(np.maximum(tx[..., 0], tx[..., 1]), tx[..., 2])
+                elif mode == "average":
+                    v = (tx[..., 0] + tx[..., 1] + tx[..., 2]) / 3.0
+                else:
+                    v = 0.2126 * tx[..., 0] + 0.7152 * tx[..., 1] + 0.0722 * tx[..., 2]
+                v = v.astype(np.float32)
+                out = np.stack([v, v, v, v], axis=-1)
+                m = float(v.mean())
+                res = ((m, m, m, m), out)
+            else:
+                if mode == "min":
+                    f = min(cv[0], cv[1], cv[2])
+                elif mode == "max":
+                    f = max(cv[0], cv[1], cv[2])
+                elif mode == "average":
+                    f = (cv[0] + cv[1] + cv[2]) / 3.0
+                else:
+                    f = 0.2126 * cv[0] + 0.7152 * cv[1] + 0.0722 * cv[2]
+                res = ((f, f, f, f), None)
 
     else:
         # Generic passthrough: try common input links or RGB params
@@ -1032,24 +1152,52 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
             return default
         return float(arnold.AiNodeGetFlt(shader_node, p))
 
+    def _eval_flt_param(p, default):
+        """Evaluate float shader parameter, following linked Arnold nodes (returns (scalar, tex2d_or_None))."""
+        if not _has(p):
+            return float(default), None
+        comp = c.c_int(-1)
+        try:
+            lk = arnold.AiNodeGetLink(shader_node, p, c.byref(comp))
+            cidx = int(comp.value) if int(comp.value) in (0, 1, 2, 3) else 0
+        except Exception:
+            lk = arnold.AiNodeGetLink(shader_node, p)
+            cidx = 0
+        if lk:
+            cv, tx = _eval_arnold_node(arnold, lk, base_dir, eval_cache)
+            if tx is not None:
+                ch = tx[..., cidx]
+                out = np.stack([ch, ch, ch, ch], axis=-1).astype(np.float32)
+                return float(cv[cidx]), out
+            return float(cv[cidx]), None
+        return float(arnold.AiNodeGetFlt(shader_node, p)), None
+
+    def _norm_ior(raw_ior):
+        """Map Arnold dielectric IOR to >= 1.0 while preserving exact Fresnel F0 for 0 < IOR < 1 (F0(1/n) == F0(n))."""
+        if raw_ior <= 1e-4:
+            return 1.0
+        if raw_ior < 1.0:
+            return 1.0 / max(raw_ior, 0.05)
+        return raw_ior
+
     if ename in ("standard_surface", "aiStandardSurface", "MayaStandardSurface"):
         bc = _get_rgb("base_color", (0.8, 0.8, 0.8))
         m.baseColor[0], m.baseColor[1], m.baseColor[2] = bc
-        m.baseWeight = _get_flt("base", 1.0)
+        m.baseWeight = max(0.0, _eval_flt_param("base", 1.0)[0])
         sc = _get_rgb("specular_color", (1.0, 1.0, 1.0))
         m.specColor[0], m.specColor[1], m.specColor[2] = sc
-        m.specWeight = _get_flt("specular", 1.0)
-        m.specRoughness = max(0.02, _get_flt("specular_roughness", 0.2))
-        m.specIOR = max(1.01, _get_flt("specular_IOR", 1.5))
-        m.metalness = max(0.0, min(1.0, _get_flt("metalness", 0.0)))
-        m.diffRoughness = _get_flt("diffuse_roughness", 0.0)
+        m.specWeight = max(0.0, _eval_flt_param("specular", 1.0)[0])
+        m.specRoughness = max(0.02, _eval_flt_param("specular_roughness", 0.2)[0])
+        m.specIOR = _norm_ior(_get_flt("specular_IOR", 1.5))
+        m.metalness = max(0.0, min(1.0, _eval_flt_param("metalness", 0.0)[0]))
+        m.diffRoughness = max(0.0, _eval_flt_param("diffuse_roughness", 0.0)[0])
         cc = _get_rgb("coat_color", (1.0, 1.0, 1.0))
         m.coatColor[0], m.coatColor[1], m.coatColor[2] = cc
-        m.coatWeight = _get_flt("coat", 0.0)
-        m.coatRoughness = max(0.01, _get_flt("coat_roughness", 0.1))
-        m.coatIOR = max(1.01, _get_flt("coat_IOR", 1.5))
-        m.sssWeight = _get_flt("subsurface", 0.0)
-        m.transmission = _get_flt("transmission", 0.0)
+        m.coatWeight = max(0.0, _eval_flt_param("coat", 0.0)[0])
+        m.coatRoughness = max(0.01, _eval_flt_param("coat_roughness", 0.1)[0])
+        m.coatIOR = _norm_ior(_get_flt("coat_IOR", 1.5))
+        m.sssWeight = max(0.0, _eval_flt_param("subsurface", 0.0)[0])
+        m.transmission = max(0.0, _eval_flt_param("transmission", 0.0)[0])
         sc2 = _get_rgb("subsurface_color", (1.0, 1.0, 1.0))
         m.sssColor[0], m.sssColor[1], m.sssColor[2] = sc2
         sr = _get_rgb("subsurface_radius", (1.0, 1.0, 1.0))
@@ -1064,7 +1212,7 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
         m.transScatterAniso = max(-0.95, min(0.95, _get_flt("transmission_scatter_anisotropy", 0.0)))
         m.transExtraRough = max(0.0, min(1.0, _get_flt("transmission_extra_roughness", 0.0)))
         m.thinFilmThickness = max(0.0, _get_flt("thin_film_thickness", 0.0))
-        m.thinFilmIOR = max(1.01, _get_flt("thin_film_IOR", 1.5))
+        m.thinFilmIOR = _norm_ior(_get_flt("thin_film_IOR", 1.5))
         m.transDispersion = max(0.0, _get_flt("transmission_dispersion", 0.0))
         if _has("thin_walled") and arnold.AiNodeGetBool(shader_node, "thin_walled"):
             m.flags |= 64
@@ -1072,7 +1220,8 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
         m.opacity = max(0.0, min(1.0, (op[0] + op[1] + op[2]) / 3.0))
         ec = _get_rgb("emission_color", (1.0, 1.0, 1.0))
         m.emissionColor[0], m.emissionColor[1], m.emissionColor[2] = ec
-        m.emissionWeight = _get_flt("emission", 0.0)
+        em_w_val, em_w_tx = _eval_flt_param("emission", 0.0)
+        m.emissionWeight = max(0.0, em_w_val)
 
         # Base color (supports full Arnold shader graphs: layer_rgba, color_correct, uv_transform, image, ramp_rgb, etc.)
         bc_rgb, bc_tid = _apply_color_param("base_color", (0.8, 0.8, 0.8))
@@ -1080,7 +1229,7 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
         if bc_tid >= 0:
             m.baseTexIdx = bc_tid
 
-        # Opacity texture (alpha cutout / foliage!)
+        # Opacity texture (alpha cutout / foliage / procedural masks!)
         of, _ = _arnold_find_image_file(arnold, shader_node, "opacity")
         if of:
             tid = _load_texture_file_for_proxy(of, "raw", base_dir)
@@ -1088,6 +1237,14 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
                 m.opacityTexIdx = tid
                 m.opacity = 1.0
                 m.flags |= 1  # alpha cutout
+        elif _has("opacity") and arnold.AiNodeGetLink(shader_node, "opacity"):
+            op_rgb, op_tid = _apply_color_param("opacity", (1.0, 1.0, 1.0))
+            if op_tid >= 0:
+                m.opacityTexIdx = op_tid
+                m.opacity = 1.0
+                m.flags |= 1
+            else:
+                m.opacity = max(0.0, min(1.0, (op_rgb[0] + op_rgb[1] + op_rgb[2]) / 3.0))
 
         # Subsurface color/texture
         if m.sssWeight > 1e-4:
@@ -1096,8 +1253,27 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
             if sc_tid >= 0:
                 m.sssTexIdx = sc_tid
 
-        # Emission color/texture
-        if m.emissionWeight > 1e-4:
+        # Emission weight texture and/or emission color texture (supports linked emission masks like luminance/layer_rgba!)
+        if em_w_tx is not None:
+            em_col_lk = arnold.AiNodeGetLink(shader_node, "emission_color") if _has("emission_color") else None
+            if em_col_lk:
+                ec_cv, ec_tx = _eval_arnold_node(arnold, em_col_lk, base_dir, eval_cache)
+            else:
+                ec_cv, ec_tx = (ec[0], ec[1], ec[2], 1.0), None
+            sh_em = ec_tx.shape[:2] if (ec_tx is not None and ec_tx.shape[0] * ec_tx.shape[1] >= em_w_tx.shape[0] * em_w_tx.shape[1]) else em_w_tx.shape[:2]
+            w_grid = np.maximum(_match_2d(em_w_tx, sh_em)[..., 0:1], 0.0)
+            c_grid = np.maximum(_to_grid(ec_cv, ec_tx, sh_em), 0.0)
+            em_comb = np.empty((sh_em[0], sh_em[1], 4), dtype=np.float32)
+            em_comb[..., :3] = c_grid[..., :3] * w_grid
+            em_comb[..., 3] = 1.0
+            em_tid = _upload_baked_tex(em_comb, "emission_combined")
+            if em_tid >= 0:
+                m.emissionTexIdx = em_tid
+                m.emissionColor[0], m.emissionColor[1], m.emissionColor[2] = 1.0, 1.0, 1.0
+                m.emissionWeight = 1.0
+            else:
+                m.emissionColor[0], m.emissionColor[1], m.emissionColor[2] = max(0.0, ec_cv[0]), max(0.0, ec_cv[1]), max(0.0, ec_cv[2])
+        elif m.emissionWeight > 1e-4:
             ec_rgb, ec_tid = _apply_color_param("emission_color", (1.0, 1.0, 1.0))
             m.emissionColor[0], m.emissionColor[1], m.emissionColor[2] = ec_rgb
             if ec_tid >= 0:
@@ -1210,6 +1386,129 @@ def _arnold_node_matrix(arnold, node):
     return mat
 
 
+def _triangulate_ngon_earclip(pts_3d):
+    """Triangulate a 3D simple (possibly concave / slit-hole) polygon of s >= 5 vertices.
+
+    Returns None when the polygon is convex (caller uses O(n) fan), or a list of
+    (i0, i1, i2) local corner index triples with consistent winding for concave polygons.
+    """
+    s = len(pts_3d)
+    if s < 5:
+        return None
+    # Newell normal (exact even for concave polygons)
+    nxt = np.roll(pts_3d, -1, axis=0)
+    d = pts_3d - nxt
+    sm = pts_3d + nxt
+    nx = float(np.dot(d[:, 1], sm[:, 2]))
+    ny = float(np.dot(d[:, 2], sm[:, 0]))
+    nz = float(np.dot(d[:, 0], sm[:, 1]))
+    ax, ay, az = abs(nx), abs(ny), abs(nz)
+    if ax >= ay and ax >= az:
+        px = pts_3d[:, 1].astype(np.float64)
+        py = pts_3d[:, 2].astype(np.float64)
+    elif ay >= az:
+        px = pts_3d[:, 2].astype(np.float64)
+        py = pts_3d[:, 0].astype(np.float64)
+    else:
+        px = pts_3d[:, 0].astype(np.float64)
+        py = pts_3d[:, 1].astype(np.float64)
+
+    # Orient 2D projection strictly CCW (positive shoelace signed area)
+    px_nxt = np.roll(px, -1)
+    py_nxt = np.roll(py, -1)
+    area2 = float(np.dot(px, py_nxt) - np.dot(py, px_nxt))
+    if abs(area2) < 1e-12:
+        return None
+    if area2 < 0.0:
+        py = -py
+
+    # Scale tolerance to polygon extent
+    span = max(float(px.max() - px.min()), float(py.max() - py.min()), 1e-6)
+    eps_area = 1e-9 * span * span
+    eps_dup2 = 1e-12 * span * span
+
+    # Fast convexity check: all corner cross products >= -eps_area -> convex -> fast fan
+    px_prev = np.roll(px, 1)
+    py_prev = np.roll(py, 1)
+    px_next = np.roll(px, -1)
+    py_next = np.roll(py, -1)
+    crosses = (px - px_prev) * (py_next - py) - (py - py_prev) * (px_next - px)
+    if float(crosses.min()) >= -eps_area:
+        return None
+
+    # Concave polygon: robust 2D ear-clipping (handles reflex corners & slit-connected holes)
+    xs = px.tolist()
+    ys = py.tolist()
+    ring = list(range(s))
+    tris = []
+
+    def _pt_in_tri(vx, vy, ax_, ay_, bx_, by_, cx_, cy_):
+        # Skip vertices coincident with triangle corners (critical for slit-connected holes)
+        if ((vx - ax_) ** 2 + (vy - ay_) ** 2) <= eps_dup2:
+            return False
+        if ((vx - bx_) ** 2 + (vy - by_) ** 2) <= eps_dup2:
+            return False
+        if ((vx - cx_) ** 2 + (vy - cy_) ** 2) <= eps_dup2:
+            return False
+        c1 = (bx_ - ax_) * (vy - ay_) - (by_ - ay_) * (vx - ax_)
+        if c1 < -eps_area:
+            return False
+        c2 = (cx_ - bx_) * (vy - by_) - (cy_ - by_) * (vx - bx_)
+        if c2 < -eps_area:
+            return False
+        c3 = (ax_ - cx_) * (vy - cy_) - (ay_ - cy_) * (vx - cx_)
+        return c3 >= -eps_area
+
+    guard = s * s + 8
+    while len(ring) > 3 and guard > 0:
+        guard -= 1
+        m = len(ring)
+        ear_pos = -1
+        best_area = -1.0
+        for pass_idx in (0, 1):
+            min_c = eps_area if pass_idx == 0 else -eps_area
+            for ri in range(m):
+                i0 = ring[(ri - 1) % m]
+                i1 = ring[ri]
+                i2 = ring[(ri + 1) % m]
+                ax_, ay_ = xs[i0], ys[i0]
+                bx_, by_ = xs[i1], ys[i1]
+                cx_, cy_ = xs[i2], ys[i2]
+                cr = (bx_ - ax_) * (cy_ - ay_) - (by_ - ay_) * (cx_ - ax_)
+                if cr <= min_c:
+                    continue
+                blocked = False
+                if pass_idx == 0:
+                    for rj in range(m):
+                        iv = ring[rj]
+                        if iv == i0 or iv == i1 or iv == i2:
+                            continue
+                        if _pt_in_tri(xs[iv], ys[iv], ax_, ay_, bx_, by_, cx_, cy_):
+                            blocked = True
+                            break
+                if not blocked:
+                    ear_pos = ri
+                    best_area = cr
+                    break
+            if ear_pos >= 0:
+                break
+        if ear_pos < 0:
+            # Degenerate fallback: clip remaining ring from index 0
+            for k in range(1, m - 1):
+                tris.append((ring[0], ring[k], ring[k + 1]))
+            return tris
+        i0 = ring[(ear_pos - 1) % m]
+        i1 = ring[ear_pos]
+        i2 = ring[(ear_pos + 1) % m]
+        if best_area > -eps_area:
+            tris.append((i0, i1, i2))
+        ring.pop(ear_pos)
+
+    if len(ring) == 3:
+        tris.append((ring[0], ring[1], ring[2]))
+    return tris
+
+
 def _triangulate_polymesh(arnold, pm_node, world_mat, mat_list, mat_map, base_dir, eval_cache=None, asset_sig=""):
     """Fast NumPy vectorized extraction of one Arnold polymesh into (verts_10f, op_idx, op_mat, nonop_idx, nonop_mat)."""
     nsides_arr = _arnold_array_to_numpy(arnold, arnold.AiNodeGetArray(pm_node, "nsides"), np.uint32, 1)
@@ -1297,14 +1596,26 @@ def _triangulate_polymesh(arnold, pm_node, world_mat, mat_list, mat_map, base_di
         tri_face_parts.extend([f4, f4])
     if max_side > 4:
         ngons = np.flatnonzero(nsides_arr > 4)
+        n_pos = len(pos_w)
         for fi in ngons:
             o = int(offsets[fi])
             s = int(nsides_arr[fi])
-            ks = np.arange(1, s - 1, dtype=np.uint32)
-            tri_c0_parts.append(np.full(s - 2, o, dtype=np.uint32))
-            tri_c1_parts.append(o + ks)
-            tri_c2_parts.append(o + ks + 1)
-            tri_face_parts.append(np.full(s - 2, fi, dtype=np.uint32))
+            face_v = np.minimum(vidxs[o : o + s], n_pos - 1)
+            ec_tris = _triangulate_ngon_earclip(pos_w[face_v])
+            if ec_tris is not None:
+                nt = len(ec_tris)
+                if nt > 0:
+                    ec_arr = np.asarray(ec_tris, dtype=np.uint32)
+                    tri_c0_parts.append(o + ec_arr[:, 0])
+                    tri_c1_parts.append(o + ec_arr[:, 1])
+                    tri_c2_parts.append(o + ec_arr[:, 2])
+                    tri_face_parts.append(np.full(nt, fi, dtype=np.uint32))
+            else:
+                ks = np.arange(1, s - 1, dtype=np.uint32)
+                tri_c0_parts.append(np.full(s - 2, o, dtype=np.uint32))
+                tri_c1_parts.append(o + ks)
+                tri_c2_parts.append(o + ks + 1)
+                tri_face_parts.append(np.full(s - 2, fi, dtype=np.uint32))
 
     if not tri_c0_parts:
         return None
