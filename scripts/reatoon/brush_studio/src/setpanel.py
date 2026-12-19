@@ -353,12 +353,15 @@ class SetsWindow(W.QWidget):
                 w.setSelectionMode(W.QAbstractItemView.ExtendedSelection)
                 w.itemDoubleClicked.connect(lambda *_:self.select_mesh())
                 w.itemSelectionChanged.connect(self.buttons)
-                self.addbtn=button(_lbl('＋   Add Selected','＋   선택 추가'),self.add_mesh,_lbl('Add selected meshes in Maya','Maya에서 선택한 메시 추가'))
-                self.pickbtn=button(_lbl('Select in Scene','씬에서 선택'),self.select_mesh,_lbl('Select listed or chosen meshes in Maya','목록에서 고른 메시 또는 전체 선택'))
-                self.subbtn=button('−',self.remove_mesh,_lbl('Remove selected meshes from set','목록에서 고른 메시를 셋에서 제외'),42)
+                self.addbtn=button(_lbl('＋  Add Obj','＋  오브젝트 추가'),self.add_mesh,_lbl('Add selected meshes in Maya','Maya에서 선택한 오브젝트(메시) 추가'))
+                self.addshaderbtn=button(_lbl('＋  Add Shader','＋  셰이더 추가'),self.add_by_shader,_lbl('Add all meshes using selected shader(s), or pick shaders from a list','선택한 셰이더가 적용된 모든 메시를 추가하거나 셰이더 목록에서 선택합니다.'))
+                self.addshaderbtn.setObjectName('AddShaderBtn')
+                self.pickbtn=button(_lbl('Select','선택'),self.select_mesh,_lbl('Select listed or chosen meshes in Maya','목록에서 고른 메시 또는 전체를 씬에서 선택'))
+                self.subbtn=button('−',self.remove_mesh,_lbl('Remove selected meshes from set','목록에서 고른 메시를 셋에서 제외'),36)
                 self.subbtn.setObjectName('plus')
-                r.addWidget(self.addbtn,5)
-                r.addWidget(self.pickbtn,4)
+                r.addWidget(self.addbtn,4)
+                r.addWidget(self.addshaderbtn,4)
+                r.addWidget(self.pickbtn,2)
                 r.addWidget(self.subbtn)
         body.setStretch(1,1)
         self.failure_panel(body)
@@ -703,9 +706,21 @@ class SetsWindow(W.QWidget):
             col.addLayout(r)
             return buttons
         if i==0:
-            choices([(_lbl('Gouache','과슈'),'Gouache'),(_lbl('Dry Brush','마른 붓'),'DryBrush'),(_lbl('Soft Wash','수채 번짐'),'SoftWash')],
-                    lambda key:self.perform(m.brush.preset,self.node,key))
+            choices([(_lbl('Gouache','과슈'),'Gouache'),(_lbl('Dry Brush','마른 붓'),'DryBrush'),(_lbl('Soft Wash','수채 번짐'),'SoftWash'),(_lbl('Impasto','임파스토'),'Impasto')],
+                    lambda key:self.perform(m.brush_preset,self.node,key))
             edit('Inspect',_lbl('Preview','미리보기'),items=[_lbl('Final Result','최종 결과'),_lbl('Object Normals','오브젝트 노멀'),_lbl('Stroke ID','붓자국 ID'),_lbl('Gradient','그라데이션'),_lbl('Convex & Concave','볼록면과 오목면'),_lbl('Mask','마스크')])
+            edit('BrushSpace',_lbl('Coord Space','좌표 기준'),items=[
+                _lbl('Object (Real Scale)','실제 크기 (오브젝트)'),
+                _lbl('Object (With Scale)','오브젝트 (스케일 포함)'),
+                _lbl('World','월드'),
+            ])
+            self.inputs['BrushSpace'].input.setToolTip(_lbl(
+                'Object (Real Scale): keeps brush size unchanged after Freeze Transform and prevents stretching under non-uniform scale.\n'
+                'Object (With Scale): legacy local space where strokes scale with the transform.\n'
+                'World: seamless world-space strokes across meshes.',
+                '실제 크기 (오브젝트): Freeze Transform을 해도 패턴 크기가 변하지 않으며 비균일 스케일에서도 찌그러지지 않습니다.\n'
+                '오브젝트 (스케일 포함): 기존 로컬 방식(트랜스폼 스케일 애니메이션에 따라 붓결이 함께 늘어남).\n'
+                '월드: 정적 배경 전체에 메시 경계 없이 붓결을 이어서 칠합니다.'))
             for title,entries in [
                 (_lbl('Brush Strokes','붓자국'),[
                     ('Amount',_lbl('Amount','강도')),('BrushSize',_lbl('Brush Size','붓 크기')),('Aspect',_lbl('Aspect Ratio','길이 비율')),
@@ -716,6 +731,10 @@ class SetsWindow(W.QWidget):
                     ('ColourJitter',_lbl('Color Jitter','색 변화')),('Temperature',_lbl('Temperature','색온도 변화')),('NormalPaint',_lbl('Brush Normal','붓결 노멀')),
                     ('NormalRadius',_lbl('Curve Radius','곡면 반지름')),('PlaneJitter',_lbl('Plane Jitter','면 방향 변화')),
                     ('RoughnessPaint',_lbl('Roughness Paint','거칠기 변화')),('MetalPaint',_lbl('Metalness Paint','금속성 변화')),
+                ]),
+                (_lbl('Impasto & Gloss','임파스토와 광택'),[
+                    ('Impasto',_lbl('Impasto Relief','임파스토 두께')),('Swirl',_lbl('Swirl Flow','소용돌이 흐름')),
+                    ('WetGloss',_lbl('Wet Gloss','젖은 광택')),
                 ]),
                 (_lbl('Wash & Light','워시와 빛'),[
                     ('Wash',_lbl('Wash Strength','워시 강도')),('WashSpan',_lbl('Wash Span','범위')),('WashCentre',_lbl('Wash Center','중심')),
@@ -836,6 +855,7 @@ class SetsWindow(W.QWidget):
         self.up.setEnabled(active and row>0)
         self.down.setEnabled(active and row<len(self.names)-1)
         self.addbtn.setEnabled(active)
+        self.addshaderbtn.setEnabled(active)
         self.subbtn.setEnabled(bool(self.meshlist.selectedItems()))
         self.pickbtn.setEnabled(bool(self.meshlist.count()))
 
@@ -970,6 +990,11 @@ class SetsWindow(W.QWidget):
             elif key.startswith('Pencil') and not c.objExists(plug):
                 val=m.graph.PENCIL[key][0] if key in m.graph.PENCIL else (
                     [m.graph.PENCIL_COLOR] if key=='PencilColor' else 0)
+            elif key in m.brush.IMPASTO_CONTROLS and not c.objExists(plug):
+                val=m.brush.CONTROLS[key][0]
+            elif key=='BrushSpace' and not c.objExists(plug):
+                # Legacy sets without BrushSpace use raw Object space (1).
+                val=1
             else:
                 val=c.getAttr(plug)
             editor.update(val)
@@ -1042,6 +1067,12 @@ class SetsWindow(W.QWidget):
         if self.busy or not self.node or self.closing:return
         if k in PATTERN_KEYS:
             self.perform(m.pattern,self.node,k,int(val))
+            return
+        if k in m.brush.IMPASTO_CONTROLS and not c.objExists(self.node+'.'+k):
+            self.perform(m.set_impasto_value,self.node,k,val)
+            return
+        if k=='BrushSpace' and not c.objExists(self.node+'.BrushSpace'):
+            self.perform(m.set_brush_space,self.node,int(val))
             return
         try:
             c.setAttr(self.node+'.'+k,int(val) if k=='OutlineSeed' else val)
@@ -1175,6 +1206,30 @@ class SetsWindow(W.QWidget):
             return
         self.add_paths(paths)
 
+    def add_by_shader(self):
+        if not self.setname:
+            return
+        # 1. Fast path: if shader / shadingEngine nodes are directly selected (e.g. in Hypershade), add all their meshes immediately.
+        sel_shaders, direct_paths = m.selected_shader_meshes()
+        if sel_shaders:
+            if not direct_paths:
+                self.error(_lbl('No meshes are assigned to the selected shader(s).','선택한 셰이더에 할당된 메시가 없습니다.'))
+                return
+            self.add_paths(direct_paths)
+            return
+        # 2. Picker dialog: searchable list of all scene shaders with mesh counts (pre-highlights shaders of any selected meshes).
+        entries = m.scene_shaders(self.setname)
+        if not entries:
+            self.error(_lbl('No shaded meshes found in the scene.','씬에서 셰이더가 할당된 메시를 찾지 못했습니다.'))
+            return
+        preselect = set(m.shaders_of_meshes(m.selection()))
+        dlg = _ShaderPickerDialog(entries, preselect=preselect, parent=self)
+        if dlg.exec() != W.QDialog.Accepted:
+            return
+        paths = dlg.selected_mesh_paths()
+        if paths:
+            self.add_paths(paths)
+
     def add_paths(self,paths):
         overlap=m.clashes(self.setname,paths)
         if overlap:
@@ -1223,6 +1278,96 @@ def _preset(node,pre,name):
     m.pattern(node,(pre or 'Hatch')+'Pattern',pattern)
     for key,val in [('CrossAmount',cross),('HatchWidth',width),('HatchAmount',.97)]:
         c.setAttr(node+'.'+pre+key,val)
+
+
+class _ShaderPickerDialog(W.QDialog):
+    """Searchable multi-select shader picker for adding all meshes sharing selected shaders."""
+
+    def __init__(self, entries, preselect=None, parent=None):
+        super().__init__(parent)
+        self.setObjectName('BrushShaderPicker')
+        self.setWindowTitle(_lbl('Add by Shader','셰이더로 메시 추가'))
+        self.setWindowIcon(_brush_icon())
+        self.setStyleSheet(CSS + ' QLineEdit{background:#23252a;color:#e4e7ec;border:1px solid #44474f;border-radius:4px;padding:5px 8px;}')
+        self.resize(440, 420)
+        self._entries = list(entries)
+        self._preselect = set(preselect or ())
+
+        root = layout(True, self, 8, 12)
+        tip = label(_lbl(
+            'Select one or more shaders to add all meshes assigned to them.',
+            '셰이더를 선택하면 해당 셰이더가 적용된 모든 메시가 한 번에 추가됩니다.'), 'tip')
+        tip.setWordWrap(True)
+        root.addWidget(tip)
+
+        self.search = W.QLineEdit()
+        self.search.setPlaceholderText(_lbl('Filter by shader name or type…','셰이더 이름 또는 타입 검색…'))
+        self.search.textChanged.connect(self._apply_filter)
+        root.addWidget(self.search)
+
+        self.listw = W.QListWidget()
+        self.listw.setObjectName('ShaderPickerList')
+        self.listw.setSelectionMode(W.QAbstractItemView.ExtendedSelection)
+        self.listw.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.listw.setTextElideMode(Qt.ElideMiddle)
+        self.listw.itemSelectionChanged.connect(self._update_ok)
+        self.listw.itemDoubleClicked.connect(lambda *_: self.accept())
+        root.addWidget(self.listw, 1)
+
+        row = layout(False, gap=6)
+        self.ok_btn = button(_lbl('Add','추가'), self.accept)
+        self.cancel_btn = button(_lbl('Cancel','취소'), self.reject)
+        row.addStretch()
+        row.addWidget(self.ok_btn)
+        row.addWidget(self.cancel_btn)
+        root.addLayout(row)
+
+        self._populate()
+        self._update_ok()
+
+    def _populate(self):
+        first_sel = None
+        for entry in self._entries:
+            cnt = entry['count']
+            in_s = entry['in_set']
+            suffix = _lbl('%d meshes','%d개 메시') % cnt
+            if in_s:
+                suffix += _lbl(' (%d in set)',' (셋에 %d개)') % in_s
+            text = '%s   ·   %s   ·   %s' % (entry['shader'], entry['type'], suffix)
+            item = W.QListWidgetItem(text)
+            item.setData(Qt.UserRole, entry)
+            item.setToolTip('%s (%s)\n%s' % (entry['shader'], entry['type'], suffix))
+            self.listw.addItem(item)
+            if entry['shader'] in self._preselect:
+                item.setSelected(True)
+                if first_sel is None:
+                    first_sel = item
+        if first_sel is not None:
+            self.listw.scrollToItem(first_sel)
+
+    def _apply_filter(self, text):
+        q = (text or '').strip().lower()
+        for idx in range(self.listw.count()):
+            item = self.listw.item(idx)
+            entry = item.data(Qt.UserRole)
+            match = (not q) or (q in entry['shader'].lower()) or (q in entry['type'].lower())
+            item.setHidden(not match)
+
+    def selected_mesh_paths(self):
+        meshes = set()
+        for item in self.listw.selectedItems():
+            if not item.isHidden():
+                entry = item.data(Qt.UserRole)
+                meshes.update(entry['meshes'])
+        return sorted(meshes)
+
+    def _update_ok(self):
+        paths = self.selected_mesh_paths()
+        self.ok_btn.setEnabled(bool(paths))
+        if paths:
+            self.ok_btn.setText(_lbl('Add (%d meshes)','추가 (%d개 메시)') % len(paths))
+        else:
+            self.ok_btn.setText(_lbl('Add','추가'))
 
 
 class BrushListWindow(W.QWidget):

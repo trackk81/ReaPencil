@@ -12435,6 +12435,32 @@ def _osl_upload_maya_ramp(ramp_node):
         return -1
 
 
+def _osl_bake_2d_graph(src_node, src_attr=None):
+    """Evaluate a pure-2D Maya texture subgraph (layeredTexture, remapHsv, ramp, fractal, file, etc.)
+    via ReaPencil's cached CPU compositor and upload it into the bindless GPU texture table.
+    Returns `(tex_id, const_rgb, mean_rgb)`.
+    """
+    if not src_node or not cmds.objExists(src_node):
+        return -1, None, None
+    try:
+        const_rgb, arr_2d, sig = _evaluate_color_source(src_node, out_plug=src_attr)
+        if arr_2d is not None:
+            tid = int(_upload_texture_array(arr_2d, ('tex2d', sig)))
+            if 0 <= tid < UDIM_TEX_ID_BASE:
+                mean_rgb = (
+                    float(arr_2d[..., 0].mean()),
+                    float(arr_2d[..., 1].mean()),
+                    float(arr_2d[..., 2].mean()),
+                )
+                return tid, (1.0, 1.0, 1.0), mean_rgb
+        if const_rgb is not None:
+            c3 = (float(const_rgb[0]), float(const_rgb[1]), float(const_rgb[2]))
+            return -1, c3, c3
+    except Exception:
+        pass
+    return -1, None, None
+
+
 def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, depth=0):
     if not shader or not cmds.objExists(shader):
         return None
@@ -12457,6 +12483,7 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
                 shader,
                 tex_uploader=_osl_upload_maya_texture,
                 ramp_uploader=_osl_upload_maya_ramp,
+                graph_tex_baker=_osl_bake_2d_graph,
             )
         except Exception:
             osl_chain = None
@@ -12516,7 +12543,13 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
                         for _pr in _st0.get('probes', ()):
                             _ps = _pr.get('target_param_slot', -1)
                             if 0 <= _ps < len(_p0.params):
-                                _ov0[_p0.params[_ps].name] = _pr.get('white', (1.0, 1.0, 1.0))[:3] if _pr.get('type') == 0 else (0.0, 0.0, 0.0)
+                                _pt = _pr.get('type', 0)
+                                if _pt == 0:
+                                    _ov0[_p0.params[_ps].name] = _pr.get('white', (1.0, 1.0, 1.0))[:3]
+                                elif _pt in (2, 3):
+                                    _ov0[_p0.params[_ps].name] = _pr.get('mean_rgb', (0.5, 0.5, 0.5))[:3]
+                                else:
+                                    _ov0[_p0.params[_ps].name] = (0.0, 0.0, 0.0)
                         from . import osl_vm as _osl_vm
                         _ev0 = _osl_vm.eval_program_cpu(_p0, _ov0)
                         _or0 = _st0['out_regs']

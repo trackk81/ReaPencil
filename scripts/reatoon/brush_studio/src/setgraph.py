@@ -62,6 +62,7 @@ def setup(ctrl):
         number(name, data)
     for name, values in TINTS.items():
         _vector(ctrl, name, values)
+    menu("BrushSpace", "Object (Real Scale):Object (With Scale):World", 0)
     menu("Inspect", "Beauty:Object normals:Stroke ID:Gradient:Convex and concave:Mask")
     brush.preset(ctrl, "Gouache")
     _vector(ctrl, "HatchDirection", (-.43836, .73135, .52244), color=False)
@@ -335,8 +336,8 @@ def _feed(paint, osl, channel, incoming):
 
 def _make_dabs(ctrl, owner):
     osl = brush._bind(owner, c.duplicate(_lookup(ctrl, "Dabs"), name="BS_Dabs")[0])
-    for k in [*brush.CONTROLS, *TINTS, "Inspect"]:
-        if k != "Amount":
+    for k in [*brush.CONTROLS, *TINTS, "BrushSpace", "Inspect"]:
+        if k != "Amount" and c.objExists(ctrl + "." + k) and c.objExists(osl + "." + k):
             link(ctrl + "." + k, osl + "." + k)
     # When only hatch is on, its normal must also lose the paint contribution.
     link(_lookup(ctrl, "Amount") + ".output", osl + ".Amount")
@@ -573,6 +574,74 @@ def install_patterns(ctrl, owners, high):
                 old_nodes.append(node)
                 node = _port_upgrade(node,shared,owner,"Highlight" if high else "Lines",high)
             link(ctrl + (".HighPattern" if high else ".HatchPattern"), node + port)
+    if old_nodes:
+        c.delete(old_nodes)
+
+
+def _upgrade_dabs_node(old, template, owner, ctrl):
+    """Replace an older BrushStudio OSL evaluator while preserving every material plug."""
+    fresh = brush._bind(owner, c.duplicate(template, name="BS_Dabs")[0])
+    for attr in ("Pigment", "InputRoughness", "InputMetalness", "InputNormal"):
+        src_plug = old + "." + attr
+        dst_plug = fresh + "." + attr
+        if c.objExists(src_plug) and c.objExists(dst_plug) and not brush.source(src_plug):
+            val = c.getAttr(src_plug)
+            if isinstance(val, list):
+                c.setAttr(dst_plug, *val[0], type="float3")
+            else:
+                c.setAttr(dst_plug, val)
+    incoming = c.listConnections(old, s=True, d=False, connections=True, plugs=True) or []
+    for dest, src in zip(incoming[::2], incoming[1::2]):
+        param = dest.split(".", 1)[1]
+        if c.objExists(fresh + "." + param):
+            link(src, fresh + "." + param)
+    outgoing = c.listConnections(old, s=False, d=True, connections=True, plugs=True) or []
+    for src, dst in zip(outgoing[::2], outgoing[1::2]):
+        param = src.split(".", 1)[1]
+        if param == "message":
+            continue
+        if c.objExists(fresh + "." + param):
+            link(fresh + "." + param, dst)
+    for key in (*brush.IMPASTO_CONTROLS, "BrushSpace"):
+        if c.objExists(ctrl + "." + key) and c.objExists(fresh + "." + key):
+            link(ctrl + "." + key, fresh + "." + key)
+    return fresh
+
+
+def install_impasto(ctrl, owners):
+    """Lazily upgrade a pre-Impasto / pre-BrushSpace set in older scenes."""
+    for key in brush.IMPASTO_CONTROLS:
+        if not c.objExists(ctrl + "." + key):
+            val, lo, hi = brush.CONTROLS[key]
+            c.addAttr(ctrl, ln=key, at="double", dv=val, min=lo, max=hi, keyable=True)
+    if not c.objExists(ctrl + ".BrushSpace"):
+        # Legacy sets defaulted to raw Object space (1) before Real-Scale Object (0) was added.
+        c.addAttr(
+            ctrl,
+            ln="BrushSpace",
+            at="enum",
+            enumName="Object (Real Scale):Object (With Scale):World",
+            dv=1,
+            keyable=True,
+        )
+    shared = _lookup(ctrl, "Dabs")
+    if not shared:
+        return
+    old_nodes = []
+    if not c.objExists(shared + ".Impasto") or not c.objExists(shared + ".BrushSpace"):
+        old_nodes.append(shared)
+        shared = _save(ctrl, "Dabs", brush._bind(ctrl, brush.compile_osl("BS_PaintTemplate")))
+    for owner in owners:
+        for node in list(brush.owned(owner)):
+            if c.nodeType(node) != "aiOslShader" or not c.objExists(node + ".Pigment"):
+                continue
+            if not c.objExists(node + ".Impasto") or not c.objExists(node + ".BrushSpace"):
+                old_nodes.append(node)
+                node = _upgrade_dabs_node(node, shared, owner, ctrl)
+            else:
+                for key in (*brush.IMPASTO_CONTROLS, "BrushSpace"):
+                    if not c.isConnected(ctrl + "." + key, node + "." + key):
+                        link(ctrl + "." + key, node + "." + key)
     if old_nodes:
         c.delete(old_nodes)
 

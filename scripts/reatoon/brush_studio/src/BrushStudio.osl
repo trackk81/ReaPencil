@@ -47,6 +47,36 @@ void lay_paint(float s, float t, float baseangle, float ratio, float variability
     ridges=mix(underLine*backcover,line,cover);
 }
 
+// Continuous sculpted height field for thick swirling acrylic gel / oil impasto.
+float impasto_height(float s, float t, float ca, float sa, float invR, float invAsp, float sw, float seed)
+{
+    float u=ca*s+sa*t;
+    float v=-sa*s+ca*t;
+    float ox=u, oy=v;
+    // Two-stage domain warp creates sweeping curved eddies and folded paint waves
+    float wx=noise("uperlin",u*.34+seed*1.13,v*.34+17.3)-.5;
+    float wy=noise("uperlin",u*.34+53.7,v*.34+seed*1.41)-.5;
+    u+=wx*(2.85*sw); v+=wy*(2.85*sw);
+    wx=noise("uperlin",u*.78+89.1,v*.78+seed*.67)-.5;
+    wy=noise("uperlin",u*.78+seed*.93,v*.78+131.7)-.5;
+    u+=wx*(1.25*sw); v+=wy*(1.25*sw);
+
+    // Broad thick gel mounds & palette-knife crests
+    float r1=1.-abs(noise("uperlin",u*.52*invR+7.1,v*.86+seed*.31)*2.-1.);
+    r1=r1*r1*(1.5-.5*r1);
+    // Secondary folded paint lips & scooped troughs
+    float r2=1.-abs(noise("uperlin",u*1.15*invR+29.4,v*1.95+seed*.53)*2.-1.);
+    r2*=r2;
+    // Creamy elongated brush bristle tracks following the swirl
+    float br=noise("uperlin",u*.85*invAsp+61.9,v*5.2+seed*.79);
+    float grooves=mix(br,.5+.5*sin((v*6.4+(br-.5)*4.4)*3.14159265),.55);
+    // Fine creamy micro-striation & occasional trapped gel air-bubbles
+    float fine=noise("uperlin",u*1.6*invAsp+103.3,v*10.5+seed*1.19);
+    float pinhole=smoothstep(.855,.935,noise("uperlin",ox*6.8+149.2,oy*6.8+seed*2.31));
+
+    return r1*.52+r2*.26+grooves*.16+fine*.06-pinhole*.20;
+}
+
 shader BrushStudio(
     color Pigment=color(.15,.38,.51),
     float InputRoughness=.45,
@@ -70,6 +100,9 @@ shader BrushStudio(
     float Temperature=.39,
     float RoughnessPaint=.21,
     float MetalPaint=0,
+    float Impasto=0,
+    float Swirl=0,
+    float WetGloss=0,
     color TopTint=color(1.15,1.035,.84),
     color BottomTint=color(.56,.68,1.18),
     float Wash=.48,
@@ -87,6 +120,7 @@ shader BrushStudio(
     float Cavities=.6,
     color EdgeTint=color(1,.79,.48),
     color CavityTint=color(.35,.28,.58),
+    int BrushSpace=0,
     int Inspect=0,
     output color Paint=0,
     output vector BrushNormal=vector(0),
@@ -97,17 +131,35 @@ shader BrushStudio(
 {
     float amount=clamp(Amount*luminance(Mask),0.,1.);
     float bs=max(0.0001,BrushSize);
-    point pos=transform("object",P);
+    vector objScale=vector(1.,1.,1.);
+    point pos=P;
     normal orig=N;
     if(dot(InputNormal,InputNormal)>.00001)orig=normal(normalize(InputNormal));
-    vector on=vector(normalize(transform("object",orig)));
+    vector on=vector(normalize(orig));
+    float fw=clamp(max(length(Dx(P)),length(Dy(P)))/bs,0.,1.);
+    if(BrushSpace!=2){
+        point posObj=transform("object",P);
+        vector onObj=vector(normalize(transform("object",orig)));
+        if(BrushSpace==0){
+            objScale=vector(
+                max(1e-5,length(transform("object","common",vector(1.,0.,0.)))),
+                max(1e-5,length(transform("object","common",vector(0.,1.,0.)))),
+                max(1e-5,length(transform("object","common",vector(0.,0.,1.))))
+            );
+            pos=point(posObj[0]*objScale[0],posObj[1]*objScale[1],posObj[2]*objScale[2]);
+            on=normalize(vector(onObj[0]/objScale[0],onObj[1]/objScale[1],onObj[2]/objScale[2]));
+        }else{
+            pos=posObj;
+            on=onObj;
+            fw=clamp(max(length(Dx(posObj)),length(Dy(posObj)))/bs,0.,1.);
+        }
+    }
     vector onRaw=on;
     vector user=vector(ObjectMap[0]*2.-1.,ObjectMap[1]*2.-1.,ObjectMap[2]*2.-1.);
     if(length(user)>.001 && MapMix>0.) {
         if(dot(user,on)<0.)user=-user;
         on=normalize(mix(on,normalize(user),clamp(MapMix,0.,1.)));
     }
-    float fw=clamp(max(length(Dx(pos)),length(Dy(pos)))/bs,0.,1.);
     float aa=1.-smoothstep(.3,1.,fw);
     point q=pos/bs;
     vector weights=vector(pow(abs(onRaw[0]),7.),pow(abs(onRaw[1]),7.),pow(abs(onRaw[2]),7.));
@@ -130,6 +182,36 @@ shader BrushStudio(
         tint+=w*k;
         ridge+=w*rag;
     }
+    vector impBump=0;
+    float impH=.5;
+    if(Impasto>.0001 || Swirl>.0001 || WetGloss>.0001){
+        float ca=cos(theta), sa=sin(theta);
+        float invR=1./max(max(.2,Aspect)*.55,.6);
+        float invAsp=1./max(max(.2,Aspect),.5);
+        float swClamped=clamp(Swirl,0.,2.);
+        impH=0;
+        for(int axis=0;axis<3;axis+=1){
+            float w=weights[axis];
+            if(w<.008)continue;
+            int x=(axis==0)?2:0;
+            int y=(axis==1)?2:1;
+            float h0=0, hx=0, hy=0;
+            for(int sIdx=0;sIdx<3;sIdx+=1){
+                float qs=q[x]+((sIdx==1)?.035:0.);
+                float qt=q[y]+((sIdx==2)?.035:0.);
+                float hv=impasto_height(qs,qt,ca,sa,invR,invAsp,swClamped,Seed+axis*117.);
+                if(sIdx==0)h0=hv;
+                else if(sIdx==1)hx=hv;
+                else hy=hv;
+            }
+            vector gObj=0;
+            gObj[x]=(hx-h0)/.035;
+            gObj[y]=(hy-h0)/.035;
+            gObj-=onRaw*dot(gObj,onRaw);
+            impBump+=w*gObj;
+            impH+=w*h0;
+        }
+    }
     vector dx=Dx(pos),dy=Dy(pos);
     vector crossD=cross(dx,dy);
     float det=max(1.e-15,dot(crossD,crossD));
@@ -149,14 +231,38 @@ shader BrushStudio(
     if(mag>.43)correction*=.43/mag;
     vector jitter=vector(tint[0],tint[1],tint[2]);
     jitter-=on*dot(on,jitter);
-    vector changed=normalize(on+aa*NormalPaint*((1.-MapMix)*correction+PlaneJitter*jitter));
+    float dabFade=1.-clamp(Impasto*.75,0.,.85);
+    vector impPerturb=0;
+    if(Impasto>.0001){
+        float bLen=length(impBump);
+        // Soft-compress extreme ridge gradients so sculpted impasto normals stay vivid without flipping past 90 deg
+        impPerturb=impBump*(.44*Impasto/(1.+.28*bLen));
+    }
+    vector changed=normalize(on+aa*NormalPaint*(dabFade*((1.-MapMix)*correction+PlaneJitter*jitter)-impPerturb));
     vector painted=normalize(mix(onRaw,changed,amount));
-    BrushNormal=vector(normalize(transform("object","common",normal(painted))));
-    float lightNoise=tint[0]+.45*tint[2]+.49*Dryness*ridge;
-    float warmth=tint[1]+.23*ridge;
+    if(BrushSpace==2){
+        BrushNormal=painted;
+    }else if(BrushSpace==0){
+        BrushNormal=vector(normalize(transform("object","common",normal(painted[0]*objScale[0],painted[1]*objScale[1],painted[2]*objScale[2]))));
+    }else{
+        BrushNormal=vector(normalize(transform("object","common",normal(painted))));
+    }
+    float lightNoise=(tint[0]+.45*tint[2]+.49*Dryness*ridge)*dabFade+(impH-.5)*clamp(Impasto,0.,1.5)*.65;
+    float warmth=(tint[1]+.23*ridge)*dabFade+(impH-.5)*clamp(Impasto,0.,1.5)*.35;
     color c=Pigment*max(color(.12),color(1.+aa*ColourJitter*lightNoise)
                        +aa*Temperature*warmth*color(.59,.06,-.57));
     c+=aa*Temperature*max(0.,warmth)*color(.022,.004,.008);
+    if(Impasto>.0001){
+        float impW=clamp(Impasto,0.,1.5);
+        float pool=smoothstep(.16,.78,impH);
+        float crestMask=smoothstep(.60,.90,impH);
+        float steep=clamp(length(impBump)*.26,0.,1.);
+        // Thick paint pooling deepens troughs; stretched paint crests brighten slightly with creamy translucency
+        color deepCol=c*mix(.60,1.16,pool);
+        c=mix(c,deepCol,aa*clamp(impW*.82,0.,1.));
+        color crestTint=mix(c*1.28,color(1.),.24);
+        c=mix(c,crestTint,aa*crestMask*steep*clamp(impW*.42,0.,.55));
+    }
     float angle=radians(WashAngle);
     float elevation=(pos[1]*cos(angle)+pos[0]*sin(angle)-WashCentre)/max(WashSpan,.001)+.5;
     float grad=smoothstep(0.,1.,elevation+.14*aa*lightNoise);
@@ -171,7 +277,12 @@ shader BrushStudio(
     c=mix(c,c*CavityTint,Cavities*concave);
     c+=convex*Edges*EdgeTint*(.14+.3*luminance(c));
     Paint=mix(Pigment,max(color(0.),c),amount);
-    FinishRoughness=clamp(InputRoughness+amount*aa*RoughnessPaint*(tint[2]+ridge*.25),0.,1.);
+    float outRough=clamp(InputRoughness+amount*aa*RoughnessPaint*(tint[2]+ridge*.25),0.,1.);
+    if(WetGloss>.0001){
+        float wetTarget=mix(.115,.048,smoothstep(.22,.85,impH));
+        outRough=mix(outRough,wetTarget,amount*aa*clamp(WetGloss,0.,1.));
+    }
+    FinishRoughness=clamp(outRough,0.,1.);
     FinishMetalness=clamp(InputMetalness+amount*aa*MetalPaint*tint[0],0.,1.);
     PreviewWeight=Inspect>0?1.:0.;
     DisplayColour=Paint;

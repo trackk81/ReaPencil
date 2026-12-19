@@ -262,6 +262,94 @@ def extract_direct_texture_probe(
     return None
 
 
+_3D_SHADING_NODE_TYPES = frozenset((
+    'aiOslShader', 'aiAmbientOcclusion', 'aiCurvature', 'aiTriplanar',
+    'projection', 'aiNoise', 'aiCellNoise', 'aiFacingRatio',
+    'samplerInfo', 'aiStateVector', 'aiStateFloat', 'aiStateInt',
+    'solidFractal', 'volumeNoise', 'marble', 'wood', 'stucco', 'granite',
+    'leather', 'rock', 'brownian', 'crater', 'cloud', 'mountain', 'water',
+))
+
+
+def has_3d_shading_nodes(root_node: str, node_type_fn, max_depth: int = 12) -> bool:
+    """True if `root_node` or any upstream shading node depends on 3D geometry/ray/view state."""
+    if not root_node:
+        return False
+    visited = set()
+    stack = [(root_node, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if not node or node in visited or depth > max_depth:
+            continue
+        visited.add(node)
+        nt = node_type_fn(node)
+        if nt in _3D_SHADING_NODE_TYPES:
+            return True
+        if nt in ('file', 'aiImage', 'place2dTexture', 'place3dTexture', 'colorManagementGlobals', 'defaultColorMgtGlobals'):
+            continue
+        if cmds is not None:
+            try:
+                srcs = cmds.listConnections(node, s=True, d=False) or []
+            except Exception:
+                srcs = []
+            for sn in srcs:
+                if sn and sn not in visited:
+                    stack.append((sn, depth + 1))
+    return False
+
+
+def extract_baked_2d_graph_probe(
+    src_node: str,
+    src_attr: str,
+    target_param_slot: int,
+    node_type_fn,
+    graph_tex_baker: Optional[Callable[[str, str], Tuple[int, Optional[Tuple[float, float, float]]]]],
+):
+    """Bake a pure-2D Maya texture subgraph (`layeredTexture`, `remapHsv`, `ramp`, `fractal`, etc.)
+    into a zero-stage `RtxOslProbe` (type=2) or constant RGB tuple.
+
+    Returns `(probe_dict_or_None, const_rgb_or_None)`.
+    Returns `(None, None)` if the subgraph requires live 3D shading-time evaluation.
+    """
+    if not src_node or graph_tex_baker is None:
+        return None, None
+    if has_3d_shading_nodes(src_node, node_type_fn):
+        return None, None
+    try:
+        res = graph_tex_baker(src_node, src_attr or 'outColor')
+    except Exception:
+        return None, None
+    if not res:
+        return None, None
+    if len(res) >= 3:
+        tid, const_rgb, mean_rgb = res[0], res[1], res[2]
+    else:
+        tid, const_rgb = res[0], res[1]
+        mean_rgb = const_rgb
+    if tid is not None and int(tid) >= 0:
+        swiz = _channel_swizzle_id(src_attr)
+        # `_evaluate_color_source` already outputs baked scalar/alpha into RGB for outAlpha/outValue
+        if _is_alpha_attr(src_attr):
+            swiz = 0
+        flags = (swiz & 7) << 8
+        probe = {
+            'type': 2,
+            'flags': flags,
+            'samples': int(tid),
+            'target_param_slot': int(target_param_slot),
+            'param0': (1.0, 1.0, 0.0, 0.0),
+            'param1': (0.0, 1.0, 0.0, 1.0),
+            'white': (1.0, 1.0, 1.0, 0.0),
+            'black': (0.0, 0.0, 0.0, 0.5),
+        }
+        if mean_rgb is not None:
+            probe['mean_rgb'] = (float(mean_rgb[0]), float(mean_rgb[1]), float(mean_rgb[2]))
+        return probe, None
+    if const_rgb is not None:
+        return None, (float(const_rgb[0]), float(const_rgb[1]), float(const_rgb[2]))
+    return None, None
+
+
 # ---------------------------------------------------------------------------
 # Unified Direct VM IR Emitter (`VmGraphBuilder`)
 # ---------------------------------------------------------------------------
@@ -404,12 +492,12 @@ _SHADING_TIME_NODE_TYPES = frozenset((
     'aiRange', 'aiClamp', 'aiColorCorrect', 'aiMixRgba', 'aiLayerRgba', 'aiComposite',
     'aiMultiply', 'aiAdd', 'aiSubtract', 'aiDivide', 'aiPow', 'aiNegate', 'aiComplement',
     'aiAbs', 'aiMin', 'aiMax', 'aiShuffle', 'aiRgbToFloat', 'aiFloatToRgba',
-    'aiCompare', 'aiSwitch', 'aiSwitchRgba',
+    'aiCompare', 'aiSwitch', 'aiSwitchRgba', 'aiDot', 'aiStateVector',
     'aiNoise', 'aiCellNoise', 'aiFacingRatio', 'aiAmbientOcclusion', 'aiCurvature',
-    'aiRampRgb', 'aiRampFloat', 'ramp', 'layeredTexture',
-    'remapValue', 'remapColor', 'setRange', 'clamp', 'reverse', 'blendColors',
+    'aiRampRgb', 'aiRampFloat', 'ramp', 'layeredTexture', 'fractal',
+    'remapValue', 'remapColor', 'remapHsv', 'setRange', 'clamp', 'reverse', 'blendColors',
     'multiplyDivide', 'plusMinusAverage', 'gammaCorrect', 'condition', 'luminance',
-    'samplerInfo', 'floatMath', 'colorMath', 'colorConstant', 'aiOslShader',
+    'samplerInfo', 'vectorProduct', 'floatMath', 'colorMath', 'colorConstant', 'aiOslShader',
 ))
 
 
@@ -426,6 +514,7 @@ def compile_maya_graph_to_vm(
     compile_probe_patch_fn=None,
     tex_uploader: Optional[Callable[[str], int]] = None,
     ramp_uploader: Optional[Callable[[str], int]] = None,
+    graph_tex_baker: Optional[Callable[[str, str], Tuple[int, Optional[Tuple[float, float, float]]]]] = None,
     shader_name: str = 'UnifiedGraph',
     max_depth: int = 16,
 ):
@@ -570,8 +659,33 @@ def compile_maya_graph_to_vm(
         nt = node_type_fn(node)
         res = None
 
+        # --- Fast pure-2D sub-branch bake (keeps mixed 3D+2D layeredTexture/remapHsv graphs exact & under 64 regs!) ---
+        if (
+            graph_tex_baker is not None
+            and nt in ('layeredTexture', 'remapHsv', 'remapColor', 'fractal', 'remapValue')
+            and not has_3d_shading_nodes(node, node_type_fn)
+        ):
+            try:
+                baked = graph_tex_baker(node, out_attr or 'outColor')
+            except Exception:
+                baked = None
+            if baked:
+                b_tid, b_rgb = baked[0], baked[1]
+                if b_tid is not None and int(b_tid) >= 0:
+                    samp = b.op_texture_maya(
+                        b.const_f(float(int(b_tid))),
+                        osl_vm.GLOBAL_IDS['u'],
+                        osl_vm.GLOBAL_IDS['v'],
+                        alpha=False,
+                    )
+                    res = samp if _is_alpha_attr(out_attr) else _apply_swizzle(samp, out_attr)
+                elif b_rgb is not None:
+                    res = _apply_swizzle(b.const_v(b_rgb), out_attr)
+
         # --- Hardware raytraced AO / Curvature probes ---
-        if nt in ('aiAmbientOcclusion', 'aiCurvature') and extract_probe_fn is not None and len(b.probes) < 6:
+        if res is not None:
+            pass
+        elif nt in ('aiAmbientOcclusion', 'aiCurvature') and extract_probe_fn is not None and len(b.probes) < 6:
             slot_op = b.add_param(f'probe_{len(b.probes)}', 'color', (1.0, 1.0, 1.0))
             pslot = slot_op - osl_vm.PARAM_BASE
             pr = extract_probe_fn(node, pslot)
@@ -834,7 +948,7 @@ def compile_maya_graph_to_vm(
                 t_c = b.op_clamp(inp, b.const_f(0.0), b.const_f(1.0))
                 res = _apply_swizzle(b.op_texture_maya(b.const_f(float(tid)), t_c, b.const_f(0.5), alpha=False), out_attr)
 
-        # --- Maya remapValue / remapColor ---
+        # --- Maya remapValue / remapColor / remapHsv ---
         elif nt == 'remapValue':
             inp = _read_plug(node, 'inputValue', (0.0, 0.0, 0.0), True, depth + 1)
             imin = _read_plug(node, 'inputMin', (0.0, 0.0, 0.0), True, depth + 1)
@@ -843,6 +957,116 @@ def compile_maya_graph_to_vm(
             omax = _read_plug(node, 'outputMax', (1.0, 1.0, 1.0), True, depth + 1)
             t = b.op_clamp(b.op_div(b.op_sub(inp, imin), b.op_sub(imax, imin)), b.const_f(0.0), b.const_f(1.0))
             res = b.op_mix(omin, omax, t)
+        elif nt in ('remapHsv', 'remapColor'):
+            inp = _read_plug(node, 'color', default_rgb, False, depth + 1)
+            imin = get_float_fn(node, 'inputMin', 0.0)
+            imax = get_float_fn(node, 'inputMax', 1.0)
+            omin = get_float_fn(node, 'outputMin', 0.0)
+            omax = get_float_fn(node, 'outputMax', 1.0)
+            x = inp
+            if abs(imin) > 1e-4 or abs(imax - 1.0) > 1e-4 or abs(omin) > 1e-4 or abs(omax - 1.0) > 1e-4:
+                denom = max(abs(imax - imin), 1e-5) * (1.0 if imax >= imin else -1.0)
+                t = b.op_clamp(b.op_div(b.op_sub(x, b.const_f(imin)), b.const_f(denom)), b.const_f(0.0), b.const_f(1.0))
+                x = b.op_mix(b.const_f(omin), b.const_f(omax), t)
+            if nt == 'remapHsv':
+                s0 = get_float_fn(node, 'saturation[0].saturation_FloatValue', 0.0)
+                s1 = get_float_fn(node, 'saturation[1].saturation_FloatValue', 1.0)
+                v0 = get_float_fn(node, 'value[0].value_FloatValue', 0.0)
+                v1 = get_float_fn(node, 'value[1].value_FloatValue', 1.0)
+                if abs(s0) > 1e-3 or abs(s1 - 1.0) > 1e-3:
+                    lum = b.op_luminance(x)
+                    x = b.op_mix(lum, x, b.const_f(max(0.0, s1)))
+                if abs(v0) > 1e-3 or abs(v1 - 1.0) > 1e-3:
+                    x = b.op_add(b.op_mul(x, b.const_f(v1 - v0)), b.const_f(v0))
+            res = _apply_swizzle(b.op_max(x, b.const_f(0.0)), out_attr)
+
+        # --- Maya layeredTexture (multi-layer bottom-to-top composite, supports mixed 2D + 3D layers) ---
+        elif nt == 'layeredTexture':
+            idxs = []
+            if cmds is not None:
+                try:
+                    idxs = sorted(cmds.getAttr(f'{node}.inputs', multiIndices=True) or [])
+                except Exception:
+                    idxs = []
+            if not idxs:
+                for i in range(16):
+                    if src_plug_fn(node, f'inputs[{i}].color')[0] or src_plug_fn(node, f'inputs[{i}].alpha')[0]:
+                        idxs.append(i)
+            acc = None
+            for li in reversed(idxs):
+                if get_float_fn(node, f'inputs[{li}].isVisible', 1.0) < 0.5:
+                    continue
+                col_i = _read_plug(node, f'inputs[{li}].color', (0.0, 0.0, 0.0), False, depth + 1)
+                alp_i = b.op_clamp(_read_plug(node, f'inputs[{li}].alpha', (1.0, 1.0, 1.0), True, depth + 1), b.const_f(0.0), b.const_f(1.0))
+                bm = int(round(get_float_fn(node, f'inputs[{li}].blendMode', 1.0)))
+                if acc is None:
+                    acc = col_i if bm == 0 else b.op_mul(col_i, alp_i)
+                    continue
+                if bm == 0:  # None (overwrite)
+                    acc = col_i
+                elif bm == 2:  # In
+                    acc = b.op_mul(col_i, alp_i)
+                elif bm == 3:  # Out
+                    acc = b.op_mul(acc, b.op_sub(b.const_f(1.0), alp_i))
+                elif bm == 4:  # Add
+                    acc = b.op_add(acc, b.op_mul(col_i, alp_i))
+                elif bm == 5:  # Subtract
+                    acc = b.op_max(b.op_sub(acc, b.op_mul(col_i, alp_i)), b.const_f(0.0))
+                elif bm == 6:  # Multiply
+                    acc = b.op_mix(acc, b.op_mul(acc, col_i), alp_i)
+                elif bm == 7:  # Difference
+                    acc = b.op_mix(acc, b.op_abs(b.op_sub(acc, col_i)), alp_i)
+                elif bm == 8:  # Lighten
+                    acc = b.op_mix(acc, b.op_max(acc, col_i), alp_i)
+                elif bm == 9:  # Darken
+                    acc = b.op_mix(acc, b.op_min(acc, col_i), alp_i)
+                elif bm == 11:  # Desaturate / Exclusion
+                    excl = b.op_sub(b.op_add(acc, col_i), b.op_mul(b.const_f(2.0), b.op_mul(acc, col_i)))
+                    acc = b.op_mix(acc, excl, alp_i)
+                elif bm == 12:  # Illuminate
+                    acc = b.op_mul(acc, b.op_add(b.op_mul(col_i, alp_i), b.op_sub(b.const_f(1.0), alp_i)))
+                else:  # 1=Over, 10=Saturate fallback
+                    acc = b.op_mix(acc, col_i, alp_i)
+            res = _apply_swizzle(acc if acc is not None else b.const_v(default_rgb), out_attr)
+
+        # --- Maya fractal / Arnold aiStateVector / aiDot / vectorProduct ---
+        elif nt == 'fractal':
+            ru, rv, ou, ov, _ = _read_maya_place2d(node, src_plug_fn, get_float_fn)
+            u_f = b.op_add(b.op_mul(osl_vm.GLOBAL_IDS['u'], b.const_f(ru * 4.0)), b.const_f(ou))
+            v_f = b.op_add(b.op_mul(osl_vm.GLOBAL_IDS['v'], b.const_f(rv * 4.0)), b.const_f(ov))
+            coord = b.op_vec3(u_f, v_f, b.const_f(0.0))
+            n_reg = b.alloc_reg()
+            b.emit(osl_vm.OP_NOISE, n_reg, coord, sub_op=3 | (1 << 3))
+            amp = get_float_fn(node, 'amplitude', 1.0)
+            thr = get_float_fn(node, 'threshold', 0.0)
+            val = b.op_clamp(b.op_add(b.op_mul(n_reg, b.const_f(amp)), b.const_f(thr)), b.const_f(0.0), b.const_f(1.0))
+            res = _apply_swizzle(val, out_attr)
+        elif nt == 'aiStateVector':
+            var_id = int(round(get_float_fn(node, 'variable', 0.0)))
+            if var_id in (2, 3, 6):
+                res = _apply_swizzle(osl_vm.GLOBAL_IDS['N'], out_attr)
+            elif var_id in (4, 5):
+                res = _apply_swizzle(osl_vm.GLOBAL_IDS['Ng'], out_attr)
+            elif var_id == 7:
+                res = _apply_swizzle(osl_vm.GLOBAL_IDS['I'], out_attr)
+            else:
+                res = _apply_swizzle(osl_vm.GLOBAL_IDS['P'], out_attr)
+        elif nt == 'aiDot':
+            a = _read_plug(node, 'input1', (0.0, 1.0, 0.0), False, depth + 1)
+            bb = _read_plug(node, 'input2', (0.0, 1.0, 0.0), False, depth + 1)
+            res = b.op_dot(a, bb)
+        elif nt == 'vectorProduct':
+            op_id = int(round(get_float_fn(node, 'operation', 1.0)))
+            a = _read_plug(node, 'input1', (0.0, 1.0, 0.0), False, depth + 1)
+            if op_id == 1:  # Dot Product
+                bb = _read_plug(node, 'input2', (0.0, 1.0, 0.0), False, depth + 1)
+                res = b.op_dot(a, bb)
+            elif op_id == 2:  # Cross Product
+                bb = _read_plug(node, 'input2', (1.0, 0.0, 0.0), False, depth + 1)
+                r = b.alloc_reg(); b.emit(osl_vm.OP_CROSS, r, a, bb)
+                res = _apply_swizzle(r, out_attr)
+            else:
+                res = _apply_swizzle(a, out_attr)
 
         # --- Arnold aiLayerRgba (8-layer RGBA composite for color/texture stacks) ---
         elif nt == 'aiLayerRgba':
@@ -879,7 +1103,8 @@ def compile_maya_graph_to_vm(
         elif nt == 'projection':
             img_n, img_a, _ = src_plug_fn(node, 'image')
             p3d_n, _, _ = src_plug_fn(node, 'placementMatrix')
-            if img_n and node_type_fn(img_n) in ('file', 'aiImage') and p3d_n and cmds is not None:
+            if img_n and p3d_n and cmds is not None:
+                img_nt = node_type_fn(img_n)
                 try:
                     mat16 = cmds.getAttr(f'{p3d_n}.worldInverseMatrix[0]')
                 except Exception:
@@ -900,7 +1125,19 @@ def compile_maya_graph_to_vm(
                         b.const_f(mat16[13]))
                     u_p = b.op_add(b.op_mul(lx, b.const_f(0.5)), b.const_f(0.5))
                     v_p = b.op_add(b.op_mul(ly, b.const_f(0.5)), b.const_f(0.5))
-                    res = _compile_tex_at_uv(img_n, out_attr or img_a, u_p, v_p)
+                    if img_nt in ('file', 'aiImage'):
+                        res = _compile_tex_at_uv(img_n, out_attr or img_a, u_p, v_p)
+                    elif img_nt == 'ramp' and ramp_uploader is not None:
+                        rtid = ramp_uploader(img_n)
+                        if rtid is not None and int(rtid) >= 0:
+                            rtype = int(round(get_float_fn(img_n, 'type', 0.0)))
+                            coord_op = u_p if rtype == 1 else v_p
+                            t_c = b.op_clamp(coord_op, b.const_f(0.0), b.const_f(1.0))
+                            res = _apply_swizzle(b.op_texture_maya(b.const_f(float(rtid)), t_c, b.const_f(0.5), alpha=False), out_attr)
+                    elif graph_tex_baker is not None and not has_3d_shading_nodes(img_n, node_type_fn):
+                        baked = graph_tex_baker(img_n, img_a or 'outColor')
+                        if baked and baked[0] is not None and int(baked[0]) >= 0:
+                            res = _apply_swizzle(b.op_texture_maya(b.const_f(float(int(baked[0]))), u_p, v_p, alpha=False), out_attr)
             if res is None:
                 res = _read_plug(node, 'image', default_rgb, False, depth + 1)
 

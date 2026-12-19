@@ -353,6 +353,145 @@ def selection():
     return shapes(c.ls(sl=True,objectsOnly=True,long=True) or [])
 
 
+def _sg_surface_shader(sg):
+    for attr in ('aiSurfaceShader', 'surfaceShader'):
+        plug = sg + '.' + attr
+        if c.objExists(plug):
+            src = brush.source(plug)
+            if src:
+                return src.split('.', 1)[0]
+    return None
+
+
+def _sg_meshes(sg):
+    raw = c.sets(sg, query=True) or []
+    if not raw:
+        return []
+    # Strip component face ranges (e.g. mesh.f[0:12]) to get their parent mesh shapes.
+    owners = list(dict.fromkeys(str(item).split('.', 1)[0] for item in raw))
+    return shapes(owners)
+
+
+def _canonical_sg(sg):
+    """Map a Brush Studio wrapped SG back to its original clean SG when grouping shaders."""
+    owner = _get(sg, 'bsBinding')
+    if owner:
+        orig = _get(owner, 'bsSource')
+        if orig and c.objExists(orig):
+            return orig
+    return sg
+
+
+def scene_shaders(current_set=None):
+    """List surface shaders in the scene that are assigned to at least one mesh.
+
+    Groups Brush Studio wrapped SGs back under their original shader so users can
+    add all meshes sharing one material in a single click.
+    """
+    in_set = set(members(current_set)) if current_set else set()
+    grouped = {}
+    for sg in c.ls(type='shadingEngine') or []:
+        if sg == 'initialParticleSE':
+            continue
+        ms = _sg_meshes(sg)
+        if not ms:
+            continue
+        canon_sg = _canonical_sg(sg)
+        shader = _sg_surface_shader(canon_sg) or canon_sg
+        if not shader or not c.objExists(shader):
+            continue
+        nt = c.nodeType(shader)
+        entry = grouped.get(shader)
+        if entry is None:
+            entry = {'shader': shader, 'type': nt, 'sgs': set(), 'meshes': set()}
+            grouped[shader] = entry
+        entry['sgs'].add(sg)
+        entry['sgs'].add(canon_sg)
+        entry['meshes'].update(ms)
+    items = []
+    for entry in grouped.values():
+        ms = sorted(entry['meshes'])
+        items.append({
+            'shader': entry['shader'],
+            'type': entry['type'],
+            'sgs': sorted(entry['sgs']),
+            'meshes': ms,
+            'count': len(ms),
+            'in_set': sum(1 for p in ms if p in in_set),
+        })
+    items.sort(key=lambda r: (r['shader'] in ('lambert1', 'standardSurface1', 'initialShadingGroup'), -r['count'], r['shader'].lower()))
+    return items
+
+
+def shaders_of_meshes(mesh_paths):
+    """Return canonical shader names assigned to the given mesh paths."""
+    found = []
+    seen = set()
+    for mp in shapes(mesh_paths):
+        for sg in c.listConnections(mp, s=False, d=True, type='shadingEngine') or []:
+            canon_sg = _canonical_sg(sg)
+            sh = _sg_surface_shader(canon_sg) or canon_sg
+            if sh and sh not in seen:
+                seen.add(sh)
+                found.append(sh)
+    return found
+
+
+def selected_shader_meshes():
+    """If the current Maya selection contains shader or shadingEngine nodes,
+    return `(shader_names, mesh_paths)` for all meshes assigned to them."""
+    sel = c.ls(sl=True, long=True) or []
+    if not sel:
+        return [], []
+    shader_nodes = []
+    sgs = set()
+    for node in sel:
+        if not c.objExists(node):
+            continue
+        nt = c.nodeType(node)
+        if nt == 'shadingEngine':
+            shader_nodes.append(node)
+            sgs.add(node)
+            continue
+        # Check if node is a shader connected to any shadingEngine (directly or via Brush Studio source)
+        dst_sgs = c.listConnections(node, s=False, d=True, type='shadingEngine') or []
+        if dst_sgs:
+            shader_nodes.append(node)
+            sgs.update(dst_sgs)
+            continue
+        # Also catch shaders currently wrapped by Brush Studio (original SG has bsSource -> owner -> bsSG)
+        if nt in source._SUPPORTED:
+            for sg in c.ls(type='shadingEngine') or []:
+                canon = _canonical_sg(sg)
+                if _sg_surface_shader(canon) == node.split('|')[-1]:
+                    shader_nodes.append(node)
+                    sgs.add(sg)
+                    sgs.add(canon)
+    if not sgs:
+        return [], []
+    # Include any Brush Studio wrapped SGs whose bsSource is in sgs
+    all_sgs = set(sgs)
+    for sg in c.ls(type='shadingEngine') or []:
+        if _canonical_sg(sg) in sgs:
+            all_sgs.add(sg)
+    meshes = set()
+    for sg in all_sgs:
+        meshes.update(_sg_meshes(sg))
+    return list(dict.fromkeys(shader_nodes)), sorted(meshes)
+
+
+def meshes_of_shaders(shader_names):
+    """Collect all mesh shapes in the scene assigned to any shader in `shader_names`."""
+    wanted = set(shader_names or ())
+    if not wanted:
+        return []
+    meshes = set()
+    for entry in scene_shaders():
+        if entry['shader'] in wanted:
+            meshes.update(entry['meshes'])
+    return sorted(meshes)
+
+
 def members(s):
     return shapes(c.sets(s,query=True) or [])
 
@@ -499,6 +638,25 @@ def pattern(n,key,index):
         if c.getAttr(amount)<=0. and c.getAttr(amount,settable=True):
             c.setAttr(amount,.89)
     c.setAttr(n+'.'+key,index)
+
+
+def brush_preset(n,name):
+    """Apply a Brush Paint preset, lazily upgrading legacy sets when Impasto is used."""
+    if name=='Impasto' or any(not c.objExists(n+'.'+k) for k in brush.IMPASTO_CONTROLS):
+        graph.install_impasto(n,_layers(n))
+    brush.preset(n,name)
+
+
+def set_impasto_value(n,key,val):
+    if key not in brush.IMPASTO_CONTROLS:
+        raise ValueError('알 수 없는 임파스토 속성입니다: '+str(key))
+    graph.install_impasto(n,_layers(n))
+    c.setAttr(n+'.'+key,val)
+
+
+def set_brush_space(n,index):
+    graph.install_impasto(n,_layers(n))
+    c.setAttr(n+'.BrushSpace',int(index))
 
 
 def by_setting(s):

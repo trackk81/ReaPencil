@@ -34,7 +34,11 @@ CONTROLS = {
     "Edges": (0.52, 0, 1),
     "Cavities": (0.66, 0, 1),
     "MapMix": (0, 0, 1),
+    "Impasto": (0.0, 0.0, 2.0),
+    "Swirl": (0.0, 0.0, 2.0),
+    "WetGloss": (0.0, 0.0, 1.0),
 }
+IMPASTO_CONTROLS = ("Impasto", "Swirl", "WetGloss")
 STYLES = {
     "Gouache": dict(
         Aspect=2.25,
@@ -51,6 +55,9 @@ STYLES = {
         Wash=0.49,
         Edges=0.56,
         Cavities=0.65,
+        Impasto=0.0,
+        Swirl=0.0,
+        WetGloss=0.0,
     ),
     "DryBrush": dict(
         Aspect=3.4,
@@ -67,6 +74,9 @@ STYLES = {
         Wash=0.62,
         Edges=0.71,
         Cavities=0.72,
+        Impasto=0.0,
+        Swirl=0.0,
+        WetGloss=0.0,
     ),
     "SoftWash": dict(
         Aspect=1.62,
@@ -83,6 +93,28 @@ STYLES = {
         Wash=0.72,
         Edges=0.39,
         Cavities=0.57,
+        Impasto=0.0,
+        Swirl=0.0,
+        WetGloss=0.0,
+    ),
+    "Impasto": dict(
+        Aspect=2.4,
+        Rotation=28,
+        DirectionJitter=0.45,
+        Dryness=0.05,
+        Feather=0.45,
+        NormalPaint=1.25,
+        PlaneJitter=0.06,
+        ColourJitter=0.22,
+        Temperature=0.18,
+        RoughnessPaint=0.08,
+        MetalPaint=0,
+        Wash=0.18,
+        Edges=0.28,
+        Cavities=0.42,
+        Impasto=1.15,
+        Swirl=1.05,
+        WetGloss=0.92,
     ),
 }
 CHANNELS = {
@@ -95,7 +127,12 @@ CHANNELS = {
 
 def preset(controller, name):
     for attr, value in STYLES[name].items():
-        c.setAttr(controller + "." + attr, value)
+        plug = controller + "." + attr
+        if not c.objExists(plug) and attr in CONTROLS:
+            dv, lo, hi = CONTROLS[attr]
+            c.addAttr(controller, longName=attr, at="double", dv=dv, min=lo, max=hi, keyable=True)
+        if c.objExists(plug):
+            c.setAttr(plug, value)
 
 
 def source(plug):
@@ -145,6 +182,14 @@ def _controller(prefix, preset_name, sz, span, centre):
     for name, (value, lo, hi) in CONTROLS.items():
         val = {"BrushSize": sz, "WashSpan": span, "WashCentre": centre}.get(name, value)
         c.addAttr(ctrl, longName=name, at="double", dv=val, min=lo, max=hi, keyable=True)
+    c.addAttr(
+        ctrl,
+        longName="BrushSpace",
+        at="enum",
+        enumName="Object (Real Scale):Object (With Scale):World",
+        dv=0,
+        keyable=True,
+    )
     c.addAttr(
         ctrl,
         longName="Inspect",
@@ -235,8 +280,9 @@ def install(materials, prefix="Brush", preset="Gouache", size=0.52, span=8.0, ce
         nodes.append(osl)
         c.addAttr(osl, ln="brushOwner", at="message")
         link(mat + ".message", osl + ".brushOwner")
-        for k in list(CONTROLS) + ["Inspect"]:
-            link(ctrl + "." + k, osl + "." + k)
+        for k in list(CONTROLS) + ["BrushSpace", "Inspect"]:
+            if c.objExists(ctrl + "." + k) and c.objExists(osl + "." + k):
+                link(ctrl + "." + k, osl + "." + k)
         if edges:
             for util, attr in zip([*mask, ao], ["EdgeMap", "CavityMap", "Contact"]):
                 link(util + ".outColor", osl + "." + attr)

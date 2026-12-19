@@ -247,8 +247,9 @@ _SHADING_TIME_NODE_SET = frozenset((
     'ramp', 'aiRampRgb', 'aiRampFloat', 'fractal', 'noise',
     'aiRange', 'aiColorCorrect', 'aiClamp', 'aiLayerRgba', 'aiComposite',
     'aiPow', 'aiAbs', 'aiMin', 'aiMax', 'aiShuffle', 'aiRgbToFloat',
-    'aiFloatToRgba', 'aiComplement', 'projection', 'layeredTexture',
+    'aiFloatToRgba', 'aiComplement', 'projection', 'layeredTexture', 'fractal',
     'remapValue', 'remapColor', 'remapHsv', 'setRange', 'clamp', 'reverse',
+    'aiDot', 'aiStateVector', 'aiStateFloat', 'aiStateInt',
     'blendColors', 'gammaCorrect', 'luminance', 'floatMath', 'colorMath',
 ))
 
@@ -922,7 +923,7 @@ def _eval_compiled_overlay(compiled):
     return 1, (c3[0], c3[1], c3[2], 1.0), (0.0, 0.0, 0.0, 0.0)
 
 
-def _extract_osl_stage_params(osl_node, prog, bus_lookup, tex_uploader=None, force_white_params=None):
+def _extract_osl_stage_params(osl_node, prog, bus_lookup, tex_uploader=None, force_white_params=None, graph_tex_baker=None):
     """Read all input params, connected AO/Curvature/Texture/Triplanar probes, and inter-stage bus links for one `aiOslShader`.
 
     Also returns pre-compiled OpenMaya MPlug `_patch_entries` + `_probe_patches` for <0.2ms live slider patching!
@@ -980,6 +981,17 @@ def _extract_osl_stage_params(osl_node, prog, bus_lookup, tex_uploader=None, for
                 param_vals[p.slot] = [val3[0], val3[1], val3[2]]
                 patch_entries.append((p.slot, _compile_om_reader(osl_node, maya_attr, is_sc, p.default_rgb)))
                 continue
+            # 5. Pure-2D Maya texture subgraph (layeredTexture, remapHsv, ramp, fractal, etc.) baked to 0-stage texture probe!
+            if graph_tex_baker is not None and nt in _sgc._SHADING_TIME_NODE_TYPES:
+                bpr, bconst = _sgc.extract_baked_2d_graph_probe(sn, sa, p.slot, _node_type, graph_tex_baker)
+                if bpr is not None and len(probes) < 6:
+                    probes.append(bpr)
+                    probe_patches.append(('static', bpr))
+                    continue
+                if bconst is not None:
+                    param_vals[p.slot] = [bconst[0], bconst[1], bconst[2]]
+                    patch_entries.append((p.slot, ('const', None, False, False, bconst)))
+                    continue
         # Unconnected Maya attribute value (or fallback read)
         if is_sc:
             fv = _get_float_raw(osl_node, maya_attr, p.default_rgb[0])
@@ -1235,7 +1247,7 @@ def _resolve_primary_osl_surface(node, depth=0):
     return node
 
 
-def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None):
+def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_tex_baker=None):
     """Analyze a Maya shader graph rooted at `root_shader` for unified GPU OSL/Graph execution.
 
     Returns None if the active (unwrapped) shader chain does not use any `aiOslShader`.
@@ -1457,6 +1469,7 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None):
                         compile_probe_patch_fn=_compile_probe_patch,
                         tex_uploader=tex_uploader,
                         ramp_uploader=ramp_uploader,
+                        graph_tex_baker=graph_tex_baker,
                         shader_name='UnifiedPostChannelGraph',
                     )
                     if compiled_post is not None:
@@ -1545,6 +1558,7 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None):
                             compile_probe_patch_fn=_compile_probe_patch,
                             tex_uploader=tex_uploader,
                             ramp_uploader=ramp_uploader,
+                            graph_tex_baker=graph_tex_baker,
                             shader_name='UnifiedOpacityGraph',
                         )
                         if compiled_op is not None:
@@ -1592,6 +1606,14 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None):
     # General unified graph pre-stage discovery: if ANY OSL stage has an input parameter driven by
     # a complex shading-time Maya/Arnold DAG (not AO/Curvature, not static, not direct tex/triplanar probe,
     # not an earlier OSL stage), compile that upstream DAG into a pre-stage feeding the OSL param via bus!
+    _baked_cache = {}
+    def _cached_baker(sn_, sa_):
+        k_ = (sn_, sa_)
+        if k_ not in _baked_cache:
+            _baked_cache[k_] = graph_tex_baker(sn_, sa_)
+        return _baked_cache[k_]
+    _eff_baker = _cached_baker if graph_tex_baker is not None else None
+
     if tex_uploader is not None and len(raw_stages) < 7:
         existing_osl_nodes = {st.get('osl_node') for st in raw_stages if st.get('osl_node')}
         pre_plugs = []  # (out_name, osl_node, maya_attr, default_rgb)
@@ -1619,6 +1641,10 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None):
                 ok_st, _ = eval_static_value(onode, ma, p.default_rgb)
                 if ok_st:
                     continue
+                if _eff_baker is not None and nt in _sgc._SHADING_TIME_NODE_TYPES:
+                    bpr, bconst = _sgc.extract_baked_2d_graph_probe(sn, sa, p.slot, _node_type, _eff_baker)
+                    if bpr is not None or bconst is not None:
+                        continue
                 if nt in _sgc._SHADING_TIME_NODE_TYPES and len(pre_plugs) < 2:
                     pre_plugs.append((f'Pre_{len(pre_plugs)}', onode, ma, p.default_rgb))
         if pre_plugs:
@@ -1634,6 +1660,7 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None):
                 compile_probe_patch_fn=_compile_probe_patch,
                 tex_uploader=tex_uploader,
                 ramp_uploader=ramp_uploader,
+                graph_tex_baker=_eff_baker,
                 shader_name='UnifiedInputGraph',
             )
             if compiled_pre is not None:
@@ -1735,6 +1762,7 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None):
             param_vals, probes, bus_inputs, patch_entries, probe_patches = _extract_osl_stage_params(
                 st['osl_node'], st['prog'], bus_lookup, tex_uploader=tex_uploader,
                 force_white_params=st.get('force_white_params'),
+                graph_tex_baker=_eff_baker,
             )
         elif st.get('precompiled_graph') is not None:
             cg = st['precompiled_graph']
