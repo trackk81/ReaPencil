@@ -1,4 +1,4 @@
-"""Panel-local Maya Renderer menu entries for precise and fast previews."""
+"""Panel-local Maya Renderer menu entry for ReaPencil Preview."""
 from maya import cmds,utils,mel
 from maya.api import OpenMayaRender as render
 NAME='reaPencilPreview'
@@ -46,8 +46,7 @@ class Preview(render.MRenderOverride):
     def nextRenderOperation(self):self.index+=1;return self.index<len(self.operations)
     def setup(self,destination):
         global _pending
-        from . import fast_targets,viewport
-        if fast_targets._watching:fast_targets._watching=False;viewport._scene_changed()
+        from . import viewport
         live=viewport._gpu_scene
         # Transparent surfaces otherwise cover the inner half of their contour.
         # Keep the established single scene pass for non-alpha previews and non-OpenGLCore APIs.
@@ -79,19 +78,15 @@ def register():
     if _override is not None:return
     from pathlib import Path
     from maya.api import OpenMaya as om
-    from . import fast_viewport,toon_viewport
-    try:
-        fast_viewport.register()
-    except Exception as exc:
-        om.MGlobal.displayWarning('ReaPencil Fast Preview unavailable: %s' % exc)
+    from . import toon_viewport
     scripts_dir=Path(__file__).resolve().parents[1]
-    for mel_name in ('reaPencilPreviewOptionBox.mel','reaPencilFastPreviewOptionBox.mel'):
-        mel_file=scripts_dir/mel_name
-        try:
-            target=mel_file.as_posix() if mel_file.is_file() else mel_name
-            mel.eval('source "%s";' % target)
-        except Exception as exc:
-            om.MGlobal.displayWarning('ReaPencil MEL source warning (%s): %s' % (mel_name,exc))
+    mel_name='reaPencilPreviewOptionBox.mel'
+    mel_file=scripts_dir/mel_name
+    try:
+        target=mel_file.as_posix() if mel_file.is_file() else mel_name
+        mel.eval('source "%s";' % target)
+    except Exception as exc:
+        om.MGlobal.displayWarning('ReaPencil MEL source warning (%s): %s' % (mel_name,exc))
     try:
         if toon_viewport.register():
             _override='native'

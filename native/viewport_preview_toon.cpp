@@ -21239,19 +21239,17 @@ extern "C" __declspec(dllexport) int rp_toon_rtx_dlss_rr_status() {
     return reatoon_rtx::RtxEngine::probeDlssRrInstalled(hintDir) ? -1 : 0;
 }
 
-extern "C" __declspec(dllexport) void rp_toon_set_rtx_dlss_fg_mode(int mode) {
-    uint32_t m = (mode <= 0) ? 0u : static_cast<uint32_t>(std::min(mode, 6));
-    if (gRtxDlssFgMode != m) {
+extern "C" __declspec(dllexport) void rp_toon_set_rtx_dlss_fg_mode(int /*mode*/) {
+    // Frame Generation has been removed from Maya Viewport Preview (handled post-process in Live Viewer).
+    if (gRtxDlssFgMode != 0u || gRtxFgBurst.hasPending()) {
         gRtxAsync.waitIdle();
         flushFgInteropHoldIfNeeded();
-        gRtxDlssFgMode = m;
+        gRtxDlssFgMode = 0u;
         gRtxFgBurst.clear();
         gRtxFgPresentingSubFrame = false;
         gRtxFgAutoCandidateFrames = 0u;
+        gRtxDlssFgActiveMult = 1u;
         gRtxEngine.resetFrameGen();
-        if (m == 0u) {
-            gRtxDlssFgActiveMult = 1u;
-        }
     }
 }
 

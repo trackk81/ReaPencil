@@ -101,7 +101,7 @@ def set_option(name,enabled):
         viewport_alpha.OPTION,viewport_alpha_gpu.OPTION,
         toon_viewport.OPTION,toon_viewport.SHADOW_OPTION,
         toon_viewport.RTX_OPTION,toon_viewport.RTX_DENOISE_OPTION,toon_viewport.RTX_DENOISE_MODE_OPTION,
-        toon_viewport.RTX_DLSS_MODE_OPTION,toon_viewport.RTX_DLSS_FG_MODE_OPTION,toon_viewport.RTX_ORBIT_BOOST_OPTION,toon_viewport.RTX_LIGHTS_OFF_MODE_OPTION,toon_viewport.RTX_DYNAMIC_RES_OPTION,toon_viewport.RTX_SMOOTH_MESH_OPTION,toon_viewport.RTX_SEL_HIGHLIGHT_OPTION,toon_viewport.DOF_ENABLED_OPTION,
+        toon_viewport.RTX_DLSS_MODE_OPTION,toon_viewport.RTX_ORBIT_BOOST_OPTION,toon_viewport.RTX_LIGHTS_OFF_MODE_OPTION,toon_viewport.RTX_DYNAMIC_RES_OPTION,toon_viewport.RTX_SMOOTH_MESH_OPTION,toon_viewport.RTX_SEL_HIGHLIGHT_OPTION,toon_viewport.DOF_ENABLED_OPTION,
     )
     if name not in valid:raise ValueError('Unknown viewport preference')
     if name==LINES_BEFORE_EFFECTS:
@@ -153,10 +153,6 @@ def set_option(name,enabled):
         toon_viewport.set_rtx_dlss_mode(enabled)
         cmds.refresh(force=True)
         return
-    if name==toon_viewport.RTX_DLSS_FG_MODE_OPTION:
-        toon_viewport.set_rtx_dlss_fg_mode(enabled)
-        cmds.refresh(force=True)
-        return
     if name==toon_viewport.RTX_ORBIT_BOOST_OPTION:
         toon_viewport.set_rtx_orbit_boost_mode(enabled)
         cmds.refresh(force=True)
@@ -206,8 +202,8 @@ def show():
         is_gl_core = True
     if not is_gl_core:
         cmds.text(label=label(
-            'DirectX 11 compatibility mode: outlines render normally. Switch Viewport 2.0 Rendering engine to OpenGL - Core Profile (Compatibility) for retained GPU shaders, aiToon real-time shading, and Fast Preview.',
-            'DirectX 11 호환 모드: 외곽선 프리뷰는 정상 동작합니다. 고속 쉐이더·Arnold 리얼타임 쉐이딩·고속 프리뷰를 사용하려면 Maya 설정의 Viewport 2.0 엔진을 OpenGL - Core Profile (Compatibility)로 변경하세요.'
+            'DirectX 11 compatibility mode: outlines render normally. Switch Viewport 2.0 Rendering engine to OpenGL - Core Profile (Compatibility) for retained GPU shaders and aiToon/RTX real-time shading.',
+            'DirectX 11 호환 모드: 외곽선 프리뷰는 정상 동작합니다. 고속 쉐이더·Arnold/RTX 리얼타임 쉐이딩을 사용하려면 Maya 설정의 Viewport 2.0 엔진을 OpenGL - Core Profile (Compatibility)로 변경하세요.'
         ),align='left',wordWrap=True,height=48,backgroundColor=(0.28,0.24,0.16))
 
     cmds.text(label=label('Viewport preview only. Final CPU/Arnold render settings are unchanged.',
@@ -231,8 +227,8 @@ def show():
     cmds.columnLayout('reaPencilPreviewLineSubCol',adjustableColumn=True,rowSpacing=6,enable=lines_on)
     cmds.checkBox(
         'reaPencilPreviewLinesBeforeFxControl',
-        label=label('Composite lines before Fog / DOF / Post-Process / Frame Gen (Recommended)',
-                    '안개 · DOF · 포스트 프로세스 · 프레임 생성 전에 라인 합성 (권장)'),
+        label=label('Composite lines before Fog / DOF / Post-Process (Recommended)',
+                    '안개 · DOF · 포스트 프로세스 전에 라인 합성 (권장)'),
         value=toon_viewport.lines_before_effects(),
         changeCommand=lambda v:set_option(LINES_BEFORE_EFFECTS,v)
     )
@@ -406,53 +402,6 @@ def show():
         dlss_msg = label('DLSS unavailable on this GPU/driver (falls back to native / dynamic resolution).',
                          'DLSS 미지원 환경 (자동으로 네이티브 / 동적 해상도 모드 동작)')
     cmds.text('reaPencilPreviewRtxDlssStatusText', label=dlss_msg, align='left', wordWrap=True, height=22)
-    from . import dlss_fg
-    fg_st = toon_viewport.rtx_dlss_fg_status()
-    fg_max_mult = toon_viewport.rtx_dlss_fg_max_mult()
-    fg_active_mult = toon_viewport.rtx_dlss_fg_active_mult()
-    fg_gpu_name = toon_viewport.rtx_gpu_name()
-    fg_gpu_series = toon_viewport.rtx_gpu_series()
-    fg_raw_info = toon_viewport.rtx_dlss_fg_info()
-    if provider == 1:
-        fg_max_mult = 2
-        fg_items = [(0, label('Off', '끄기')), (1, label('Auto', '자동')), (2, '2×')]
-    elif provider == 2:
-        fg_max_mult = 1
-        fg_items = [(0, label('Off', '끄기'))]
-    else:
-        fg_items = dlss_fg.mode_menu_items(fg_max_mult, lang=i18n.language())
-    rtx_fg = cmds.optionMenuGrp(
-        'reaPencilPreviewRtxDlssFgModeControl',
-        label=(label('DLSS Frame Generation (Playback)', 'DLSS 프레임 생성 (재생)') if provider == 0
-               else label('Frame generation (playback)', '프레임 생성 (재생)')),
-        enable=(fg_max_mult >= 2),
-    )
-    for _, item_label in fg_items:
-        cmds.menuItem(label=item_label)
-    cur_fg = dlss_fg.clamp_fg_mode(toon_viewport.playback_fg_mode(), fg_max_mult)
-    cur_fg_idx = next((idx + 1 for idx, (m, _) in enumerate(fg_items) if m == cur_fg), 1)
-    cmds.optionMenuGrp(rtx_fg, e=True, select=cur_fg_idx)
-    def _on_rtx_fg(*_):
-        sel_idx = int(cmds.optionMenuGrp(rtx_fg, q=True, select=True)) - 1
-        mode = fg_items[sel_idx][0] if 0 <= sel_idx < len(fg_items) else 0
-        toon_viewport.set_playback_fg_mode(mode)
-        cmds.refresh(force=True)
-    cmds.optionMenuGrp(rtx_fg, e=True, changeCommand=_on_rtx_fg)
-    fg_msg = dlss_fg.format_fg_status(
-        status=fg_st,
-        gpu_name=fg_gpu_name,
-        rtx_series=fg_gpu_series,
-        max_mult=fg_max_mult,
-        active_mult=fg_active_mult,
-        raw_info=fg_raw_info,
-        lang=i18n.language(),
-    )
-    if provider == 1:
-        fg_msg = label('FSR interpolates one frame between rendered frames during playback.',
-                       '재생 중 FSR이 렌더된 두 프레임 사이에 한 프레임을 생성합니다.')
-    elif provider == 2:
-        fg_msg = label('XeSS Super Resolution', 'XeSS 초해상도')
-    cmds.text('reaPencilPreviewRtxDlssFgStatusText', label=fg_msg, align='left', wordWrap=True, height=32)
     playback = cmds.optionMenuGrp('reaPencilPlaybackModeControl',
                                   label=label('Playback quality', '재생 품질'))
     for item in ('Quality', 'Balanced', 'Performance'):
@@ -481,8 +430,8 @@ def show():
                   value=toon_viewport.playback_overlap(),
                   changeCommand=toon_viewport.set_playback_overlap)
     cmds.text(label=label(
-        'For DLSS Ray Reconstruction without Frame Generation. Turn off for frame-accurate timing.',
-        'DLSS 광선 재구성 사용 시 프레임 생성을 끄면 적용됩니다. 타이밍을 정확히 볼 때는 병렬 재생을 끄세요.'),
+        'For DLSS Ray Reconstruction during playback. Turn off for frame-accurate timing.',
+        'DLSS 광선 재구성 재생 시 적용됩니다. 타이밍을 정확히 볼 때는 병렬 재생을 끄세요.'),
         align='left', wordWrap=True, height=40)
     orbit_items = (
         (0, label('Off (Keep full quality while orbiting)', '끄기 (회전 중 원본 품질 유지)')),

@@ -300,42 +300,161 @@ class Session:
         except (KeyError, RuntimeError, ValueError, TypeError):
             return None
 
-    def capture(self, reuse=None):
+    def _make_prep_progress(self, test=False):
+        if test:
+            return None
+        try:
+            if cmds.about(batch=True):
+                return None
+        except Exception:
+            pass
+        from . import i18n
+        def _lbl(en, ko):
+            return en if i18n.language() == 'en' else ko
+        parent = None
+        try:
+            app = QtWidgets.QApplication.instance()
+            if app is not None:
+                parent = app.activeWindow()
+        except Exception:
+            parent = None
+        dlg = QtWidgets.QProgressDialog(
+            _lbl('Preparing ReaPencil Live...', 'ReaPencil Live 준비 중...'),
+            _lbl('Cancel', '취소'),
+            0, 0, parent,
+        )
+        dlg.setWindowTitle('ReaPencil Live')
+        dlg.setWindowModality(QtCore.Qt.WindowModal)
+        dlg.setMinimumWidth(420)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.setValue(0)
+        dlg.show()
+        QtWidgets.QApplication.processEvents()
+        return dlg
+
+    def _update_prep_progress(self, progress, t0, en_msg, ko_msg, value=None, maximum=None):
+        if progress is None:
+            return
+        from . import i18n
+        elapsed = time.monotonic() - t0
+        base = en_msg if i18n.language() == 'en' else ko_msg
+        if i18n.language() == 'en':
+            text = f'{base}\nElapsed: {elapsed:.1f}s'
+        else:
+            text = f'{base}\n경과 시간: {elapsed:.1f}초'
+        if maximum is not None:
+            if progress.maximum() != maximum:
+                progress.setRange(0, maximum)
+        if value is not None:
+            progress.setValue(value)
+        progress.setLabelText(text)
+        QtWidgets.QApplication.processEvents()
+        if progress.wasCanceled():
+            from .i18n import tr as _tr
+            raise RuntimeError(_tr('Cache generation cancelled.'))
+
+    def capture(self, reuse=None, progress=None, start_time=None):
         saved = cmds.currentTime(q=True)
         undo = cmds.undoInfo(q=True, state=True)
-        # Own the dialog explicitly. Maya progressWindow can return None
-        # even when the modal window and its busy cursor were created.
-        progress = None
+        t0 = start_time if start_time is not None else time.monotonic()
+        owns_progress = False
         try:
             cmds.undoInfo(stateWithoutFlush=False)
             cmds.refresh(suspend=True)
             if saved!=self.first:
                 cmds.currentTime(self.first)
-            vp.sync(True)
+            if progress is not None:
+                self._update_prep_progress(
+                    progress, t0,
+                    'Syncing scene meshes, materials & textures...',
+                    '씬 메시 · 재질 · 텍스처 동기화 중... (대용량 씬은 잠시 걸립니다)',
+                    maximum=0,
+                )
+            _last_cb = [0.0]
+            def _sync_progress(phase, idx, total):
+                if progress is None:
+                    return
+                now_t = time.monotonic()
+                if phase == 'materials' and idx < total and (now_t - _last_cb[0]) < 0.08:
+                    return
+                _last_cb[0] = now_t
+                if phase == 'textures':
+                    self._update_prep_progress(
+                        progress, t0,
+                        f'Decoding scene textures ({total} shaders)...',
+                        f'씬 텍스처 디코딩 중... ({total}개 셰이더)',
+                        maximum=0,
+                    )
+                elif phase == 'layered':
+                    self._update_prep_progress(
+                        progress, t0,
+                        f'Preparing layered textures ({total} shaders)...',
+                        f'레이어드 텍스처 합성 준비 중... ({total}개 셰이더)',
+                        maximum=0,
+                    )
+                else:
+                    self._update_prep_progress(
+                        progress, t0,
+                        f'Syncing materials ({idx} / {total})...',
+                        f'재질 동기화 중 ({idx} / {total})...',
+                        value=idx, maximum=max(1, total),
+                    )
+            vp.sync(True, progress_cb=_sync_progress if progress is not None else None)
             # The VP2 compiler skips image lighting for scenes without a
             # PBR material. Live still needs its environment/background.
             if not vp._light_tex_nodes and 'aiSkyDomeLight' in cmds.allNodeTypes() and cmds.ls(type='aiSkyDomeLight'):
+                self._update_prep_progress(
+                    progress, t0,
+                    'Loading SkyDome HDRI environment...',
+                    'SkyDome 환경맵(HDRI) 불러오는 중...',
+                    maximum=0,
+                )
                 vp._sync_sky_dome_ibl()
             from . import maya_scene
             if maya_scene.load_settings().get('enabled_smooth_mesh'):
                 ((self.scene_dir or self.folder)/'lineSmooth').touch()
+            self._update_prep_progress(
+                progress, t0,
+                'Exporting base geometry to Live cache...',
+                '베이스 지오메트리 내보내는 중...',
+                maximum=0,
+            )
             self.send(0, 0)
             self.patch_slots = None
+            self._update_prep_progress(
+                progress, t0,
+                'Analyzing animation key range...',
+                '애니메이션 키 범위 분석 중...',
+                maximum=0,
+            )
             holds = self.shared_frames()
             root = self.scene_dir or self.folder
             previous = None
+            total_frames = max(1, self.last - self.first + 1)
             for frame in range(self.first, self.last + 1):
                 if frame!=self.first:
                     if progress is None:
                         from .i18n import tr as _tr
-                        progress=QtWidgets.QProgressDialog(_tr('Geometry Cache'),_tr('Cancel'),0,self.last-self.first+1)
+                        progress=QtWidgets.QProgressDialog(_tr('Geometry Cache'),_tr('Cancel'),0,total_frames)
                         progress.setWindowTitle('ReaPencil Live')
                         progress.setWindowModality(QtCore.Qt.WindowModal)
                         progress.setMinimumDuration(350)
-                    progress.setValue(frame-self.first)
-                    if progress.wasCanceled():
-                        from .i18n import tr as _tr
-                        raise RuntimeError(_tr('Cache generation cancelled.'))
+                        owns_progress = True
+                    done_f = frame - self.first
+                    if owns_progress:
+                        progress.setValue(done_f)
+                        if progress.wasCanceled():
+                            from .i18n import tr as _tr
+                            raise RuntimeError(_tr('Cache generation cancelled.'))
+                    else:
+                        self._update_prep_progress(
+                            progress, t0,
+                            f'Building geometry cache ({done_f} / {total_frames})...',
+                            f'지오메트리 캐시 생성 중 ({done_f} / {total_frames})...',
+                            value=done_f, maximum=total_frames,
+                        )
                     if frame in holds and previous is not None:
                         try:
                             os.link(previous, root / f'frame{frame}')
@@ -344,6 +463,13 @@ class Session:
                         except OSError:
                             pass
                     cmds.currentTime(frame)
+                else:
+                    self._update_prep_progress(
+                        progress, t0,
+                        f'Building geometry cache (1 / {total_frames})...',
+                        f'지오메트리 캐시 생성 중 (1 / {total_frames})...',
+                        value=0, maximum=total_frames,
+                    )
                 try:
                     self.send(1, frame)
                     previous = root / f'frame{frame}'
@@ -373,7 +499,7 @@ class Session:
                 if cmds.currentTime(q=True)!=saved:
                     cmds.currentTime(saved)
             finally:
-                if progress is not None:
+                if owns_progress and progress is not None:
                     progress.close()
                     progress.deleteLater()
                 cmds.refresh(suspend=False)
@@ -2897,35 +3023,75 @@ class Session:
         self.bridge.restype = ctypes.c_char_p
         self.folder = Path(tempfile.mkdtemp(prefix='ReaLive_'))
         start = time.monotonic()
-        self.camera = (cmds.ls(self.camera, long=True) or [self.camera])[0]
-        self.cameras,self.camera_ids=self.camera_list()
-        self.write_cameras()
-        self.atomic_text('aspect', str(self.aspect))
-        self.update_render_defaults()
-        self.update_view_lut()
-        from . import post_process as pp
-        if pp.find_scene_node() and not pp.anim._fields:
-            pp.sync_from_scene(refresh_window=False)
-        self.update_post()
-        self.update_status(100, 'LIVE')
-        vp._live_owner = self
-        self.capture()
-        self.send(5, 0)
-        self.update_line_styles()
-        self.update_outlines()
-        self.keys = {n: self.curve_data(n) for n in cmds.ls(type='animCurve')}
-        self.members=self.mesh_members()
-        print('ReaPencil Live cache %.2fs' % (time.monotonic() - start))
-        self.watch()
-        rate = om.MTime(1, om.MTime.kSeconds).asUnits(om.MTime.uiUnit())
-        args = [self.executable, self.folder, self.first, self.last, self.width, self.height, rate]
-        if vp._is_acescg_workspace():
-            args.append('acescg')
-        startup=subprocess.STARTUPINFO()
-        startup.dwFlags |= 0x00000080  # STARTF_FORCEOFFFEEDBACK
-        self.process = subprocess.Popen(list(map(str, args)) + (['test'] if test else []),
-                                        startupinfo=startup,cwd=str(self.executable.parent))
-        self.timer.start(16)
+        prep_dlg = self._make_prep_progress(test=test)
+        try:
+            self._update_prep_progress(
+                prep_dlg, start,
+                'Preparing cameras, post-process & ViewLUT...',
+                '카메라 · 포스트 프로세스 · ViewLUT 준비 중...',
+                maximum=0,
+            )
+            self.camera = (cmds.ls(self.camera, long=True) or [self.camera])[0]
+            self.cameras,self.camera_ids=self.camera_list()
+            self.write_cameras()
+            self.atomic_text('aspect', str(self.aspect))
+            self.update_render_defaults()
+            self.update_view_lut()
+            from . import post_process as pp
+            if pp.find_scene_node() and not pp.anim._fields:
+                pp.sync_from_scene(refresh_window=False)
+            self.update_post()
+            self.update_status(100, 'LIVE')
+            vp._live_owner = self
+            self.capture(progress=prep_dlg, start_time=start)
+            self._update_prep_progress(
+                prep_dlg, start,
+                'Writing look, material & line style packets...',
+                '룩 · 머티리얼 · 라인 스타일 패킷 저장 중...',
+                maximum=0,
+            )
+            self.send(5, 0)
+            self.update_line_styles()
+            self.update_outlines()
+            curves = cmds.ls(type='animCurve') or []
+            self.keys = {}
+            total_curves = len(curves)
+            last_curve_t = time.monotonic()
+            for ci, n in enumerate(curves, 1):
+                if prep_dlg is not None and (ci == 1 or ci == total_curves or (ci % 256) == 0):
+                    now_t = time.monotonic()
+                    if ci == 1 or ci == total_curves or (now_t - last_curve_t) >= 0.08:
+                        last_curve_t = now_t
+                        self._update_prep_progress(
+                            prep_dlg, start,
+                            f'Indexing animation curves ({ci} / {total_curves})...',
+                            f'애니메이션 커브 인덱싱 중 ({ci} / {total_curves})...',
+                            value=ci, maximum=max(1, total_curves),
+                        )
+                self.keys[n] = self.curve_data(n)
+            self._update_prep_progress(
+                prep_dlg, start,
+                'Setting up live watch & launching viewer...',
+                '실시간 감시 설정 및 Live Viewer 실행 중...',
+                maximum=0,
+            )
+            self.members=self.mesh_members()
+            print('ReaPencil Live cache %.2fs' % (time.monotonic() - start))
+            self.watch()
+            rate = om.MTime(1, om.MTime.kSeconds).asUnits(om.MTime.uiUnit())
+            args = [self.executable, self.folder, self.first, self.last, self.width, self.height, rate]
+            if vp._is_acescg_workspace():
+                args.append('acescg')
+            startup=subprocess.STARTUPINFO()
+            startup.dwFlags |= 0x00000080  # STARTF_FORCEOFFFEEDBACK
+            self.process = subprocess.Popen(list(map(str, args)) + (['test'] if test else []),
+                                            startupinfo=startup,cwd=str(self.executable.parent))
+            self.timer.start(16)
+        finally:
+            if prep_dlg is not None:
+                prep_dlg.close()
+                prep_dlg.deleteLater()
+                QtWidgets.QApplication.processEvents()
 
     def close(self, *_):
         global _session

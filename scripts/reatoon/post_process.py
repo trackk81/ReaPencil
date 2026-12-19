@@ -2559,8 +2559,8 @@ def _build_post_process_widget(parent=None):
             mc_lay.addLayout(top_row)
 
             self._chk_lines_before_fx = QtWidgets.QCheckBox(
-                _lbl('Composite Pencil lines before Fog / DOF / Post / Frame Gen',
-                     '펜슬 라인을 안개 · DOF · 포스트 · 프레임 생성 전에 합성 (권장)')
+                _lbl('Composite Pencil lines before Fog / DOF / Post-Process',
+                     '펜슬 라인을 안개 · DOF · 포스트 프로세스 전에 합성 (권장)')
             )
             self._chk_lines_before_fx.setStyleSheet('color: #C5CBD6; font-size: 10.5px;')
             self._chk_lines_before_fx.toggled.connect(self._on_lines_before_fx_toggled)

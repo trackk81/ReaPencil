@@ -302,10 +302,7 @@ def set_rtx_upscaler(provider):
         raise ValueError('Unknown RTX upscaler')
     cmds.optionVar(intValue=(RTX_UPSCALER_OPTION, provider))
     _apply_rtx_options()
-    if playback_fg_mode() and cmds.play(q=True, state=True):
-        _start_rtx_fg_pump()
-    elif not playback_fg_mode():
-        _stop_rtx_fg_timer()
+    _stop_rtx_fg_timer()
 
 
 def upscale_quality():
@@ -327,24 +324,17 @@ def set_upscale_quality(quality):
 
 
 def playback_fg_mode():
-    provider = rtx_upscaler()
-    if provider == 0:
-        return rtx_dlss_fg_mode()
-    if provider == 1 and cmds.optionVar(exists=RTX_FSR_FG_OPTION):
-        return min(2, max(0, int(cmds.optionVar(q=RTX_FSR_FG_OPTION))))
+    """Frame Generation has been removed from Maya Viewport Preview (handled post-process in Live Viewer)."""
     return 0
 
 
-def set_playback_fg_mode(mode):
-    if rtx_upscaler() == 0:
-        return set_rtx_dlss_fg_mode(mode)
-    if rtx_upscaler() == 1:
-        cmds.optionVar(intValue=(RTX_FSR_FG_OPTION, min(2, max(0, int(mode)))))
-        _apply_rtx_options()
-        if playback_fg_mode() and cmds.play(q=True, state=True):
-            _start_rtx_fg_pump()
-        elif not playback_fg_mode():
-            _stop_rtx_fg_timer()
+def set_playback_fg_mode(_mode=0):
+    cmds.optionVar(intValue=(RTX_DLSS_FG_MODE_OPTION, 0))
+    cmds.optionVar(intValue=(RTX_FSR_FG_OPTION, 0))
+    _stop_rtx_fg_timer()
+    if _library is not None and hasattr(_library, 'rp_toon_set_rtx_dlss_fg_mode'):
+        _library.rp_toon_set_rtx_dlss_fg_mode(0)
+    return 0
 
 
 def upscaler_status():
@@ -451,36 +441,16 @@ def rtx_dlss_fg_info():
 
 
 def rtx_dlss_fg_mode():
-    """Return DLSS Frame Generation playback mode: 0=Off, 1=Auto, 2=2x, 3=3x, 4=4x, 5=5x, 6=6x."""
-    if cmds.optionVar(exists=RTX_DLSS_FG_MODE_OPTION):
-        v = int(cmds.optionVar(q=RTX_DLSS_FG_MODE_OPTION))
-        if 0 <= v <= 6:
-            return v
+    """Frame Generation has been removed from Maya Viewport Preview; always returns 0."""
     return 0
 
 
-def set_rtx_dlss_fg_mode(mode):
-    from . import dlss_fg
-    if _library is not None:
-        m = dlss_fg.clamp_fg_mode(int(mode), rtx_dlss_fg_max_mult())
-    else:
-        m = max(0, min(6, int(mode)))
-    cmds.optionVar(intValue=(RTX_DLSS_FG_MODE_OPTION, m))
-    if rtx_upscaler() != 0:
-        return m
+def set_rtx_dlss_fg_mode(_mode=0):
+    cmds.optionVar(intValue=(RTX_DLSS_FG_MODE_OPTION, 0))
+    _stop_rtx_fg_timer()
     if _library is not None and hasattr(_library, 'rp_toon_set_rtx_dlss_fg_mode'):
-        _library.rp_toon_set_rtx_dlss_fg_mode(m)
-    else:
-        _apply_rtx_options()
-    if m == 0:
-        _stop_rtx_fg_timer()
-    else:
-        try:
-            if cmds.play(q=True, state=True):
-                _start_rtx_fg_pump()
-        except Exception:
-            pass
-    return m
+        _library.rp_toon_set_rtx_dlss_fg_mode(0)
+    return 0
 
 
 def rtx_target_samples():
@@ -817,11 +787,7 @@ def _apply_rtx_options():
     if hasattr(_library, 'rp_toon_set_rtx_dlss_mode'):
         _library.rp_toon_set_rtx_dlss_mode(int(upscale_quality()))
     if hasattr(_library, 'rp_toon_set_rtx_dlss_fg_mode'):
-        from . import dlss_fg
-        fg_m = playback_fg_mode()
-        if rtx_upscaler() == 0:
-            fg_m = dlss_fg.clamp_fg_mode(fg_m, rtx_dlss_fg_max_mult())
-        _library.rp_toon_set_rtx_dlss_fg_mode(fg_m)
+        _library.rp_toon_set_rtx_dlss_fg_mode(0)
     if hasattr(_library, 'rp_toon_set_rtx_dynamic_res'):
         _library.rp_toon_set_rtx_dynamic_res(int(rtx_dynamic_res_enabled()))
     if hasattr(_library, 'rp_toon_set_rtx_smooth_mesh'):
@@ -1608,8 +1574,7 @@ def _on_playback_mode_changed(state=None, *_):
                 return
         except Exception:
             pass
-        if playback_fg_mode() != 0:
-            _start_rtx_fg_pump()
+        _stop_rtx_fg_timer()
     else:
         _stop_rtx_fg_timer()
         if _library is not None and hasattr(_library, 'rp_toon_rtx_fg_on_playback_stop'):
@@ -13169,10 +13134,10 @@ def _maybe_dispatch_osl_jit(osl_chains):
         return None
 
 
-def sync(force=False):
+def sync(force=False, progress_cb=None):
     global _preview_cpu, _subgraph_cache, DEFAULT_TEX_RES
     if force or not _drag_nodes or not rtx_enabled() or _geom_dirty or _all_sgs_dirty:
-        return _sync_scene(force)
+        return _sync_scene(force, progress_cb=progress_cb)
     # Isolate temporary CPU results from the full-quality cache. GPU inputs
     # remain at native resolution. Decoded source images stay in _file_raw_cache.
     previous, resolution = _subgraph_cache, DEFAULT_TEX_RES
@@ -13180,14 +13145,14 @@ def sync(force=False):
     _subgraph_cache = previous.source_view()
     _preview_cpu, DEFAULT_TEX_RES = True, 256
     try:
-        return _sync_scene(False)
+        return _sync_scene(False, progress_cb=progress_cb)
     finally:
         _preview_slots.clear()
         _preview_cpu, DEFAULT_TEX_RES = False, resolution
         _subgraph_cache = previous
 
 
-def _sync_scene(force=False):
+def _sync_scene(force=False, progress_cb=None):
     """Scan scene shadingEngines and meshes, and upload aiToon buckets to reaPencilToon.mll."""
     global _dirty, _last_summary, _all_sgs_dirty, _in_sync_eval, _geom_dirty, _last_include_maya_std, _sync_acescg, _sky_dirty
     global _last_proxy_sig, _scene_extras_synced
@@ -13489,11 +13454,18 @@ def _sync_scene(force=False):
     _in_sync_eval = True
     try:
         if sgs_to_extract:
+            if progress_cb is not None:
+                progress_cb('textures', 0, len(sgs_to_extract))
             warm = _predecode_scene_textures(sgs_to_extract)
+            if progress_cb is not None:
+                progress_cb('layered', 0, len(sgs_to_extract))
             _preblend_layered_textures(sgs_to_extract, warm=warm)
 
         sg_specs = {}
-        for sg in used_sgs:
+        total_sgs = len(used_sgs)
+        for sg_idx, sg in enumerate(used_sgs, 1):
+            if progress_cb is not None and (sg_idx == 1 or sg_idx == total_sgs or (sg_idx % 4) == 0):
+                progress_cb('materials', sg_idx, total_sgs)
             uv1_set = sg_uv1_nodes.get(sg)
             uv1_key = tuple(sorted(uv1_set)) if uv1_set else ()
             ck = (sg, include_maya_std, uv1_key)
@@ -13736,21 +13708,17 @@ def _scene_has_reapencil_lines():
 def on_setup(destination):
     """Per-frame hook called from C++ PreviewToonOverride::setup()."""
     global _pending_helper
-    from . import fast_targets, viewport, preview_renderers, preview_settings
+    from . import viewport, preview_renderers, preview_settings
 
     # A material-only drag does not change the line helper, alpha groups or
     # scene membership. Recheck them normally on release and structural edits.
     if (_library is not None and _drag_nodes and _dirty and _dirty_sgs
             and not (_geom_dirty or _all_sgs_dirty or _sky_dirty or _pending_helper
-                     or fast_targets._watching or _dirty_sgs_has_conn & _active_sgs)):
+                     or _dirty_sgs_has_conn & _active_sgs)):
         sync()
         if not _dirty:
             _library.rp_toon_set_python_dirty(0)
         return
-
-    if fast_targets._watching:
-        fast_targets._watching = False
-        viewport._scene_changed()
 
     lines_want = preview_settings.lines_enabled() and _scene_has_reapencil_lines()
     live = viewport._gpu_scene if lines_want else None
@@ -13775,7 +13743,7 @@ def on_setup(destination):
                     _library.rp_toon_set_python_dirty(1)
 
         utils.executeDeferred(create)
-    elif _library is not None and not _dirty and not fast_targets._watching:
+    elif _library is not None and not _dirty:
         # Clear C++ Python-dirty flag so subsequent interactive frames run 100% in C++ with zero Python overhead!
         _library.rp_toon_set_python_dirty(0)
 

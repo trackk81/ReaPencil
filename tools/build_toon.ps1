@@ -33,6 +33,8 @@ if (!$SkipShaderCompile -and $dxc -and (Test-Path (Join-Path $shaderDir 'rtx_pat
         if ($LASTEXITCODE -ne 0) { throw 'DXC failed on live_ink.hlsl' }
         & $dxc -T cs_6_5 -E main -O3 -Fo live_outline.dxil live_outline.hlsl
         if ($LASTEXITCODE -ne 0) { throw 'DXC failed on live_outline.hlsl' }
+        & $dxc -T cs_6_5 -E main -O3 -Fo live_post_fg.dxil live_post_fg.hlsl
+        if ($LASTEXITCODE -ne 0) { throw 'DXC failed on live_post_fg.hlsl' }
         & $dxc -T cs_6_5 -E main -O3 -Fo rtx_pathtracer.dxil rtx_pathtracer.hlsl
         if ($LASTEXITCODE -ne 0) { throw 'DXC failed on rtx_pathtracer.hlsl' }
         & $dxc -T cs_6_5 -E main -O3 -Fo rtx_osl_eval.dxil rtx_osl_eval.hlsl

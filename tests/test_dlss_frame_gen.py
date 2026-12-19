@@ -353,12 +353,13 @@ class MockedMayaPlaybackAndUiTests(unittest.TestCase):
             tv._on_playback_mode_changed()
             lib.rp_toon_rtx_fg_on_playback_stop.assert_called_once()
 
-            # 4. Setting mode 4 on RTX 40 (max=2) clamps to 2
-            clamped = tv.set_rtx_dlss_fg_mode(4)
-            self.assertEqual(clamped, 2)
-            lib.rp_toon_set_rtx_dlss_fg_mode.assert_called_with(2)
+            # 4. Preview Frame Generation has been removed: setters always force 0 and UI omits FG controls
+            self.assertEqual(tv.set_rtx_dlss_fg_mode(4), 0)
+            self.assertEqual(tv.rtx_dlss_fg_mode(), 0)
+            self.assertEqual(tv.playback_fg_mode(), 0)
+            lib.rp_toon_set_rtx_dlss_fg_mode.assert_called_with(0)
 
-            # 5 & 6. Setting via preview_settings.set_option & UI dropdown adaptation per RTX GPU
+            # 5. Preview Settings UI must not expose any Frame Generation dropdown
             fake_i18n = types.SimpleNamespace(language=lambda: 'ko')
             fake_va = types.SimpleNamespace(enabled=lambda: False, resolution=lambda: 512, OPTION='vaOpt', RESOLUTION='vaRes')
             fake_vag = types.SimpleNamespace(OPTION='vagOpt')
@@ -371,33 +372,11 @@ class MockedMayaPlaybackAndUiTests(unittest.TestCase):
                 'reatoon.maya_scene': fake_ms,
                 'reatoon.viewport': fake_vp,
             }):
-                ps.set_option(tv.RTX_DLSS_FG_MODE_OPTION, 1)
-                self.assertEqual(tv.rtx_dlss_fg_mode(), 1)
-
+                with self.assertRaises(ValueError):
+                    ps.set_option(tv.RTX_DLSS_FG_MODE_OPTION, 1)
                 created_menus.clear()
                 ps.show()
-                fg_ctl = created_menus['reaPencilPreviewRtxDlssFgModeControl']
-                self.assertTrue(fg_ctl['kwargs']['enable'])
-                self.assertEqual(len(fg_ctl['items']), 3)  # Off, Auto, 2x on RTX 40
-
-                lib.rp_toon_rtx_dlss_fg_max_mult.return_value = 6
-                lib.rp_toon_rtx_gpu_name.return_value = b'NVIDIA GeForce RTX 5090'
-                lib.rp_toon_rtx_gpu_series.return_value = 50
-                created_menus.clear()
-                ps.show()
-                fg_ctl_50 = created_menus['reaPencilPreviewRtxDlssFgModeControl']
-                self.assertTrue(fg_ctl_50['kwargs']['enable'])
-                self.assertEqual(len(fg_ctl_50['items']), 7)  # Off, Auto, 2x..6x on RTX 50
-
-                lib.rp_toon_rtx_dlss_fg_max_mult.return_value = 1
-                lib.rp_toon_rtx_dlss_fg_status.return_value = 0
-                lib.rp_toon_rtx_gpu_name.return_value = b'NVIDIA GeForce RTX 3090'
-                lib.rp_toon_rtx_gpu_series.return_value = 30
-                created_menus.clear()
-                ps.show()
-                fg_ctl_30 = created_menus['reaPencilPreviewRtxDlssFgModeControl']
-                self.assertFalse(fg_ctl_30['kwargs']['enable'])
-                self.assertEqual(len(fg_ctl_30['items']), 1)  # Off only on RTX 30
+                self.assertNotIn('reaPencilPreviewRtxDlssFgModeControl', created_menus)
         finally:
             for k, v in saved_modules.items():
                 if v is None:

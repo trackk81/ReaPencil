@@ -59,11 +59,9 @@ struct RenderRuntimeInfo {
     std::wstring altUpscalerInfo;
 };
 
-inline int supportedFgMaxMult(uint32_t upscaler, const RenderRuntimeInfo* info) {
-    if (!info) return (upscaler == 0u) ? 6 : (upscaler == 1u ? 2 : 1);
-    if (upscaler == 0u) return info->dlssFgAvailable ? std::clamp(info->dlssFgMaxMult, 1, 6) : 1;
-    if (upscaler == 1u) return info->fsrFgAvailable ? 2 : 1;
-    return 1;
+inline int supportedFgMaxMult(uint32_t /*upscaler*/, const RenderRuntimeInfo* /*info*/) {
+    // Video-player-style Post-Process Optical-Flow Frame Interpolation runs on ALL GPUs & ALL upscalers!
+    return 6;
 }
 
 inline uint32_t clampFgModeForLimit(uint32_t mode, int maxMult) {
@@ -444,7 +442,7 @@ struct SettingsWindow {
         drawText(labelFont, L"SAMPLES PER FRAME  (sppThisFrame)",  pad, 268, w - pad, 286, gray);
         drawText(labelFont, L"PAUSED ACCUMULATION TARGET  (SPP)",  pad, 330, w - pad, 348, gray);
         drawText(labelFont, L"PLAYBACK RAY QUALITY",               pad, 392, w - pad, 410, gray);
-        drawText(labelFont, L"FRAME GENERATION  (PLAYBACK)",       pad, 454, w - pad, 472, gray);
+        drawText(labelFont, L"FRAME GENERATION  (POST-PROCESS · PLAYBACK)", pad, 454, w - pad, 472, gray);
 
         for (int i = 0; i < int(pills.size()); ++i) {
             const auto& p = pills[i];
@@ -481,16 +479,13 @@ struct SettingsWindow {
             const int fgMax = supportedFgMaxMult(settings->upscaler, info);
             const uint32_t effFg = clampFgModeForLimit(settings->frameGenMode, fgMax);
             if (!info->paused && info->activeFgMult >= 2u) {
-                line2 = (settings->upscaler == 1u ? L"FSR Frame Gen " : L"DLSS Frame Gen ")
+                line2 = L"Post-Process Optical-Flow FG "
                       + std::to_wstring(info->activeFgMult) + L"x active ("
                       + std::to_wstring(int(info->displayHz + 0.5)) + L" Hz display)";
-            } else if (settings->frameGenMode != 0u && fgMax < 2) {
-                if (settings->upscaler == 2u) line2 = L"XeSS does not support Frame Generation";
-                else if (settings->upscaler == 1u) line2 = L"AMD FSR Frame Generation unavailable";
-                else line2 = info->dlssFgInfo.empty() ? L"DLSS Frame Generation unavailable" : info->dlssFgInfo;
             } else if (info->paused && effFg != 0u) {
-                line2 = std::wstring(settings->upscaler == 1u ? L"FSR" : L"DLSS")
-                      + L" Frame Gen ready (" + (effFg == 1u ? L"Auto" : std::to_wstring(effFg) + L"x") + L" during playback)";
+                line2 = L"Post-Process Frame Gen ready ("
+                      + std::wstring(effFg == 1u ? L"Auto" : std::to_wstring(effFg) + L"x")
+                      + L" · All GPUs)";
             } else if (settings->denoiseMode == 3u && settings->dlssMode == 0u && settings->upscaler == 0u && info->dlssRrAvailable) {
                 line2 = L"DLSS-RR uses DLAA (100%) on Native scale";
             } else if (settings->denoiseMode == 2u) {
@@ -545,11 +540,6 @@ struct SettingsWindow {
                 next.upscaler = p.value;
                 if (next.upscaler != 0u && next.denoiseMode == 3u) {
                     next.denoiseMode = 2u;
-                }
-                if (next.upscaler == 2u) {
-                    next.frameGenMode = 0u;
-                } else if (next.upscaler == 1u && next.frameGenMode > 2u) {
-                    next.frameGenMode = 2u;
                 }
                 break;
             case ActionKind::DlssMode:

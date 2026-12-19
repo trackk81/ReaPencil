@@ -21,7 +21,8 @@ class LiveViewerSettingsContractTests(unittest.TestCase):
             'loadRenderSettings()',
             'saveRenderSettings(',
             'struct SettingsWindow',
-            'L"FRAME GENERATION  (PLAYBACK)"',
+            'L"FRAME GENERATION  (POST-PROCESS · PLAYBACK)"',
+            'Post-Process Optical-Flow FG ',
             'L"Reset Defaults"',
         ):
             self.assertIn(token, src)
@@ -39,8 +40,10 @@ class LiveViewerSettingsContractTests(unittest.TestCase):
         self.assertIn('fp.denoiseMode=renderSettings.denoiseMode;', viewer)
         self.assertIn('fp.sppThisFrame=stepSpp;', viewer)
         self.assertIn('fp.targetSamples=renderSettings.pausedTargetSamples;', viewer)
-        self.assertIn('fp.dlssFgMultiplier=(wantDlssFgNow&&!usePostCompositeDlssFg)?fgMult:1u;', viewer)
-        self.assertIn('evaluateExternalFrameGen(', viewer)
+        self.assertIn('fp.dlssFgMultiplier=1u;', viewer)
+        self.assertIn('display.submitPostFgFrame(', viewer)
+        self.assertNotIn('evaluateExternalFrameGen(', viewer)
+        self.assertNotIn('evaluateViewerCompositedFrameGen(', viewer)
         self.assertIn('MAKEINTRESOURCEW(1)', viewer)
         self.assertIn('Display::CpuFrame cpuFrame', viewer)
         self.assertNotIn('fp.sppThisFrame=1;fp.dlssMode=2;fp.denoiseMode=3;', viewer)
@@ -162,43 +165,48 @@ class LiveViewerSettingsContractTests(unittest.TestCase):
         self.assertIn('playStepTime', viewer)
         self.assertIn('frameWallSec*sceneRate', viewer)
 
-    def test_game_grade_fg_post_composite_subframe_and_tearing(self):
-        rtx_h = (ROOT / 'native' / 'rtx_engine.h').read_text(encoding='utf8')
-        rtx_cpp = (ROOT / 'native' / 'rtx_engine.cpp').read_text(encoding='utf8')
+    def test_video_player_post_process_optical_flow_fg_contract(self):
+        hlsl = ROOT / 'scripts' / 'reatoon' / 'shaders' / 'live_post_fg.hlsl'
+        dxil = ROOT / 'scripts' / 'reatoon' / 'shaders' / 'live_post_fg.dxil'
+        post_fg_h = (ROOT / 'native' / 'live_post_fg.h').read_text(encoding='utf8')
         display = (ROOT / 'native' / 'live_display.h').read_text(encoding='utf8')
         viewer = (ROOT / 'native' / 'live_viewer.cpp').read_text(encoding='utf8')
+        settings_h = (ROOT / 'native' / 'live_settings.h').read_text(encoding='utf8')
+        vp_cpp = (ROOT / 'native' / 'viewport_preview_toon.cpp').read_text(encoding='utf8')
+        py_lv = (ROOT / 'scripts' / 'reatoon' / 'live_viewer.py').read_text(encoding='utf8')
 
-        # Pillar 1: Preserve DLSS-RR/SR & VolFog temporal history during continuous playback
+        self.assertTrue(hlsl.is_file() and dxil.is_file() and dxil.stat().st_size > 1024)
+        hlsl_src = hlsl.read_text(encoding='utf8')
+        for token in ('rgbToYCbCr(', 'patchCost3x3(', 'packMidFlow(', 'cohErrF', 'warpDiff', 'median9(', 'cutStatsIn', 'stage == 4u'):
+            self.assertIn(token, hlsl_src)
+
+        for token in ('struct LivePostFg', 'void computeFlow(', 'void warp(', 'void swapPyramids()'):
+            self.assertIn(token, post_fg_h)
+
+        for token in ('def _make_prep_progress(', 'def _update_prep_progress(', 'progress_cb='):
+            self.assertIn(token, py_lv)
+
         self.assertIn('continuousPlayback', viewer)
         self.assertIn('engine.resetSamplesOnly();', viewer)
         self.assertIn('fp.forceResetAccum=false;', viewer)
 
-        # Pillar 2: Post-Composite DLSS-G (fog + pencil lines + DOF + post-FX interpolated together)
-        self.assertIn('evaluateViewerCompositedFrameGen(', rtx_h)
-        self.assertIn('RtxEngine::evaluateViewerCompositedFrameGen(', rtx_cpp)
-        self.assertIn('!params.fgUseSceneMotion', rtx_cpp)
-        self.assertIn('postCompositeFgHdr', display)
-        self.assertIn('fgCompTex', display)
-        self.assertIn('0xC0000000u', display)
-        self.assertIn('void finalizeFrameGenBurst(', display)
-        self.assertIn('usePostCompositeDlssFg', viewer)
-        self.assertIn('engine.evaluateViewerCompositedFrameGen(', viewer)
-        self.assertIn('display.finalizeFrameGenBurst(', viewer)
-
-        # Pillar 3: True game-engine continuous sub-frame interpolation + high-base-FPS 144 Hz alignment
         for token in (
-            'interpolateCameraParams(',
-            'interpolateVertices(',
-            'interpolateInstances(',
-            'smoothSubFrame',
-            'playScenePos',
-            'readFrameSnapshot(',
-            'subLoopSpan',
-            'const double camWorld[16]',
+            '#include "live_post_fg.h"',
+            'LivePostFg postFg;',
+            'kPostFgRingSize=4',
+            'acquirePostFgSlot(',
+            'submitPostFgFrame(',
+            'presentWarpSync(',
+            'postFg.computeFlow(',
+            'postFg.swapPyramids()',
         ):
-            self.assertIn(token, viewer)
+            self.assertIn(token, display)
 
-        # Pillar 4: DXGI ALLOW_TEARING & high-priority burst present worker
+        self.assertIn('display.acquirePostFgSlot(', viewer)
+        self.assertIn('display.submitPostFgFrame(', viewer)
+        self.assertIn('return 6;', settings_h)
+        self.assertIn('Frame Generation has been removed from Maya Viewport Preview', vp_cpp)
+
         self.assertIn('DXGI_FEATURE_PRESENT_ALLOW_TEARING', display)
         self.assertIn('DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING', display)
         self.assertIn('DXGI_PRESENT_ALLOW_TEARING', display)

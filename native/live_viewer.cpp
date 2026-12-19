@@ -303,9 +303,13 @@ static void interpolateInstances(const std::vector<RtxInstanceDesc>& a,const std
         out[i]=d;
     }
 }
-static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::ofstream& log){
+static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::ofstream& log,uint32_t testPostFgMode=0u){
     sessionDir=dir;shown=current;renderAspect=double(w)/h;
     renderSettings=test?RenderSettings{}:loadRenderSettings();
+    if(test&&testPostFgMode>0u){
+        renderSettings.frameGenMode=std::min(testPostFgMode,6u);
+        limit=sceneRate;
+    }
     renderInfo=RenderRuntimeInfo{};
     renderSettingsReset=false;
     std::ifstream(dir/"aspect")>>renderAspect;
@@ -429,6 +433,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
     auto nextDefaultsCheck=Clock::now()+std::chrono::seconds(1);
     Display display(viewport,engine,w,h);
     display.acescg=acescg;
+    if(test)log<<"postFg ready "<<int(display.postFg.ready)<<" mode "<<renderSettings.frameGenMode<<std::endl;
     ViewLut viewLut;
     if(loadViewLutFile(dir/"viewLut",viewLut)){
         display.setViewLut(viewLut);
@@ -1315,16 +1320,13 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             continue;
         }
         const int span=std::max(1,last-first+1);
-        const int fgMax=supportedFgMaxMult(renderSettings.upscaler,&renderInfo);
-        const bool canSubFrame=running&&!test&&!still&&span>=2&&!(lines&&(exactLines||vectorLines));
+        const int fgMax=display.postFg.ready?supportedFgMaxMult(renderSettings.upscaler,&renderInfo):1;
         uint32_t fgMult=1u;
         if(running&&renderSettings.frameGenMode!=0u&&fgMax>=2&&w>=64u&&h>=64u){
             if(renderSettings.frameGenMode>=2u){
                 fgMult=std::clamp(renderSettings.frameGenMode,2u,uint32_t(fgMax));
             }else{
-                // When continuous sub-frame rendering is active, base Auto FG on raw GPU capability (emaWorkMs)
-                // so fast GPUs pick higher real base FPS + lower FG mult (e.g. 72x2=144Hz) for game-like smoothness!
-                const double periodMs=(limit>0.0&&!canSubFrame)?std::max(1000.0/limit,emaWorkMs):std::max(emaWorkMs,4.0);
+                const double periodMs=(limit>0.0)?std::max(1000.0/limit,emaWorkMs):std::max(emaWorkMs,4.0);
                 const double realFps=1000.0/std::max(periodMs,1.0);
                 const double targetHz=std::clamp(renderInfo.displayHz,60.0,360.0);
                 uint32_t desired=1u;
@@ -1343,15 +1345,10 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                 fgMult=std::min(fgAutoCur,uint32_t(fgMax));
             }
         }
-        const bool wantDlssFgNow=running&&(renderSettings.upscaler==0u)&&(fgMult>=2u)&&renderInfo.dlssFgAvailable;
-        const bool wantFsrFgNow=running&&(renderSettings.upscaler==1u)&&(fgMult>=2u)&&renderInfo.fsrFgAvailable;
-        const bool anyFgNow=wantDlssFgNow||wantFsrFgNow;
-        // Keep continuous sub-frame playback active whenever Frame Gen is enabled (including Auto at 1x native 144Hz),
-        // so fast GPUs stay locked at monitor refresh rate instead of collapsing back down to 24 FPS!
-        const bool smoothSubFrame=canSubFrame&&(renderSettings.frameGenMode!=0u);
+        const bool anyFgNow=running&&(fgMult>=2u)&&display.postFg.ready;
+        const bool smoothSubFrame=false;
         if(!anyFgNow&&fgWasActive){
             display.flushBurst();
-            engine.resetFrameGen();
             fgWasActive=false;
             fgRealFrames=0;
             fgPrevScenePos=-1.0;
@@ -1468,13 +1465,11 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         fp.inPlayback=running;
         fp.inInteraction=running;
         fp.fullPlaybackQuality=running?renderSettings.fullPlaybackQuality:true;
-        // Post-Composite DLSS-G runs AFTER Display composites volFog + pencil lines + DOF + post-process!
-        const bool usePostCompositeDlssFg=wantDlssFgNow&&!test&&(renderSettings.denoiseMode!=2u)&&engine.isZeroCopyInteropSupported();
-        fp.dlssFgMultiplier=(wantDlssFgNow&&!usePostCompositeDlssFg)?fgMult:1u;
-        fp.dlssFgReset=fgReset;
-        const double estFgMs=emaCycleInit?emaCycleMs:((limit>0.0)?std::max(1000.0/limit,emaWorkMs):emaWorkMs);
-        fp.fgFrameTimeMs=float(std::clamp(estFgMs,4.0,500.0));
-        fp.fgUseSceneMotion=wantFsrFgNow||usePostCompositeDlssFg;
+        // Pure Decoupled Video-Player Post-Process Optical-Flow FG: zero SDK FG & zero 3D-motion render overhead!
+        fp.dlssFgMultiplier=1u;
+        fp.dlssFgReset=false;
+        fp.fgFrameTimeMs=0.0f;
+        fp.fgUseSceneMotion=false;
         renderInfo.activeFgMult=anyFgNow?fgMult:1u;
         const uint16_t* color=nullptr;const float* depth=nullptr;const uint16_t* volFog=nullptr;
         UINT cw=0,ch=0,dw=0,dh=0,vw=0,vh=0;
@@ -1484,30 +1479,8 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         bool vectorReady=false;
         if(vectorLines){vectorFile=layer;layer.clear();}
         if(compareInk)vectorFile=dir/("vectors"+std::to_string(current));
-            require(engine.renderFrame(fp,look.lights,w,h,0,0,color,cw,ch,depth,dw,dh,&volFog,&vw,&vh,wantFsrFgNow?nullptr:&frame));
+            require(engine.renderFrame(fp,look.lights,w,h,0,0,color,cw,ch,depth,dw,dh,&volFog,&vw,&vh,&frame));
             if(!frame.valid&&(!color||!cw||!ch))throw std::runtime_error("DX12 rendered surface unavailable");
-            bool fsrFgProduced=false;
-            if(wantFsrFgNow&&color&&depth&&cw==w&&ch==h&&dw>0u&&dh>0u){
-                const float* depthForFg=depth;
-                if(dw!=w||dh!=h){
-                    fsrFgDepth.resize(size_t(w)*h);
-                    for(UINT y=0;y<h;++y){
-                        UINT sy=std::min(dh-1u,UINT((uint64_t(y)*dh)/h));
-                        const float* srcRow=depth+size_t(sy)*dw;
-                        float* dstRow=fsrFgDepth.data()+size_t(y)*w;
-                        for(UINT x=0;x<w;++x){
-                            UINT sx=std::min(dw-1u,UINT((uint64_t(x)*dw)/w));
-                            dstRow[x]=std::min(srcRow[sx],1.0f);
-                        }
-                    }
-                    depthForFg=fsrFgDepth.data();
-                }else{
-                    fsrFgDepth.resize(size_t(w)*h);
-                    for(size_t k=0;k<size_t(w)*h;++k)fsrFgDepth[k]=std::min(depth[k],1.0f);
-                    depthForFg=fsrFgDepth.data();
-                }
-                fsrFgProduced=engine.evaluateExternalFrameGen(color,depthForFg,w,h,fp,fgReset)&&engine.generatedFrameCount()>0u;
-            }
             if(running&&anyFgNow)++fgRealFrames;
             renderInfo.renderW=dw;renderInfo.renderH=dh;
             renderInfo.displayW=cw;renderInfo.displayH=ch;
@@ -1554,59 +1527,24 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                 lastSubmitTime=nowTp;
                 lastSubmitValid=true;
             };
-            const double targetHzNow=std::clamp(renderInfo.displayHz,60.0,360.0);
-            const double minRealSecNow=(limit>0.0)?(smoothSubFrame?std::min(1.0/limit,double(fgMult)/targetHzNow):(1.0/limit)):0.0;
-            if(usePostCompositeDlssFg&&frame.valid&&running){
-                // 1. Composite color + volFog + pencil lines + DOF + bloom + grade ONCE into bottom-up Linear HDR fgCompTex (async).
-                display.present(engine,frame,fp,current,layer,{},cpuFrame,-1,false,nullptr,true);
-                // 2. Run DLSS-G Multi-Frame Generation directly on the FINAL composited image with exact DXR motion vectors & depth (async).
-                engine.evaluateViewerCompositedFrameGen(display.fgCompTex.Get(),w,h,fp,fgMult,fgReset,frame);
-                const uint32_t zcGenCount=std::min(frame.fgGenCount,kRtxFgMaxGenFrames);
-                if(zcGenCount>0u){
-                    const uint32_t burstCount=zcGenCount+1u;
-                    const int bank=display.acquireWriteBank(burstCount);
-                    // 3. Finalize all generated + real frames (flip + ViewLUT/sRGB + per-subframe grain) in ONE command list + ONE GPU wait!
-                    display.finalizeFrameGenBurst(engine,frame,bank,zcGenCount,current);
-                    const auto submitNow=Clock::now();
-                    updateTimingEma(std::chrono::duration<double,std::milli>(submitNow-start).count(),submitNow);
-                    const double basePeriod=std::max(minRealSecNow,emaCycleMs*0.001);
-                    const double intervalSec=(basePeriod*0.985)/double(burstCount);
-                    display.submitBurst(bank,burstCount,intervalSec);
-                }else{
-                    display.finalizeFrameGenBurst(engine,frame,-1,0u,current);
-                    const auto submitNow=Clock::now();
-                    updateTimingEma(std::chrono::duration<double,std::milli>(submitNow-start).count(),submitNow);
+            const double minRealSecNow=(limit>0.0)?(1.0/limit):0.0;
+            if(anyFgNow&&running){
+                int fgSlot=-1;
+                ID3D12Resource* slotTex=display.acquirePostFgSlot(fgSlot);
+                display.present(engine,frame,fp,current,layer,image,cpuFrame,-1,false,slotTex);
+                const auto submitNow=Clock::now();
+                updateTimingEma(std::chrono::duration<double,std::milli>(submitNow-start).count(),submitNow);
+                const double spanSec=std::max(minRealSecNow,emaCycleMs*0.001);
+                Path interpCap;
+                if(test&&fgRealFrames==2u&&!std::filesystem::exists(dir/"postfg_interp.rgba")){
+                    interpCap=dir/"postfg_interp.rgba";
                 }
+                display.submitPostFgFrame(fgSlot,fgMult,spanSec,fgReset,interpCap);
             }else{
-                const uint32_t zcGenCount=(wantDlssFgNow&&frame.valid)?std::min(frame.fgGenCount,kRtxFgMaxGenFrames):0u;
-                const uint32_t cpuGenCount=(!frame.valid&&(wantDlssFgNow||fsrFgProduced))?std::min(engine.generatedFrameCount(),kRtxFgMaxGenFrames):0u;
-                const uint32_t totalGen=zcGenCount?zcGenCount:cpuGenCount;
-                if(totalGen>0u&&running&&!test){
-                    const uint32_t burstCount=totalGen+1u;
-                    const int bank=display.acquireWriteBank(burstCount);
-                    for(uint32_t gi=0u;gi<totalGen;++gi){
-                        ID3D12Resource* slotTex=display.burstBanks[bank].tex[gi].Get();
-                        if(zcGenCount){
-                            display.present(engine,frame,fp,current,layer,{},cpuFrame,int(gi),gi>0u,slotTex);
-                        }else{
-                            UINT gw=0u,gh=0u;
-                            const uint16_t* gp=engine.getGeneratedFrame(gi,gw,gh);
-                            Display::CpuFrame genCpu=(gp&&gw>0u&&gh>0u)?Display::CpuFrame{gp,gw,gh,depth,dw,dh,volFog,vw,vh}:cpuFrame;
-                            display.present(engine,frame,fp,current,layer,{},genCpu,-1,gi>0u,slotTex);
-                        }
-                    }
-                    display.present(engine,frame,fp,current,layer,image,cpuFrame,-1,true,display.burstBanks[bank].tex[totalGen].Get());
+                display.present(engine,frame,fp,current,layer,image,cpuFrame,-1,false,nullptr);
+                if(running){
                     const auto submitNow=Clock::now();
                     updateTimingEma(std::chrono::duration<double,std::milli>(submitNow-start).count(),submitNow);
-                    const double basePeriod=std::max(minRealSecNow,emaCycleMs*0.001);
-                    const double intervalSec=(basePeriod*0.985)/double(burstCount);
-                    display.submitBurst(bank,burstCount,intervalSec);
-                }else{
-                    display.present(engine,frame,fp,current,layer,image,cpuFrame,-1,false,nullptr);
-                    if(running){
-                        const auto submitNow=Clock::now();
-                        updateTimingEma(std::chrono::duration<double,std::milli>(submitNow-start).count(),submitNow);
-                    }
                 }
             }
             if(running){
@@ -1731,13 +1669,18 @@ int WINAPI wWinMain(HINSTANCE app,HINSTANCE,PWSTR,int){
         sceneRate=std::stod(args[6]);
         if(!w||!h||w>16384||h>16384||last<first||last>10000000)return 2;
         bool test=false,acescg=false;
+        uint32_t testPostFgMode=0u;
         for(int i=7;i<n;++i){
             if(!wcscmp(args[i],L"compareInk"))compareInk=lines=test=true;
             if(!wcscmp(args[i],L"test"))test=true;
             if(!wcscmp(args[i],L"acescg"))acescg=true;
+            if(!wcsncmp(args[i],L"postfg",6)){
+                if(!wcscmp(args[i]+6,L"Auto"))testPostFgMode=1u;
+                else testPostFgMode=std::stoul(args[i]+6);
+            }
         }
         LocalFree(args);
-        run(app,dir,w,h,test,acescg,log);
+        run(app,dir,w,h,test,acescg,log,testPostFgMode);
         return 0;
     }catch(const std::exception& e){log<<"ERROR "<<e.what()<<std::endl;return 1;}
 }

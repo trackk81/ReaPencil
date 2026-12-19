@@ -199,8 +199,7 @@ def _request_redraw():
         _refresh_pending=False
         if _exiting or not _registered:return
         nodes=helper_nodes()
-        from . import fast_viewport
-        if any(cmds.getAttr(n+'.linePreviewEnabled') for n in nodes) or (fast_viewport._library is not None and fast_viewport.status()['enabled']):cmds.refresh(force=True)
+        if any(cmds.getAttr(n+'.linePreviewEnabled') for n in nodes):cmds.refresh(force=True)
     utils.executeDeferred(redraw)
 
 
@@ -1701,8 +1700,7 @@ def register(plugin_fn):
 def unregister(plugin_fn):
     global _registered, _snapshot, _intersection_cache, _prepared_edges, _static_draw_cache, _gpu_scene
     global _native_plugin, _native_lib, _native_last_groups
-    from . import fast_viewport, viewport_sheets
-    fast_viewport.shutdown()
+    from . import viewport_sheets
     viewport_sheets.bind(None)
     _stop_callbacks()
     if _native_plugin:
@@ -1886,9 +1884,7 @@ def _after_save(*_):
 
 def enable(_from_renderer=False):
     """Create one tiny transient helper locator, preserving selection and Outliner cleanliness."""
-    from . import fast_viewport
     if not _from_renderer:
-        fast_viewport.disable()
         from . import preview_renderers
         preview_renderers.select_precise()
     if not _registered:
@@ -1926,8 +1922,6 @@ def enable(_from_renderer=False):
 def disable():
     """Remove local viewport helper shapes/transforms and safely disable referenced ones."""
     global _gpu_scene, _native_last_groups
-    from . import fast_viewport
-    fast_viewport.disable()
     was_modified = cmds.file(query=True, modified=True)
     _silence_referenced_helpers()
     removed = _delete_local_helpers()
@@ -1946,8 +1940,6 @@ def disable():
 
 
 def status():
-    from . import fast_viewport
-    if fast_viewport._library is not None and fast_viewport.status()['enabled']:return fast_viewport.status()
     nodes = helper_nodes() if _registered else []
     return dict(_last_report, registered=_registered, nodes=nodes,
                 enabled=any(cmds.getAttr(node + ".linePreviewEnabled") for node in nodes),

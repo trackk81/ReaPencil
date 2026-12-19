@@ -69,7 +69,7 @@ class Gallery(QtWidgets.QDialog):
         layout.addLayout(actions)
         help=QtWidgets.QLabel(text('Controls edit the current Line Set. Save edits updates the selected preset in the current tab. Packaged presets can be customized and reset.','수치 변경은 현재 라인셋에 적용됩니다. 저장을 누르면 현재 탭에서 선택한 프리셋도 수정됩니다.\n기본 프리셋도 사용자 설정으로 편집할 수 있으며, 기본 복원으로 되돌립니다.'));help.setWordWrap(True);layout.addWidget(help)
         tabs.currentChanged.connect(lambda *_:self.refresh())
-        hint=QtWidgets.QLabel(text('General Preview and CPU render. Fast Preview shows the basic line. Some advanced preview combinations omit patterns. Shape and brush combine; color, width and alpha stay in the Line Set.','일반 프리뷰 · CPU 렌더에 적용됩니다. 고속 프리뷰 및 일부 고급 설정 조합에서는 기본 선으로 표시됩니다.\n선 형태와 브러시를 조합할 수 있습니다. 색상·선폭·알파 설정은 유지됩니다.'));hint.setWordWrap(True);layout.addWidget(hint);self.refresh()
+        hint=QtWidgets.QLabel(text('Applied in ReaPencil Preview and CPU render. Some advanced preview combinations omit patterns. Shape and brush combine; color, width and alpha stay in the Line Set.','ReaPencil 프리뷰 · CPU 렌더에 적용됩니다. 일부 고급 설정 조합에서는 기본 선으로 표시됩니다.\n선 형태와 브러시를 조합할 수 있습니다. 색상·선폭·알파 설정은 유지됩니다.'));hint.setWordWrap(True);layout.addWidget(hint);self.refresh()
     def values(self):
         from . import surface_lines,maya_scene
         return dict(maya_scene.DEFAULT_SETTINGS,**surface_lines.source_style(self.node)[1])

@@ -21,7 +21,7 @@ Plug-in Manager의 주 플러그인은 `reaPencil.py`입니다. 보안 경고가
 
 ## 뷰포트와 렌더
 
-뷰포트 **Renderer → ReaPencil Preview** 또는 **ReaPencil Fast Preview**를 선택합니다. 오른쪽 옵션 버튼에서 뷰포트 성능, `aiToon` 면 쉐이딩/그림자, 교차선(기본 OFF) 설정을 바꿉니다. 선 종류·브러시·오브젝트·재질 대상은 Line Window에서 편집합니다. 고속 프리뷰는 라인셋에 등록된 오브젝트나 재질에 적용되며, 정확한 최종 결과는 CPU 렌더로 확인합니다.
+뷰포트 **Renderer → ReaPencil Preview**를 선택하거나 **ReaPencil → 라이브 뷰어(Live Viewer)**를 실행합니다. 오른쪽 옵션 버튼에서 뷰포트 성능, `aiToon`·RTX 실시간 면 쉐이딩/그림자, 교차선(기본 OFF) 설정을 바꿉니다. 선 종류·브러시·오브젝트·재질 대상은 Line Window에서 편집하며, 정확한 최종 결과는 CPU 렌더 또는 라이브 뷰어 오프라인 출력으로 확인합니다.
 
 GPU 라인 프리뷰에는 Viewport 2.0 OpenGL Core Profile과 OpenCL fp64 지원이 필요합니다. RTX 프리뷰는 Direct3D 12와 DXR 1.1을 사용합니다. 프리뷰 옵션의 **RTX 업스케일러**에서 NVIDIA DLSS, AMD FSR, Intel XeSS를 선택할 수 있으며 사용 가능한 기능은 GPU와 드라이버에 따라 달라집니다.
 
@@ -35,4 +35,4 @@ PSOFT 원본 플러그인·바이너리·셰이더·라이선스 코드는 배�
 
 릴리스 ZIP의 `SHA256SUMS.json`에서 구성 파일의 SHA-256을 확인할 수 있습니다. ZIP 자체의 SHA-256은 같은 릴리스의 `.sha256` 파일에 있습니다.
 
-네이티브 Maya 모듈을 다시 빌드하려면 Maya 2025 SDK와 MSVC가 필요합니다. 일반 프리뷰 외곽선은 `tools/build_draw227.ps1`, `aiToon` 실시간 면 쉐이딩은 `tools/build_toon.ps1`, CPU 알파 커널은 `tools/build_alpha219.ps1`, CPU 선 커널은 `tools/build_segments222.ps1`, 맵 브러시는 `tools/build_brush223.ps1`로 빌드합니다. 고속 프리뷰는 기존 `tools/build_fast159.ps1`을 사용합니다.
+네이티브 Maya 모듈을 다시 빌드하려면 Maya 2025 SDK와 MSVC가 필요합니다. 일반 프리뷰 외곽선은 `tools/build_draw227.ps1`, `aiToon`·RTX 실시간 면 쉐이딩 및 라이브 뷰어는 `tools/build_toon.ps1`, CPU 알파 커널은 `tools/build_alpha219.ps1`, CPU 선 커널은 `tools/build_segments222.ps1`, 맵 브러시는 `tools/build_brush223.ps1`로 빌드합니다.

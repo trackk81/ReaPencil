@@ -6,11 +6,13 @@
 #include <mutex>
 #include <thread>
 #include "gpu_ink.h"
+#include "live_post_fg.h"
 #include "live_view_lut.h"
 namespace live {
 struct Display {
     LiveInk gpuInk;
     LiveOutline gpuOutline;
+    LivePostFg postFg;
     bool lastHasOutline=false;
     ID3D12CommandQueue* queue;
     ComPtr<ID3D12Device> dev;
@@ -39,6 +41,22 @@ struct Display {
     };
     BurstBank burstBanks[2];
     int writeBank=0;
+    static constexpr int kPostFgRingSize=4;
+    ComPtr<ID3D12Resource> postFgRing[kPostFgRingSize];
+    struct PostFgJob {
+        int slot=-1;
+        uint32_t mult=1;
+        double spanSec=0.0;
+        bool isCut=false;
+        uint64_t seq=0;
+        Path captureInterpPath;
+    };
+    int postFgPrevSlot=-1;
+    int postFgCurSlot=-1;
+    bool postFgPrevPyrBuilt=false;
+    bool postFgHasPending=false;
+    bool postFgPresenting=false;
+    PostFgJob postFgPending{};
     std::mutex burstMutex;
     std::condition_variable burstCv;
     std::thread burstThread;
@@ -181,6 +199,7 @@ struct Display {
         check(queue->GetDevice(IID_PPV_ARGS(&dev)));
         gpuInk.init(dev.Get(),w,h);
         gpuOutline.init(dev.Get(),w,h);
+        postFg.init(dev.Get(),w,h);
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
         qd.Priority=D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
@@ -589,6 +608,8 @@ struct Display {
             std::lock_guard<std::mutex> lk(burstMutex);
             burstStop=true;
             pendingBank=-1;
+            postFgHasPending=false;
+            ++burstSeq;
         }
         burstCv.notify_all();
         if(burstThread.joinable())burstThread.join();
@@ -648,16 +669,86 @@ struct Display {
         }
         return gpuWaitMs;
     }
+    double presentWarpSync(ID3D12Resource* frameA,ID3D12Resource* frameB,float alpha,uint64_t seq,uint32_t subIdx,uint32_t burstCount){
+        using Clock=std::chrono::steady_clock;
+        if(!swap||!frameA||!frameB||!postFg.ready)return 0.0;
+        const auto tWake=Clock::now();
+        ComPtr<ID3D12Resource> back;
+        if(FAILED(swap->GetBuffer(swap->GetCurrentBackBufferIndex(),IID_PPV_ARGS(&back))))return 0.0;
+        if(FAILED(presentAlloc->Reset())||FAILED(presentCmd->Reset(presentAlloc.Get(),nullptr)))return 0.0;
+        postFg.warp(dev.Get(),presentCmd.Get(),frameA,frameB,alpha,back.Get());
+        if(FAILED(presentCmd->Close()))return 0.0;
+        ID3D12CommandList* pl[]={presentCmd.Get()};
+        presentQueue->ExecuteCommandLists(1,pl);
+        if(tearingSupported){
+            if(FAILED(swap->Present(0,DXGI_PRESENT_ALLOW_TEARING))){
+                tearingSupported=false;
+                swap->Present(0,0);
+            }
+        }else{
+            swap->Present(0,0);
+        }
+        const uint64_t fv=++presentFenceVal;
+        if(SUCCEEDED(presentQueue->Signal(presentFence.Get(),fv))){
+            if(presentFence->GetCompletedValue()<fv){
+                presentFence->SetEventOnCompletion(fv,presentEvent);
+                WaitForSingleObject(presentEvent,INFINITE);
+            }
+        }
+        const auto tDone=Clock::now();
+        const double gpuWaitMs=std::chrono::duration<double,std::milli>(tDone-tWake).count();
+        presentedFrames.fetch_add(1,std::memory_order_relaxed);
+        if(onPresentTelemetry){
+            const double doneMs=std::chrono::duration<double,std::milli>(tDone.time_since_epoch()).count();
+            onPresentTelemetry(seq,subIdx,burstCount,doneMs,gpuWaitMs);
+        }
+        return gpuWaitMs;
+    }
+    void capturePostFgInterpSync(ID3D12Resource* frameA,ID3D12Resource* frameB,float alpha,const Path& outPath){
+        if(!frameA||!frameB||!postFg.ready||outPath.empty())return;
+        if(FAILED(presentAlloc->Reset())||FAILED(presentCmd->Reset(presentAlloc.Get(),nullptr)))return;
+        postFg.warp(dev.Get(),presentCmd.Get(),frameA,frameB,alpha,nullptr);
+        auto srcDesc=postFg.interpTex->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT64 bytes=0;
+        dev->GetCopyableFootprints(&srcDesc,0,1,0,&fp,nullptr,nullptr,&bytes);
+        ComPtr<ID3D12Resource> rb;
+        D3D12_HEAP_PROPERTIES rhp{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC rbd{D3D12_RESOURCE_DIMENSION_BUFFER,0,bytes,1,1,1,DXGI_FORMAT_UNKNOWN,{1,0},D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        if(FAILED(dev->CreateCommittedResource(&rhp,D3D12_HEAP_FLAG_NONE,&rbd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&rb))))return;
+        LivePostFg::barrier(presentCmd.Get(),postFg.interpTex.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION from{postFg.interpTex.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        D3D12_TEXTURE_COPY_LOCATION to{rb.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        to.PlacedFootprint=fp;
+        presentCmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+        LivePostFg::barrier(presentCmd.Get(),postFg.interpTex.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
+        if(FAILED(presentCmd->Close()))return;
+        ID3D12CommandList* pl[]={presentCmd.Get()};
+        presentQueue->ExecuteCommandLists(1,pl);
+        const uint64_t fv=++presentFenceVal;
+        if(SUCCEEDED(presentQueue->Signal(presentFence.Get(),fv))){
+            if(presentFence->GetCompletedValue()<fv){
+                presentFence->SetEventOnCompletion(fv,presentEvent);
+                WaitForSingleObject(presentEvent,INFINITE);
+            }
+        }
+        char* data=nullptr;
+        if(SUCCEEDED(rb->Map(0,nullptr,(void**)&data))){
+            std::ofstream out(outPath,std::ios::binary);
+            for(UINT y=0;y<h;++y)out.write(data+size_t(y)*fp.Footprint.RowPitch,size_t(w)*4);
+            rb->Unmap(0,nullptr);
+        }
+    }
     bool waitBurstUntil(std::unique_lock<std::mutex>& lk,std::chrono::steady_clock::time_point target,uint64_t seq){
         using Clock=std::chrono::steady_clock;
         for(;;){
-            if(burstStop||pendingBank>=0||burstSeq!=seq)return false;
+            if(burstStop||pendingBank>=0||postFgHasPending||burstSeq!=seq)return false;
             const auto now=Clock::now();
             if(now>=target)return true;
             const auto remUs=std::chrono::duration_cast<std::chrono::microseconds>(target-now).count();
             if(remUs>2500){
                 const auto wakeBefore=target-std::chrono::microseconds(2000);
-                burstCv.wait_until(lk,wakeBefore,[&]{return burstStop||pendingBank>=0||burstSeq!=seq;});
+                burstCv.wait_until(lk,wakeBefore,[&]{return burstStop||pendingBank>=0||postFgHasPending||burstSeq!=seq;});
             }else if(remUs>400&&hiResTimer){
                 lk.unlock();
                 LARGE_INTEGER due{};
@@ -679,20 +770,127 @@ struct Display {
         using Clock=std::chrono::steady_clock;
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
         for(;;){
+            bool isPostFg=false;
+            PostFgJob fgJob{};
             int bank=-1;
             uint32_t count=0;
             double intervalSec=0.0;
             uint64_t seq=0;
             {
                 std::unique_lock<std::mutex> lk(burstMutex);
-                burstCv.wait(lk,[&]{return burstStop||pendingBank>=0;});
+                burstCv.wait(lk,[&]{return burstStop||postFgHasPending||pendingBank>=0;});
                 if(burstStop)break;
-                bank=pendingBank;
-                pendingBank=-1;
-                presentingBank=bank;
-                count=burstBanks[bank].count;
-                intervalSec=burstBanks[bank].intervalSec;
-                seq=burstBanks[bank].seq;
+                if(postFgHasPending){
+                    isPostFg=true;
+                    fgJob=std::move(postFgPending);
+                    postFgHasPending=false;
+                    postFgPresenting=true;
+                    postFgCurSlot=fgJob.slot;
+                }else{
+                    bank=pendingBank;
+                    pendingBank=-1;
+                    presentingBank=bank;
+                    count=burstBanks[bank].count;
+                    intervalSec=burstBanks[bank].intervalSec;
+                    seq=burstBanks[bank].seq;
+                }
+            }
+            if(isPostFg){
+                ID3D12Resource* texB=(fgJob.slot>=0&&fgJob.slot<kPostFgRingSize)?postFgRing[fgJob.slot].Get():nullptr;
+                ID3D12Resource* texA=(postFgPrevSlot>=0&&postFgPrevSlot<kPostFgRingSize)?postFgRing[postFgPrevSlot].Get():nullptr;
+                if(texB){
+                    if(fgJob.isCut||!texA||fgJob.mult<2u||!postFg.ready){
+                        const double gpuMs=presentTextureSync(texB,fgJob.seq,0u,1u);
+                        emaPresentGpuMs=emaPresentGpuMs*0.75+std::clamp(gpuMs,0.05,30.0)*0.25;
+                        lastPresentDone=Clock::now();
+                        hasLastPresent=true;
+                        postFgPrevPyrBuilt=false;
+                    }else{
+                        if(SUCCEEDED(presentAlloc->Reset())&&SUCCEEDED(presentCmd->Reset(presentAlloc.Get(),nullptr))){
+                            postFg.computeFlow(dev.Get(),presentCmd.Get(),texA,texB,!postFgPrevPyrBuilt);
+                            if(SUCCEEDED(presentCmd->Close())){
+                                ID3D12CommandList* pl[]={presentCmd.Get()};
+                                presentQueue->ExecuteCommandLists(1,pl);
+                                const uint64_t fv=++presentFenceVal;
+                                if(SUCCEEDED(presentQueue->Signal(presentFence.Get(),fv))){
+                                    if(presentFence->GetCompletedValue()<fv){
+                                        presentFence->SetEventOnCompletion(fv,presentEvent);
+                                        WaitForSingleObject(presentEvent,INFINITE);
+                                    }
+                                }
+                                postFgPrevPyrBuilt=true;
+                            }
+                        }
+                        if(!fgJob.captureInterpPath.empty()){
+                            capturePostFgInterpSync(texA,texB,0.5f,fgJob.captureInterpPath);
+                        }
+                        const uint32_t subCount=std::clamp(fgJob.mult,2u,6u);
+                        const double totalSpan=std::clamp(fgJob.spanSec,0.004,0.50);
+                        const double stepSec=std::clamp(totalSpan/double(subCount),1.0/360.0,0.25);
+                        const auto tFlowDone=Clock::now();
+                        auto tAnchor=tFlowDone;
+                        if(hasLastPresent){
+                            const double sinceLast=std::chrono::duration<double>(tFlowDone-lastPresentDone).count();
+                            if(sinceLast>=0.0&&sinceLast<stepSec*0.92){
+                                const double wait0=std::max(0.0,stepSec-sinceLast-std::clamp(emaPresentGpuMs*0.001*0.5,0.0,stepSec*0.35));
+                                if(wait0>0.0003){
+                                    const auto target0=tFlowDone+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(wait0));
+                                    std::unique_lock<std::mutex> lk(burstMutex);
+                                    waitBurstUntil(lk,target0,fgJob.seq);
+                                }
+                            }
+                            tAnchor=Clock::now();
+                        }
+                        bool interruptedByNewFrame=false;
+                        bool flushCancelled=false;
+                        for(uint32_t i=1u;i<subCount;++i){
+                            if(i>1u){
+                                const double leadSec=std::clamp(emaPresentGpuMs*0.001*0.75,0.0,stepSec*0.40);
+                                const double offsetSec=std::max(0.0,stepSec*double(i-1u)-leadSec);
+                                const auto nextAt=tAnchor+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(offsetSec));
+                                std::unique_lock<std::mutex> lk(burstMutex);
+                                if(!waitBurstUntil(lk,nextAt,fgJob.seq)){
+                                    if(burstStop||!postFgHasPending){flushCancelled=true;}
+                                    else{interruptedByNewFrame=true;}
+                                    burstAbortedCount.fetch_add(1,std::memory_order_relaxed);
+                                    burstDroppedSubFrames.fetch_add(subCount-i,std::memory_order_relaxed);
+                                    break;
+                                }
+                            }
+                            const float alpha=float(i)/float(subCount);
+                            const double gpuMs=presentWarpSync(texA,texB,alpha,fgJob.seq,i-1u,subCount);
+                            emaPresentGpuMs=emaPresentGpuMs*0.75+std::clamp(gpuMs,0.05,30.0)*0.25;
+                            lastPresentDone=Clock::now();
+                            hasLastPresent=true;
+                        }
+                        if(!flushCancelled){
+                            if(!interruptedByNewFrame){
+                                const double leadSec=std::clamp(emaPresentGpuMs*0.001*0.75,0.0,stepSec*0.40);
+                                const double offsetSec=std::max(0.0,stepSec*double(subCount-1u)-leadSec);
+                                const auto realAt=tAnchor+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(offsetSec));
+                                std::unique_lock<std::mutex> lk(burstMutex);
+                                if(!waitBurstUntil(lk,realAt,fgJob.seq)){
+                                    if(burstStop||!postFgHasPending)flushCancelled=true;
+                                }
+                            }
+                            if(!flushCancelled){
+                                const double gpuMs=presentTextureSync(texB,fgJob.seq,subCount-1u,subCount);
+                                emaPresentGpuMs=emaPresentGpuMs*0.75+std::clamp(gpuMs,0.05,30.0)*0.25;
+                                lastPresentDone=Clock::now();
+                                hasLastPresent=true;
+                            }
+                        }
+                        postFg.swapPyramids();
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(burstMutex);
+                    postFgPrevSlot=fgJob.slot;
+                    postFgCurSlot=-1;
+                    postFgPresenting=false;
+                }
+                burstCv.notify_all();
+                continue;
             }
             const auto tArr=Clock::now();
             const double totalSpanSec=intervalSec*double(count);
@@ -749,10 +947,40 @@ struct Display {
     void flushBurst(){
         std::unique_lock<std::mutex> lk(burstMutex);
         pendingBank=-1;
+        postFgHasPending=false;
         ++burstSeq;
         burstCv.notify_all();
-        burstCv.wait(lk,[&]{return presentingBank<0;});
+        burstCv.wait(lk,[&]{return presentingBank<0&&!postFgPresenting;});
+        postFgPrevSlot=-1;
+        postFgCurSlot=-1;
+        postFgPrevPyrBuilt=false;
         hasLastPresent=false;
+    }
+    ID3D12Resource* acquirePostFgSlot(int& outSlot){
+        std::lock_guard<std::mutex> lk(burstMutex);
+        int chosen=-1;
+        for(int s=0;s<kPostFgRingSize;++s){
+            if(s!=postFgPrevSlot&&s!=postFgCurSlot&&(!postFgHasPending||s!=postFgPending.slot)){
+                chosen=s;
+                break;
+            }
+        }
+        if(chosen<0)chosen=0;
+        if(!postFgRing[chosen]){
+            D3D12_HEAP_PROPERTIES hp={D3D12_HEAP_TYPE_DEFAULT};
+            D3D12_RESOURCE_DESC rd={D3D12_RESOURCE_DIMENSION_TEXTURE2D,0,w,h,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D12_TEXTURE_LAYOUT_UNKNOWN,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+            check(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&postFgRing[chosen])));
+        }
+        outSlot=chosen;
+        return postFgRing[chosen].Get();
+    }
+    void submitPostFgFrame(int slot,uint32_t mult,double spanSec,bool isCut,Path captureInterpPath={}){
+        {
+            std::lock_guard<std::mutex> lk(burstMutex);
+            postFgPending={slot,mult,spanSec,isCut,++burstSeq,std::move(captureInterpPath)};
+            postFgHasPending=true;
+        }
+        burstCv.notify_all();
     }
     int acquireWriteBank(uint32_t neededCount){
         std::unique_lock<std::mutex> lk(burstMutex);

@@ -61,8 +61,19 @@ def install(modules_dir=None, install_dir=None):
         target = destination / relative
         payloads.append((target,source.read_bytes()))
         copied.append(relative.as_posix())
-    # Retired pre-release entry points: back up and remove transactionally.
-    for name in ('plug-ins/reaToon.py','scripts/revtoon_start.py','scripts/reatoon/plugin_migration.py'):
+    # Retired pre-release & removed Fast Preview entry points: back up and remove transactionally.
+    retired = [
+        'plug-ins/reaToon.py',
+        'scripts/revtoon_start.py',
+        'scripts/reatoon/plugin_migration.py',
+        'scripts/reatoon/fast_viewport.py',
+        'scripts/reatoon/fast_targets.py',
+        'scripts/reaPencilFastPreviewOptionBox.mel',
+        'scripts/reatoon/shaders/fast_preview.ogsfx',
+    ]
+    for old_fast in (destination / 'plug-ins').rglob('reaPencilFast*.mll') if (destination / 'plug-ins').is_dir() else ():
+        retired.append(old_fast.relative_to(destination).as_posix())
+    for name in retired:
         if (destination/name).is_file():payloads.append((destination/name,None))
     tree=ast.parse((ROOT/'scripts/reatoon/__init__.py').read_text(encoding='utf-8'))
     version=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='__version__' for t in n.targets))
