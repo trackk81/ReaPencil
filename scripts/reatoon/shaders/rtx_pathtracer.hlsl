@@ -5380,7 +5380,39 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 RtxToonData td = gToonData[hit.matId];
                 float hitDistFromCam = length(hit.pos - camRayOrig);
                 bool toonStochastic = false;
-                float4 toonRes = evalToonSurface(mat, td, hit.pos, hit.shadN, hit.geomN, hit.uv, hit.uv1, -rayDir, hitDistFromCam, hit.objId, rng, toonStochastic);
+                float4 oBase = float4(0.0f, 0.0f, 0.0f, -1.0f);
+                float4 oNR = float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float4 oEM = float4(0.0f, 0.0f, 0.0f, 0.0f);
+                uint oBindFlags = 0u;
+                if (((gSceneFlags & 128u) != 0u) && mat.oslBindingIdx >= 0) {
+                    oBase = gOslBaseLit[tid.xy];
+                    if (oBase.a >= 0.0f) {
+                        oNR = gOslNormRough[tid.xy];
+                        oEM = gOslEmitMetal[tid.xy];
+                        oBindFlags = gOslBindings[mat.oslBindingIdx].flags;
+                    }
+                }
+                RtxMaterial toonMat = mat;
+                float3 toonN = hit.shadN;
+                if (oBase.a >= 0.0f && ((oBindFlags & 4u) != 0u)) {
+                    // Pre-toon OSL brush inputs (e.g. aiToon.baseColor / normalCamera / specularRoughness driven by BS_Dabs!)
+                    toonMat.baseColor = oBase.rgb;
+                    toonMat.baseTexIdx = -1;
+                    toonMat.specRoughness = saturate(oNR.a);
+                    if (dot(oNR.xyz, oNR.xyz) > 0.25f) {
+                        toonN = normalize(oNR.xyz);
+                    }
+                }
+                float4 toonRes = evalToonSurface(toonMat, td, hit.pos, toonN, hit.geomN, hit.uv, hit.uv1, -rayDir, hitDistFromCam, hit.objId, rng, toonStochastic);
+                if (oBase.a >= 0.0f) {
+                    if ((oBindFlags & 8u) != 0u) {
+                        // Post-toon OSL brush modulation (e.g. aiMatte -> aiLayerRgba / aiToon wrapped by BS_Dabs!)
+                        toonRes.rgb *= oBase.rgb;
+                    }
+                    bool oslSkipShadow = (oBase.a >= 1.5f);
+                    float litScale = saturate(oslSkipShadow ? (oBase.a - 2.0f) : oBase.a);
+                    toonRes.rgb = toonRes.rgb * litScale + oEM.rgb;
+                }
                 if (toonStochastic) {
                     toonUsedStochasticLight = true;
                 }
@@ -5447,19 +5479,28 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 if (oBase.a >= 0.0f) {
                     float4 oNR = gOslNormRough[tid.xy];
                     float4 oEM = gOslEmitMetal[tid.xy];
+                    uint oBindFlags = gOslBindings[mat.oslBindingIdx].flags;
                     bool oslSkipShadow = (oBase.a >= 1.5f);
                     float litScale = saturate(oslSkipShadow ? (oBase.a - 2.0f) : oBase.a);
                     em.skipDirectShadow = oslSkipShadow;
-                    em.baseCol = oBase.rgb;
-                    em.metalness = saturate(oEM.a);
-                    em.diffAlbedo = em.baseCol * mat.baseWeight * litScale;
+                    if ((oBindFlags & 32u) != 0u) {
+                        em.baseCol = oBase.rgb;
+                        em.metalness = saturate(oEM.a);
+                        em.diffAlbedo = em.baseCol * mat.baseWeight * litScale;
+                        em.rough = saturate(oNR.a);
+                        em.alpha = max(em.rough * em.rough, 0.002f);
+                        if (dot(oNR.xyz, oNR.xyz) > 0.25f) {
+                            hit.shadN = normalize(oNR.xyz);
+                        }
+                    } else {
+                        em.diffAlbedo *= litScale;
+                    }
                     em.specWeight *= litScale;
                     em.coatWeight *= litScale;
-                    em.rough = saturate(oNR.a);
-                    em.alpha = max(em.rough * em.rough, 0.002f);
-                    em.emission = oEM.rgb;
-                    if (dot(oNR.xyz, oNR.xyz) > 0.25f) {
-                        hit.shadN = normalize(oNR.xyz);
+                    if ((oBindFlags & 16u) != 0u) {
+                        em.emission = oEM.rgb;
+                    } else {
+                        em.emission = em.emission * litScale + oEM.rgb;
                     }
                 }
             }

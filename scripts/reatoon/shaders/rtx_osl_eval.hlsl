@@ -1207,18 +1207,19 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     ctx.dIdx = okX ? ((gsViewDir[idxX].xyz - rayDir) * sgnX) : float3(0, 0, 0);
     ctx.dIdy = okY ? ((gsViewDir[idxY].xyz - rayDir) * sgnY) : float3(0, 0, 0);
 
-    // Initialize PBR channels from material defaults
-    float3 curBase = mat.baseColor;
+    RtxOslBinding bind = gOslBindings[mat.oslBindingIdx];
+    // Initialize PBR/Toon channels from material defaults (leave curEmit=0 when OSL does not own base emission,
+    // so overlay-only chains preserve evaluateMaterial/evalToonSurface textured emission cleanly!)
+    float3 curBase = ((bind.flags & 8u) != 0u) ? float3(1.0f, 1.0f, 1.0f) : mat.baseColor;
     float3 curNormal = hitShadN;
     float curRough = mat.specRoughness;
     float curMetal = mat.metalness;
     float curLitScale = 1.0f;
-    float3 curEmit = mat.emissionColor * mat.emissionWeight;
+    float3 curEmit = (((mat.flags & 256u) != 0u) || ((bind.flags & 16u) == 0u)) ? float3(0.0f, 0.0f, 0.0f) : (mat.emissionColor * mat.emissionWeight);
 
     // Register-only inter-stage bus (up to 4 slots covers all real OSL chains without local-array spill!)
     float3 bus0 = float3(0, 0, 0), bus1 = float3(0, 0, 0), bus2 = float3(0, 0, 0), bus3 = float3(0, 0, 0);
 
-    RtxOslBinding bind = gOslBindings[mat.oslBindingIdx];
     uint nStages = min(bind.stageCount, 8u);
     bool anySurfaceStage = false;
 

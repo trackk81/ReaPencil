@@ -89,7 +89,13 @@ def install_menu(_attempt=0):
     cmds.menu(MENU, label=tr("ReaPencil"), parent=parent, tearOff=True)
     cmds.menuItem(label=tr("Open Line Window"), command=lambda *_: show())
     from . import post_process, live_viewer, brush_studio
-    cmds.menuItem(label="라이브 뷰어", command=lambda *_: _safe(live_viewer.show))
+    lv_icon = _icon_path("live_viewer.png")
+    lv_item = cmds.menuItem(
+        label=tr("Live Viewer"),
+        command=lambda *_: _safe(live_viewer.show),
+        **({"image": lv_icon} if lv_icon else {}),
+    )
+    _apply_menu_item_icon(lv_item, lv_icon)
     pp_icon = _icon_path("post_processing.png")
     pp_item = cmds.menuItem(
         label=tr("Post-Processing…"),
@@ -105,7 +111,7 @@ def install_menu(_attempt=0):
     )
     _apply_menu_item_icon(bs_item, bs_icon)
     from . import menu_actions
-    cmds.menuItem(label=tr("Pencil+ 장면 가져오기 / 이전"),command=lambda *_:_safe(menu_actions.import_pencil_scene))
+    cmds.menuItem(label=tr("Pencil+ Scene Import / Migration"),command=lambda *_:_safe(menu_actions.import_pencil_scene))
     cmds.menuItem(label=tr("Add Selected Edges Node"), command=lambda *_: _safe(menu_actions.add_selected_edges))
     cmds.menuItem(label=tr("Delete Unused ReaPencil Nodes"), command=lambda *_: _safe(menu_actions.delete_unused))
     cmds.menuItem(label=tr("Add Render Settings Node"),annotation=tr("Enable Smooth Mesh and open scene render settings"), command=lambda *_: _safe(menu_actions.add_render_settings))
@@ -124,7 +130,7 @@ def install_menu(_attempt=0):
     def updates():
         from . import update_ui
         return update_ui.show()
-    cmds.menuItem(label=tr("업데이트"),command=lambda *_:_safe(updates))
+    cmds.menuItem(label=tr("Update"),command=lambda *_:_safe(updates))
     from . import i18n
     cmds.menuItem(divider=True)
     cmds.menuItem(label=tr('ReaPencil Settings…'),command=lambda *_:i18n.show_settings())
@@ -242,13 +248,13 @@ def _values():
 
 def _save(*_):
     _persist()
-    cmds.inViewMessage(amg="ReaPencil settings saved in this scene", pos="midCenter", fade=True)
+    cmds.inViewMessage(amg=tr("ReaPencil settings saved in this scene"), pos="midCenter", fade=True)
 
 
 def _line_set(*_):
     node = maya_scene.create_line_set(overrides=_editor_values())
     _refresh_sets(node)
-    cmds.inViewMessage(amg="Created " + node + " with current line options", pos="midCenter", fade=True)
+    cmds.inViewMessage(amg=node, pos="midCenter", fade=True)
 
 
 def _viewport_on(*_):
@@ -260,7 +266,7 @@ def _viewport_on(*_):
     if state.get('state')=='error':
         raise RuntimeError(state.get('error','Viewport initialization failed'))
     label=('GPU: '+state.get('device','OpenCL')) if state.get('backend') in ('opencl_gpu','retained_gpu','screen_space_gpu') else 'CPU'
-    cmds.inViewMessage(amg='ReaPencil live lines enabled — '+label, pos='midCenter', fade=True)
+    cmds.inViewMessage(amg=tr('ReaPencil live lines enabled — ')+label, pos='midCenter', fade=True)
 
 
 def _viewport_off(*_):
@@ -272,7 +278,7 @@ def _select_renderer(*_):
     from . import render_integration
     render_integration.register()
     cmds.setAttr("defaultRenderGlobals.currentRenderer", "revtoon", type="string")
-    cmds.inViewMessage(amg="Render Using: ReaPencil", pos="midCenter", fade=True)
+    cmds.inViewMessage(amg=tr("Render Using: ReaPencil"), pos="midCenter", fade=True)
 
 
 def _maya_render(*_):
@@ -365,7 +371,7 @@ def _persist():
     with maya_scene.undo_chunk("ReaPencil UI settings"):
         if _editing_set:
             if not cmds.objExists(_editing_set):
-                raise ValueError("선택한 라인셋이 삭제되었습니다. 목록을 새로 고침하세요.")
+                raise ValueError(tr("Selected Line Set was deleted. Please refresh the list."))
             from . import line_graph
             if cmds.nodeType(_editing_set)=='revToonLineSet':
                 overrides=line_graph.get_settings(_editing_set)
@@ -421,7 +427,7 @@ def _select_set(*_):
 
 def _membership(action):
     if not _editing_set:
-        raise ValueError('먼저 실제 라인셋을 선택하세요.')
+        raise ValueError(tr('Select a real line set first.'))
     if cmds.nodeType(_editing_set)=='revToonLineSet':
         from . import line_graph
         if action=='select':
@@ -532,12 +538,12 @@ def show_advanced():
     hidden = cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
     _field('hidden_lines','은선 표시',values)
     _field('hidden_color','은선 색',values)
-    cmds.text(label=tr('독립 은선 브러시와 선 종류별 상세 설정은 Attribute Editor에서 편집합니다.'), align='left', wordWrap=True, height=48)
+    cmds.text(label=tr('Edit independent hidden brushes and per-line-type details in the Attribute Editor.'), align='left', wordWrap=True, height=48)
     cmds.setParent('..')
     brush = cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
     for key,label in [('distance_reduction','거리별 두께 감소'),('width_variation','두께 변화 (0–1)'),('taper','에지 끝 가늘게 (0–1)'),('dash_length','점선 길이 (픽셀)')]:
         _field(key,label,values)
-    cmds.text(label=tr('종류별 브러시와 상세 곡선은 Line Window / Attribute Editor에서 편집합니다.'), align='left', wordWrap=True, height=48)
+    cmds.text(label=tr('Edit per-line-type brushes and detail curves in the Line Window / Attribute Editor.'), align='left', wordWrap=True, height=48)
     cmds.setParent('..')
     cmds.tabLayout(tabs, edit=True, tabLabel=tr(((visible,'가시선 · Visible'),(hidden,'은선 · Hidden'),(brush,'브러시 상세 · Detail'))))
     cmds.setParent('..')

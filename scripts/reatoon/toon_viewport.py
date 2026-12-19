@@ -2695,6 +2695,9 @@ def _bind_abi(lib):
     if hasattr(lib, 'rp_toon_set_outline_targets'):
         lib.rp_toon_set_outline_targets.argtypes = [c.c_char_p]
         lib.rp_toon_set_outline_targets.restype = None
+    if hasattr(lib, 'rp_toon_set_outline_sets'):
+        lib.rp_toon_set_outline_sets.argtypes = [c.c_int, c.POINTER(c.c_float), c.c_char_p]
+        lib.rp_toon_set_outline_sets.restype = None
     if hasattr(lib, 'rp_toon_get_post_process_status'):
         lib.rp_toon_get_post_process_status.argtypes = []
         lib.rp_toon_get_post_process_status.restype = c.c_char_p
@@ -8306,6 +8309,10 @@ def _extract_layer_shader(layer_shader_node):
             c_src, _ = _source_node(in_node, 'color')
             if c_src and cmds.nodeType(c_src) == 'aiLayerRgba':
                 rgba_node = c_src
+            elif c_src and cmds.nodeType(c_src) == 'aiOslShader' and cmds.objExists(c_src + '.Pigment'):
+                p_src, _ = _source_node(c_src, 'Pigment')
+                if p_src and cmds.nodeType(p_src) == 'aiLayerRgba':
+                    rgba_node = p_src
         elif nt == 'aiLayerRgba':
             rgba_node = in_node
         if not rgba_node:
@@ -12377,8 +12384,12 @@ def _arnold_special(shader, nt, uv, depth):
         attr = {'aiRaySwitch':'camera','aiPassthrough':'passthrough'}.get(nt)
         spec = branch(attr or 'input%d' % int(_get_float(shader,'index',0)))
     elif nt == 'aiMatte':
-        spec = _extract_ai_flat(shader,uv)
-        spec['pbr_scalar_opacity'] = sum(_get_rgb(shader,'opacity',(1.,)*3))/3.
+        spec = _extract_ai_flat(shader, uv)
+        op_tex_id, op_source, alpha_cutout, scalar_opacity = _opacity_channel(shader, lambda k: k)
+        spec['opacity_tex_id'] = op_tex_id
+        spec['opacity_source'] = op_source
+        spec['alpha_cutout'] = alpha_cutout
+        spec['pbr_scalar_opacity'] = scalar_opacity
     else:
         spec = _extract_ai_flat(shader,uv,'fillColor' if nt=='aiWireframe' else 'backgroundColor')
         bg, aux = spec['emission_color'], spec['highlight_tex_id']
@@ -12470,7 +12481,11 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
         unwrapped = _osl_ext.unwrap_shader_node(shader)
         if unwrapped and unwrapped != shader:
             return _extract_shader_node(unwrapped, uv1_nodes=uv1_nodes, include_maya_standard=include_maya_standard, depth=depth)
-    if depth == 0 and ntype in ('aiMixShader', 'aiStandardSurface', 'aiOslShader', 'aiSwitch', 'aiBrushUnifiedShadow'):
+    if depth == 0 and ntype in (
+        'aiMixShader', 'aiStandardSurface', 'aiOslShader', 'aiSwitch', 'aiBrushUnifiedShadow',
+        'aiMatte', 'aiFlat', 'aiToon', 'aiCarPaint', 'aiStandardHair', 'aiWireframe',
+        'aiShadowMatte', 'aiLayerShader', 'aiTwoSided', 'aiRaySwitch', 'aiPassthrough',
+    ):
         try:
             from . import osl_scene_extract as _osl_ext
             osl_chain = _osl_ext.extract_osl_chain(
@@ -12483,7 +12498,16 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
         if osl_chain is not None:
             base_sh = osl_chain.get('base_shader')
             base_spec = None
-            if base_sh and cmds.objExists(base_sh) and cmds.nodeType(base_sh) != 'aiOslShader':
+            toon_ovr = osl_chain.get('toon_base_override')
+            if toon_ovr:
+                pig_src, matte_src = toon_ovr
+                if pig_src and cmds.objExists(pig_src):
+                    pnt = cmds.nodeType(pig_src)
+                    if pnt == 'aiLayerRgba':
+                        base_spec = _extract_layered_toon(pig_src, allow_flat=True, matte_node=matte_src, uv1_nodes=uv1_nodes)
+                    elif pnt == 'aiToon':
+                        base_spec = _extract_direct_aitoon(pig_src)
+            if base_spec is None and base_sh and cmds.objExists(base_sh) and cmds.nodeType(base_sh) != 'aiOslShader':
                 base_spec = _extract_shader_node(base_sh, uv1_nodes=uv1_nodes, include_maya_standard=True, depth=depth + 1)
             if base_spec is None:
                 base_spec = dict(
@@ -12511,11 +12535,12 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
                     spec_ramp_id=-1,
                     pbr_scalar_opacity=1.0,
                 )
-            base_spec['toon_mode'] = 2
+            if base_spec.get('toon_mode', 2) not in (0, 1):
+                base_spec['toon_mode'] = 2
             # Populate physically accurate fallback PBR albedo/roughness/metalness for secondary GI bounces
-            # (otherwise Maya connected OSL plugs default to white / metalness=1.0 in _extract_standard_surface!).
+            # ONLY for PBR (toon_mode==2); never overwrite Toon / Layered Toon base_color!
             try:
-                _st0 = osl_chain['stages'][0] if osl_chain.get('stages') else None
+                _st0 = osl_chain['stages'][0] if (base_spec.get('toon_mode', 2) == 2 and osl_chain.get('stages')) else None
                 if _st0 and _st0.get('mode') == 0:
                     _p0 = _st0['prog']
                     _pv0 = _st0['param_vals']

@@ -230,6 +230,60 @@ class TestUnifiedShaderGraphEvaluator(unittest.TestCase):
         self.assertIn("src_plug.endswith('.message')", osl_ext_src)
         self.assertIn("if nt in ('network', 'objectSet', 'transform'", osl_ext_src)
 
+    def test_ailayerrgba_vm_compilation_and_arnold_osl_channels(self):
+        """aiLayerRgba multi-layer multiply/overwrite compiles cleanly to VM bytecode, and Arnold shader tables exist."""
+        g_types = {
+            'Matte1': 'aiMatte',
+            'Layer1': 'aiLayerRgba',
+        }
+        g_conns = {
+            ('Matte1', 'color'): ('Layer1', 'outColor', 'Layer1.outColor'),
+        }
+        g_floats = {
+            ('Layer1', 'enable1'): 1.0,
+            ('Layer1', 'enable2'): 1.0,
+            ('Layer1', 'mix2'): 0.5,
+            ('Layer1', 'operation2'): 5.0,  # multiply
+        }
+        g_vecs = {
+            ('Layer1', 'input1'): (0.8, 0.4, 0.2),
+            ('Layer1', 'input2'): (0.5, 0.5, 0.5),
+        }
+
+        def src_plug(n, *attrs):
+            for a in attrs:
+                if (n, a) in g_conns:
+                    return g_conns[(n, a)]
+            return (None, None, None)
+
+        res = sgc.compile_maya_graph_to_vm(
+            [('emit', 'Matte1', 'color', (0.0, 0.0, 0.0))],
+            node_type_fn=lambda n: g_types.get(n, ''),
+            src_plug_fn=src_plug,
+            get_float_fn=lambda n, a, d=0.0: g_floats.get((n, a), d),
+            get_vec3_fn=lambda n, a, d=(0.0, 0.0, 0.0): g_vecs.get((n, a), d),
+            eval_static_fn=lambda n, a, d=(0.0, 0.0, 0.0): (False, d),
+            shader_name='TestLayerRgba',
+        )
+        self.assertIsNotNone(res)
+        prog = res['prog']
+        # Build input overrides from compiled param_vals
+        ov = {pd.name: res['param_vals'][pd.slot] for pd in prog.params}
+        ev = osl_vm.eval_program_cpu(prog, ov)
+        # mix(c1, c1*c2, 0.5) = c1 * 0.75 -> (0.6, 0.3, 0.15)
+        self.assertAlmostEqual(ev['emit'][0], 0.6, places=4)
+        self.assertAlmostEqual(ev['emit'][1], 0.3, places=4)
+        self.assertAlmostEqual(ev['emit'][2], 0.15, places=4)
+
+        for sh in ('aiMatte', 'aiFlat', 'aiToon', 'aiCarPaint', 'aiStandardHair', 'aiWireframe', 'aiShadowMatte'):
+            self.assertIn(sh, osl_scene_extract._ARNOLD_CHAN_TABLE)
+
+        # Constant reader used by force_white_params must survive fast_patch_osl_chain!
+        self.assertEqual(
+            osl_scene_extract._eval_compiled_reader(('const', None, False, False, (1.0, 1.0, 1.0))),
+            (1.0, 1.0, 1.0),
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

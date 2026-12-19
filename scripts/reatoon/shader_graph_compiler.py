@@ -844,6 +844,66 @@ def compile_maya_graph_to_vm(
             t = b.op_clamp(b.op_div(b.op_sub(inp, imin), b.op_sub(imax, imin)), b.const_f(0.0), b.const_f(1.0))
             res = b.op_mix(omin, omax, t)
 
+        # --- Arnold aiLayerRgba (8-layer RGBA composite for color/texture stacks) ---
+        elif nt == 'aiLayerRgba':
+            acc = None
+            for li in range(1, 9):
+                en_v = get_float_fn(node, f'enable{li}', 1.0 if li == 1 else 0.0)
+                if en_v < 0.5:
+                    continue
+                col_i = _read_plug(node, f'input{li}', (0.0, 0.0, 0.0), False, depth + 1)
+                if acc is None:
+                    acc = col_i
+                    continue
+                mix_i = b.op_clamp(_read_plug(node, f'mix{li}', (1.0, 1.0, 1.0), True, depth + 1), b.const_f(0.0), b.const_f(1.0))
+                op_i = int(round(get_float_fn(node, f'operation{li}', 0.0)))
+                # Arnold aiLayerRgba operation enum: 0=overwrite, 4=darken/min, 5=multiply, 8=lighten/max, 9=screen, 10=plus/add, 12=minus
+                if op_i == 5:  # multiply
+                    blended = b.op_mul(acc, col_i)
+                elif op_i in (10, 11):  # plus / add
+                    blended = b.op_add(acc, col_i)
+                elif op_i == 12:  # minus / subtract
+                    blended = b.op_max(b.op_sub(acc, col_i), b.const_f(0.0))
+                elif op_i == 4:  # darken / min
+                    blended = b.op_min(acc, col_i)
+                elif op_i == 8:  # lighten / max
+                    blended = b.op_max(acc, col_i)
+                elif op_i == 9:  # screen: 1 - (1 - a)*(1 - b)
+                    blended = b.op_sub(b.const_f(1.0), b.op_mul(b.op_sub(b.const_f(1.0), acc), b.op_sub(b.const_f(1.0), col_i)))
+                else:  # overwrite / over
+                    blended = col_i
+                acc = b.op_mix(acc, blended, mix_i)
+            res = _apply_swizzle(acc if acc is not None else b.const_v(default_rgb), out_attr)
+
+        # --- Maya 3D planar projection node (`projection` + `place3dTexture.worldInverseMatrix`) ---
+        elif nt == 'projection':
+            img_n, img_a, _ = src_plug_fn(node, 'image')
+            p3d_n, _, _ = src_plug_fn(node, 'placementMatrix')
+            if img_n and node_type_fn(img_n) in ('file', 'aiImage') and p3d_n and cmds is not None:
+                try:
+                    mat16 = cmds.getAttr(f'{p3d_n}.worldInverseMatrix[0]')
+                except Exception:
+                    mat16 = None
+                if mat16 and len(mat16) >= 16:
+                    # Maya row-vector p * M -> local (lx, ly, lz); planar UV = (lx * 0.5 + 0.5, ly * 0.5 + 0.5)
+                    p_op = osl_vm.GLOBAL_IDS['P']
+                    px, py, pz = b.op_comp(p_op, 0), b.op_comp(p_op, 1), b.op_comp(p_op, 2)
+                    lx = b.op_add(b.op_add(b.op_add(
+                        b.op_mul(px, b.const_f(mat16[0])),
+                        b.op_mul(py, b.const_f(mat16[4]))),
+                        b.op_mul(pz, b.const_f(mat16[8]))),
+                        b.const_f(mat16[12]))
+                    ly = b.op_add(b.op_add(b.op_add(
+                        b.op_mul(px, b.const_f(mat16[1])),
+                        b.op_mul(py, b.const_f(mat16[5]))),
+                        b.op_mul(pz, b.const_f(mat16[9]))),
+                        b.const_f(mat16[13]))
+                    u_p = b.op_add(b.op_mul(lx, b.const_f(0.5)), b.const_f(0.5))
+                    v_p = b.op_add(b.op_mul(ly, b.const_f(0.5)), b.const_f(0.5))
+                    res = _compile_tex_at_uv(img_n, out_attr or img_a, u_p, v_p)
+            if res is None:
+                res = _read_plug(node, 'image', default_rgb, False, depth + 1)
+
         # --- Generic fallback: try static eval or pass through primary input ---
         if res is None:
             ok_st, val3 = eval_static_fn(node, out_attr or 'outColor', default_rgb)

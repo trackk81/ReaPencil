@@ -58,8 +58,39 @@ def set_language(value):
                 for i in range(widget.count()):widget.setItemText(i,tr(widget.itemText(i)))
                 widget.blockSignals(False)
             widget.setToolTip(tr(widget.toolTip()))
-    from maya import mel
-    mel.eval('refreshEditorTemplates;')
+    # Refresh dockable panels & Maya-cmds windows so all ReaPencil UI switches language immediately.
+    try:
+        from . import post_process
+        post_process.refresh_language()
+    except Exception:
+        pass
+    try:
+        from . import brush_studio
+        brush_studio.refresh_language()
+    except Exception:
+        pass
+    try:
+        from . import preview_settings
+        if cmds.window(preview_settings.WINDOW, exists=True):
+            preview_settings.show()
+    except Exception:
+        pass
+    try:
+        if cmds.window(ui.WINDOW, exists=True):
+            ui.show_advanced()
+    except Exception:
+        pass
+    try:
+        if cmds.window('reaPencilSettings', exists=True):
+            from maya import utils
+            utils.executeDeferred(show_settings)
+    except Exception:
+        pass
+    try:
+        from maya import mel
+        mel.eval('refreshEditorTemplates;')
+    except Exception:
+        pass
 
 def show_settings():
     from maya import cmds

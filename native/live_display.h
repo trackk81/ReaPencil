@@ -10,6 +10,8 @@
 namespace live {
 struct Display {
     LiveInk gpuInk;
+    LiveOutline gpuOutline;
+    bool lastHasOutline=false;
     ID3D12CommandQueue* queue;
     ComPtr<ID3D12Device> dev;
     ComPtr<ID3D12CommandQueue> presentQueue;
@@ -129,8 +131,30 @@ struct Display {
         auto loc=heap->GetCPUDescriptorHandleForHeapStart();
         loc.ptr+=5*stride;
         dev->CreateShaderResourceView(viewLutBuf.Get(),&srv,loc);
-        loc.ptr+=6*stride;
+        loc.ptr+=7*stride;
         dev->CreateShaderResourceView(viewLutBuf.Get(),&srv,loc);
+    }
+    void bindOutlineAccumSrv(UINT rw,UINT rh){
+        ID3D12Resource* res=gpuOutline.accumBuf?gpuOutline.accumBuf.Get():viewLutBuf.Get();
+        if(!res)return;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;
+        srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if(gpuOutline.accumBuf){
+            srv.Format=DXGI_FORMAT_UNKNOWN;
+            srv.Buffer.NumElements=std::max(1u,rw*rh);
+            srv.Buffer.StructureByteStride=16u;
+        }else{
+            srv.Format=DXGI_FORMAT_UNKNOWN;
+            srv.Buffer.NumElements=1u;
+            srv.Buffer.StructureByteStride=16u;
+        }
+        auto stride=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        auto loc=heap->GetCPUDescriptorHandleForHeapStart();
+        loc.ptr+=6*stride;
+        dev->CreateShaderResourceView(res,&srv,loc);
+        loc.ptr+=7*stride;
+        dev->CreateShaderResourceView(res,&srv,loc);
     }
     void setViewLut(const ViewLut& lut){
         const UINT texels=(lut.enabled&&lut.size>=2u)?(lut.size*lut.size*lut.size):0u;
@@ -156,6 +180,7 @@ struct Display {
         queue=(ID3D12CommandQueue*)e.viewerQueue();
         check(queue->GetDevice(IID_PPV_ARGS(&dev)));
         gpuInk.init(dev.Get(),w,h);
+        gpuOutline.init(dev.Get(),w,h);
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
         qd.Priority=D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
@@ -196,9 +221,9 @@ struct Display {
         check(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&fgFinAlloc)));
         check(dev->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,fgFinAlloc.Get(),nullptr,IID_PPV_ARGS(&fgFinCmd)));
         check(fgFinCmd->Close());
-        D3D12_DESCRIPTOR_HEAP_DESC hd={D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,12,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+        D3D12_DESCRIPTOR_HEAP_DESC hd={D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,14,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
         check(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&heap)));
-        D3D12_DESCRIPTOR_RANGE ranges[]={{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,0,0,0},{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,0,0,1},{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,2,4,0,4}};
+        D3D12_DESCRIPTOR_RANGE ranges[]={{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,0,0,0},{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,0,0,1},{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,4,0,4}};
         D3D12_ROOT_PARAMETER p[3]{};
         p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;p[0].DescriptorTable={3,ranges};
         p[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;p[1].Constants={0,0,61};
@@ -214,6 +239,7 @@ struct Display {
             ByteAddressBuffer pencil:register(t3);
             Buffer<float> imager:register(t4);
             Buffer<float4> viewLut:register(t5);
+            StructuredBuffer<float4> outlineAccum:register(t6);
             float3 applyViewLut(float3 c){
                 float4 hdr=viewLut[0];
                 float N=hdr.y;
@@ -259,6 +285,11 @@ struct Display {
                 uint2 p=min(uint2(saturate(uv)*float2(w,h)),uint2(w-1,h-1));
                 uint packed=pencil.Load(4*((h-1-p.y)*w+p.x));
                 return float4(packed&255,(packed>>8)&255,(packed>>16)&255,packed>>24)/255.;
+            }
+            float4 sampleOutline(float2 uv){
+                uint w,h;dst.GetDimensions(w,h);
+                uint2 p=min(uint2(saturate(uv)*float2(w,h)),uint2(w-1,h-1));
+                return outlineAccum[(h-1-p.y)*w+p.x];
             }
             float3 composite(float3 c,float2 uv){
                 float4 layer=samplePencil(uv);
@@ -337,10 +368,17 @@ struct Display {
             }
             float3 process(float2 uv,float2 pixel){
                 float3 c=sampleScene(uv);
-                if(P(0)<.5)return c;
+                if(P(0)<.5){
+                    if((extraFlags&4u)!=0u){
+                        float4 ol=sampleOutline(uv);
+                        if(ol.a>1e-4)c=c*(1.0-ol.a)+ol.rgb;
+                    }
+                    return c;
+                }
                 float2 d=uv*2-1;
                 if(P(32)>0){
-                    float2 shift=d*dot(d,d)*pixel*P(32);
+                    float2 dc=uv-0.5;
+                    float2 shift=dc*dot(dc,dc)*(P(32)*0.032);
                     c.r=sampleScene(uv+shift).r;c.b=sampleScene(uv-shift).b;
                 }
                 if(P(33)>0){
@@ -378,6 +416,10 @@ struct Display {
                     c+=glow*RGB(6)*P(4)/24;
                 }
                 if(P(9)>.5)c=grade(c);
+                if((extraFlags&4u)!=0u){
+                    float4 ol=sampleOutline(uv);
+                    if(ol.a>1e-4)c=c*(1.0-ol.a)+ol.rgb;
+                }
                 if(P(25)>.5){
                     d.x/=lerp(max(pixel.x/pixel.y,.1),1,saturate(P(28)));
                     c=lerp(c,RGB(29),P(26)*smoothstep(1.35-max(P(27),.05)*1.15,1.35,length(d)));
@@ -453,9 +495,10 @@ struct Display {
         auto inc=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         location.ptr+=4*inc;
         dev->CreateShaderResourceView(imager.Get(),&srv,location);
-        location.ptr+=6*inc;
+        location.ptr+=7*inc;
         dev->CreateShaderResourceView(imager.Get(),&srv,location);
         ensureViewLutBuffer(kViewLutDefaultSize*kViewLutDefaultSize*kViewLutDefaultSize);
+        bindOutlineAccumSrv(w,h);
         D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
         pd.pRootSignature=root.Get();pd.CS={blob->GetBufferPointer(),blob->GetBufferSize()};
         check(dev->CreateComputePipelineState(&pd,IID_PPV_ARGS(&pso)));
@@ -843,7 +886,7 @@ struct Display {
                 check(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&offFocused)));
             }
             auto slot=heap->GetCPUDescriptorHandleForHeapStart();
-            slot.ptr+=6*stride;
+            slot.ptr+=7*stride;
             dev->CreateUnorderedAccessView(offTarget.Get(),nullptr,nullptr,slot);
             slot.ptr+=stride;
             dev->CreateShaderResourceView(offFocused.Get(),nullptr,slot);
@@ -855,6 +898,8 @@ struct Display {
         dev->CreateUnorderedAccessView(blur?offFocused.Get():offTarget.Get(),nullptr,nullptr,heap->GetCPUDescriptorHandleForHeapStart());
         LiveInk* activeInk=customInk?customInk:&gpuInk;
         const bool preview=lines&&!hasInk&&activeInk&&activeInk->draw(cmd.Get(),e,camera);
+        const bool hasOutline=shading&&gpuOutline.draw(cmd.Get(),dev.Get(),e,camera,rw,rh,time);
+        bindOutlineAccumSrv(rw,rh);
         cmd->SetPipelineState(pso.Get());
         ID3D12DescriptorHeap* heaps[]={heap.Get()};
         cmd->SetDescriptorHeaps(1,heaps);
@@ -872,13 +917,13 @@ struct Display {
         cmd->SetComputeRoot32BitConstants(1,3,lens,1);
         cmd->SetComputeRoot32BitConstants(1,48,localParams,4);
         cmd->SetComputeRoot32BitConstants(1,8,view,52);
-        const UINT extraFlags=(shading?0u:1u)|((!shading&&transparentBg)?2u:0u);
+        const UINT extraFlags=(shading?0u:1u)|((!shading&&transparentBg)?2u:0u)|(hasOutline?4u:0u);
         cmd->SetComputeRoot32BitConstant(1,extraFlags,60);
         cmd->Dispatch((rw+7)/8,(rh+7)/8,1);
         if(blur){
             transition(offFocused.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             auto gpu=heap->GetGPUDescriptorHandleForHeapStart();
-            gpu.ptr+=6*stride;
+            gpu.ptr+=7*stride;
             cmd->SetComputeRootDescriptorTable(0,gpu);
             cmd->SetComputeRoot32BitConstant(1,flags|0x20000000u,0);
             cmd->Dispatch((rw+7)/8,(rh+7)/8,1);
@@ -897,10 +942,10 @@ struct Display {
         queue->ExecuteCommandLists(1,list);
         e.waitInteropDx12Done();
 
-        // Restore descriptor slots 7 & 8 if live viewer uses `focused` later.
+        // Restore descriptor slots 8 & 9 if live viewer uses `focused` later.
         if(focused){
             auto slot=heap->GetCPUDescriptorHandleForHeapStart();
-            slot.ptr+=7*stride;
+            slot.ptr+=8*stride;
             dev->CreateShaderResourceView(focused.Get(),nullptr,slot);
             slot.ptr+=stride;
             dev->CreateShaderResourceView(focused.Get(),nullptr,slot);
@@ -990,7 +1035,7 @@ struct Display {
         const bool blur=shading&&params[47]>0;
         if(blur){
             auto slot=heap->GetCPUDescriptorHandleForHeapStart();
-            slot.ptr+=6*stride;
+            slot.ptr+=7*stride;
             if(!focused){
                 auto rd=target->GetDesc();
                 rd.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -1002,15 +1047,17 @@ struct Display {
                 dev->CreateShaderResourceView(focused.Get(),nullptr,slot);
             }
             slot=heap->GetCPUDescriptorHandleForHeapStart();
-            slot.ptr+=6*stride;
+            slot.ptr+=7*stride;
             dev->CreateUnorderedAccessView(dstTarget,nullptr,nullptr,slot);
             slot=heap->GetCPUDescriptorHandleForHeapStart();
-            slot.ptr+=9*stride;
+            slot.ptr+=10*stride;
             dev->CreateShaderResourceView(bound[2]?bound[2]:bound[0],nullptr,slot);
         }
         dev->CreateUnorderedAccessView(blur?focused.Get():dstTarget,nullptr,nullptr,heap->GetCPUDescriptorHandleForHeapStart());
         const bool preview=reuseInk?(lines&&!hasInk&&lastPreview):(lines&&!hasInk&&gpuInk.draw(cmd.Get(),e,camera));
-        if(!reuseInk){lastHasInk=hasInk;lastPreview=preview;}
+        const bool hasOutline=reuseInk?(shading&&lastHasOutline):(shading&&gpuOutline.draw(cmd.Get(),dev.Get(),e,camera,w,h,time));
+        if(!reuseInk){lastHasInk=hasInk;lastPreview=preview;lastHasOutline=hasOutline;}
+        bindOutlineAccumSrv(w,h);
         cmd->SetPipelineState(pso.Get());
         ID3D12DescriptorHeap* heaps[]={heap.Get()};
         cmd->SetDescriptorHeaps(1,heaps);
@@ -1029,7 +1076,7 @@ struct Display {
         cmd->SetComputeRoot32BitConstants(1,3,lens,1);
         cmd->SetComputeRoot32BitConstants(1,48,params,4);
         cmd->SetComputeRoot32BitConstants(1,8,view,52);
-        const UINT extraFlags=shading?0u:1u;
+        const UINT extraFlags=(shading?0u:1u)|(hasOutline?4u:0u);
         cmd->SetComputeRoot32BitConstant(1,extraFlags,60);
         cmd->Dispatch((w+7)/8,(h+7)/8,1);
         if(blur){
@@ -1037,7 +1084,7 @@ struct Display {
             // same focused HDR image, never the sharp original RGB channels.
             transition(focused.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             auto gpu=heap->GetGPUDescriptorHandleForHeapStart();
-            gpu.ptr+=6*stride;
+            gpu.ptr+=7*stride;
             cmd->SetComputeRootDescriptorTable(0,gpu);
             cmd->SetComputeRoot32BitConstant(1,flags|0x20000000u|hdrFlag,0);
             cmd->Dispatch((w+7)/8,(h+7)/8,1);

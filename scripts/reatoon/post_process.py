@@ -34,6 +34,46 @@ TONE_MAP_MODES = (
     (3, 'Filmic (Uncharted 2)', 'Filmic (Uncharted 2)'),
 )
 
+_OUTLINE_SET_FIELD_MAP = (
+    ('outline_scope', 'scope'),
+    ('outline_width', 'width'),
+    ('outline_offset', 'offset'),
+    ('outline_opacity', 'opacity'),
+    ('outline_spacing', 'spacing'),
+    ('outline_wobble', 'wobble'),
+    ('outline_breaks', 'breaks'),
+    ('outline_passes', 'passes'),
+    ('outline_seed', 'seed'),
+    ('outline_boil', 'boil'),
+    ('outline_color', 'color'),
+    ('outline_distance_scale', 'distance_scale'),
+    ('outline_ref_distance', 'ref_distance'),
+    ('outline_targets', 'targets'),
+)
+
+
+def default_outline_set(name='Outline Set 1'):
+    """Return a fresh Brush Outline Set configuration dict."""
+    return {
+        'name': str(name or 'Outline Set 1').strip() or 'Outline Set 1',
+        'enabled': True,
+        'scope': 0,       # 0 = selected target objects/sets only, 1 = all visible scene objects
+        'width': 1.45,
+        'offset': 2.0,
+        'opacity': 0.92,
+        'spacing': 2.8,
+        'wobble': 1.2,
+        'breaks': 0.28,
+        'passes': 2,      # 1..5 strokes
+        'seed': 17,       # 0..999
+        'boil': 0,        # 0=Still, 1=On ones, 2=On twos, 3=On threes
+        'color': [0.012, 0.009, 0.021],
+        'distance_scale': False,  # True = shrink offset/width/spacing/wobble proportionally with camera distance
+        'ref_distance': 10.0,     # Camera distance where 1.0x px size applies
+        'targets': [],    # list of Maya DAG paths / objectSets / transforms
+    }
+
+
 DEFAULT_SETTINGS = {
     'version': SCHEMA_VERSION,
     'enabled': False,
@@ -75,9 +115,9 @@ DEFAULT_SETTINGS = {
     'fog_height_falloff': 0.0,
     'fog_color': [0.62, 0.76, 0.94],
     'fog_affect_background': 0.0,
-    # Brush Studio Outer Ink Outline (GPU JFA Screen-Space Silhouette Ink with Per-Object Targeting)
+    # Brush Studio Outer Ink Outline (GPU JFA Screen-Space Silhouette Ink with Multi-Set Per-Object Targeting)
     'outline_enabled': False,
-    'outline_scope': 0,       # 0 = selected target objects only, 1 = all visible scene objects
+    'outline_scope': 0,       # mirrored from active outline set for legacy compat
     'outline_width': 1.45,
     'outline_offset': 2.0,
     'outline_opacity': 0.92,
@@ -88,7 +128,11 @@ DEFAULT_SETTINGS = {
     'outline_seed': 17,       # 0..999
     'outline_boil': 0,        # 0=Still, 1=On ones, 2=On twos, 3=On threes
     'outline_color': [0.012, 0.009, 0.021],
+    'outline_distance_scale': False,
+    'outline_ref_distance': 10.0,
     'outline_targets': [],    # list of Maya DAG paths / objectSets / transforms
+    'outline_sets': [default_outline_set('Outline Set 1')],
+    'outline_active_set': 0,
 }
 
 OUTLINE_STYLE_PRESETS = {
@@ -436,11 +480,49 @@ def compute_focus_distance_along_camera(cam_pos, cam_fwd, target_pos, cam_world_
     return max(dist_w / ws, 0.05)
 
 
+def normalize_outline_set(raw=None, fallback_name='Outline Set 1'):
+    """Return a validated, complete single Brush Outline Set dict."""
+    src = raw if isinstance(raw, dict) else {}
+    d = default_outline_set(fallback_name)
+    name = str(src.get('name', d['name']) or '').strip() or d['name']
+    raw_targets = src.get('targets') or []
+    clean_targets = list(dict.fromkeys(str(x).strip() for x in raw_targets if str(x).strip()))
+    return {
+        'name': name,
+        'enabled': bool(src.get('enabled', d['enabled'])),
+        'scope': 1 if int(round(_clamp(src.get('scope', d['scope']), 0, 1, d['scope']))) else 0,
+        'width': _clamp(src.get('width', d['width']), 0.0, 12.0, d['width']),
+        'offset': _clamp(src.get('offset', d['offset']), 0.0, 32.0, d['offset']),
+        'opacity': _clamp(src.get('opacity', d['opacity']), 0.0, 1.0, d['opacity']),
+        'spacing': _clamp(src.get('spacing', d['spacing']), 0.0, 12.0, d['spacing']),
+        'wobble': _clamp(src.get('wobble', d['wobble']), 0.0, 12.0, d['wobble']),
+        'breaks': _clamp(src.get('breaks', d['breaks']), 0.0, 1.0, d['breaks']),
+        'passes': int(round(_clamp(src.get('passes', d['passes']), 1, 5, d['passes']))),
+        'seed': int(round(_clamp(src.get('seed', d['seed']), 0, 999, d['seed']))),
+        'boil': int(round(_clamp(src.get('boil', d['boil']), 0, 3, d['boil']))),
+        'color': _clamp_rgb(src.get('color', d['color']), 0.0, 4.0, d['color']),
+        'distance_scale': bool(src.get('distance_scale', d['distance_scale'])),
+        'ref_distance': _clamp(src.get('ref_distance', d['ref_distance']), 0.5, 10000.0, d['ref_distance']),
+        'targets': clean_targets,
+    }
+
+
+def next_outline_set_name(sets, base='Outline Set'):
+    """Generate the next unique Outline Set name (e.g. 'Outline Set 2')."""
+    used = {str(s.get('name', '')).strip().lower() for s in (sets or [])}
+    idx = 1
+    while True:
+        cand = f'{base} {idx}'
+        if cand.lower() not in used:
+            return cand
+        idx += 1
+
+
 def normalize_settings(raw=None):
     """Return a validated, complete Post-Processing config dict."""
     src = raw if isinstance(raw, dict) else {}
     d = DEFAULT_SETTINGS
-    return {
+    out = {
         'version': SCHEMA_VERSION,
         'enabled': bool(src.get('enabled', d['enabled'])),
         'bloom_enabled': bool(src.get('bloom_enabled', d['bloom_enabled'])),
@@ -488,8 +570,29 @@ def normalize_settings(raw=None):
         'outline_seed': int(round(_clamp(src.get('outline_seed', d['outline_seed']), 0, 999, d['outline_seed']))),
         'outline_boil': int(round(_clamp(src.get('outline_boil', d['outline_boil']), 0, 3, d['outline_boil']))),
         'outline_color': _clamp_rgb(src.get('outline_color', d['outline_color']), 0.0, 4.0, d['outline_color']),
-        'outline_targets': [str(x).strip() for x in (src.get('outline_targets') or []) if str(x).strip()],
+        'outline_distance_scale': bool(src.get('outline_distance_scale', d['outline_distance_scale'])),
+        'outline_ref_distance': _clamp(src.get('outline_ref_distance', d['outline_ref_distance']), 0.5, 10000.0, d['outline_ref_distance']),
+        'outline_targets': list(dict.fromkeys(str(x).strip() for x in (src.get('outline_targets') or []) if str(x).strip())),
     }
+    raw_sets = src.get('outline_sets')
+    if isinstance(raw_sets, list):
+        ol_sets = [normalize_outline_set(item, f'Outline Set {i + 1}') for i, item in enumerate(raw_sets[:64])]
+    else:
+        # Seamless auto-migration from legacy single-set flat outline_* fields
+        legacy = {'name': 'Outline Set 1', 'enabled': True}
+        for flat_k, set_k in _OUTLINE_SET_FIELD_MAP:
+            v = out[flat_k]
+            legacy[set_k] = list(v) if isinstance(v, list) else v
+        ol_sets = [normalize_outline_set(legacy, 'Outline Set 1')]
+    active_idx = int(round(_clamp(src.get('outline_active_set', 0), 0, max(0, len(ol_sets) - 1), 0))) if ol_sets else 0
+    out['outline_sets'] = ol_sets
+    out['outline_active_set'] = active_idx
+    if ol_sets:
+        act = ol_sets[active_idx]
+        for flat_k, set_k in _OUTLINE_SET_FIELD_MAP:
+            v = act[set_k]
+            out[flat_k] = list(v) if isinstance(v, list) else v
+    return out
 
 
 def resolve_outline_target_shapes(targets):
@@ -597,8 +700,70 @@ def get_settings():
     return normalize_settings(_current_settings)
 
 
+def compute_outline_set_camera_distance(targets=None):
+    """Measure the active viewport camera's linear distance to the given outline targets (or selection/COI)."""
+    cam_xform, cam_shape = get_active_viewport_camera()
+    if not cam_xform or not cam_shape:
+        return None
+    try:
+        cmds = _maya_cmds()
+        if cmds.getAttr(f'{cam_shape}.orthographic'):
+            ow = float(cmds.getAttr(f'{cam_shape}.orthographicWidth'))
+            return round(max(0.5, min(10000.0, ow)), 2)
+        cam_pos = cmds.xform(cam_xform, query=True, worldSpace=True, translation=True)
+        cam_mat = cmds.xform(cam_xform, query=True, worldSpace=True, matrix=True)
+        cam_fwd = (-float(cam_mat[8]), -float(cam_mat[9]), -float(cam_mat[10]))
+        shapes = resolve_outline_target_shapes(targets) if targets else []
+        if shapes:
+            bb = cmds.exactWorldBoundingBox(shapes)
+            tgt = ((bb[0] + bb[3]) * 0.5, (bb[1] + bb[4]) * 0.5, (bb[2] + bb[5]) * 0.5)
+        else:
+            sel = cmds.ls(selection=True, long=True) or []
+            if sel:
+                bb = cmds.exactWorldBoundingBox(sel)
+                tgt = ((bb[0] + bb[3]) * 0.5, (bb[1] + bb[4]) * 0.5, (bb[2] + bb[5]) * 0.5)
+            else:
+                tgt = cmds.camera(cam_shape, query=True, worldCenterOfInterest=True)
+        dist = compute_focus_distance_along_camera(cam_pos, cam_fwd, tgt, 1.0)
+        return round(max(0.5, min(10000.0, float(dist))), 2)
+    except Exception:
+        return None
+
+
+def pack_outline_sets(cfg=None, resolve_shapes=True):
+    """Pack all Brush Outline Sets into the 16-float-per-set C ABI + target group lists."""
+    c = normalize_settings(cfg if cfg is not None else _current_settings)
+    sets = c.get('outline_sets') or []
+    floats = []
+    groups = []
+    for s in sets:
+        floats.extend([
+            1.0 if s['enabled'] else 0.0,
+            1.0 if s['scope'] else 0.0,
+            float(s['width']),
+            float(s['offset']),
+            float(s['opacity']),
+            float(s['spacing']),
+            float(s['wobble']),
+            float(s['breaks']),
+            float(s['passes']),
+            float(s['seed']),
+            float(s['boil']),
+            float(s['color'][0]),
+            float(s['color'][1]),
+            float(s['color'][2]),
+            1.0 if s.get('distance_scale') else 0.0,
+            float(s.get('ref_distance', 10.0)),
+        ])
+        if resolve_shapes:
+            groups.append(resolve_outline_target_shapes(s.get('targets', ())))
+        else:
+            groups.append(list(s.get('targets', ())))
+    return len(sets), floats, groups
+
+
 def push_to_gpu(cfg=None):
-    """Push post-processing parameters and outer outline targets immediately to the native C++ OpenGL pipeline."""
+    """Push post-processing parameters and multi-set outer outline definitions to C++ OpenGL."""
     global _current_settings
     if cfg is not None:
         _current_settings = normalize_settings(cfg)
@@ -607,6 +772,11 @@ def push_to_gpu(cfg=None):
         from . import toon_viewport
         lib = toon_viewport._library
         if lib is not None and hasattr(lib, 'rp_toon_set_post_process'):
+            if hasattr(lib, 'rp_toon_set_outline_sets'):
+                count, ol_floats, groups = pack_outline_sets(_current_settings, resolve_shapes=True)
+                ol_arr = (ctypes.c_float * len(ol_floats))(*ol_floats) if ol_floats else None
+                joined_groups = '\x1e'.join('\n'.join(g) for g in groups).encode('utf-8')
+                lib.rp_toon_set_outline_sets(count, ol_arr, joined_groups)
             if hasattr(lib, 'rp_toon_set_outline_targets'):
                 shapes = resolve_outline_target_shapes(_current_settings.get('outline_targets', ()))
                 joined = '\n'.join(shapes).encode('utf-8')
@@ -2977,9 +3147,10 @@ def _build_post_process_widget(parent=None):
             self._content_lay.addWidget(card)
 
         # --- Section 4: Brush Studio Outer Ink Outline (Real-Time GPU Post-Process + Per-Object Targeting) ---
+        # --- Section 4: Brush Studio Outer Ink Outline (Multi-Set Per-Object Silhouette Ink) ---
         def _build_brush_outline_section(self):
             card = _CollapsibleCard(
-                _lbl('4. Brush Outer Outline (Per-Object Silhouette Ink)', '4. 바깥 외곽선 — Brush Outline (특정 오브젝트 지정)'),
+                _lbl('4. Brush Outer Outline (Per-Set Silhouette Ink)', '4. 바깥 외곽선 — Brush Outline (세트별 오브젝트 분리)'),
                 collapsed=False,
             )
             self._outline_card = card
@@ -2993,6 +3164,76 @@ def _build_post_process_widget(parent=None):
             self._diamond(top_ol, 'outline_enabled')
             bl.addLayout(top_ol)
 
+            # Outline Sets list (separate independent outer outline passes per set!)
+            sets_hdr_row = QtWidgets.QHBoxLayout()
+            sets_hdr_row.setSpacing(6)
+            self._ol_sets_hdr = QtWidgets.QLabel(_lbl('Outline Sets (1)', '아웃라인 세트 (1)'))
+            self._ol_sets_hdr.setStyleSheet('color: #D0D7E2; font-weight: bold;')
+            sets_hint = QtWidgets.QLabel(_lbl('Double-click · Rename', '더블클릭 · 이름 변경'))
+            sets_hint.setStyleSheet('color: #7D8798; font-size: 11px;')
+            sets_hdr_row.addWidget(self._ol_sets_hdr)
+            sets_hdr_row.addStretch(1)
+            sets_hdr_row.addWidget(sets_hint)
+            bl.addLayout(sets_hdr_row)
+
+            self._ol_set_list = QtWidgets.QListWidget()
+            self._ol_set_list.setObjectName('rpOutlineSetList')
+            self._ol_set_list.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+            self._ol_set_list.setEditTriggers(
+                QtWidgets.QAbstractItemView.DoubleClicked | QtWidgets.QAbstractItemView.EditKeyPressed
+            )
+            self._ol_set_list.setMinimumHeight(68)
+            self._ol_set_list.setMaximumHeight(110)
+            self._ol_set_list.setToolTip(_lbl(
+                'Each Outline Set renders an independent outer outline pass.\n'
+                'Put separate objects in separate sets so their outlines do not merge.',
+                '각 아웃라인 세트는 독립된 외곽선 패스로 렌더링됩니다.\n'
+                '서로 다른 오브젝트를 별도 세트로 나누면 외곽선이 합쳐지지 않고 각각 그려집니다.',
+            ))
+            self._ol_set_list.setStyleSheet(
+                'QListWidget { background: #191C22; border: 1px solid #353B46; border-radius: 4px; padding: 2px; }'
+                'QListWidget::item { padding: 3px 6px; border-radius: 2px; }'
+                'QListWidget::item:selected { background: #2D5A88; color: #FFFFFF; }'
+            )
+            self._ol_set_list.currentRowChanged.connect(self._on_outline_set_selected)
+            self._ol_set_list.itemChanged.connect(self._on_outline_set_item_changed)
+            bl.addWidget(self._ol_set_list)
+
+            sbtn_row = QtWidgets.QHBoxLayout()
+            sbtn_row.setSpacing(4)
+            b_add_set = QtWidgets.QPushButton(_lbl('+ Add Set', '+ 세트 추가'))
+            b_add_set.setObjectName('rpAccentBtn')
+            b_add_set.setToolTip(_lbl('Create a new independent Outline Set', '새 독립 아웃라인 세트 추가'))
+            b_add_set.clicked.connect(self._on_outline_set_add)
+            b_dup_set = QtWidgets.QPushButton(_lbl('Duplicate', '복제'))
+            b_dup_set.setToolTip(_lbl('Duplicate selected set style into a new empty set', '선택 세트의 선 스타일을 복사해 새 세트 만들기'))
+            b_dup_set.clicked.connect(self._on_outline_set_duplicate)
+            b_up_set = QtWidgets.QPushButton('↑')
+            b_up_set.setFixedWidth(28)
+            b_up_set.setToolTip(_lbl('Move set up (higher draw priority)', '위로 이동 (그리기 우선순위 높임)'))
+            b_up_set.clicked.connect(lambda: self._on_outline_set_move(-1))
+            b_dn_set = QtWidgets.QPushButton('↓')
+            b_dn_set.setFixedWidth(28)
+            b_dn_set.setToolTip(_lbl('Move set down', '아래로 이동'))
+            b_dn_set.clicked.connect(lambda: self._on_outline_set_move(1))
+            b_del_set = QtWidgets.QPushButton('−')
+            b_del_set.setFixedWidth(28)
+            b_del_set.setToolTip(_lbl('Delete selected Outline Set', '선택한 아웃라인 세트 삭제'))
+            b_del_set.clicked.connect(self._on_outline_set_delete)
+            for w in (b_add_set, b_dup_set, b_up_set, b_dn_set, b_del_set):
+                sbtn_row.addWidget(w)
+            bl.addLayout(sbtn_row)
+
+            # Active-set inspector container
+            self._ol_set_editor = QtWidgets.QWidget()
+            el = QtWidgets.QVBoxLayout(self._ol_set_editor)
+            el.setContentsMargins(0, 4, 0, 0)
+            el.setSpacing(4)
+
+            self._ol_active_set_lbl = QtWidgets.QLabel(_lbl('Set Settings: Outline Set 1', '세트 설정: Outline Set 1'))
+            self._ol_active_set_lbl.setStyleSheet('color: #8FC0FF; font-weight: bold; padding-top: 2px;')
+            el.addWidget(self._ol_active_set_lbl)
+
             # Scope selector + Target object / Brush Studio set list
             scope_row = QtWidgets.QHBoxLayout()
             scope_row.setSpacing(6)
@@ -3004,7 +3245,7 @@ def _build_post_process_widget(parent=None):
             self._ol_scope_combo.currentIndexChanged.connect(self._on_outline_scope_changed)
             scope_row.addWidget(sc_lbl)
             scope_row.addWidget(self._ol_scope_combo, 1)
-            bl.addLayout(scope_row)
+            el.addLayout(scope_row)
 
             self._ol_target_box = QtWidgets.QWidget()
             tl = QtWidgets.QVBoxLayout(self._ol_target_box)
@@ -3013,8 +3254,8 @@ def _build_post_process_widget(parent=None):
             self._ol_target_list = QtWidgets.QListWidget()
             self._ol_target_list.setObjectName('rpOutlineTargetList')
             self._ol_target_list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
-            self._ol_target_list.setMinimumHeight(74)
-            self._ol_target_list.setMaximumHeight(112)
+            self._ol_target_list.setMinimumHeight(64)
+            self._ol_target_list.setMaximumHeight(104)
             self._ol_target_list.setStyleSheet(
                 'QListWidget { background: #191C22; border: 1px solid #353B46; border-radius: 4px; padding: 2px; }'
                 'QListWidget::item { padding: 2px 6px; border-radius: 2px; }'
@@ -3042,7 +3283,7 @@ def _build_post_process_widget(parent=None):
             for w in (b_add, b_bs, b_sel, b_rem, b_clr):
                 tbtn_row.addWidget(w)
             tl.addLayout(tbtn_row)
-            bl.addWidget(self._ol_target_box)
+            el.addWidget(self._ol_target_box)
 
             # Style presets (Clean / Double / Sketch — exact match to Brush Studio 1.8)
             pr_row = QtWidgets.QHBoxLayout()
@@ -3055,9 +3296,9 @@ def _build_post_process_widget(parent=None):
                 pb = QtWidgets.QPushButton(_lbl(en, ko))
                 pb.clicked.connect(lambda _c=False, k=tag: self._on_outline_preset(k))
                 pr_row.addWidget(pb, 1)
-            bl.addLayout(pr_row)
+            el.addLayout(pr_row)
 
-            # Exact BSOutline parameters
+            # Exact BSOutline parameters (bound to active Outline Set)
             for key, en, ko, lo, hi, flo, fhi, dec, stp in (
                 ('outline_offset', 'Offset (px)', '오프셋 (px)', 0.0, 24.0, 0.0, 32.0, 2, 0.1),
                 ('outline_width', 'Width (px)', '선 굵기 (px)', 0.0, 10.0, 0.0, 12.0, 2, 0.1),
@@ -3069,14 +3310,14 @@ def _build_post_process_widget(parent=None):
             ):
                 row = _FloatSliderRow(_lbl(en, ko), lo, hi, float(_current_settings[key]), flo, fhi, dec, stp)
                 row.valueChanged.connect(
-                    lambda v, com, k=key: self._on_pp_change(k, int(round(v)) if k == 'outline_seed' else float(v), com)
+                    lambda v, com, k=key: self._on_outline_field_change(k, int(round(v)) if k == 'outline_seed' else float(v), com)
                 )
-                bl.addWidget(row)
+                el.addWidget(row)
                 self._sliders[key] = row
 
             ol_sw = _ColorSwatchRow(_lbl('Outline Color', '바깥선 색'), _current_settings['outline_color'])
-            ol_sw.colorChanged.connect(lambda rgb, com: self._on_pp_change('outline_color', rgb, com))
-            bl.addWidget(ol_sw)
+            ol_sw.colorChanged.connect(lambda rgb, com: self._on_outline_field_change('outline_color', rgb, com))
+            el.addWidget(ol_sw)
             self._colors['outline_color'] = ol_sw
 
             # Passes & Boil combos
@@ -3098,8 +3339,46 @@ def _build_post_process_widget(parent=None):
             combo_row.addWidget(self._ol_passes_combo, 1)
             combo_row.addWidget(b_lbl)
             combo_row.addWidget(self._ol_boil_combo, 1)
-            bl.addLayout(combo_row)
+            el.addLayout(combo_row)
 
+            # Per-set Camera Distance Scaling (auto-shrinks offset/width/spacing/wobble when zoomed far out!)
+            self._ol_dist_scale_chk = QtWidgets.QCheckBox(_lbl(
+                'Scale With Camera Distance (Shrink When Far)',
+                '카메라 거리 비례 축소 (멀어지면 선·오프셋 자동 축소)',
+            ))
+            self._ol_dist_scale_chk.setToolTip(_lbl(
+                'Automatically scales outline offset, width, spacing, and wobble inversely with camera distance\n'
+                'so distant objects keep clean proportions without outlines bloating or overlapping neighbors.',
+                '카메라가 멀어질수록 외곽선 오프셋·굵기·간격·떨림을 거리에 반비례해 자동 축소합니다.\n'
+                '원거리에서 외곽선이 두꺼워져 옆 오브젝트와 겹치는 현상을 방지합니다.',
+            ))
+            self._ol_dist_scale_chk.toggled.connect(self._on_outline_dist_scale_toggled)
+            el.addWidget(self._ol_dist_scale_chk)
+
+            self._ol_ref_dist_box = QtWidgets.QWidget()
+            rdl = QtWidgets.QHBoxLayout(self._ol_ref_dist_box)
+            rdl.setContentsMargins(16, 0, 0, 2)
+            rdl.setSpacing(6)
+            self._ol_ref_dist = _FloatSliderRow(
+                _lbl('Ref Distance', '기준 거리'),
+                1.0, 100.0, float(_current_settings['outline_ref_distance']),
+                0.5, 10000.0, 2, 0.5,
+            )
+            self._ol_ref_dist.valueChanged.connect(
+                lambda v, com: self._on_outline_field_change('outline_ref_distance', float(v), com)
+            )
+            self._sliders['outline_ref_distance'] = self._ol_ref_dist
+            b_cur_dist = QtWidgets.QPushButton(_lbl('Set Current', '현재 거리'))
+            b_cur_dist.setToolTip(_lbl(
+                'Set Reference Distance to the current camera distance to this set\'s objects (1.0x scale here).',
+                '현재 카메라에서 이 세트 오브젝트까지의 거리를 기준 거리(1.0배)로 자동 설정합니다.',
+            ))
+            b_cur_dist.clicked.connect(self._on_outline_set_current_distance)
+            rdl.addWidget(self._ol_ref_dist, 1)
+            rdl.addWidget(b_cur_dist)
+            el.addWidget(self._ol_ref_dist_box)
+
+            bl.addWidget(self._ol_set_editor)
             self._content_lay.addWidget(card)
 
         # --- Section 5: Bloom / Glow ---
@@ -3236,6 +3515,85 @@ def _build_post_process_widget(parent=None):
             finally:
                 self._syncing = prev_sync
 
+        def _make_outline_swatch_icon(self, rgb):
+            pix = QtGui.QPixmap(10, 10)
+            pix.fill(QtCore.Qt.transparent)
+            p = QtGui.QPainter(pix)
+            p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            r = int(max(0.0, min(1.0, float(rgb[0]))) * 255)
+            g = int(max(0.0, min(1.0, float(rgb[1]))) * 255)
+            b = int(max(0.0, min(1.0, float(rgb[2]))) * 255)
+            p.setBrush(QtGui.QColor(r, g, b))
+            p.setPen(QtGui.QPen(QtGui.QColor(150, 160, 178), 1))
+            p.drawRoundedRect(1, 1, 8, 8, 2, 2)
+            p.end()
+            return QtGui.QIcon(pix)
+
+        def _sync_outline_widgets(self, c):
+            ol_sets = c.get('outline_sets') or []
+            active_idx = int(c.get('outline_active_set', 0) or 0)
+            if ol_sets:
+                active_idx = max(0, min(active_idx, len(ol_sets) - 1))
+            else:
+                active_idx = -1
+            self._ol_sets_hdr.setText(_lbl(f'Outline Sets ({len(ol_sets)})', f'아웃라인 세트 ({len(ol_sets)})'))
+            self._ol_set_list.clear()
+            for i, oset in enumerate(ol_sets):
+                it = QtWidgets.QListWidgetItem(oset['name'])
+                it.setFlags(
+                    QtCore.Qt.ItemIsEnabled
+                    | QtCore.Qt.ItemIsSelectable
+                    | QtCore.Qt.ItemIsUserCheckable
+                    | QtCore.Qt.ItemIsEditable
+                )
+                it.setCheckState(QtCore.Qt.Checked if oset['enabled'] else QtCore.Qt.Unchecked)
+                it.setIcon(self._make_outline_swatch_icon(oset['color']))
+                if oset['scope']:
+                    tip = _lbl('All Visible Objects', '씬 전체 오브젝트')
+                else:
+                    tlist = oset.get('targets') or []
+                    if tlist:
+                        shorts = [t.rsplit('|', 1)[-1] for t in tlist[:5]]
+                        more = f' (+{len(tlist) - 5})' if len(tlist) > 5 else ''
+                        tip = _lbl(f'{len(tlist)} target(s): ', f'대상 {len(tlist)}개: ') + ', '.join(shorts) + more
+                    else:
+                        tip = _lbl('No targets assigned yet', '지정된 오브젝트 없음')
+                it.setToolTip(tip)
+                self._ol_set_list.addItem(it)
+            if 0 <= active_idx < self._ol_set_list.count():
+                self._ol_set_list.setCurrentRow(active_idx)
+
+            has_active = 0 <= active_idx < len(ol_sets)
+            self._ol_set_editor.setEnabled(has_active)
+            if has_active:
+                act = ol_sets[active_idx]
+                self._ol_active_set_lbl.setText(_lbl(
+                    f"Set Settings: {act['name']}",
+                    f"세트 설정: {act['name']}",
+                ))
+                self._ol_scope_combo.setCurrentIndex(1 if act['scope'] else 0)
+                self._ol_target_box.setVisible(not bool(act['scope']))
+                p_idx = next((i for i, (val, _, _) in enumerate(OUTLINE_PASSES_LABELS) if val == act['passes']), 1)
+                self._ol_passes_combo.setCurrentIndex(p_idx)
+                b_idx = next((i for i, (val, _, _) in enumerate(OUTLINE_BOIL_LABELS) if val == act['boil']), 0)
+                self._ol_boil_combo.setCurrentIndex(b_idx)
+                dist_on = bool(act.get('distance_scale', False))
+                self._ol_dist_scale_chk.setChecked(dist_on)
+                self._ol_ref_dist_box.setVisible(dist_on)
+                ref_d = float(act.get('ref_distance', 10.0))
+                if ref_d > self._ol_ref_dist._max:
+                    self._ol_ref_dist._max = min(10000.0, ref_d * 1.5)
+                self._ol_target_list.clear()
+                for tpath in act.get('targets', ()):
+                    short = tpath.rsplit('|', 1)[-1]
+                    it = QtWidgets.QListWidgetItem(short)
+                    it.setData(QtCore.Qt.UserRole, tpath)
+                    it.setToolTip(tpath)
+                    self._ol_target_list.addItem(it)
+            else:
+                self._ol_active_set_lbl.setText(_lbl('No Outline Set (click + Add Set)', '아웃라인 세트 없음 (+ 세트 추가를 누르세요)'))
+                self._ol_target_list.clear()
+
         def sync_from_state(self, light=False):
             self._syncing = True
             try:
@@ -3251,19 +3609,7 @@ def _build_post_process_widget(parent=None):
                 self._chk_vig.setChecked(bool(c['vignette_enabled']))
                 self._chk_depth_fog.setChecked(bool(c['fog_enabled']))
                 self._chk_outline.setChecked(bool(c['outline_enabled']))
-                self._ol_scope_combo.setCurrentIndex(1 if c['outline_scope'] else 0)
-                self._ol_target_box.setVisible(not bool(c['outline_scope']))
-                p_idx = next((i for i, (val, _, _) in enumerate(OUTLINE_PASSES_LABELS) if val == c['outline_passes']), 1)
-                self._ol_passes_combo.setCurrentIndex(p_idx)
-                b_idx = next((i for i, (val, _, _) in enumerate(OUTLINE_BOIL_LABELS) if val == c['outline_boil']), 0)
-                self._ol_boil_combo.setCurrentIndex(b_idx)
-                self._ol_target_list.clear()
-                for tpath in c.get('outline_targets', ()):
-                    short = tpath.rsplit('|', 1)[-1]
-                    it = QtWidgets.QListWidgetItem(short)
-                    it.setData(QtCore.Qt.UserRole, tpath)
-                    it.setToolTip(tpath)
-                    self._ol_target_list.addItem(it)
+                self._sync_outline_widgets(c)
                 tm_idx = next((i for i, (m, _, _) in enumerate(TONE_MAP_MODES) if m == c['tone_map_mode']), 0)
                 self._tm_combo.setCurrentIndex(tm_idx)
                 for key, pill in self._pills.items():
@@ -3458,30 +3804,169 @@ def _build_post_process_widget(parent=None):
             if save_now:
                 self._update_badge()
 
+        def _ensure_active_outline_set(self, cfg):
+            sets = list(cfg.get('outline_sets') or [])
+            if not sets:
+                sets = [default_outline_set('Outline Set 1')]
+                cfg['outline_sets'] = sets
+                cfg['outline_active_set'] = 0
+                return sets, 0
+            idx = max(0, min(int(cfg.get('outline_active_set', 0) or 0), len(sets) - 1))
+            cfg['outline_sets'] = sets
+            cfg['outline_active_set'] = idx
+            return sets, idx
+
+        def _on_outline_field_change(self, flat_key, val, save_now):
+            if self._syncing:
+                return
+            cfg = get_settings()
+            sets, idx = self._ensure_active_outline_set(cfg)
+            set_key = flat_key[len('outline_'):] if flat_key.startswith('outline_') else flat_key
+            sets[idx][set_key] = list(val) if isinstance(val, list) else val
+            cfg[flat_key] = list(val) if isinstance(val, list) else val
+            apply_settings(cfg, persist_to_scene=save_now, do_refresh_ui=False, keys={flat_key})
+            if set_key == 'color' and 0 <= idx < self._ol_set_list.count():
+                self._syncing = True
+                try:
+                    self._ol_set_list.item(idx).setIcon(self._make_outline_swatch_icon(val))
+                finally:
+                    self._syncing = False
+            if save_now:
+                self._update_badge()
+
+        def _on_outline_set_selected(self, row):
+            if self._syncing or row < 0:
+                return
+            cfg = get_settings()
+            sets = cfg.get('outline_sets') or []
+            if not (0 <= row < len(sets)):
+                return
+            if cfg.get('outline_active_set') == row:
+                return
+            cfg['outline_active_set'] = row
+            apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True)
+
+        def _on_outline_set_item_changed(self, item):
+            if self._syncing or item is None:
+                return
+            row = self._ol_set_list.row(item)
+            cfg = get_settings()
+            sets = cfg.get('outline_sets') or []
+            if not (0 <= row < len(sets)):
+                return
+            new_enabled = (item.checkState() == QtCore.Qt.Checked)
+            new_name = str(item.text() or '').strip() or sets[row]['name']
+            if sets[row]['enabled'] == new_enabled and sets[row]['name'] == new_name:
+                return
+            sets[row]['enabled'] = new_enabled
+            sets[row]['name'] = new_name
+            apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True)
+
+        def _on_outline_set_add(self):
+            cfg = get_settings()
+            sets = list(cfg.get('outline_sets') or [])
+            new_set = default_outline_set(next_outline_set_name(sets))
+            sets.append(new_set)
+            cfg['outline_sets'] = sets
+            cfg['outline_active_set'] = len(sets) - 1
+            cfg['outline_enabled'] = True
+            apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True)
+
+        def _on_outline_set_duplicate(self):
+            cfg = get_settings()
+            sets = list(cfg.get('outline_sets') or [])
+            if not sets:
+                self._on_outline_set_add()
+                return
+            idx = max(0, min(int(cfg.get('outline_active_set', 0) or 0), len(sets) - 1))
+            src = sets[idx]
+            dup = normalize_outline_set(src, next_outline_set_name(sets))
+            dup['name'] = next_outline_set_name(sets)
+            dup['targets'] = []  # fresh target list so artist can pick the second object cleanly
+            dup['enabled'] = True
+            sets.insert(idx + 1, dup)
+            cfg['outline_sets'] = sets
+            cfg['outline_active_set'] = idx + 1
+            cfg['outline_enabled'] = True
+            apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True)
+
+        def _on_outline_set_move(self, delta):
+            cfg = get_settings()
+            sets = list(cfg.get('outline_sets') or [])
+            if len(sets) < 2:
+                return
+            idx = max(0, min(int(cfg.get('outline_active_set', 0) or 0), len(sets) - 1))
+            nxt = idx + int(delta)
+            if not (0 <= nxt < len(sets)):
+                return
+            sets[idx], sets[nxt] = sets[nxt], sets[idx]
+            cfg['outline_sets'] = sets
+            cfg['outline_active_set'] = nxt
+            apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True)
+
+        def _on_outline_set_delete(self):
+            cfg = get_settings()
+            sets = list(cfg.get('outline_sets') or [])
+            if not sets:
+                return
+            idx = max(0, min(int(cfg.get('outline_active_set', 0) or 0), len(sets) - 1))
+            sets.pop(idx)
+            cfg['outline_sets'] = sets
+            cfg['outline_active_set'] = max(0, min(idx, len(sets) - 1)) if sets else 0
+            apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True)
+
         def _on_outline_scope_changed(self, idx):
             if self._syncing:
                 return
             self._ol_target_box.setVisible(idx == 0)
-            self._on_pp_change('outline_scope', 1 if idx == 1 else 0, True)
+            self._on_outline_field_change('outline_scope', 1 if idx == 1 else 0, True)
 
         def _on_outline_passes_changed(self, idx):
             if self._syncing:
                 return
             val = OUTLINE_PASSES_LABELS[idx][0] if 0 <= idx < len(OUTLINE_PASSES_LABELS) else 2
-            self._on_pp_change('outline_passes', val, True)
+            self._on_outline_field_change('outline_passes', val, True)
 
         def _on_outline_boil_changed(self, idx):
             if self._syncing:
                 return
             val = OUTLINE_BOIL_LABELS[idx][0] if 0 <= idx < len(OUTLINE_BOIL_LABELS) else 0
-            self._on_pp_change('outline_boil', val, True)
+            self._on_outline_field_change('outline_boil', val, True)
+
+        def _on_outline_dist_scale_toggled(self, checked):
+            if self._syncing:
+                return
+            cfg = get_settings()
+            sets, idx = self._ensure_active_outline_set(cfg)
+            sets[idx]['distance_scale'] = bool(checked)
+            # On first enable (when ref_distance is still default 10.0), auto-snap to live camera distance
+            # so enabling Distance Scale causes zero sudden visual jump!
+            if checked and abs(float(sets[idx].get('ref_distance', 10.0)) - 10.0) < 1e-4:
+                d = compute_outline_set_camera_distance(sets[idx].get('targets'))
+                if d is not None:
+                    sets[idx]['ref_distance'] = d
+            apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True)
+
+        def _on_outline_set_current_distance(self):
+            cfg = get_settings()
+            sets, idx = self._ensure_active_outline_set(cfg)
+            d = compute_outline_set_camera_distance(sets[idx].get('targets'))
+            if d is None:
+                return
+            sets[idx]['ref_distance'] = d
+            sets[idx]['distance_scale'] = True
+            apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True)
 
         def _on_outline_preset(self, tag):
             preset = OUTLINE_STYLE_PRESETS.get(tag)
             if not preset:
                 return
             cfg = get_settings()
-            cfg.update(preset)
+            sets, idx = self._ensure_active_outline_set(cfg)
+            for flat_k, val in preset.items():
+                set_k = flat_k[len('outline_'):]
+                sets[idx][set_k] = list(val) if isinstance(val, list) else val
+            sets[idx]['enabled'] = True
             cfg['outline_enabled'] = True
             apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True)
 
@@ -3508,15 +3993,7 @@ def _build_post_process_widget(parent=None):
                         added.append(s)
                 if not added:
                     return
-                cfg = get_settings()
-                cur = list(cfg.get('outline_targets', ()))
-                for a in added:
-                    if a not in cur:
-                        cur.append(a)
-                cfg['outline_targets'] = cur
-                cfg['outline_scope'] = 0
-                cfg['outline_enabled'] = True
-                apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True)
+                self._add_outline_target_entries(added)
             except Exception as exc:
                 QtWidgets.QMessageBox.warning(self, _lbl('Brush Outer Outline', '바깥 외곽선'), str(exc))
 
@@ -3545,12 +4022,14 @@ def _build_post_process_widget(parent=None):
 
         def _add_outline_target_entries(self, entries):
             cfg = get_settings()
-            cur = list(cfg.get('outline_targets', ()))
+            sets, idx = self._ensure_active_outline_set(cfg)
+            cur = list(sets[idx].get('targets', ()))
             for e in entries:
                 if e and e not in cur:
                     cur.append(e)
-            cfg['outline_targets'] = cur
-            cfg['outline_scope'] = 0
+            sets[idx]['targets'] = cur
+            sets[idx]['scope'] = 0
+            sets[idx]['enabled'] = True
             cfg['outline_enabled'] = True
             apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True)
 
@@ -3571,14 +4050,22 @@ def _build_post_process_widget(parent=None):
             if not picked:
                 return
             cfg = get_settings()
-            cfg['outline_targets'] = [x for x in cfg.get('outline_targets', ()) if x not in picked]
+            sets = cfg.get('outline_sets') or []
+            if not sets:
+                return
+            idx = max(0, min(int(cfg.get('outline_active_set', 0) or 0), len(sets) - 1))
+            sets[idx]['targets'] = [x for x in sets[idx].get('targets', ()) if x not in picked]
             apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True)
 
         def _on_outline_clear_targets(self):
             cfg = get_settings()
-            if not cfg.get('outline_targets'):
+            sets = cfg.get('outline_sets') or []
+            if not sets:
                 return
-            cfg['outline_targets'] = []
+            idx = max(0, min(int(cfg.get('outline_active_set', 0) or 0), len(sets) - 1))
+            if not sets[idx].get('targets'):
+                return
+            sets[idx]['targets'] = []
             apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True)
 
         def scroll_to_outline(self):
@@ -3604,7 +4091,13 @@ def _build_post_process_widget(parent=None):
         def _on_apply_preset(self):
             idx = self._preset_combo.currentIndex()
             if 0 <= idx < len(PRESETS):
-                apply_settings(get_preset(PRESETS[idx][0]), persist_to_scene=True, do_refresh_ui=True)
+                cur = get_settings()
+                nxt = get_preset(PRESETS[idx][0])
+                # Preserve the user's configured Brush Outline sets when switching color/bloom presets
+                nxt['outline_enabled'] = cur['outline_enabled']
+                nxt['outline_sets'] = cur['outline_sets']
+                nxt['outline_active_set'] = cur['outline_active_set']
+                apply_settings(nxt, persist_to_scene=True, do_refresh_ui=True)
 
         def _on_reset_pp(self):
             cfg = normalize_settings(DEFAULT_SETTINGS)
@@ -3908,17 +4401,64 @@ def show():
     return widget
 
 
-def open_outline_section(add_targets=None, enable=False):
-    """Open Post-Processing focused on the Brush Outer Outline card, optionally adding targets."""
-    if add_targets or enable:
+def refresh_language():
+    """Rebuild an open Post-Processing panel in place when the ReaPencil UI language changes."""
+    global _qt_window_ref
+    try:
+        cmds = _maya_cmds()
+        title = _lbl('ReaPencil Post-Processing', 'ReaPencil 포스트 프로세싱')
+        if cmds.workspaceControl(WORKSPACE_CONTROL, query=True, exists=True):
+            cmds.workspaceControl(WORKSPACE_CONTROL, edit=True, label=title)
+            if _is_qt_valid(_qt_window_ref):
+                old = _qt_window_ref
+                _qt_window_ref = None
+                try:
+                    old._remove_selection_job()
+                except Exception:
+                    pass
+                _attach_to_workspace_control(WORKSPACE_CONTROL)
+                return
+    except Exception:
+        pass
+    if _is_qt_valid(_qt_window_ref) and _qt_window_ref.isVisible():
+        show()
+
+
+def open_outline_section(add_targets=None, enable=False, set_name=None):
+    """Open Post-Processing focused on the Brush Outer Outline card, optionally adding targets to a set."""
+    if add_targets or enable or set_name:
         cfg = get_settings()
-        if add_targets:
-            cur = list(cfg.get('outline_targets', ()))
+        sets = list(cfg.get('outline_sets') or [])
+        idx = max(0, min(int(cfg.get('outline_active_set', 0) or 0), len(sets) - 1)) if sets else -1
+        clean_name = str(set_name or '').strip()
+        if clean_name:
+            found = next((i for i, s in enumerate(sets) if s['name'].lower() == clean_name.lower()), -1)
+            if found >= 0:
+                idx = found
+            elif len(sets) == 1 and not sets[0].get('targets'):
+                sets[0]['name'] = clean_name
+                idx = 0
+            else:
+                base = sets[idx] if 0 <= idx < len(sets) else default_outline_set(clean_name)
+                new_set = normalize_outline_set(base, clean_name)
+                new_set['name'] = clean_name
+                new_set['targets'] = []
+                new_set['enabled'] = True
+                sets.append(new_set)
+                idx = len(sets) - 1
+        elif idx < 0:
+            sets = [default_outline_set('Outline Set 1')]
+            idx = 0
+        if add_targets and 0 <= idx < len(sets):
+            cur = list(sets[idx].get('targets', ()))
             for entry in add_targets:
                 if entry and entry not in cur:
                     cur.append(entry)
-            cfg['outline_targets'] = cur
-            cfg['outline_scope'] = 0
+            sets[idx]['targets'] = cur
+            sets[idx]['scope'] = 0
+            sets[idx]['enabled'] = True
+        cfg['outline_sets'] = sets
+        cfg['outline_active_set'] = max(0, idx)
         if enable:
             cfg['outline_enabled'] = True
         apply_settings(cfg, persist_to_scene=True, do_refresh_ui=True)

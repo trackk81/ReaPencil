@@ -96,3 +96,13 @@ def _on_visibility_changed():
         post_process._schedule_viewport_repaint()
     except Exception:
         pass
+
+
+def refresh_language():
+    """Rebuild open Brush Studio dockable windows when the ReaPencil UI language changes."""
+    if _PANEL_MODULE is None:
+        return
+    try:
+        _PANEL_MODULE.refresh_language()
+    except Exception:
+        pass

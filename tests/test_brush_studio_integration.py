@@ -72,6 +72,18 @@ class TestBrushStudioIntegration(unittest.TestCase):
         for sym in ('def studios(', 'def create_studio(', 'def set_studio_enabled(', 'def delete_studio('):
             self.assertIn(sym, model_src)
 
+        source_src = (ROOT / 'scripts' / 'reatoon' / 'brush_studio' / 'src' / 'setsource.py').read_text(encoding='utf-8')
+        for sh in ('aiMatte', 'aiFlat', 'aiToon', 'aiCarPaint', 'aiStandardHair',
+                   'aiWireframe', 'aiShadowMatte', 'aiLayerShader', 'aiMixShader',
+                   'aiTwoSided', 'aiSwitch', 'aiRaySwitch', 'aiPassthrough',
+                   'openPBRSurface', 'surfaceShader'):
+            self.assertIn(f'"{sh}"', source_src)
+
+        graph_src = (ROOT / 'scripts' / 'reatoon' / 'brush_studio' / 'src' / 'setgraph.py').read_text(encoding='utf-8')
+        self.assertIn('def _paint_channels(', graph_src)
+        self.assertIn('def _paint_tree(', graph_src)
+        self.assertIn('def _opacity_source_node(', graph_src)
+
     def test_installer_and_packager_include_icons_and_brush_studio(self):
         for rel in ('tools/install.py', 'tools/package_portable.py', 'tools/publish_github.py'):
             txt = (ROOT / rel).read_text(encoding='utf-8')

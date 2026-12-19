@@ -48,7 +48,7 @@ def bind(node):
     _node = node
     attrs = set(c.listAttr(node, userDefined=True) or [])
     for key in DEFAULT_SETTINGS:
-        if key not in ('version', 'outline_targets') and attrs.issuperset(names(key)):
+        if key not in ('version', 'outline_targets', 'outline_sets', 'outline_active_set') and attrs.issuperset(names(key)):
             _fields[key] = [node+'.'+a for a in names(key)]
     sel = om.MSelectionList()
     sel.add(node)
@@ -89,7 +89,14 @@ def evaluate(time=None):
     try:
         for key, plugs in _fields.items():
             values = [c.getAttr(p) if time is None else c.getAttr(p, time=time) for p in plugs]
-            cfg[key] = values if len(values) > 1 else values[0]
+            val = values if len(values) > 1 else values[0]
+            cfg[key] = val
+            if key.startswith('outline_') and key != 'outline_enabled':
+                sets = cfg.get('outline_sets')
+                idx = int(cfg.get('outline_active_set', 0) or 0)
+                if isinstance(sets, list) and 0 <= idx < len(sets):
+                    set_key = key[len('outline_'):]
+                    sets[idx][set_key] = list(val) if isinstance(val, list) else val
     except (RuntimeError, ValueError):
         detach()
         return

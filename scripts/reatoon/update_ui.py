@@ -12,7 +12,8 @@ _window=None
 class Updates(QtWidgets.QDialog):
     def __init__(self):
         super().__init__(wrapInstance(int(OpenMayaUI.MQtUtil.mainWindow()),QtWidgets.QWidget))
-        self.setWindowTitle(tr('ReaPencil 업데이트'))
+        self.setObjectName('reaPencilUpdateWindow')
+        self.setWindowTitle(tr('ReaPencil Updates'))
         self.resize(540,360)
         self.info=None
         self.busy=False

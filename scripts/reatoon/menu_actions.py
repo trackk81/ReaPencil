@@ -19,7 +19,7 @@ def add_selected_edges(line=None):
     selection = cmds.ls(selection=True, long=True, flatten=True) or []
     edges = cmds.filterExpand(selection, selectionMask=32, expand=True, fullPath=True) or []
     if not edges or len(edges) != len(selection):
-        raise ValueError('폴리곤 에지만 선택하세요. 선택 에지를 새 라인셋에 저장합니다.')
+        raise ValueError(tr('Select polygon edges only. Selected edges will be stored in a new Line Set.'))
     if line is not None and (not cmds.objExists(line) or cmds.nodeType(line) != line_graph.LineNode.TYPE):
         raise ValueError('The parent must be a ReaPencil Line node.')
     registered = cmds.allNodeTypes()

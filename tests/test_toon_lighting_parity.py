@@ -23,7 +23,7 @@ class ToonLightingParityContractTests(unittest.TestCase):
         self.assertIn("traceToonShadowFast(", fn_body)
         self.assertIn("for (uint k = 0u; k < 4u; ++k)", fn_body)
         # evalToonSurface must pass hit.objId and rng and guard deterministic early-exit on stochastic area lights
-        self.assertIn("evalToonSurface(mat, td, hit.pos, hit.shadN, hit.geomN, hit.uv, hit.uv1, -rayDir, hitDistFromCam, hit.objId, rng, toonStochastic)", src)
+        self.assertIn("evalToonSurface(toonMat, td, hit.pos, toonN, hit.geomN, hit.uv, hit.uv1, -rayDir, hitDistFromCam, hit.objId, rng, toonStochastic)", src)
         self.assertIn("sampleWasPureToon && !toonUsedStochasticLight", src)
 
     def test_cpp_disk_area_light_sets_roundness(self):

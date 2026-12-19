@@ -569,7 +569,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
     };
     int generation=0,pose=-1,oldCamera=-1;
     int inkVector=0,requestedVector=0,inkVersion=-1,inkCamera=-1,requestedCamera=-1,requestedFrame=first-1;
-    int fxVersion=0,styleVersion=0,autoLineMode=-1;
+    int fxVersion=0,outlineVersion=0,styleVersion=0,autoLineMode=-1;
     if(!display.gpuInk.load(dir/"styles1"))throw std::runtime_error("Missing line styles");
     std::vector<float> fx(size_t(last-first+1)*46,0);
     // Python may share one vector packet only for static camera/geometry streams.
@@ -696,6 +696,14 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                     display.beforeFx=before!=0;lensEnabled=enabled!=0;
                     fxVersion=nextFx;dirty=true;
                     log<<"post "<<fxVersion<<std::endl;
+                }
+            }
+            int nextOutline=0;
+            auto olState=readState(dir/"outlineVersion");
+            if(olState>>nextOutline && nextOutline!=outlineVersion){
+                if(display.gpuOutline.load(dir/("outline"+std::to_string(nextOutline)))){
+                    outlineVersion=nextOutline;dirty=true;
+                    log<<"outline "<<outlineVersion<<" sets "<<display.gpuOutline.sets.size()<<std::endl;
                 }
             }
             int version,channel,count;

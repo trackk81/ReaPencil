@@ -438,3 +438,26 @@ STRINGS.update({'Edge': '선 종류', 'Specific Brush Settings': '전용 브러�
 STRINGS.update({'Drop the texture node or its outColor output.': '텍스처 노드 또는 outColor 출력을 드롭하세요.', 'Drop one Maya 2D texture node.': 'Maya 2D 텍스처 노드를 하나 드롭하세요.', 'Brush maps support UV-based Maya 2D textures; 3D and projection maps are not supported.': '브러시 맵은 UV 기반 Maya 2D 텍스처를 지원합니다. 3D·투영 맵은 아직 지원하지 않습니다.', 'Brush editor was closed; the new texture was not connected.': '브러시 편집창이 닫혀 새 텍스처를 연결하지 않았습니다.', 'Middle-drag a Maya texture here': 'Maya 텍스처를 가운데 버튼으로 드롭', 'Middle-drag from Hypershade. Empty button: create a Maya map. Right-click: connection options.': '하이퍼셰이드에서 가운데 버튼으로 드롭하세요. 빈 버튼: Maya 맵 만들기 · 오른쪽 클릭: 연결 메뉴', 'Create Maya map': 'Maya 맵 만들기'})
 
 STRINGS['Maps: Normal Preview / CPU · 2D UV 0–1'] = '맵 적용: 일반 프리뷰 / CPU · 2D UV 0–1'
+
+# Unified menu, viewer, profile editor, and live-status translations.
+STRINGS.update({
+    'Live Viewer': '라이브 뷰어',
+    'Brush Studio': '브러시 스튜디오',
+    'OK': '확인',
+    'ReaPencil settings saved in this scene': 'ReaPencil 설정이 현재 장면에 저장되었습니다',
+    'ReaPencil live lines enabled — ': 'ReaPencil 뷰포트 라인 켜짐 — ',
+    'Render Using: ReaPencil': '렌더러 선택: ReaPencil',
+    'Choose an output prefix first.': '먼저 출력 경로 접두사를 지정하세요.',
+    'Selected Line Set was deleted. Please refresh the list.': '선택한 라인셋이 삭제되었습니다. 목록을 새로 고침하세요.',
+    'Select polygon edges only. Selected edges will be stored in a new Line Set.': '폴리곤 에지만 선택하세요. 선택 에지를 새 라인셋에 저장합니다.',
+    'Edit independent hidden brushes and per-line-type details in the Attribute Editor.': '독립 은선 브러시와 선 종류별 상세 설정은 속성 편집기에서 편집합니다.',
+    'Edit per-line-type brushes and detail curves in the Line Window / Attribute Editor.': '종류별 브러시와 상세 곡선은 라인 창 / 속성 편집기에서 편집합니다.',
+    'Editing: Scene defaults': '편집 대상: 장면 기본값',
+    'Geometry Cache': '지오메트리 캐시',
+    'Cache generation cancelled.': '캐시 생성을 취소했습니다.',
+    'Insufficient disk space for local cache.': '로컬 캐시 디스크 공간이 부족합니다.',
+    'Click the curve to add a point. Drag points or handles. Ctrl-click selects multiple points. Delete removes selected points.': '곡선을 클릭해 점을 추가하고 점이나 핸들을 드래그하세요. Ctrl+클릭으로 다중 선택, Delete로 선택한 점을 삭제합니다.',
+    'Advanced control-point values': '고급 제어점 수치',
+    'Apply saves the curve; Cancel leaves the scene unchanged. Stroke profiles affect normal preview and CPU rendering.': '적용은 곡선을 저장하며 취소는 장면을 유지합니다. 선 곡선은 일반 프리뷰와 CPU 렌더에 반영됩니다.',
+    'X: stroke start (0) to end (1). Y: width or alpha multiplier.': 'X: 선 시작(0)~끝(1), Y: 선폭 또는 알파 배율',
+})

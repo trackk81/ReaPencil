@@ -11,9 +11,41 @@ _spec = importlib.util.spec_from_file_location("_setsource_light", str(Path(__fi
 _light = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_light)
 
-_SUPPORTED = ("aiStandardSurface", "standardSurface", "lambert", "blinn", "phong", "phongE", "surfaceShader")
+_NATIVE_ARNOLD = (
+    "aiStandardSurface",
+    "aiMatte",
+    "aiFlat",
+    "aiToon",
+    "aiCarPaint",
+    "aiStandardHair",
+    "aiWireframe",
+    "aiShadowMatte",
+    "aiLayerShader",
+    "aiMixShader",
+    "aiTwoSided",
+    "aiSwitch",
+    "aiRaySwitch",
+    "aiPassthrough",
+    "aiWriteColor",
+    "aiWriteFloat",
+    "aiWriteInt",
+    "aiWriteVector",
+    "aiWriteRgba",
+)
+_SUPPORTED = _NATIVE_ARNOLD + (
+    "standardSurface",
+    "openPBRSurface",
+    "lambert",
+    "blinn",
+    "phong",
+    "phongE",
+    "surfaceShader",
+)
 _CHANNELS = {
     "baseColor": ("Pigment", "Paint"),
+    "color": ("Pigment", "Paint"),
+    "fillColor": ("Pigment", "Paint"),
+    "backgroundColor": ("Pigment", "Paint"),
     "normalCamera": ("InputNormal", "BrushNormal"),
     "specularRoughness": ("InputRoughness", "FinishRoughness"),
     "metalness": ("InputMetalness", "FinishMetalness"),
@@ -61,7 +93,9 @@ def inspect(sg):
     kind = c.nodeType(mat)
     if kind not in _SUPPORTED:
         raise ValueError("지원하지 않는 재질입니다. " + mat + " (" + kind + ")")
-    for key in ("baseColor", "metalness", "specularRoughness"):
+    for key in ("baseColor", "color", "fillColor", "backgroundColor", "metalness", "specularRoughness"):
+        if not c.objExists(mat + "." + key):
+            continue
         osl = _node(mat + "." + key)
         if osl and c.objExists(osl + ".brushOwner") and _node(osl + ".brushOwner") == mat:
             brush = _owner(osl, "brushStudioVersion")
@@ -69,16 +103,21 @@ def inspect(sg):
                 raise ValueError("기존 브러시 컨트롤을 찾을 수 없습니다. " + sg)
             result.update(dabs=osl, brush=brush)
             break
-    result.update(slot=slot, material=mat, unlit=kind == "surfaceShader")
+    result.update(slot=slot, material=mat, unlit=kind in ("surfaceShader", "aiMatte", "aiFlat"))
     return result
 
 
 def _set(plug, value):
     if isinstance(value, list):
         value = value[0]
-    if isinstance(value, (tuple, list)):
-        c.setAttr(plug, *value, type=c.getAttr(plug, type=True))
+    ptype = c.getAttr(plug, type=True)
+    if ptype in ("float3", "double3"):
+        if not isinstance(value, (tuple, list)):
+            value = (float(value), float(value), float(value))
+        c.setAttr(plug, *value, type=ptype)
     else:
+        if isinstance(value, (tuple, list)):
+            value = sum(float(x) for x in value[:3]) / max(1, len(value[:3]))
         c.setAttr(plug, value)
 
 
@@ -104,6 +143,8 @@ def _unpaint(mat, dabs):
     normal = _node(dabs + ".normalRelay")
     for channel, (incoming, output) in _CHANNELS.items():
         dst = mat + "." + channel
+        if not c.objExists(dst):
+            continue
         upstream = _source(dst)
         if upstream != dabs + "." + output and not (
             channel == "normalCamera" and normal and upstream == normal + ".outColor"
@@ -198,6 +239,49 @@ def _classic(mat, out, kind, utility):
     _opacity(mat + ".transparency", out, utility)
 
 
+def _open_pbr(mat, out):
+    mapping = (
+        ("baseWeight", "base"),
+        ("baseColor", "baseColor"),
+        ("baseDiffuseRoughness", "diffuseRoughness"),
+        ("baseMetalness", "metalness"),
+        ("specularWeight", "specular"),
+        ("specularColor", "specularColor"),
+        ("specularRoughness", "specularRoughness"),
+        ("specularIOR", "specularIOR"),
+        ("specularRoughnessAnisotropy", "specularAnisotropy"),
+        ("transmissionWeight", "transmission"),
+        ("transmissionColor", "transmissionColor"),
+        ("transmissionDepth", "transmissionDepth"),
+        ("subsurfaceWeight", "subsurface"),
+        ("subsurfaceColor", "subsurfaceColor"),
+        ("subsurfaceRadiusScale", "subsurfaceScale"),
+        ("coatWeight", "coat"),
+        ("coatColor", "coatColor"),
+        ("coatRoughness", "coatRoughness"),
+        ("coatIOR", "coatIOR"),
+        ("fuzzWeight", "sheen"),
+        ("fuzzColor", "sheenColor"),
+        ("fuzzRoughness", "sheenRoughness"),
+        ("emissionLuminance", "emission"),
+        ("emissionColor", "emissionColor"),
+        ("geometryOpacity", "opacity"),
+        ("geometryNormal", "normalCamera"),
+    )
+    for src_attr, dst_attr in mapping:
+        if c.attributeQuery(src_attr, node=mat, exists=True) and c.attributeQuery(dst_attr, node=out, exists=True):
+            src_plug = mat + "." + src_attr
+            dst_plug = out + "." + dst_attr
+            src_t = c.getAttr(src_plug, type=True)
+            dst_t = c.getAttr(dst_plug, type=True)
+            incoming = _source(src_plug)
+            if incoming and src_t not in ("float3", "double3") and dst_t in ("float3", "double3"):
+                for child in c.attributeQuery(dst_attr, node=out, listChildren=True) or []:
+                    c.connectAttr(incoming, out + "." + child, force=True)
+            else:
+                _copy(src_plug, dst_plug)
+
+
 def clone(info, name, owner=None):
     """Clone one isolated surface. The assignment owns its conversion helpers."""
     mat = info["material"]
@@ -213,16 +297,18 @@ def clone(info, name, owner=None):
             c.connectAttr(node + ".message", owner + ".members", nextAvailable=True)
         return node
 
-    if kind == "aiStandardSurface":
+    if kind in _NATIVE_ARNOLD:
         out = c.duplicate(mat, name=name, inputConnections=True)[0]
     else:
         out = c.shadingNode("aiStandardSurface", asShader=True, name=name)
     try:
-        if kind == "aiStandardSurface":
+        if kind in _NATIVE_ARNOLD:
             if info.get("dabs"):
                 _unpaint(out, info["dabs"])
         elif kind == "standardSurface":
             _standard(mat, out)
+        elif kind == "openPBRSurface":
+            _open_pbr(mat, out)
         elif kind == "surfaceShader":
             _surface(mat, out, utility)
         else:

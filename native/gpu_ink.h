@@ -11,4 +11,5 @@ inline void check(HRESULT hr){
     if(FAILED(hr))throw std::runtime_error("DX12 display error "+std::to_string(hr));
 }
 #include "live_ink.h"
+#include "live_outline.h"
 }

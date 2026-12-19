@@ -202,6 +202,69 @@ def _mix(owner, label, first, second, factor):
     return node
 
 
+_COMPOSITE_SLOTS = {
+    "aiLayerShader": tuple("input%d" % i for i in range(1, 9)),
+    "aiMixShader": ("shader1", "shader2"),
+    "aiTwoSided": ("front", "back"),
+    "aiSwitch": tuple("input%d" % i for i in range(20)),
+    "aiRaySwitch": ("camera", "shadow", "diffuseReflection", "diffuseTransmission",
+                    "specularReflection", "specularTransmission", "volume"),
+    "aiPassthrough": ("passthrough",),
+    "aiWriteColor": ("beauty",),
+    "aiWriteFloat": ("beauty",),
+    "aiWriteInt": ("beauty",),
+    "aiWriteVector": ("beauty",),
+    "aiWriteRgba": ("beauty",),
+}
+
+
+def _paint_channels(node, unlit=False):
+    nt = c.nodeType(node)
+    if nt == "aiStandardSurface":
+        return (
+            ("emissionColor" if unlit else "baseColor", "Pigment", "Paint"),
+            ("normalCamera", "InputNormal", "BrushNormal"),
+            ("specularRoughness", "InputRoughness", "FinishRoughness"),
+            ("metalness", "InputMetalness", "FinishMetalness"),
+        )
+    if nt in ("aiMatte", "aiFlat"):
+        return (("color", "Pigment", "Paint"),)
+    if nt in ("aiToon", "aiCarPaint"):
+        return (
+            ("baseColor", "Pigment", "Paint"),
+            ("normalCamera", "InputNormal", "BrushNormal"),
+            ("specularRoughness", "InputRoughness", "FinishRoughness"),
+        )
+    if nt == "aiStandardHair":
+        return (("baseColor", "Pigment", "Paint"),)
+    if nt == "aiWireframe":
+        return (("fillColor", "Pigment", "Paint"),)
+    if nt == "aiShadowMatte":
+        return (
+            ("backgroundColor", "Pigment", "Paint"),
+            ("specularRoughness", "InputRoughness", "FinishRoughness"),
+        )
+    return ()
+
+
+def _opacity_source_node(mat, depth=0):
+    if not mat or not c.objExists(mat) or depth > 4:
+        return None
+    if c.attributeQuery("opacity", node=mat, exists=True):
+        return mat
+    nt = c.nodeType(mat)
+    for attr in {"aiPassthrough": ("passthrough",), "aiRaySwitch": ("camera",),
+                 "aiWriteColor": ("beauty",), "aiWriteFloat": ("beauty",),
+                 "aiWriteInt": ("beauty",), "aiWriteVector": ("beauty",),
+                 "aiWriteRgba": ("beauty",)}.get(nt, ()):
+        src = brush.source(mat + "." + attr)
+        if src:
+            found = _opacity_source_node(src.split(".", 1)[0], depth + 1)
+            if found:
+                return found
+    return None
+
+
 def _layer_surfaces(ctrl, owner, mat, view):
     """Give every shading branch the same cutout as the clean material.
 
@@ -209,14 +272,17 @@ def _layer_surfaces(ctrl, owner, mat, view):
     those shared nodes when just one mesh has a decal, mask or opacity ramp.
     """
     layers = {tag: _lookup(ctrl, tag) for tag in ("Paper", "Ink", "ShadowInk")}
-    plug = mat + ".opacity"
+    op_node = _opacity_source_node(mat)
+    if not op_node:
+        return layers
+    plug = op_node + ".opacity"
     source = brush.source(plug)
     if source:
         channels = ()
     else:
         values = c.getAttr(plug)[0]
-        channels = [(key, brush.source(mat + "." + key)) for key in
-                    c.attributeQuery("opacity", node=mat, listChildren=True)]
+        channels = [(key, brush.source(op_node + "." + key)) for key in
+                    c.attributeQuery("opacity", node=op_node, listChildren=True) or []]
         if not any(path for _, path in channels) and all(v == 1. for v in values):
             return layers
     for tag, node in layers.items():
@@ -257,7 +323,7 @@ def _feed(paint, osl, channel, incoming):
         else:
             c.setAttr(dest, val)
     # Preserve component-level upstream connections on color/vector inputs.
-    if channel in ("normalCamera", "baseColor", "emissionColor"):
+    if channel in ("normalCamera", "baseColor", "emissionColor", "color", "fillColor", "backgroundColor"):
         inputs = c.attributeQuery(channel, node=paint, listChildren=True) or []
         outputs = c.attributeQuery(incoming, node=osl, listChildren=True) or []
         for a, b in zip(inputs, outputs):
@@ -267,11 +333,7 @@ def _feed(paint, osl, channel, incoming):
                 c.disconnectAttr(source, paint + "." + a)
 
 
-def build(ctrl, mat, sg, slot, owner, unlit=False):
-    """Compose an isolated standard surface in brush, hatch, cast order."""
-    _shared(ctrl)
-    # A separate clean branch gives an exact original when all effects are off.
-    paint = brush._bind(owner, c.duplicate(mat, name="BS_Painted", inputConnections=True)[0])
+def _make_dabs(ctrl, owner):
     osl = brush._bind(owner, c.duplicate(_lookup(ctrl, "Dabs"), name="BS_Dabs")[0])
     for k in [*brush.CONTROLS, *TINTS, "Inspect"]:
         if k != "Amount":
@@ -288,13 +350,48 @@ def build(ctrl, mat, sg, slot, owner, unlit=False):
     relay = brush._utility(owner, "aiMultiply", "BS_PaintedNormal")
     c.setAttr(relay + ".input2", 1., 1., 1., type="float3")
     link(osl + ".BrushNormal", relay + ".input1")
-    for channel, (incoming, outgoing) in brush.CHANNELS.items():
-        # A converted Maya surfaceShader draws through emission only.
-        if unlit and channel == "baseColor":
-            channel = "emissionColor"
-        _feed(paint, osl, channel, incoming)
-        output = relay + ".outColor" if channel == "normalCamera" else osl + "." + outgoing
-        link(output, paint + "." + channel)
+    return osl, relay
+
+
+def _paint_tree(ctrl, owner, node, unlit, created, depth=0):
+    if not node or not c.objExists(node) or depth > 6:
+        return node
+    chans = _paint_channels(node, unlit=unlit)
+    if chans:
+        paint = brush._bind(owner, c.duplicate(node, name="BS_Painted", inputConnections=True)[0])
+        osl, relay = _make_dabs(ctrl, owner)
+        created.append((osl, relay))
+        for channel, incoming, outgoing in chans:
+            if not c.attributeQuery(channel, node=paint, exists=True):
+                continue
+            _feed(paint, osl, channel, incoming)
+            output = relay + ".outColor" if channel == "normalCamera" else osl + "." + outgoing
+            link(output, paint + "." + channel)
+        return paint
+    slots = _COMPOSITE_SLOTS.get(c.nodeType(node))
+    if slots:
+        paint = brush._bind(owner, c.duplicate(node, name="BS_Painted", inputConnections=True)[0])
+        for attr in slots:
+            if not c.objExists(paint + "." + attr):
+                continue
+            src = brush.source(paint + "." + attr)
+            if not src:
+                continue
+            child = src.split(".", 1)[0]
+            painted_child = _paint_tree(ctrl, owner, child, unlit=False, created=created, depth=depth + 1)
+            if painted_child and painted_child != child:
+                link(painted_child + ".outColor", paint + "." + attr)
+        return paint
+    return brush._bind(owner, c.duplicate(node, name="BS_Painted", inputConnections=True)[0])
+
+
+def build(ctrl, mat, sg, slot, owner, unlit=False):
+    """Compose an isolated surface (Arnold or converted Maya) in brush, hatch, cast order."""
+    _shared(ctrl)
+    # A separate clean branch gives an exact original when all effects are off.
+    created = []
+    paint = _paint_tree(ctrl, owner, mat, unlit, created)
+    osl, relay = created[0] if created else _make_dabs(ctrl, owner)
     view = hatch.emission(owner, "BS_Inspect", (1., 1., 1.))
     layers = _layer_surfaces(ctrl, owner, mat, view)
     link(osl + ".DisplayColour", view + ".emissionColor")
@@ -375,14 +472,17 @@ def _high_template(ctrl):
 
 
 def _copy_alpha(mat, targets):
-    src = brush.source(mat + ".opacity")
+    op_node = _opacity_source_node(mat)
+    if not op_node:
+        return
+    src = brush.source(op_node + ".opacity")
     for t in targets:
         if src:
             link(src, t + ".opacity")
             continue
-        c.setAttr(t + ".opacity", *c.getAttr(mat + ".opacity")[0], type="float3")
-        for channel in c.attributeQuery("opacity", node=mat, listChildren=True) or []:
-            origin = brush.source(mat + "." + channel)
+        c.setAttr(t + ".opacity", *c.getAttr(op_node + ".opacity")[0], type="float3")
+        for channel in c.attributeQuery("opacity", node=op_node, listChildren=True) or []:
+            origin = brush.source(op_node + "." + channel)
             if origin:
                 link(origin, t + "." + channel)
 

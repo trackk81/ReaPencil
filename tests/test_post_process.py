@@ -136,6 +136,71 @@ class TestPostProcessModel(unittest.TestCase):
         fd_scaled = pp.compute_focus_distance_along_camera((0, 3, 20), (0, 0, -1), (0, 3, 0), 2.0)
         self.assertAlmostEqual(fd_scaled, 10.0, places=5)
 
+    def test_outline_sets_legacy_migration(self):
+        legacy = {
+            'outline_enabled': True,
+            'outline_width': 3.25,
+            'outline_offset': 6.0,
+            'outline_color': [0.8, 0.1, 0.2],
+            'outline_targets': ['|pCube1', '|pCube1', '  |pCube2  '],
+        }
+        cfg = pp.normalize_settings(legacy)
+        self.assertTrue(cfg['outline_enabled'])
+        self.assertEqual(len(cfg['outline_sets']), 1)
+        s0 = cfg['outline_sets'][0]
+        self.assertEqual(s0['name'], 'Outline Set 1')
+        self.assertTrue(s0['enabled'])
+        self.assertAlmostEqual(s0['width'], 3.25, places=4)
+        self.assertAlmostEqual(s0['offset'], 6.0, places=4)
+        self.assertEqual(s0['color'], [0.8, 0.1, 0.2])
+        self.assertEqual(s0['targets'], ['|pCube1', '|pCube2'])
+
+    def test_outline_sets_multi_pack_and_roundtrip(self):
+        s1 = pp.default_outline_set('Cube A')
+        s1['targets'] = ['|pCube1']
+        s1['width'] = 2.5
+        s1['offset'] = 4.0
+        s1['color'] = [0.02, 0.02, 0.05]
+        s2 = pp.default_outline_set('Cube B')
+        s2['targets'] = ['|pCube2']
+        s2['width'] = 3.0
+        s2['offset'] = 6.0
+        s2['color'] = [0.9, 0.1, 0.1]
+        s2['enabled'] = True
+        s2['distance_scale'] = True
+        s2['ref_distance'] = 18.5
+
+        cfg = pp.normalize_settings({
+            'outline_enabled': True,
+            'outline_sets': [s1, s2],
+            'outline_active_set': 1,
+        })
+        self.assertEqual(len(cfg['outline_sets']), 2)
+        self.assertEqual(cfg['outline_active_set'], 1)
+        # Active set (index 1) mirrors into flat legacy fields
+        self.assertAlmostEqual(cfg['outline_width'], 3.0, places=4)
+        self.assertTrue(cfg['outline_distance_scale'])
+        self.assertAlmostEqual(cfg['outline_ref_distance'], 18.5, places=4)
+        self.assertEqual(cfg['outline_targets'], ['|pCube2'])
+        self.assertEqual(pp.next_outline_set_name(cfg['outline_sets']), 'Outline Set 1')
+
+        count, floats, groups = pp.pack_outline_sets(cfg, resolve_shapes=False)
+        self.assertEqual(count, 2)
+        self.assertEqual(len(floats), 32)
+        self.assertEqual(groups, [['|pCube1'], ['|pCube2']])
+        self.assertAlmostEqual(floats[2], 2.5, places=4)
+        self.assertAlmostEqual(floats[14], 0.0, places=4)
+        self.assertAlmostEqual(floats[16 + 2], 3.0, places=4)
+        self.assertAlmostEqual(floats[16 + 11], 0.9, places=4)
+        self.assertAlmostEqual(floats[16 + 14], 1.0, places=4)
+        self.assertAlmostEqual(floats[16 + 15], 18.5, places=4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'multi_outline.json'
+            pp.export_json(p, cfg)
+            loaded = pp.import_file(p)
+        self.assertEqual(loaded, cfg)
+
 
 if __name__ == '__main__':
     unittest.main()

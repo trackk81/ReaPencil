@@ -72,9 +72,9 @@ class Session:
             self.aspect = width / height
         self.width = max(1, min(width, round(height*self.aspect)))
         self.height = max(1, min(height, round(width/self.aspect)))
-        self.fx_version = self.ink_serial = 0
+        self.fx_version = self.outline_version = self.ink_serial = 0
         self.ink_frame = first
-        self.previous_fx = self.ink_job = self.ink_signature = None
+        self.previous_fx = self.previous_outline = self.ink_job = self.ink_signature = None
         self.fx_dirty = True
         self.fx_samples = None
         self.fx_fields = None
@@ -327,13 +327,15 @@ class Session:
             for frame in range(self.first, self.last + 1):
                 if frame!=self.first:
                     if progress is None:
-                        progress=QtWidgets.QProgressDialog('지오메트리 캐시','취소',0,self.last-self.first+1)
+                        from .i18n import tr as _tr
+                        progress=QtWidgets.QProgressDialog(_tr('Geometry Cache'),_tr('Cancel'),0,self.last-self.first+1)
                         progress.setWindowTitle('ReaPencil Live')
                         progress.setWindowModality(QtCore.Qt.WindowModal)
                         progress.setMinimumDuration(350)
                     progress.setValue(frame-self.first)
                     if progress.wasCanceled():
-                        raise RuntimeError('캐시 생성을 취소했습니다.')
+                        from .i18n import tr as _tr
+                        raise RuntimeError(_tr('Cache generation cancelled.'))
                     if frame in holds and previous is not None:
                         try:
                             os.link(previous, root / f'frame{frame}')
@@ -364,7 +366,8 @@ class Session:
                     need = ((self.scene_dir or self.folder) / f'frame{frame}').stat().st_size * (self.last - frame)
                     need -= len(holds) * (root / f'frame{frame}').stat().st_size
                     if need > shutil.disk_usage(self.folder).free:
-                        raise RuntimeError('로컬 캐시 디스크 공간이 부족합니다.')
+                        from .i18n import tr as _tr
+                        raise RuntimeError(_tr('Insufficient disk space for local cache.'))
         finally:
             try:
                 if cmds.currentTime(q=True)!=saved:
@@ -551,50 +554,91 @@ class Session:
     def update_post(self):
         from . import post_process as pp
         cfg = pp.get_settings()
-        packed = pp.pack_floats(cfg)
+        # Live Viewer's Display::params[0..45] holds the 46 HDR/Color/Bloom/Fog/Vignette/Lens floats;
+        # Multi-Set Brush Outer Outlines sync through the dedicated outlineVersion channel below!
+        packed = pp.pack_floats(cfg)[:46]
         options=(int(vp.lines_before_effects()),int(vp.dof_enabled()))
         from array import array
+        fx_unchanged = False
         if not self.fx_dirty and self.fx_fields is pp.anim._fields and self.previous_fx is not None:
             if (packed, options) == self.previous_fx:
-                return
+                fx_unchanged = True
             # Scrubbing evaluates keyed controls in Maya. The viewer already
             # owns these rows. Compare at the exact precision sent to DX12.
-            if self.fx_samples is not None and options == self.previous_fx[1]:
+            elif self.fx_samples is not None and options == self.previous_fx[1]:
                 frame = cmds.currentTime(q=True)
                 if self.first <= frame <= self.last and frame == int(frame):
                     offset = (int(frame) - self.first) * len(packed)
                     if self.fx_samples[offset:offset+len(packed)] == array('f', packed):
                         self.previous_fx = (packed, options)
-                        return
-        values = array('f')
-        # Evaluate only animated channels at the cached times without moving the timeline.
-        animated = {}
-        curves = set()
-        for key, paths in pp.anim._fields.items():
-            sources = cmds.keyframe(paths, q=True, name=True) or []
-            if sources:
-                curves.update(sources)
-                animated[key] = paths
-        if animated:
-            for frame in range(self.first, self.last + 1):
-                row = cfg.copy()
-                for key, paths in animated.items():
-                    samples = [cmds.getAttr(plug, time=frame) for plug in paths]
-                    row[key] = samples if len(paths)>1 else samples[0]
-                values.extend(pp.pack_floats(row))
-        else:
-            values = array('f', packed) * (self.last-self.first+1)
-        self.fx_version += 1
-        (self.folder/f'fx{self.fx_version}').write_bytes(values.tobytes())
-        self.atomic_text('fxVersion', f'{self.fx_version} {options[0]} {options[1]}')
-        self.fx_fields = pp.anim._fields
-        self.fx_curves = curves
-        self.fx_samples = values if animated else None
-        self.fx_dirty = False
-        self.previous_fx = (packed,options)
-        if self.fx_version > 3:
+                        fx_unchanged = True
+        if not fx_unchanged:
+            values = array('f')
+            # Evaluate only animated channels at the cached times without moving the timeline.
+            animated = {}
+            curves = set()
+            for key, paths in pp.anim._fields.items():
+                sources = cmds.keyframe(paths, q=True, name=True) or []
+                if sources:
+                    curves.update(sources)
+                    animated[key] = paths
+            if animated:
+                for frame in range(self.first, self.last + 1):
+                    row = cfg.copy()
+                    for key, paths in animated.items():
+                        samples = [cmds.getAttr(plug, time=frame) for plug in paths]
+                        row[key] = samples if len(paths)>1 else samples[0]
+                    values.extend(pp.pack_floats(row)[:46])
+            else:
+                values = array('f', packed) * (self.last-self.first+1)
+            self.fx_version += 1
+            (self.folder/f'fx{self.fx_version}').write_bytes(values.tobytes())
+            self.atomic_text('fxVersion', f'{self.fx_version} {options[0]} {options[1]}')
+            self.fx_fields = pp.anim._fields
+            self.fx_curves = curves
+            self.fx_samples = values if animated else None
+            self.fx_dirty = False
+            self.previous_fx = (packed,options)
+            if self.fx_version > 3:
+                try:
+                    (self.folder/f'fx{self.fx_version-3}').unlink(missing_ok=True)
+                except PermissionError:
+                    pass
+        self.update_outlines(cfg)
+
+    def update_outlines(self, cfg=None):
+        """Sync Multi-Set Brush Outer Outlines (including Distance Scale) to Live Viewer DX12."""
+        from . import post_process as pp
+        if cfg is None:
+            cfg = pp.get_settings()
+        enabled = 1 if cfg.get('outline_enabled') else 0
+        count, floats, groups = pp.pack_outline_sets(cfg, resolve_shapes=True)
+        count = min(count, 32)
+        slot_masks = {}
+        slots_map = self.object_slots or {}
+        for si in range(count):
+            bit = 1 << si
+            for shape_path in groups[si]:
+                matched = slots_map.get(shape_path) or slots_map.get(shape_path.rsplit('|', 1)[0]) or ()
+                for slot in matched:
+                    if 0 <= slot < 65536:
+                        slot_masks[slot] = slot_masks.get(slot, 0) | bit
+        payload = bytearray(struct.pack('<II', enabled, count))
+        if count > 0:
+            payload.extend(struct.pack(f'<{count * 16}f', *floats[:count * 16]))
+        payload.extend(struct.pack('<I', len(slot_masks)))
+        for slot, mask in sorted(slot_masks.items()):
+            payload.extend(struct.pack('<II', slot, mask))
+        raw = bytes(payload)
+        if raw == self.previous_outline:
+            return
+        self.outline_version += 1
+        (self.folder / f'outline{self.outline_version}').write_bytes(raw)
+        self.atomic_text('outlineVersion', str(self.outline_version))
+        self.previous_outline = raw
+        if self.outline_version > 3:
             try:
-                (self.folder/f'fx{self.fx_version-3}').unlink(missing_ok=True)
+                (self.folder / f'outline{self.outline_version - 3}').unlink(missing_ok=True)
             except PermissionError:
                 pass
 
@@ -2399,7 +2443,7 @@ class Session:
         self.shape_dirty.clear()
         self.history_dirty.clear()
         self.lighting_changed=self.finish_drag=self.changed=self.reconnect=False
-        self.undo_mesh=self.refit=self.object_slots=self.style_signature=None
+        self.undo_mesh=self.refit=self.object_slots=self.style_signature=self.previous_outline=None
         self._layout=self.line_snapshot=self.ink_signature=None
         self.ink_error=False
         self.keys={n:self.curve_data(n) for n in cmds.ls(type='animCurve')}
@@ -2868,6 +2912,7 @@ class Session:
         self.capture()
         self.send(5, 0)
         self.update_line_styles()
+        self.update_outlines()
         self.keys = {n: self.curve_data(n) for n in cmds.ls(type='animCurve')}
         self.members=self.mesh_members()
         print('ReaPencil Live cache %.2fs' % (time.monotonic() - start))
