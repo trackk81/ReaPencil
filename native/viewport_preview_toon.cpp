@@ -1918,6 +1918,8 @@ static GLuint gRtxGlVao = 0;
 static GLuint gRtxBgGradProg = 0;
 static GLuint gRtxGlVolFogProg = 0;
 static GLint gRtxGlVolFogLocTex = -1;
+static GLint gRtxGlVolFogLocImagerEnable = -1;
+static GLint gRtxGlVolFogLocImagerExposure = -1;
 static GLuint gRtxGlVolFogTex = 0;
 static uint32_t gRtxGlVolFogW = 0;
 static uint32_t gRtxGlVolFogH = 0;
@@ -3497,7 +3499,7 @@ static void kelvinToLinearRgb(float kelvin, float& outR, float& outG, float& out
         g = std::clamp(1.12989086f * std::pow(t - 60.0f, -0.07551485f), 0.0f, 1.0f);
         b = 1.0f;
     }
-    // Convert sRGB approximation to linear
+    // Convert sRGB approximation to linear (matches MtoA/Arnold direct Kelvin RGB export)
     outR = std::pow(r, 2.2f);
     outG = std::pow(g, 2.2f);
     outB = std::pow(b, 2.2f);
@@ -8243,10 +8245,16 @@ static bool ensureRtxVolFogGlPipeline() {
         "#version 330 core\n"
         "in vec2 vUv;\n"
         "uniform sampler2D uVolFogTex;\n"
+        "uniform float uImagerEnable;\n"
+        "uniform float uImagerExposure;\n"
         "out vec4 outColor;\n"
         "void main() {\n"
         "    vec4 v = texture(uVolFogTex, vUv);\n"
-        "    outColor = vec4(max(v.rgb, vec3(0.0)), clamp(v.a, 0.0, 1.0));\n"
+        "    vec3 rgb = max(v.rgb, vec3(0.0));\n"
+        "    if (uImagerEnable > 0.5) {\n"
+        "        rgb *= uImagerExposure;\n"
+        "    }\n"
+        "    outColor = vec4(rgb, clamp(v.a, 0.0, 1.0));\n"
         "}\n";
     auto compile = [](GLenum type, const char* src) -> GLuint {
         GLuint s = gGl.createShader(type);
@@ -8293,6 +8301,8 @@ static bool ensureRtxVolFogGlPipeline() {
     }
     gRtxGlVolFogProg = prog;
     gRtxGlVolFogLocTex = gGl.getUniformLocation(prog, "uVolFogTex");
+    gRtxGlVolFogLocImagerEnable = gGl.getUniformLocation(prog, "uImagerEnable");
+    gRtxGlVolFogLocImagerExposure = gGl.getUniformLocation(prog, "uImagerExposure");
     return true;
 }
 
@@ -14869,10 +14879,17 @@ public:
             fp.dlssFgMultiplier = fgMult;
             fp.fgUseSceneMotion = gRtxUpscaler == 1u && gUseFullViewportFgThisFrame;
             fp.dlssFgReset = fgDiscontinuity;
+            const bool blackVolBgFp = gSkyDomeActive && ((gSkyCameraVis & 1u) == 0u) &&
+                                      (gVolFogResolved.mode != 0u || gRtxEngine.hasVolumeMesh()) && !gHasNonToonObjects;
             fp.fgFillBgOnMiss = dlssFgActive && rtxOwnsAllShaded && (gRtxHandlesAiToon || !gHasAiToonBuckets);
-            fp.fgBgGradient = gRtxBgGradient;
-            fp.fgBgTop[0] = gRtxBgC1[0]; fp.fgBgTop[1] = gRtxBgC1[1]; fp.fgBgTop[2] = gRtxBgC1[2];
-            fp.fgBgBot[0] = gRtxBgC2[0]; fp.fgBgBot[1] = gRtxBgC2[1]; fp.fgBgBot[2] = gRtxBgC2[2];
+            fp.fgBgGradient = blackVolBgFp ? false : gRtxBgGradient;
+            if (blackVolBgFp) {
+                fp.fgBgTop[0] = fp.fgBgTop[1] = fp.fgBgTop[2] = 0.0f;
+                fp.fgBgBot[0] = fp.fgBgBot[1] = fp.fgBgBot[2] = 0.0f;
+            } else {
+                fp.fgBgTop[0] = gRtxBgC1[0]; fp.fgBgTop[1] = gRtxBgC1[1]; fp.fgBgTop[2] = gRtxBgC1[2];
+                fp.fgBgBot[0] = gRtxBgC2[0]; fp.fgBgBot[1] = gRtxBgC2[1]; fp.fgBgBot[2] = gRtxBgC2[2];
+            }
 
 
             // Dynamic Resolution (50% during drag when DLSS & DLSS-FG are off; 40% when Orbit Boost is active & DLSS is off)
@@ -15907,6 +15924,8 @@ public:
 
         gGl.useProgram(gRtxGlVolFogProg);
         gGl.uniform1i(gRtxGlVolFogLocTex, 0);
+        if (gRtxGlVolFogLocImagerEnable >= 0) gGl.uniform1f(gRtxGlVolFogLocImagerEnable, gRtxImagerEnabled ? 1.0f : 0.0f);
+        if (gRtxGlVolFogLocImagerExposure >= 0) gGl.uniform1f(gRtxGlVolFogLocImagerExposure, gRtxImagerExposureMul);
         gGl.bindVertexArray(gRtxGlVao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
@@ -19473,9 +19492,18 @@ public:
                     applyBackgroundClear(toonBase);
                     ops.push_back(&toonBase);
                 } else {
-                    clearBgPass.c1[0] = gRtxBgC1[0]; clearBgPass.c1[1] = gRtxBgC1[1]; clearBgPass.c1[2] = gRtxBgC1[2]; clearBgPass.c1[3] = 1.0f;
-                    clearBgPass.c2[0] = gRtxBgC2[0]; clearBgPass.c2[1] = gRtxBgC2[1]; clearBgPass.c2[2] = gRtxBgC2[2]; clearBgPass.c2[3] = 1.0f;
-                    clearBgPass.gradient = gRtxBgGradient;
+                    const bool blackVolBgSub = gRtxHandlesAiToon && !gHasNonToonObjects &&
+                                               gSkyDomeActive && ((gSkyCameraVis & 1u) == 0u) &&
+                                               (gVolFogResolved.mode != 0u || gRtxEngine.hasVolumeMesh());
+                    if (blackVolBgSub) {
+                        clearBgPass.c1[0] = clearBgPass.c1[1] = clearBgPass.c1[2] = 0.0f; clearBgPass.c1[3] = 1.0f;
+                        clearBgPass.c2[0] = clearBgPass.c2[1] = clearBgPass.c2[2] = 0.0f; clearBgPass.c2[3] = 1.0f;
+                        clearBgPass.gradient = false;
+                    } else {
+                        clearBgPass.c1[0] = gRtxBgC1[0]; clearBgPass.c1[1] = gRtxBgC1[1]; clearBgPass.c1[2] = gRtxBgC1[2]; clearBgPass.c1[3] = 1.0f;
+                        clearBgPass.c2[0] = gRtxBgC2[0]; clearBgPass.c2[1] = gRtxBgC2[1]; clearBgPass.c2[2] = gRtxBgC2[2]; clearBgPass.c2[3] = 1.0f;
+                        clearBgPass.gradient = gRtxBgGradient;
+                    }
                     ops.push_back(&clearBgPass);
                 }
                 ops.push_back(&rtxComposite);
@@ -19693,7 +19721,14 @@ public:
                 applyBackgroundClear(toonBase);
                 ops.push_back(&toonBase);
             } else {
-                if (auto ctx = getFrameContext()) {
+                const bool blackVolBg = gRtxActiveThisFrame && rtxHandlesAllScene && !gHasNonToonObjects &&
+                                        gSkyDomeActive && ((gSkyCameraVis & 1u) == 0u) &&
+                                        (volFogActive || gRtxEngine.hasVolumeMesh());
+                if (blackVolBg) {
+                    clearBgPass.c1[0] = clearBgPass.c1[1] = clearBgPass.c1[2] = 0.0f; clearBgPass.c1[3] = 1.0f;
+                    clearBgPass.c2[0] = clearBgPass.c2[1] = clearBgPass.c2[2] = 0.0f; clearBgPass.c2[3] = 1.0f;
+                    clearBgPass.gradient = false;
+                } else if (auto ctx = getFrameContext()) {
                     MFrameContext::BackgroundParams bg;
                     ctx->getBackgroundParameters(bg);
                     clearBgPass.c1[0] = bg.clearColor1.r; clearBgPass.c1[1] = bg.clearColor1.g; clearBgPass.c1[2] = bg.clearColor1.b; clearBgPass.c1[3] = bg.clearColor1.a;

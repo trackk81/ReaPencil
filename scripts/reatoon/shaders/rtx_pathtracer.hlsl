@@ -1454,10 +1454,19 @@ float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary, float3 ray
     return saturate(op);
 }
 
+float3 evalVolumeMeshSigT(RtxMaterial vm) {
+    float d = max(vm.baseWeight, 0.0f);
+    float3 tColV = clamp(vm.transColor, float3(1e-4f, 1e-4f, 1e-4f), float3(1.0f, 1.0f, 1.0f));
+    float3 sigT = (-log(tColV) / max(vm.transDepth, 1e-4f)) * d;
+    float3 sigS = max(vm.baseColor * vm.specWeight, float3(0, 0, 0)) * d;
+    return max(sigT, sigS);
+}
+
 // --- Shadow Ray with Colored Transmissive Attenuation, Glass & Alpha Cutout ---
-float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
+float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax, bool startInVol = false, uint startVolMatId = 0u) {
     float remT = max(tMax - 2e-3f, 2e-3f);
-    const bool opaqueOnly = ((gSceneFlags & 1u) == 0u);
+    const bool effStartVol = startInVol && ((startVolMatId & 0x80000000u) != 0u);
+    const bool opaqueOnly = ((gSceneFlags & 1u) == 0u) && ((gSceneFlags & 8u) == 0u) && !effStartVol;
     if (opaqueOnly) {
         RayDesc ray;
         ray.Origin = origin;
@@ -1473,10 +1482,10 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
     float3 transmittance = float3(1.0f, 1.0f, 1.0f);
     float3 curOrig = origin;
     const uint maxSteps = ((gSceneFlags & 2u) != 0u) ? 4u : 8u;
-    bool inShdVol = false;
+    bool inShdVol = effStartVol;
     float shdVolEntryT = 0.0f;
     float shdTraveled = 0.0f;
-    RtxMaterial shdVolMat = (RtxMaterial)0;
+    float3 shdVolSigT = effStartVol ? evalVolumeMeshSigT(gMaterials[startVolMatId & 0xFFFFu]) : float3(0.0f, 0.0f, 0.0f);
 
     [loop]
     for (uint step = 0u; step < maxSteps; ++step) {
@@ -1510,12 +1519,8 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
         if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
             if (inShdVol) {
                 float seg = max(shdTraveled + remT - shdVolEntryT, 0.0f);
-                float d = max(shdVolMat.baseWeight, 0.0f);
-                float3 tColV = clamp(shdVolMat.transColor, float3(1e-4f, 1e-4f, 1e-4f), float3(1.0f, 1.0f, 1.0f));
-                float3 sigT = (-log(tColV) / max(shdVolMat.transDepth, 1e-4f)) * d;
-                float3 sigS = max(shdVolMat.baseColor * shdVolMat.specWeight, float3(0, 0, 0)) * d;
-                sigT = max(sigT, sigS);
-                transmittance *= exp(-sigT * min(seg, 500.0f));
+                float maxSeg = (tMax < 1e7f) ? 500000.0f : 200000.0f;
+                transmittance *= exp(-shdVolSigT * min(seg, maxSeg));
             }
             return transmittance;
         }
@@ -1537,9 +1542,13 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
             bool isFrontV = (dot(cross(p1v - p0v, p2v - p0v), dir) < 0.0f);
             float absHitT = shdTraveled + hitT;
             if (isFrontV) {
+                if (inShdVol) {
+                    float prevSeg = max(absHitT - shdVolEntryT, 0.0f);
+                    transmittance *= exp(-shdVolSigT * min(prevSeg, 500000.0f));
+                }
                 inShdVol = true;
                 shdVolEntryT = absHitT;
-                shdVolMat = m;
+                shdVolSigT = evalVolumeMeshSigT(m);
             } else {
                 float seg = inShdVol ? max(absHitT - shdVolEntryT, 0.0f) : absHitT;
                 float d = max(m.baseWeight, 0.0f);
@@ -1554,7 +1563,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax) {
                 float3 sigT = (-log(tColV) / max(m.transDepth, 1e-4f)) * d;
                 float3 sigS = max(m.baseColor * m.specWeight, float3(0, 0, 0)) * d;
                 sigT = max(sigT, sigS);
-                transmittance *= exp(-sigT * min(seg, 500.0f));
+                transmittance *= exp(-sigT * min(seg, 500000.0f));
                 inShdVol = false;
                 if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.005f) {
                     return float3(0.0f, 0.0f, 0.0f);
@@ -1648,7 +1657,7 @@ struct SssBoundaryHit {
     float3 outShadN;
 };
 
-SssBoundaryHit traceSssBoundary(float3 origin, float3 dir, float tMax) {
+SssBoundaryHit traceSssBoundary(float3 origin, float3 dir, float tMax, uint srcObjId) {
     SssBoundaryHit bh;
     bh.valid = false;
     bh.t = tMax;
@@ -1662,9 +1671,20 @@ SssBoundaryHit traceSssBoundary(float3 origin, float3 dir, float tMax) {
     ray.TMin = 1e-4f;
     ray.TMax = max(tMax, 2e-4f);
 
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x05u, ray);
-    q.Proceed();
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(gScene, RAY_FLAG_FORCE_NON_OPAQUE, 0x05u, ray);
+    while (q.Proceed()) {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            uint cTriIdx = gInstanceFirstTri[q.CandidateInstanceID()] + q.CandidatePrimitiveIndex();
+            uint cContrib = q.CandidateInstanceContributionToHitGroupIndex();
+            uint cPacked = gTriMat[cTriIdx];
+            uint cMatId = (cContrib > 0u) ? (cContrib - 1u) : (cPacked & 0xFFFFu);
+            if ((gMaterials[cMatId].flags & 128u) != 0u) continue;
+            uint cObjId = (cContrib > 0u) ? 0u : (cPacked >> 16u);
+            if (srcObjId != 0u && cObjId != srcObjId) continue;
+            q.CommitNonOpaqueTriangleHit();
+        }
+    }
 
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
         uint triIdx = gInstanceFirstTri[q.CommittedInstanceID()] + q.CommittedPrimitiveIndex();
@@ -2947,7 +2967,8 @@ float evalLightImportanceW(RtxLight cand, float3 pos, float3 N, bool isPrimary) 
 
 void evalAnalyticalLightsSplit(
     EvalMat em, float3 pos, float3 geomN, float3 N, float3 V, uint objId,
-    float2 qmcAreaXi, bool useQmc, bool evalAllPrimary, bool canBounceDiff, bool canBounceSpec, inout uint rng,
+    float2 qmcAreaXi, bool useQmc, bool evalAllPrimary, bool canBounceDiff, bool canBounceSpec,
+    bool inVolMesh, uint volMeshMatId, inout uint rng,
     out float3 outDiff, out float3 outSpec
 ) {
     outDiff = float3(0, 0, 0);
@@ -3130,7 +3151,7 @@ void evalAnalyticalLightsSplit(
                 if (luminance(fD + fS) <= 1e-7f) continue;
                 float3 vis = float3(1.0f, 1.0f, 1.0f);
                 if (!em.skipDirectShadow && (lt.flags & 8u) != 0u) {
-                    vis = traceShadowTransmittanceRGB(shadowOrig, mlL, mlDist);
+                    vis = traceShadowTransmittanceRGB(shadowOrig, mlL, mlDist, inVolMesh, volMeshMatId);
                     vis = lerp(float3(1.0f, 1.0f, 1.0f), vis, saturate(lt.shadowDensity));
                 }
                 if (any(vis > 0.0f)) {
@@ -3286,7 +3307,7 @@ void evalAnalyticalLightsSplit(
 
         float3 vis = float3(1.0f, 1.0f, 1.0f);
         if (!em.skipDirectShadow && (lt.flags & 8u) != 0u) {
-            vis = traceShadowTransmittanceRGB(shadowOrig, L, dist);
+            vis = traceShadowTransmittanceRGB(shadowOrig, L, dist, inVolMesh, volMeshMatId);
             vis = lerp(float3(1.0f, 1.0f, 1.0f), vis, saturate(lt.shadowDensity));
         }
         if (any(vis > 0.0f)) {
@@ -3299,7 +3320,7 @@ void evalAnalyticalLightsSplit(
 }
 
 // --- Direct Lighting at a Lambertian SSS Exit Point (Analytical Lights + SkyDome HDRI) ---
-float3 evalSssExitDirect(float3 pos, float3 outGeomN, float3 outN, uint objId, inout uint rng) {
+float3 evalSssExitDirect(float3 pos, float3 outGeomN, float3 outN, uint objId, bool inVolMesh, uint volMeshMatId, inout uint rng) {
     float3 accum = float3(0, 0, 0);
     float3 shadowOrig = pos + outGeomN * 2e-3f;
 
@@ -3369,12 +3390,15 @@ float3 evalSssExitDirect(float3 pos, float3 outGeomN, float3 outN, uint objId, i
                 L = toL / dist;
                 float cosL = dot(-L, normalize(lt.dir));
                 if (cosL <= 1e-5f) continue;
-                float spread = clamp(lt.extra.z, 0.01f, 1.0f);
-                float spreadAtten = (spread < 0.999f) ? smoothstep(cos(spread * 0.5f * PI), min(cos(spread * 0.5f * PI) + 0.15f, 1.0f), cosL) : 1.0f;
+                float spread = clamp(lt.extra.z, 0.005f, 1.0f);
+                float invS = (1.0f / spread) - 1.0f;
+                float spreadP = invS * invS;
+                float spreadNorm = 0.5f * (spreadP + 2.0f);
+                float spreadAtten = (spreadP > 1e-5f) ? (spreadNorm * pow(cosL, spreadP)) : 1.0f;
                 float area = max(lt.extra.w, 1e-4f);
                 bool isNorm = ((lt.flags & 4u) != 0u);
                 Li *= spreadAtten * (isNorm ? (cosL / d2) : (area * cosL / d2));
-                quadLightPdf = (d2 / (area * cosL)) / lightPickScale;
+                quadLightPdf = (d2 / max(area * cosL, 1e-8f)) / lightPickScale;
             }
             if (lt.type != 0u) {
                 float dec = evalLightDecay(lt.decay, dist);
@@ -3383,7 +3407,7 @@ float3 evalSssExitDirect(float3 pos, float3 outGeomN, float3 outN, uint objId, i
             }
             float ndotl = dot(outN, L);
             if (ndotl <= 0.0f) continue;
-            float3 vis = ((lt.flags & 8u) != 0u) ? lerp(float3(1, 1, 1), traceShadowTransmittanceRGB(shadowOrig, L, dist), saturate(lt.shadowDensity)) : float3(1, 1, 1);
+            float3 vis = ((lt.flags & 8u) != 0u) ? lerp(float3(1, 1, 1), traceShadowTransmittanceRGB(shadowOrig, L, dist, inVolMesh, volMeshMatId), saturate(lt.shadowDensity)) : float3(1, 1, 1);
             if (any(vis > 0.0f)) {
                 float bsdfPdf = ndotl * INV_PI;
                 float wMis = (quadLightPdf > 0.0f) ? misWeight(quadLightPdf, bsdfPdf) : 1.0f;
@@ -3398,7 +3422,7 @@ float3 evalSssExitDirect(float3 pos, float3 outGeomN, float3 outN, uint objId, i
         float3 Lsky = sampleSkyDirection(rand2(rng), skyRad, skyPdf);
         float ndotl = dot(outN, Lsky);
         if (ndotl > 0.0f && skyPdf > 1e-7f) {
-            float3 vis = traceShadowTransmittanceRGB(shadowOrig, Lsky, 1e15f);
+            float3 vis = traceShadowTransmittanceRGB(shadowOrig, Lsky, 1e15f, inVolMesh, volMeshMatId);
             if (any(vis > 0.0f)) {
                 float bsdfPdf = ndotl * INV_PI;
                 float w = misWeight(skyPdf, bsdfPdf);
@@ -3516,6 +3540,29 @@ float3 evalVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout uint
 }
 
 // --- Real-Time Arnold aiStandardVolume Mesh Volumes (Homogeneous & 3D Procedural aiNoise Density) ---
+bool probeVolMeshCastsShadow(float3 origin, float3 dir, float tMax) {
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = dir;
+    ray.TMin = 1e-4f;
+    ray.TMax = max(tMax, 2e-4f);
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(gScene, RAY_FLAG_FORCE_NON_OPAQUE, 0x02u, ray);
+    while (q.Proceed()) {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            uint triIdx = gInstanceFirstTri[q.CandidateInstanceID()] + q.CandidatePrimitiveIndex();
+            uint contrib = q.CandidateInstanceContributionToHitGroupIndex();
+            uint matId = (contrib > 0u) ? (contrib - 1u) : (gTriMat[triIdx] & 0xFFFFu);
+            if ((gMaterials[matId].flags & 128u) != 0u) {
+                q.CommitNonOpaqueTriangleHit();
+                q.Abort();
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool detectInitialMeshVolume(float3 origin, out uint outVolMatId) {
     outVolMatId = 0u;
     RayDesc ray;
@@ -3549,13 +3596,15 @@ bool detectInitialMeshVolume(float3 origin, out uint outVolMatId) {
     float3 gN = cross(p1 - p0, p2 - p0);
     // Upward ray hitting the INSIDE (back face) of the nearest volume boundary means camera is inside it!
     if (dot(gN, float3(0.0f, 1.0f, 0.0f)) > 0.0f) {
-        outVolMatId = matId;
+        float3 hitP = origin + float3(0.0f, q.CommittedRayT(), 0.0f);
+        bool castsShd = probeVolMeshCastsShadow(hitP - float3(0.0f, 0.1f, 0.0f), float3(0.0f, 1.0f, 0.0f), 0.2f);
+        outVolMatId = matId | (castsShd ? 0x80000000u : 0u);
         return true;
     }
     return false;
 }
 
-float3 evalMeshVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout uint rng) {
+float3 evalMeshVolumeDirectLights(float3 pos, float3 rayDir, float aniso, uint volMatId, inout uint rng) {
     float3 accum = float3(0, 0, 0);
     if (gLightCount > 0u) {
         uint startIdx = 0u;
@@ -3642,12 +3691,11 @@ float3 evalMeshVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout 
                 if (cosL <= 1e-5f) continue;
                 float dec = evalLightDecay(lt.decay, dist);
                 if (dec <= 1e-5f) continue;
-                float spread = clamp(lt.extra.z, 0.01f, 1.0f);
-                float spreadAtten = 1.0f;
-                if (spread < 0.999f) {
-                    float minCos = cos(spread * 0.5f * PI);
-                    spreadAtten = smoothstep(minCos, min(minCos + 0.15f, 1.0f), cosL);
-                }
+                float spread = clamp(lt.extra.z, 0.005f, 1.0f);
+                float invS = (1.0f / spread) - 1.0f;
+                float spreadP = invS * invS;
+                float spreadNorm = 0.5f * (spreadP + 2.0f);
+                float spreadAtten = (spreadP > 1e-5f) ? (spreadNorm * pow(cosL, spreadP)) : 1.0f;
                 float area = max(lt.extra.w, 1e-4f);
                 bool isNorm = ((lt.flags & 4u) != 0u);
                 Li *= (isNorm ? (cosL / d2) : (area * cosL / d2)) * dec * spreadAtten;
@@ -3657,7 +3705,7 @@ float3 evalMeshVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout 
             Li *= blk;
             float phase = evalHenyeyGreenstein(dot(rayDir, L), aniso);
             bool castVolShd = ((lt.flags & 16u) != 0u);
-            float3 vis = castVolShd ? lerp(float3(1.0f, 1.0f, 1.0f), traceShadowTransmittanceRGB(pos, L, dist), saturate(lt.shadowDensity)) : float3(1.0f, 1.0f, 1.0f);
+            float3 vis = castVolShd ? lerp(float3(1.0f, 1.0f, 1.0f), traceShadowTransmittanceRGB(pos, L, dist, true, volMatId), saturate(lt.shadowDensity)) : float3(1.0f, 1.0f, 1.0f);
             if (any(vis > 0.0f)) {
                 accum += Li * vis * (phase * lightPickScale);
             }
@@ -3671,7 +3719,7 @@ float3 evalMeshVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout 
             if (skyPdf > 1e-7f) {
                 float phase = evalHenyeyGreenstein(dot(rayDir, Lsky), aniso);
                 bool skyShd = ((gSkyCameraVis & 2u) != 0u);
-                float3 vis = skyShd ? traceShadowTransmittanceRGB(pos, Lsky, 1e15f) : float3(1.0f, 1.0f, 1.0f);
+                float3 vis = skyShd ? traceShadowTransmittanceRGB(pos, Lsky, 1e15f, true, volMatId) : float3(1.0f, 1.0f, 1.0f);
                 if (any(vis > 0.0f)) {
                     accum += skyRad * gSkyVolumeScale * vis * (phase / skyPdf);
                 }
@@ -3684,7 +3732,7 @@ float3 evalMeshVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout 
             float phi = TWO_PI * u.y;
             float3 Lsky = float3(r * cos(phi), z, r * sin(phi));
             bool skyShd = ((gSkyCameraVis & 2u) != 0u);
-            float3 vis = skyShd ? traceShadowTransmittanceRGB(pos, Lsky, 1e15f) : float3(1.0f, 1.0f, 1.0f);
+            float3 vis = skyShd ? traceShadowTransmittanceRGB(pos, Lsky, 1e15f, true, volMatId) : float3(1.0f, 1.0f, 1.0f);
             accum += (gSkyColorTint * gSkyIntensity * gSkyVolumeScale) * vis;
         }
     }
@@ -3692,12 +3740,12 @@ float3 evalMeshVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout 
 }
 
 void integrateMeshVolumeSegment(
-    float3 segOrig, float3 rayDir, float segLen, RtxMaterial vm, uint bounce, float qmcVolU,
+    float3 segOrig, float3 rayDir, float segLen, RtxMaterial vm, uint volMatId, uint bounce, float qmcVolU,
     inout uint rng, inout float3 throughput, inout float3 radOut, inout float hitAlpha, inout float sampleAlpha
 ) {
     float baseD = max(vm.baseWeight, 0.0f);
     if (baseD <= 1e-7f || segLen <= 1e-4f) return;
-    float clampedLen = min(segLen, 50000.0f);
+    float clampedLen = min(segLen, 200000.0f);
     bool hasNoise = (vm.transProjLayer >= 0);
     bool fastMode = ((gSceneFlags & 2u) != 0u);
     uint steps = hasNoise ? (fastMode ? 6u : 12u) : (fastMode ? 6u : 8u);
@@ -3735,7 +3783,7 @@ void integrateMeshVolumeSegment(
             (sigT.g > 1e-5f) ? ((1.0f - stepTr.g) / sigT.g) : stepLen,
             (sigT.b > 1e-5f) ? ((1.0f - stepTr.b) / sigT.b) : stepLen
         );
-        float3 directL = any(sigS > 1e-7f) ? evalMeshVolumeDirectLights(p, rayDir, aniso, rng) : float3(0.0f, 0.0f, 0.0f);
+        float3 directL = any(sigS > 1e-7f) ? evalMeshVolumeDirectLights(p, rayDir, aniso, volMatId, rng) : float3(0.0f, 0.0f, 0.0f);
         float3 stepRad = (sigS * directL + emV) * wInt;
         float pk = max(stepRad.r, max(stepRad.g, stepRad.b));
         if (pk > 20.0f) stepRad *= (20.0f / pk);
@@ -5069,11 +5117,11 @@ void main(uint3 tid : SV_DispatchThreadID) {
             // Real-time Arnold aiStandardVolume mesh volume integration along [rayOrig, hit]
             if (inVolMesh) {
                 if (bounce == 0u) crossedPrimaryVolMesh = true;
-                float volSegLen = hit.valid ? hit.t : 50000.0f;
+                float volSegLen = hit.valid ? hit.t : 200000.0f;
                 if (pathIsPrimarySpec) {
-                    integrateMeshVolumeSegment(rayOrig, rayDir, volSegLen, gMaterials[volMeshMatId], bounce, qmcVolU, rng, throughput, radSpec, hitAlpha, sampleAlpha);
+                    integrateMeshVolumeSegment(rayOrig, rayDir, volSegLen, gMaterials[volMeshMatId & 0xFFFFu], volMeshMatId, bounce, qmcVolU, rng, throughput, radSpec, hitAlpha, sampleAlpha);
                 } else {
-                    integrateMeshVolumeSegment(rayOrig, rayDir, volSegLen, gMaterials[volMeshMatId], bounce, qmcVolU, rng, throughput, radDiff, hitAlpha, sampleAlpha);
+                    integrateMeshVolumeSegment(rayOrig, rayDir, volSegLen, gMaterials[volMeshMatId & 0xFFFFu], volMeshMatId, bounce, qmcVolU, rng, throughput, radDiff, hitAlpha, sampleAlpha);
                 }
             }
 
@@ -5081,7 +5129,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
             if (hit.valid && ((gMaterials[hit.matId].flags & 128u) != 0u)) {
                 if (hit.frontFace) {
                     inVolMesh = true;
-                    volMeshMatId = hit.matId;
+                    bool castsShd = probeVolMeshCastsShadow(hit.pos - rayDir * 0.1f, rayDir, 0.2f);
+                    volMeshMatId = hit.matId | (castsShd ? 0x80000000u : 0u);
                 } else {
                     inVolMesh = false;
                 }
@@ -5677,7 +5726,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             float3 directD, directS;
             bool canBounceDiff = ((bounce + 1u) < gMaxBounces) && (diffDepth < gMaxDiffDepth);
             bool canBounceSpec = ((bounce + 1u) < gMaxBounces) && (specDepth < gMaxSpecDepth);
-            evalAnalyticalLightsSplit(em, hit.pos, hit.geomN, N, V, hit.objId, qmcAreaXi, pureTransPath, pureTransPath, canBounceDiff, canBounceSpec, rng, directD, directS);
+            evalAnalyticalLightsSplit(em, hit.pos, hit.geomN, N, V, hit.objId, qmcAreaXi, pureTransPath, pureTransPath, canBounceDiff, canBounceSpec, inVolMesh, volMeshMatId, rng, directD, directS);
             if (bounce == 0u) {
                 radDiff += throughput * directD;
                 radSpec += throughput * directS;
@@ -5706,7 +5755,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     float3 fS = specT * gSkySpecScale;
                     if (luminance(fD + fS) > 1e-7f) {
                         bool skyCastShd = ((gSkyCameraVis & 2u) != 0u);
-                        float3 vis = (skyCastShd && !em.skipDirectShadow) ? traceShadowTransmittanceRGB(shadowOrig, Lsky, 1e15f) : float3(1.0f, 1.0f, 1.0f);
+                        float3 vis = (skyCastShd && !em.skipDirectShadow) ? traceShadowTransmittanceRGB(shadowOrig, Lsky, 1e15f, inVolMesh, volMeshMatId) : float3(1.0f, 1.0f, 1.0f);
                         if (any(vis > 0.0f)) {
                             float w = skyCastShd ? misWeight(skyPdf, bsdfPdf) : 1.0f;
                             float3 skyScale = throughput * skyRad * vis * (ndotl * w / skyPdf);
@@ -5751,8 +5800,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 float3 alphaSss = saturate(1.0f - sCkb * sCkb);
                 float3 sigmaT = 1.0f / max(em.sssMfp * max(1.0f - em.sssAniso, 0.05f), float3(1e-4f, 1e-4f, 1e-4f));
 
-                // Pick hero spectral channel proportional to throughput * subsurfaceColor
-                float3 chW = max(abs(throughput) * A, float3(1e-4f, 1e-4f, 1e-4f));
+                // Pick hero spectral channel proportional to throughput * subsurfaceColor * sqrt(MFP)
+                float3 chW = max(abs(throughput) * A * sqrt(max(em.sssMfp, float3(1e-4f, 1e-4f, 1e-4f))), float3(1e-4f, 1e-4f, 1e-4f));
                 float chSum = chW.r + chW.g + chW.b;
                 chW /= chSum;
                 float uCh = rand01(rng);
@@ -5763,6 +5812,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
                 float3 walkPos = hit.pos - hit.geomN * 2e-3f;
                 float3 walkDir = nextDir; // cosine-sampled inward into -N
+                if (dot(walkDir, -hit.geomN) <= 1e-4f) {
+                    walkDir = sampleCosineHemisphere(-hit.geomN, rand2(rng));
+                }
                 float walkScalar = 1.0f;
                 bool exited = false;
                 SssBoundaryHit exitHit;
@@ -5777,7 +5829,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 [loop]
                 for (uint wStep = 0u; wStep < maxSssSteps; ++wStep) {
                     float tScat = -log(max(1.0f - rand01(rng), 1e-6f)) / max(sigC, 1e-4f);
-                    exitHit = traceSssBoundary(walkPos, walkDir, tScat);
+                    exitHit = traceSssBoundary(walkPos, walkDir, tScat, hit.objId);
                     if (exitHit.valid) {
                         exited = true;
                         break;
@@ -5794,7 +5846,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
                 // Clean exit fallback if ultra-high-albedo channel reaches 64 steps without exiting
                 if (!exited) {
-                    SssBoundaryHit projHit = traceSssBoundary(walkPos, walkDir, 1e4f);
+                    SssBoundaryHit projHit = traceSssBoundary(walkPos, walkDir, 1e4f, hit.objId);
                     if (projHit.valid) {
                         exitHit = projHit;
                         walkScalar *= albC;
@@ -5807,7 +5859,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 throughput *= chMask * (walkScalar / max(pCh, 1e-4f));
 
                 // Direct NEE + SkyDome at SSS exit point
-                float3 exitDirect = evalSssExitDirect(exitHit.pos, exitHit.outGeomN, exitHit.outShadN, hit.objId, rng);
+                float3 exitDirect = evalSssExitDirect(exitHit.pos, exitHit.outGeomN, exitHit.outShadN, hit.objId, inVolMesh, volMeshMatId, rng);
                 float3 exitContrib = throughput * exitDirect;
                 if (bounce > 0u && effClamp > 0.0f) {
                     float pk = max(exitContrib.r, max(exitContrib.g, exitContrib.b));

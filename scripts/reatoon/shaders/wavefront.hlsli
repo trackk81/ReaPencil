@@ -48,7 +48,7 @@ void Intersect(uint i:SV_DispatchThreadID) {
     // Occupied segments still need integration up to their exit surface.
     if(boundary && !inside){
         paths[id].inVolMesh=h.frontFace;
-        if(h.frontFace) paths[id].volMeshMatId=h.matId;
+        if(h.frontFace) paths[id].volMeshMatId=h.matId | (probeVolMeshCastsShadow(h.pos-paths[id].rayDir*0.1f,paths[id].rayDir,0.2f)?0x80000000u:0u);
         uint crossings=paths[id].volCrossings;
         if(crossings<8u && wfIter+1<gMaxBounces+10 && paths[id].bounce<gMaxBounces){
             paths[id].volCrossings=crossings+1;
@@ -143,7 +143,7 @@ void Shadow(uint3 tid:SV_DispatchThreadID) {
     uint id=slot%(gWidth*gHeight);
     ShadowWork work=shadows[slot];
     float3 orig=hits[id].pos+hits[id].geomN*2e-3f;
-    float3 vis=traceShadowTransmittanceRGB(orig,work.direction,work.distance);
+    float3 vis=traceShadowTransmittanceRGB(orig,work.direction,work.distance,paths[id].inVolMesh,paths[id].volMeshMatId);
     vis=lerp(float3(1,1,1),vis,work.density);
     shadows[slot].diffuse=work.diffuse*vis;
     shadows[slot].specular=work.specular*vis;
@@ -227,7 +227,7 @@ void GroupPaths(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         if(q==4) {
             key=hits[id].valid ? (hits[id].matId%31u):31;
         }else{
-            key=paths[id].inVolMesh ? 2u+paths[id].volMeshMatId%30u :
+            key=paths[id].inVolMesh ? 2u+(paths[id].volMeshMatId&0xFFFFu)%30u :
                 (paths[id].inMedium ? 1u:0u);
         }
         InterlockedOr(groupMask[key*8+lane/32],1u<<(lane%32));

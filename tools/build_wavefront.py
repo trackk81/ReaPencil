@@ -130,7 +130,7 @@ def generate():
     for direction, distance, end, terms in (
             ('mlL','mlDist','outSpec += fS * baseLi * wMisS;', 'fD*baseLi*wMisD,fS*baseLi*wMisS'),
             ('L','dist','outSpec += fS * wLi;', 'fD*wLi,fS*wLi')):
-        call = f'vis = traceShadowTransmittanceRGB(shadowOrig, {direction}, {distance});'
+        call = f'vis = traceShadowTransmittanceRGB(shadowOrig, {direction}, {distance}, inVolMesh, volMeshMatId);'
         before, after = split(analytic, call)
         analytic = before[:before.rindex('if (!em.skipDirectShadow && (lt.flags & 8u) != 0u)')] + after[after.index('if (any(vis > 0.0f))'):]
         start = 'outDiff += fD * baseLi * wMisD;' if direction=='mlL' else 'outDiff += fD * wLi;'

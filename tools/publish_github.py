@@ -51,7 +51,7 @@ def prepare():
         'native/live_settings.h', 'native/live_render.h', 'native/live_export.h', 'native/live_view_lut.h',
         'native/live_viewer.ico', 'native/live_viewer.rc',
         'docs/live-viewer.md',
-        'docs/release_1122.md', 'docs/release_1123.md', 'docs/release_1124.md', 'docs/release_1125.md', 'docs/release_1126.md', 'docs/release_1127.md', 'docs/release_1150.md', 'docs/release_1151.md', 'docs/release_1152.md', 'docs/release_1153.md', 'docs/release_1154.md', 'docs/release_1155.md', 'docs/release_1156.md', 'docs/release_1157.md', 'docs/release_1158.md', 'docs/release_1159.md', 'docs/release_1160.md', 'docs/release_1161.md',
+        'docs/release_1122.md', 'docs/release_1123.md', 'docs/release_1124.md', 'docs/release_1125.md', 'docs/release_1126.md', 'docs/release_1127.md', 'docs/release_1150.md', 'docs/release_1151.md', 'docs/release_1152.md', 'docs/release_1153.md', 'docs/release_1154.md', 'docs/release_1155.md', 'docs/release_1156.md', 'docs/release_1157.md', 'docs/release_1158.md', 'docs/release_1159.md', 'docs/release_1160.md', 'docs/release_1161.md', 'docs/release_1162.md',
         'tests/test_osl_vm.py', 'tests/test_shader_graph_compiler.py', 'tests/test_toon_lighting_parity.py', 'tests/test_brush_studio_integration.py', 'tests/test_rtx_proxy_loader.py',
         'tests/test_live_settings.py',
         'tools/compare_live_ink.py',
