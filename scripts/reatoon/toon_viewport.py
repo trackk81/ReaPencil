@@ -3932,6 +3932,29 @@ def _predecode_scene_textures(used_sgs=None):
     return total_output <= _file_raw_cache.limit
 
 
+def _file_exposure(node):
+    ev = _get_float(node, 'exposure', 0.0)
+    return ev if math.isfinite(ev) else 0.0
+
+
+def _file_key(path, cs, placement, ev):
+    # MtoA's image.multiply includes 2 ** file.exposure. Two Maya file nodes
+    # can share the same bitmap and UVs with different exposure settings.
+    key = ('file', path, cs, placement)
+    return key + (ev,) if ev else key
+
+
+def _placed_file_rgba(raw, placement, ev):
+    arr = _apply_place2d_sample(raw, placement)
+    if not ev:
+        return arr
+    # Placement may return a shared decoder buffer. Keep alpha and the
+    # original linear pixels untouched, even for a second use of this file.
+    result = arr.copy()
+    result[..., :3] *= np.float32(2.0 ** max(-126., min(126., ev)))
+    return result
+
+
 def _read_file_texture_rgba(file_node):
     """Read a Maya file or Arnold aiImage node into a cached (H, W, 4) float32 linear RGBA array (UDIM-aware)."""
     path, cs, _ = _get_node_texture_path_and_cs(file_node)
@@ -5098,7 +5121,8 @@ def _preblend_layered_textures(used_sgs, warm=True):
                 path = cmds.getAttr(f'{node}.fileTextureName') or ''
                 cs = cmds.getAttr(f'{node}.colorSpace') or ''
                 p2d = _get_place2d_params(node)
-                sig = ('file', str(Path(path)) if path else '', cs.lower(), p2d)
+                ev = _file_exposure(node)
+                sig = _file_key(str(Path(path)) if path else '', cs.lower(), p2d, ev)
                 file_sig_map[node] = sig
                 if sig in _subgraph_cache or sig in file_jobs:
                     continue
@@ -5110,7 +5134,7 @@ def _preblend_layered_textures(used_sgs, warm=True):
                     planned += raw.nbytes + 3 * output_bytes
                     if planned > wave_limit:
                         return
-                    file_jobs[sig] = (raw, p2d)
+                    file_jobs[sig] = (raw, p2d, ev)
             except Exception:
                 continue
         elif nt == 'ramp':
@@ -5159,13 +5183,13 @@ def _preblend_layered_textures(used_sgs, warm=True):
         f_items = list(file_jobs.items())
         r_items = list(ramp_jobs.items())
         if len(f_items) + len(r_items) == 1:
-            for sig, (raw, p2d) in f_items:
-                _subgraph_cache[sig] = ((1.0, 1.0, 1.0), _apply_place2d_sample(raw, p2d))
+            for sig, job in f_items:
+                _subgraph_cache[sig] = ((1.0, 1.0, 1.0), _placed_file_rgba(*job))
             for sig, job in r_items:
                 _subgraph_cache[sig] = ((1.0, 1.0, 1.0), _run_ramp_job(job))
         else:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                f_futs = [pool.submit(_apply_place2d_sample, raw, p2d) for _, (raw, p2d) in f_items]
+                f_futs = [pool.submit(_placed_file_rgba, *job) for _, job in f_items]
                 r_futs = [pool.submit(_run_ramp_job, job) for _, job in r_items]
                 for (sig, _), fut in zip(f_items, f_futs):
                     _subgraph_cache[sig] = ((1.0, 1.0, 1.0), fut.result())
@@ -5343,14 +5367,15 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
                 return (0.0, 0.0, 0.0), None, ('file_missing_transp', raw_path, _active_udim_tile)
             c_def = _get_rgb(node, 'defaultColor', (0.5, 0.5, 0.5))
             return c_def, None, ('file_missing', raw_path, _active_udim_tile, c_def)
-        base_sig = ('file', eff_path, cs, p2d)
+        ev = _file_exposure(node)
+        base_sig = _file_key(eff_path, cs, p2d, ev)
         cached_base = _subgraph_cache.get(base_sig)
         if cached_base is not None:
             arr = cached_base[1]
         else:
             arr = _read_image_path_rgba(eff_path, cs, _is_acescg_workspace())
             if arr is not None:
-                arr = _apply_place2d_sample(arr, p2d)
+                arr = _placed_file_rgba(arr, p2d, ev)
                 _subgraph_cache[base_sig] = ((1.0, 1.0, 1.0), arr)
         if want_transp:
             if arr is None:
@@ -10516,13 +10541,14 @@ def _resident_file_texture(node):
     raw, cs, _ = _get_node_texture_path_and_cs(node)
     tiles = _detect_udim_tiles(node)
     placement = _get_place2d_params(node)
+    ev = _file_exposure(node)
     if not tiles:
         path = _resolve_node_tile_path(node, raw)
-        entry = _tex_cache.get(('tex2d', ('file', path, cs, placement)))
+        entry = _tex_cache.get(('tex2d', _file_key(path, cs, placement, ev)))
         return entry[0] if entry else -1
     ids = {}
     for tile, path in tiles.items():
-        entry = _tex_cache.get(('tex2d', ('file', path, cs, placement)))
+        entry = _tex_cache.get(('tex2d', _file_key(path, cs, placement, ev)))
         if not entry:
             return -1
         ids[tile] = entry[0]
@@ -11056,6 +11082,12 @@ def _opacity_channel(shader, field):
     alpha_cutout = 0
     scalar_opacity = 1.0
     op_src, op_plug = _source_node(shader, field('opacity'))
+    # MtoA exports the direct compound file.outTransparency -> opacity as
+    # image.a. Only undo the transparency inversion for this exact link.
+    # The shared path handles placement, alpha adjustments and UDIM masks.
+    if (op_src and op_plug == 'outTransparency' and _om_type(op_src) == 'file'
+            and _om_type(shader) in ('aiStandardSurface', 'standardSurface')):
+        return _extract_maya_transparency_opacity(op_src, op_plug, 'standard_file_alpha')
     if not op_src:
         # Animated component plugs are constants at the evaluated frame.
         # Use the same RGB average as unkeyed opacity, retaining real masks.

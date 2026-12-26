@@ -2,31 +2,74 @@
 import hashlib
 import numpy as np
 
+def _short_edges(p, tolerance):
+    delta = p[1:] - p[:-1]
+    return np.flatnonzero(np.einsum('ij,ij->i', delta, delta) <= tolerance*tolerance)
+
+
 def preview_samples(points):
-    """Keep original bindings; omit only subpixel float-noise spans in VP2."""
-    p=np.asarray(points,float);tolerance=max(1e-8,float(np.max(np.ptp(p,axis=0)))*1e-5,float(np.max(np.abs(p)))*np.finfo(np.float32).eps*8)
-    keep=[0]
-    for i in range(1,len(p)-1):
-        if np.linalg.norm(p[i]-p[keep[-1]])>tolerance:keep.append(i)
-    if len(keep)>1 and np.linalg.norm(p[-1]-p[keep[-1]])<=tolerance:keep.pop()
-    keep.append(len(p)-1)
-    return np.asarray(keep,np.int64)
+    """Filter VP2 noise only. Compare against the last retained sample, even in clusters."""
+    p = np.asarray(points, float)
+    lo, hi = p.min(axis=0), p.max(axis=0)
+    extent = max(abs(lo).max(), abs(hi).max())
+    tolerance = max(1e-8, float((hi-lo).max())*1e-5, float(extent)*np.finfo(np.float32).eps*8)
+    short = _short_edges(p, tolerance)
+    if not len(short):
+        return np.arange(len(p), dtype=np.int64)
+    keep = np.ones(len(p), dtype=bool)
+    last = -1
+    for edge in short:
+        if edge <= last:
+            continue
+        # Only the runs touching a skipped sample depend on earlier choices.
+        j = edge + 1
+        while j < len(p)-1 and np.linalg.norm(p[j]-p[edge]) <= tolerance:
+            keep[j] = False
+            j += 1
+        last = j-1
+    ids = np.flatnonzero(keep)
+    if len(ids)>2 and np.linalg.norm(p[-1]-p[ids[-2]]) <= tolerance:
+        ids[-2] = ids[-1]
+        ids = ids[:-1]
+    return ids
+
 
 def neighbor_points(points):
-    """Skip sub-float triangle-boundary samples when forming GPU joins.
+    """Vectorized joins with the original search for effectively coincident samples."""
+    p = np.asarray(points, float)
+    epsilon = max(1e-8, float(np.max(np.abs(p)))*np.finfo(np.float32).eps*8)
+    index = np.arange(len(p))
+    before = np.maximum(index-1, 0)
+    after = np.minimum(index+1, len(p)-1)
+    for edge in _short_edges(p, epsilon):
+        i = edge + 1
+        j = edge
+        while j>0 and np.linalg.norm(p[i]-p[j])<=epsilon:
+            j -= 1
+        before[i] = j
+        j = i
+        while j<len(p)-1 and np.linalg.norm(p[edge]-p[j])<=epsilon:
+            j += 1
+        after[edge] = j
+    return p[np.column_stack((before[:-1], after[1:]))]
 
-    Only genuine/effectively coincident path endpoints get round caps. A tiny
-    intermediate segment must not masquerade as an endpoint and overpaint ink.
-    """
-    p=np.asarray(points,float);epsilon=max(1e-8,float(np.max(np.abs(p)))*np.finfo(np.float32).eps*8);before=[];after=[]
-    for i in range(len(p)):
-        j=max(0,i-1)
-        while j>0 and np.linalg.norm(p[i]-p[j])<=epsilon:j-=1
-        before.append(j)
-        j=min(len(p)-1,i+1)
-        while j<len(p)-1 and np.linalg.norm(p[i]-p[j])<=epsilon:j+=1
-        after.append(j)
-    return p[np.column_stack((np.asarray(before[:-1]),np.asarray(after[1:])))]
+
+def preview_geometry(stroke, cache=False):
+    # During a gesture the saved lines are resubmitted alongside the new
+    # stroke on every move. Reuse their joins only for the same point array.
+    p = stroke['points']
+    old = stroke.get('_preview_geometry')
+    if cache and old is not None and old[0] is p:
+        return old[1], old[2]
+    keep = preview_samples(p)
+    pairs = np.column_stack((keep[:-1], keep[1:]))
+    neighbors = neighbor_points(p[keep])
+    if cache:
+        stroke['_preview_geometry'] = (p, pairs, neighbors)
+    else:
+        stroke.pop('_preview_geometry', None)
+    return pairs, neighbors
+
 
 def topology_key(triangles):
     try:
@@ -35,18 +78,82 @@ def topology_key(triangles):
         counts=np.asarray([len(f) for f in triangles],np.int64);flat=np.asarray([v for f in triangles for v in f],np.int64)
     return hashlib.sha256(counts.tobytes()+flat.tobytes()).hexdigest()
 
-def update(mesh,vertices):
-    for stroke in mesh.get('_surface_strokes',[]):
-        ids=np.asarray(stroke['ids'],np.int64);weights=np.asarray(stroke['weights'],np.float64)
-        triangles=np.asarray(vertices,np.float64)[ids]
-        stroke['points']=np.sum(triangles*weights[:,:,None],axis=1)
-        normals=np.cross(triangles[:,1]-triangles[:,0],triangles[:,2]-triangles[:,0])
-        stroke['normals']=normals/np.maximum(np.linalg.norm(normals,axis=1)[:,None],1e-30)
+def valid_binding(record, vertex_count):
+    try:
+        ids = np.asarray(record['ids'])
+        weights = np.asarray(record['weights'], dtype=np.float64)
+        return (ids.dtype.kind in 'iu' and ids.ndim == 2 and ids.shape[1] == 3
+                and len(ids) >= 2 and ids.shape == weights.shape
+                and ids.min() >= 0 and ids.max() < vertex_count
+                and np.isfinite(weights).all() and weights.min() >= -1e-7
+                and np.allclose(weights.sum(axis=1), 1.))
+    except (ValueError, TypeError, OverflowError, KeyError):
+        return False
+
+
+def evaluate(vertices, ids, weights):
+    # Keep the original triangle order, precision and pressure domain.
+    triangles = np.asarray(vertices, np.float64)[ids]
+    points = np.sum(triangles * weights[:, :, None], axis=1)
+    normals = np.cross(triangles[:, 1]-triangles[:, 0], triangles[:, 2]-triangles[:, 0])
+    normals /= np.maximum(np.linalg.norm(normals, axis=1)[:, None], 1e-30)
+    return points, normals
+
+
+def prepare_bindings(mesh):
+    # Only viewport records own this cache. The scene loader replaces them on
+    # edits or undo; transient pen feedback is never part of the saved batch.
+    strokes = mesh['_surface_strokes']
+    ids = np.concatenate([np.asarray(s['ids'], np.int64) for s in strokes])
+    weights = np.concatenate([np.asarray(s['weights'], np.float64) for s in strokes])
+    stops = np.cumsum([len(s['ids']) for s in strokes]).tolist()
+    # Replace the copy's JSON lists with immutable views. No second copy of
+    # the input is retained and edits to a binding invalidate the batch.
+    anchors = []
+    start = 0
+    for stroke, stop in zip(strokes, stops):
+        stroke['ids'] = ids[start:stop]
+        stroke['weights'] = weights[start:stop]
+        stroke['ids'].flags.writeable = stroke['weights'].flags.writeable = False
+        anchors.append((stroke['ids'], stroke['weights']))
+        start = stop
+    mesh['_surface_batch'] = (anchors, ids, weights, stops)
+
+
+def update(mesh, vertices):
+    strokes = mesh.get('_surface_strokes', ())
+    batch = mesh.get('_surface_batch')
+    if batch is not None:
+        saved, ids, weights, stops = batch
+        if len(strokes) == len(saved) and all(
+                s['ids'] is pair[0] and s['weights'] is pair[1] for s,pair in zip(strokes, saved)):
+            if len(ids) <= 65536:
+                points, normals = evaluate(vertices, ids, weights)
+            else:
+                points = np.empty((len(ids), 3))
+                normals = np.empty_like(points)
+                for first in range(0, len(ids), 65536):
+                    span = slice(first, first+65536)
+                    points[span], normals[span] = evaluate(vertices, ids[span], weights[span])
+            start = 0
+            for stroke, stop in zip(strokes, stops):
+                stroke.pop('_preview_geometry', None)
+                stroke['points'] = points[start:stop]
+                stroke['normals'] = normals[start:stop]
+                start = stop
+            return
+        mesh.pop('_surface_batch', None)
+    for stroke in strokes:
+        stroke.pop('_preview_geometry', None)
+        stroke['points'], stroke['normals'] = evaluate(
+            vertices, np.asarray(stroke['ids'], np.int64), np.asarray(stroke['weights'], np.float64))
+
 
 def for_pass(mesh,item):
-    nodes=item.get('style_nodes',[])
-    return [(stroke,nodes.index(stroke.get('_brush_style',stroke['style']))) for stroke in mesh.get('_surface_strokes',[])
-            if stroke['line']==item['line'] and stroke.get('_brush_style',stroke['style']) in nodes]
+    nodes = item.get('style_nodes', [])
+    owners = {nodes[i]: i for i in reversed(range(len(nodes)))}
+    return [(stroke, owners[key]) for stroke in mesh.get('_surface_strokes', [])
+            if stroke['line']==item['line'] and (key := stroke.get('_brush_style',stroke['style'])) in owners]
 
 
 def configure_passes(scene,passes,table,resolve):

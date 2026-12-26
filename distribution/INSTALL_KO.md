@@ -1,19 +1,19 @@
-# ReaPencil 1.1.18 설치 및 점검
+# ReaPencil 1.1.63 설치 및 점검
 
 지원 대상: **Windows 64비트 / Maya 2025**. 다른 Maya 버전과 macOS/Linux용 바이너리는 포함하지 않습니다.
 
 ## 설치
 
 1. ZIP을 다른 PC로 복사하고 **전체 압축을 풉니다**. ZIP 내부에서 바로 실행하지 마세요.
-2. Maya를 종료한 뒤 `INSTALL.cmd`를 더블클릭합니다. CPU 가속 패키지가 포함되어 인터넷 연결 없이 설치됩니다.
-3. Maya 2025를 실행하고 Script Editor의 **Python 탭**에서 아래 두 줄을 실행합니다.
+2. Maya와 ReaPencil Live Viewer를 종료한 뒤 `INSTALL.cmd`를 더블클릭합니다. CPU 가속 패키지가 포함되어 인터넷 연결 없이 설치됩니다.
+3. Maya 2025를 실행합니다. 자동 로드가 꺼져 있다면 Script Editor의 **Python 탭**에서 아래 두 줄을 실행합니다.
 
 ```python
 import reapencil_start
 reapencil_start.launch()
 ```
 
-플러그인 허용창에서는 `reaPencil.py`와 `reaPencilDraw090.mll` 등 설치한 ReaPencil 파일인지 확인하고 Allow를 선택하세요. 설치기는 Maya 보안 설정을 바꾸지 않습니다. Auto load는 메인 플러그인 `reaPencil.py`에만 설정하면 됩니다.
+플러그인 허용창에서는 `reaPencil.py`와 `reaPencilDraw227.mll` 등 설치한 ReaPencil 파일인지 확인하고 Allow를 선택하세요. 설치기는 Maya 보안 설정을 바꾸지 않습니다. Auto load는 메인 플러그인 `reaPencil.py`에만 설정하면 됩니다.
 
 Maya를 기본 경로에 설치하지 않았다면 명령 프롬프트에서 실제 mayapy 경로를 지정합니다.
 
@@ -26,11 +26,10 @@ CHECK.cmd "D:\Autodesk\Maya2025\bin\mayapy.exe"
 
 ## 점검과 테스트
 
-- 설치 후 `CHECK.cmd` 실행: 별도 Maya 프로세스에서 작은 큐브 장면을 만들고 플러그인 로드, GPU 교차선/외곽선, 분할 경계 교차선과 캐시 정리, CPU 렌더를 검사합니다. 현재 작업 중인 Maya 장면은 열거나 수정하지 않습니다.
+- 설치 후 `CHECK.cmd`를 실행하면 별도 Maya 프로세스에서 작은 큐브 장면을 만들고 플러그인 로드, GPU 교차선/외곽선, 분할 경계 교차선과 캐시 정리, CPU 렌더를 검사합니다. 현재 작업 중인 Maya 장면은 열거나 수정하지 않습니다.
 - 결과는 `diagnostics/report.json`, CPU 결과 이미지는 `diagnostics/test_beauty.png`에 저장됩니다. 문제가 있으면 이 보고서를 전달해 주세요. 자동 전송은 하지 않습니다.
 - 실제 Maya 화면에서는 테스트 장면을 열고 **ReaPencil → Enable live viewport lines**를 켭니다. 스무스를 쓸 때는 **Add Render Settings Node**의 `Enabled Smooth Mesh`를 확인합니다.
 - 최종 렌더는 Render Settings의 **ReaPencil**을 선택합니다. 최종 렌더는 CPU, 뷰포트 선 계산은 GPU입니다.
-- `examples/RevToon_Intersections.ma`는 교차선 테스트용 예제입니다. 본인 장면에서는 복사본으로 테스트하세요.
 - 처음 GPU 커널 또는 CPU 가속 코드를 컴파일할 때는 이후 실행보다 오래 걸릴 수 있습니다.
 
 GPU 라인 프리뷰에는 그래픽 드라이버의 **OpenCL 및 fp64(double precision)** 지원이 필요합니다. RTX 프리뷰에는 Direct3D 12와 DXR 1.1을 지원하는 GPU가 필요합니다. 프리뷰 옵션의 **RTX 업스케일러**에서 NVIDIA DLSS, AMD FSR 또는 Intel XeSS를 선택할 수 있습니다. Numba 0.61.2와 llvmlite 0.44.0은 별도 폴더에 설치되며 라인 프리뷰는 Maya 기본 NumPy를 사용합니다.

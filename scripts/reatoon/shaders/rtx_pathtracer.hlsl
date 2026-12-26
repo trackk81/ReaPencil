@@ -104,6 +104,7 @@ struct RtxLight {
     uint flags;        // bit0=emitDiff, bit1=emitSpec, bit2=normalize, bit3=castShadows, bit4=castVolShadows, bit5=lightVisible, bit6=hasTlasSurface
     float3 colorInt;   // color * intensity * 2^exposure
     float radius;      // point/spot radius, quad area, or meshLight bounding radius
+    // Directional: (1 - cos(halfAngle), sin(halfAngle), 0, 0)
     float4 extra;      // spot:(cosOuter,cosInner,dropoff,0) quad:(halfW,halfH,spread,area) mesh:(asfloat(firstTri),asfloat(triCount),0,totalArea)
     float3 axisU;
     float diffScale;
@@ -531,6 +532,21 @@ void buildOrthonormalBasis(float3 N, out float3 T, out float3 B) {
     float b = N.x * N.y * a;
     T = float3(1.0f + s * N.x * N.x * a, s * b, -s * N.x);
     B = float3(b, s + N.y * N.y * a, -N.y);
+}
+
+// Uniform solid angle over an Arnold distant light. With normalization on,
+// the sampling PDF cancels the radiance normalization. For a delta light
+// preserve both the original direction and the random sequence.
+float3 sampleDistantLight(RtxLight lt, float2 primaryXi, bool useQmc, inout uint rng) {
+    float3 axis = normalize(lt.dir);
+    if (lt.extra.x <= 0.0f) return axis;
+    float2 xi = useQmc ? primaryXi : rand2(rng);
+    float oneMinusCos = xi.x * lt.extra.x;
+    float sinTheta = sqrt(oneMinusCos * (2.0f - oneMinusCos));
+    float phi = TWO_PI * xi.y;
+    float3 T, B;
+    buildOrthonormalBasis(axis, T, B);
+    return axis * (1.0f - oneMinusCos) + sinTheta * (cos(phi) * T + sin(phi) * B);
 }
 
 // --- Exact Arnold skydome_light latlong mapping (verified via kick.exe) ---
@@ -2062,8 +2078,8 @@ float3 liveGraphOp(RtxWorldProjLayer pl, uint op, float4 inputColor) {
     return lerp(a.z,a.w,mapped);
 }
 
-// Preview shadow catcher. Estimate visibility against analytic light centers.
-float matteVisibility(float3 p, float3 n, uint objectId) {
+// Preview shadow catcher. Share the distant light cone with surface shading.
+float matteVisibility(float3 p, float3 n, uint objectId, inout uint rng) {
     float total = 0, lit = 0;
     [loop] for (uint j=0; j<gLightCount; ++j) {
         RtxLight light = gLights[j];
@@ -2071,6 +2087,8 @@ float matteVisibility(float3 p, float3 n, uint objectId) {
         float3 d = light.type==0 ? light.dir : light.pos-p;
         float r = max(length(d),1e-5);
         float3 L = d/r;
+        if (light.type == 0u && light.extra.x > 0.0f)
+            L = sampleDistantLight(light, float2(0,0), false, rng);
         float w = saturate(dot(n,L))*dot(light.colorInt,float3(.2126,.7152,.0722))*light.diffScale;
         if (light.type!=0) w /= max(r*r,1e-5);
         if (w<=0) continue;
@@ -2148,7 +2166,7 @@ EvalMat evaluateMaterial(
                     float pdf;
                     float3 bg = a.w==0 ? evalSkyRadiance(rayDir,pdf) : a.xyz;
                     if (pl.projTexIdx>=0) bg = sampleMatTex(pl.projTexIdx,baseUv).rgb;
-                    bCol=lerp(bg,tint,saturate(pl.alpha)*(1-matteVisibility(worldPos,surface.geomN,surface.objId)));
+                    bCol=lerp(bg,tint,saturate(pl.alpha)*(1-matteVisibility(worldPos,surface.geomN,surface.objId,rng)));
                 } else if (op==22u) { // wireframe
                     float width = a.w>0 ? px*b.x : b.x;
                     float wire = 1-smoothstep(width*.5,width*.5+px*.65,surface.edgeDistance);
@@ -2881,6 +2899,10 @@ float evalLightImportanceW(RtxLight cand, float3 pos, float3 N, bool isPrimary) 
     if (basePower <= 1e-7f) return 0.0f;
     if (cand.type == 0u) {
         float nd = dot(N, normalize(cand.dir));
+        // RIS must retain cones straddling a grazing surface even if their
+        // center lies below the horizon. The sampled direction decides N.L.
+        if (cand.extra.y > 0.0f && nd < cand.extra.y)
+            nd = max(0.0f, 0.5f * (nd + cand.extra.y));
         return (nd > 0.0f) ? (basePower * nd) : 0.0f;
     }
     float3 toC = cand.pos - pos;
@@ -3167,7 +3189,8 @@ void evalAnalyticalLightsSplit(
         }
 
         if (lt.type == 0u) {
-            L = normalize(lt.dir);
+            float2 sunXi = frac(qmcAreaXi + float(i) * float2(0.381966f, 0.618034f));
+            L = sampleDistantLight(lt, sunXi, useQmc, rng);
         } else if (lt.type == 1u || lt.type == 2u) {
             float3 toL = lt.pos - pos;
             float d2 = max(dot(toL, toL), 1e-4f);
@@ -3361,7 +3384,7 @@ float3 evalSssExitDirect(float3 pos, float3 outGeomN, float3 outN, uint objId, b
             float3 Li = lt.colorInt * lt.diffScale;
             float quadLightPdf = 0.0f;
             if (lt.type == 0u) {
-                L = normalize(lt.dir);
+                L = sampleDistantLight(lt, float2(0,0), false, rng);
             } else if (lt.type == 1u || lt.type == 2u) {
                 float3 toL = lt.pos - pos;
                 float d2 = max(dot(toL, toL), 1e-4f);
@@ -3485,7 +3508,7 @@ float3 evalVolumeDirectLights(float3 pos, float3 rayDir, float aniso, inout uint
             float dist = 1e15f;
             float3 Li = lt.colorInt;
             if (lt.type == 0u) {
-                L = normalize(lt.dir);
+                L = sampleDistantLight(lt, float2(0,0), false, rng);
             } else if (lt.type == 1u || lt.type == 2u) {
                 float3 toL = lt.pos - pos;
                 float d2 = max(dot(toL, toL), 1e-4f);
@@ -3657,7 +3680,7 @@ float3 evalMeshVolumeDirectLights(float3 pos, float3 rayDir, float aniso, uint v
             float dist = 1e15f;
             float3 Li = lt.colorInt * lt.volumeScale;
             if (lt.type == 0u) {
-                L = normalize(lt.dir);
+                L = sampleDistantLight(lt, float2(0,0), false, rng);
             } else if (lt.type == 1u || lt.type == 2u) {
                 float3 toL = lt.pos - pos;
                 float d2 = max(dot(toL, toL), 1e-4f);
@@ -4491,7 +4514,8 @@ bool evalSingleToonLight(
     float3 Li = lt.colorInt;
 
     if (lt.type == 0u) {
-        L = normalize(lt.dir);
+        if (lt.extra.x > 0.0f) usedStochastic = true;
+        L = sampleDistantLight(lt, float2(0,0), false, rng);
         lSamplePos = worldPos + L * 1e5f;
     } else if (lt.type == 1u || lt.type == 2u) {
         float3 toL = lt.pos - worldPos;

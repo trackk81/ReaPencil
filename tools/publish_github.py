@@ -59,6 +59,8 @@ def prepare():
         'tests/test_live_ink_compare.py',
         'tests/test_resident_strokes.py',
         'tests/maya_live_viewer.py',
+        'docs/release_1163.md', 'tests/maya_standard_file_alpha.py', 'tests/test_directional_angle.py',
+        'tests/test_surface_eraser.py', 'tests/test_surface_motion.py',
         'docs/release_1121.md', 'docs/wavefront-playback.md', 'tools/build_wavefront.py', 'tests/test_wavefront.py',
         'docs/release_1120.md', 'docs/arnold_preview.md', 'tests/maya_post_animation.py',
         'tests/maya_arnold_materials.py', 'tests/test_brush_map_geometry.py', 'tests/test_brush_maps.py',

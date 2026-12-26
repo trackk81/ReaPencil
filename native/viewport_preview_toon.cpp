@@ -3902,6 +3902,21 @@ static void updatePbrLightsAndSky() {
             slot.dirFlags[0] = static_cast<float>(toLight.x);
             slot.dirFlags[1] = static_cast<float>(toLight.y);
             slot.dirFlags[2] = static_cast<float>(toLight.z);
+            // Arnold distant_light.angle is the full cone angle in degrees.
+            // extra.xy travels with the light to RTX, wavefront and Live Viewer.
+            const float angle = readFloatPlug(fnDep, "aiAngle", 0.0f);
+            if (std::isfinite(angle) && angle > 0.0f) {
+                constexpr double pi = 3.14159265358979323846;
+                const double halfAngle = std::min(angle, 180.0f) * (pi / 360.0);
+                const double s = std::sin(halfAngle * 0.5);
+                // Store 1 - cos(halfAngle) without cancellation for small suns.
+                slot.extra[0] = static_cast<float>(2.0 * s * s);
+                slot.extra[1] = static_cast<float>(std::sin(halfAngle));
+                if (!isNorm) {
+                    const float solidAngle = static_cast<float>(2.0 * pi) * slot.extra[0];
+                    for (int k = 0; k < 3; ++k) slot.colorInt[k] *= solidAngle;
+                }
+            }
             slot.axisU[3] = aiDiff;
             slot.axisV[3] = aiSpec;
         } else if (isMayaPt) {

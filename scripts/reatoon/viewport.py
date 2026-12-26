@@ -1388,7 +1388,9 @@ def build_draw_data(camera_path, old_data=None, aspect=1.0, clip=None):
             from . import line_graph, preview_settings, surface_lines
             lines=line_graph.list_lines()
             legacy_sets=maya_scene._tagged('lineSet', 'objectSet')
-            has_surface=bool(surface_lines.records())
+            # Active strokes require an owning line. Avoid reading every JSON
+            # binding on every redraw when a line already enables the path.
+            has_surface=not lines and not legacy_sets and bool(surface_lines.records())
             nodes=helper_nodes()
             _graph_mode |= bool(lines) or any(cmds.getAttr(n+'.lineGraphMode') for n in nodes)
             if _graph_mode:

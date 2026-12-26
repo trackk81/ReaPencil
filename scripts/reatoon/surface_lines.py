@@ -1,5 +1,6 @@
 """Scene-persisted barycentric strokes and a selected-mesh drawing context."""
 import json
+import math
 import numpy as np
 from maya import cmds
 from maya.api import OpenMaya as om,OpenMayaUI as ui
@@ -44,10 +45,11 @@ def sync_preview(scene):
         scene.pop('_sync_preview_rev',None)
     return dirty
 
-def _freeze_brush(line_set,options):
+def _freeze_brush(line_set,options,source=None):
     value=dict(options);width=value.pop('width',None)
     if width is not None:
-        _,source=source_style(line_set);base=float(source.get('line_width',1.5))
+        if source is None:_,source=source_style(line_set)
+        base=float(source.get('line_width',1.5))
         value['width_scale']=float(width)/base if base>0 else 1.
     return value
 
@@ -88,6 +90,9 @@ def records():
         try:value=json.loads(raw)
         except (ValueError,TypeError):
             om.MGlobal.displayWarning(node+': invalid surface stroke data; skipped');continue
+        if not isinstance(value, dict):
+            om.MGlobal.displayWarning(node+': invalid surface stroke data; skipped')
+            continue
         value.update(node=node,style=sets[0],line=owners[sets[0]])
         result.setdefault(paths[0],[]).append(value)
     return result
@@ -96,13 +101,20 @@ def attach(mesh,evaluated,values,warnings):
     if not values:return
     key=numeric.topology_key(mesh['faces']);valid=[]
     for record in values:
-        if record['level']!=evaluated['level'] or record['topology']!=key:
+        if record.get('level')!=evaluated['level'] or record.get('topology')!=key:
             message=record['node']+': surface stroke topology/smooth level changed; rebind or redraw the stroke'
             warnings.append(message)
             if message not in _warnings:om.MGlobal.displayWarning(message);_warnings.add(message)
             continue
+        if not numeric.valid_binding(record, len(mesh['vertices'])):
+            warnings.append(record['node']+': invalid surface stroke coordinates; skipped')
+            continue
         valid.append(dict(record))
-    if valid:mesh['_surface_strokes']=valid;numeric.update(mesh,mesh['vertices'])
+    if valid:
+        mesh['_surface_strokes'] = valid
+        if mesh.get('geometry_purpose') == 'viewport':
+            numeric.prepare_bindings(mesh)
+        numeric.update(mesh, mesh['vertices'])
 
 def create(shape,line_set,ids,weights,level,faces,brush=None):
     from . import maya_scene,line_graph as graph
@@ -118,10 +130,23 @@ def create(shape,line_set,ids,weights,level,faces,brush=None):
     _changed();return node
 
 def _evaluated(shape):
-    from . import smooth_geometry,maya_scene
+    from . import smooth_geometry
     path=om.MSelectionList().add(shape).getDagPath(0)
-    value=smooth_geometry.evaluate(path,True,'viewport',as_arrays=True)
-    _,ids=value['fn'].getTriangles();value['triangles']=np.asarray(ids,np.int64).reshape(-1,3)
+    if not smooth_geometry.level(path, True, 'viewport'):
+        # No face/edge provenance is needed by a brush. Skip per-polygon
+        # Python slicing on dense, unsubdivided production meshes.
+        fn = om.MFnMesh(path)
+        counts, corners = fn.getVertices()
+        counts = np.asarray(counts, np.int64)
+        corners = np.asarray(corners, np.int64)
+        if len(counts) and counts[0] > 0 and np.all(counts == counts[0]):
+            faces = corners.reshape(-1, counts[0])
+        else:
+            faces = np.split(corners, np.cumsum(counts)[:-1]) if len(counts) else []
+        value = dict(fn=fn, owners=[], level=0, faces=faces,
+                     world_points=smooth_geometry.world_points(path, True, 'viewport', as_arrays=True))
+    else:
+        value=smooth_geometry.evaluate(path,True,'viewport',need_edge_provenance=False,as_arrays=True)
     return path,value
 
 def bind_points(shape,line_set,world_points):
@@ -145,34 +170,51 @@ def bind_points(shape,line_set,world_points):
     return create(shape,line_set,ids,weights,e['level'],e['faces'])
 
 
-def _hit(x,y,state=None):
-    view=ui.M3dView.active3dView();origin=om.MPoint();direction=om.MVector()
-    ix,iy=int(np.floor(x)),int(np.floor(y));view.viewToWorld(ix,iy,origin,direction)
-    # Maya's API accepts integer pixels. Interpolate neighboring rays so a
-    # stabilized subpixel path does not snap back to the pixel grid.
-    for dx,dy,fraction in ((1,0,float(x-ix)),(0,1,float(y-iy))):
-        if fraction>1e-8:
-            other=om.MPoint();ray=om.MVector();base=om.MPoint();base_ray=om.MVector();view.viewToWorld(ix+dx,iy+dy,other,ray);view.viewToWorld(ix,iy,base,base_ray)
-            origin+=fraction*(other-base);direction+=fraction*(ray-base_ray)
-    state=_draw if state is None else state
-    path=state['path'];fn=state['evaluated']['fn'];inverse=path.inclusiveMatrixInverse()
+def _pixel_ray(view, rays, x, y):
+    # Boundary bisections often hit the same four integer pixels. Reuse the
+    # rays only within this input event, never across a view/camera change.
+    key = (x,y)
+    pair = rays.get(key)
+    if pair is None:
+        origin, direction = om.MPoint(), om.MVector()
+        view.viewToWorld(x, y, origin, direction)
+        pair = rays[key] = (origin, direction)
+    return pair
+
+
+def _hit(x,y,state=None,frame=None):
+    state = _draw if state is None else state
+    if frame is None:
+        frame = (ui.M3dView.active3dView(), state['path'].inclusiveMatrixInverse(), {})
+    view, inverse, rays = frame
+    fn = state['evaluated']['fn']
+    ix, iy = math.floor(x), math.floor(y)
+    base, base_ray = _pixel_ray(view, rays, ix, iy)
+    origin, direction = om.MPoint(base), om.MVector(base_ray)
+    # Maya accepts integer pixels. All three rays share the same base.
+    for dx, dy, fraction in ((1,0,float(x-ix)), (0,1,float(y-iy))):
+        if fraction > 1e-8:
+            other, ray = _pixel_ray(view, rays, ix+dx, iy+dy)
+            origin += fraction*(other-base)
+            direction += fraction*(ray-base_ray)
     o=origin*inverse;v=direction*inverse
     hit=fn.closestIntersection(om.MFloatPoint(o),om.MFloatVector(v),om.MSpace.kObject,1e12,False,accelParams=state['accel'])
     if hit is None:return None
     point,param,face,triangle,b1,b2=hit
     # Maya defines P=b1*V0+b2*V1+(1-b1-b2)*V2. The old cyclic
     # permutation moved every mouse hit to a different place in its face.
-    weights=np.maximum([b1,b2,1-b1-b2],0.);weights/=weights.sum()
-    return list(fn.getPolygonTriangleVertices(face,triangle)),weights.tolist()
+    a, b, c = max(b1,0.), max(b2,0.), max(1.-b1-b2,0.)
+    total = a+b+c
+    return list(fn.getPolygonTriangleVertices(face,triangle)), [a/total,b/total,c/total]
 
-def _append_hit(hit,screen,pressure=1.,depth=0):
+def _append_hit(hit,screen,pressure=1.,depth=0,frame=None):
     previous=_draw.get('hit_screen')
-    if _draw['ids'] and hit[0]!=_draw['ids'][-1] and previous is not None and depth<16 and np.linalg.norm(screen-previous)>.001:
-        mid=(screen+previous)*.5;mid_hit=_hit(*mid)
+    if _draw['ids'] and hit[0]!=_draw['ids'][-1] and previous is not None and depth<16 and math.dist(screen,previous)>.001:
+        mid=(screen+previous)*.5;mid_hit=_hit(*mid,frame=frame)
         if mid_hit is not None:
             mid_pressure=(float(_draw['pressures'][-1])+pressure)*.5
-            _append_hit(mid_hit,mid,mid_pressure,depth+1);_append_hit(hit,screen,pressure,depth+1);return
-    if not _draw['ids'] or hit[0]!=_draw['ids'][-1] or np.linalg.norm(np.array(hit[1])-_draw['weights'][-1])>1e-7:
+            _append_hit(mid_hit,mid,mid_pressure,depth+1,frame);_append_hit(hit,screen,pressure,depth+1,frame);return
+    if not _draw['ids'] or hit[0]!=_draw['ids'][-1] or math.dist(hit[1],_draw['weights'][-1])>1e-7:
         _draw['ids'].append(hit[0]);_draw['weights'].append(hit[1]);_draw['pressures'].append(float(pressure))
     _draw['hit_screen']=np.asarray(screen)
 
@@ -185,53 +227,101 @@ def _sample(position,pressure=None,_force=False):
     pressure=float(np.clip(pressure,0.,1.))
     previous=_draw.get('raw_screen') if not _force else _draw.get('screen')
     old_pressure=_draw.get('sample_pressure',pressure)
-    options=_draw.get('brush',{});filtered=_draw.get('screen');steps=max(1,int(np.ceil(np.linalg.norm(np.array([x,y])-previous)/2))) if previous is not None else 1
-    for t in np.linspace(0,1,steps+1)[1:] if previous is not None else [1]:
-        raw=(1-t)*previous+t*np.array([x,y]) if previous is not None else np.array([x,y])
-        p=raw if _force else stabilize(filtered,raw,options.get('stabilization_strength',0),options.get('smoothing',0))
-        filtered=p;hit=_hit(*p)
+    options = _draw.get('brush', {})
+    filtered = _draw.get('screen')
+    target = np.asarray([x,y], float)
+    steps = max(1, math.ceil(math.dist(target, previous)/2)) if previous is not None else 1
+    strength = options.get('stabilization_strength',0)
+    radius = options.get('smoothing',0)
+    # Event-local only. A view change or transform edit between events must
+    # affect the next sample, including its subpixel boundary refinements.
+    frame = (ui.M3dView.active3dView(), _draw['path'].inclusiveMatrixInverse(), {})
+    for step in range(1, steps+1):
+        t = step/steps
+        raw = target if step == steps else (1-t)*previous+t*target
+        p = raw if _force or not (strength or radius) else stabilize(filtered,raw,strength,radius)
+        filtered=p;hit=_hit(*p,frame=frame)
         if hit is None:
             _finish();continue
-        _append_hit(hit,p,(1-t)*old_pressure+t*pressure)
-    _draw['screen']=filtered;_draw['raw_screen']=np.array([x,y])
+        _append_hit(hit,p,(1-t)*old_pressure+t*pressure,frame=frame)
+    _draw['screen']=filtered;_draw['raw_screen']=target
     _draw['sample_pressure']=pressure
-    _preview()
+    if not _force:
+        _preview()
+
 
 def _clear_preview():
-    global _live,_live_revision
+    global _live, _live_revision
+    _draw.pop('sample_cache', None)
     if _live is not None:
-        _live=None;_live_revision+=1
-        if not cmds.about(batch=True):cmds.refresh(currentView=True,force=True)
+        _live = None
+        _live_revision += 1
+        if not cmds.about(batch=True):
+            cmds.refresh(currentView=True, force=True)
+
+
+def _positions():
+    """Append only new anchors. Published prefix views are never overwritten."""
+    n = len(_draw['ids'])
+    cache = _draw.get('sample_cache')
+    start = 0 if cache is None else cache[0]
+    if not start or len(cache[1]) < n:
+        size = max(128, 2*n)
+        points, normals = np.empty((size,3)), np.empty((size,3))
+        lengths = np.zeros(size)
+        if start:
+            points[:start], normals[:start], lengths[:start] = (v[:start] for v in cache[1:])
+    else:
+        _, points, normals, lengths = cache
+    if n > start:
+        points[start:n], normals[start:n] = numeric.evaluate(
+            _draw['evaluated']['world_points'], np.asarray(_draw['ids'][start:], np.int64),
+            np.asarray(_draw['weights'][start:], np.float64))
+        prev = max(0, start-1)
+        delta = np.linalg.norm(np.diff(points[prev:n], axis=0), axis=1)
+        lengths[prev+1:n] = lengths[prev] + np.cumsum(delta)
+        _draw['sample_cache'] = (n, points, normals, lengths)
+    return points[:n], normals[:n], (lengths[:n]/max(lengths[n-1], 1e-20)).tolist()
+
 
 def _preview():
-    global _live,_live_revision
-    if len(_draw.get('ids',[]))<2:return
-    mesh=dict(_surface_strokes=[dict(ids=list(_draw['ids']),weights=list(_draw['weights']))]);numeric.update(mesh,_draw['evaluated']['world_points']);value=mesh['_surface_strokes'][0];points=value['points'];length=np.r_[0,np.cumsum(np.linalg.norm(np.diff(points,axis=0),axis=1))]
-    brush=dict(_draw['brush'],pressure_values=list(_draw['pressures']),u=(length/max(length[-1],1e-20)).tolist())
-    value.update(node='__reaPencil_live_drawing__',style=_draw['set'],line=_draw['line'],brush=brush,_drawing_feedback=True)
-    _live=value;_live_revision+=1
+    global _live, _live_revision
+    count = len(_draw.get('ids', []))
+    if count < 2 or (_live is not None and len(_live['ids']) == count):
+        return
+    points, normals, u = _positions()
+    brush = dict(_draw['brush'], pressure_values=list(_draw['pressures']), u=u)
+    _live = dict(node='__reaPencil_live_drawing__', style=_draw['set'], line=_draw['line'],
+                 brush=brush, _drawing_feedback=True, points=points, normals=normals,
+                 ids=list(_draw['ids']), weights=list(_draw['weights']))
+    _live_revision += 1
     if not cmds.about(batch=True):
         from . import surface_feedback
         surface_feedback.update_now()
-        # Dragger contexts can defer normal DG/Qt repaint until release.
-        # Render this already sampled stroke now, without a scene rebuild.
-        cmds.refresh(currentView=True,force=True)
+        # Maya can defer normal repaints until the tool releases the mouse.
+        cmds.refresh(currentView=True, force=True)
+
 
 def _finish():
-    if len(_draw.get('ids',[]))>=2:
-        mesh=dict(_surface_strokes=[dict(ids=_draw['ids'],weights=_draw['weights'])]);numeric.update(mesh,_draw['evaluated']['world_points'])
-        points=mesh['_surface_strokes'][0]['points'];length=np.r_[0,np.cumsum(np.linalg.norm(np.diff(points,axis=0),axis=1))]
-        brush=dict(_draw.get('brush',{}));brush.update(pressure_values=_draw['pressures'],u=(length/max(length[-1],1e-20)).tolist())
-        create(_draw['shape'],_draw['set'],_draw['ids'],_draw['weights'],_draw['evaluated']['level'],_draw['evaluated']['faces'],brush)
-    _draw['ids']=[];_draw['weights']=[];_draw['pressures']=[];_draw['hit_screen']=None;_clear_preview()
+    try:
+        if len(_draw.get('ids',[])) >= 2:
+            _, _, u = _positions()
+            brush = dict(_draw.get('brush',{}), pressure_values=_draw['pressures'], u=u)
+            create(_draw['shape'], _draw['set'], _draw['ids'], _draw['weights'],
+                   _draw['evaluated']['level'], _draw['evaluated']['faces'], brush)
+    finally:
+        _draw.update(ids=[], weights=[], pressures=[], hit_screen=None)
+        _clear_preview()
+
 
 def begin(shape,line_set,brush=None):
-    _clear_preview();path,e=_evaluated(shape);line,source=source_style(line_set);_draw.clear();_draw.update(shape=shape,set=line_set,line=line,source_style=source,path=path,evaluated=e,ids=[],weights=[],pressures=[],screen=None,raw_screen=None,hit_screen=None,brush=_freeze_brush(line_set,_brush if brush is None else brush),brush_options=brush,accel=om.MFnMesh.autoUniformGridParams())
+    _clear_preview();path,e=_evaluated(shape);line,source=source_style(line_set);_draw.clear();_draw.update(shape=shape,set=line_set,line=line,source_style=source,path=path,evaluated=e,ids=[],weights=[],pressures=[],screen=None,raw_screen=None,hit_screen=None,brush=_freeze_brush(line_set,_brush if brush is None else brush,source),brush_options=brush,accel=om.MFnMesh.autoUniformGridParams())
     context='reaPencilSurfaceDrawContext'
     if cmds.draggerContext(context,exists=True):cmds.deleteUI(context)
     def press():
+        _clear_preview()
         _draw['line'],_draw['source_style']=source_style(line_set)
-        _draw['brush']=_freeze_brush(line_set,_brush if _draw['brush_options'] is None else _draw['brush_options'])
+        _draw['brush']=_freeze_brush(line_set,_brush if _draw['brush_options'] is None else _draw['brush_options'], _draw['source_style'])
         _draw['path'],_draw['evaluated']=_evaluated(shape);_draw.update(ids=[],weights=[],pressures=[],screen=None,raw_screen=None,hit_screen=None,accel=om.MFnMesh.autoUniformGridParams())
         _sample(cmds.draggerContext(context,q=True,anchorPoint=True))
     def drag():_sample(cmds.draggerContext(context,q=True,dragPoint=True))

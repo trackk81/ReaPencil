@@ -1038,11 +1038,16 @@ def _prepare(camera_name,aspect,destination=""):
                         viewport_alpha_gpu.submit(mesh,faces,styles,item['retained_style_offset'],i,_set_style,item)
                     stroke_offset=len(mesh['vertices'])
                     for stroke,owner in strokes:
-                        from .surface_strokes import neighbor_points,preview_samples
-                        keep=preview_samples(stroke['points']);pairs=np.column_stack((keep[:-1],keep[1:]))
+                        # Native neighbor buffers exist only on surface styles.
+                        if not styles[owner].get('_surface_stroke'):
+                            stroke_offset += len(stroke['points'])
+                            continue
+                        from .surface_strokes import preview_geometry
+                        pairs, neighbors = preview_geometry(stroke, cache=(
+                            i in drawing_dirty and not stroke.get('_drawing_feedback')))
                         points=stroke['points'][pairs];parameters=np.zeros((len(pairs),2,4),np.float32)
                         parameters[:,:,:3]=stroke['normals'][pairs];parameters[:,:,3]=2*(i+1)
-                        _surface_neighbor_payload=neighbor_points(stroke['points'][keep])
+                        _surface_neighbor_payload=neighbors
                         if '_input_u' in stroke:
                             if not hasattr(_library,'rt_profile_fixed'):raise retained_geometry.UnsupportedRetained('Surface pressure requires the updated general Preview module')
                             _fixed_profile_payload=stroke['_input_u'][pairs]

@@ -2,15 +2,15 @@
 
 Maya 2025 / Windows x64용 선 렌더링 플러그인입니다. 뷰포트 프리뷰와 최종 CPU 렌더, 라인셋, 독립 브러시, Merge Groups, 렌더 요소와 PNG·SVG·EPS 출력을 지원합니다.
 
-## 1.1.18 업데이트
+## 1.1.63 업데이트
 
-ReaPencil Preview에서 Arnold U/V 램프와 UDIM 좌표를 올바르게 처리하도록 수정했습니다. 이 문제로 일부 재질의 스페큘러가 Arnold 렌더보다 강하게 표시됐습니다. [1.1.18 변경 사항](docs/release_1118.md)
+변형되는 메시에서 표면 브러시 선을 갱신하는 시간을 줄였습니다. RTX 미리보기에서 일부 천 재질이 사라지던 문제를 수정하고, 파일 텍스처의 노출과 Arnold 방향광의 각도를 반영했습니다. [1.1.63 변경 사항](docs/release_1163.md)
 
 ## 설치
 
 최신 릴리스의 Assets에서 `ReaPencil-버전-Maya2025-Windows-x64.zip`을 내려받아 전체 압축을 풀고 `INSTALL.cmd`를 실행하세요. 기존 설치본에서는 **ReaPencil → 업데이트**를 사용할 수 있습니다. [최신 릴리스](https://github.com/trackk81/ReaPencil/releases/latest)
 
-설치 후 Maya를 다시 실행합니다. 필요한 경우 Script Editor의 Python 탭에서 실행하세요.
+설치 후 Maya 2025를 실행합니다. 자동 로드가 꺼져 있다면 Script Editor의 Python 탭에서 실행하세요.
 
 ```python
 import reapencil_start
@@ -35,4 +35,4 @@ PSOFT 원본 플러그인·바이너리·셰이더·라이선스 코드는 배�
 
 릴리스 ZIP의 `SHA256SUMS.json`에서 구성 파일의 SHA-256을 확인할 수 있습니다. ZIP 자체의 SHA-256은 같은 릴리스의 `.sha256` 파일에 있습니다.
 
-네이티브 Maya 모듈을 다시 빌드하려면 Maya 2025 SDK와 MSVC가 필요합니다. 일반 프리뷰 외곽선은 `tools/build_draw227.ps1`, `aiToon`·RTX 실시간 면 쉐이딩 및 라이브 뷰어는 `tools/build_toon.ps1`, CPU 알파 커널은 `tools/build_alpha219.ps1`, CPU 선 커널은 `tools/build_segments222.ps1`, 맵 브러시는 `tools/build_brush223.ps1`로 빌드합니다.
+네이티브 Maya 모듈을 다시 빌드하려면 Maya 2025 SDK와 MSVC가 필요합니다. 일반 프리뷰 외곽선은 `tools/build_draw227.ps1`, `aiToon`·RTX 실시간 면 쉐이딩 및 라이브 뷰어는 `tools/build_toon.ps1`로 빌드합니다.

@@ -104,7 +104,7 @@ def check():
     vp._geom_dirty = vp._all_sgs_dirty = False
     vp._drag_nodes.add(blend)
     real_sync = vp._sync_scene
-    vp._sync_scene = lambda force: vp._evaluate_color_source(blend)[1].shape
+    vp._sync_scene = lambda force, progress_cb=None: vp._evaluate_color_source(blend)[1].shape
     assert vp.sync() == (128,256,4)
     vp._finish_live_drag()
     assert vp.sync() == (512,1024,4)

@@ -1,5 +1,5 @@
 """Undoable screen-disk trimming of authored strokes on the chosen mesh/set."""
-import copy,json
+import json
 import numpy as np
 from maya import cmds
 from maya.api import OpenMaya as om,OpenMayaUI as ui
@@ -9,13 +9,29 @@ _state={}
 
 def _close():
     if _state.pop('chunk',False):cmds.undoInfo(closeChunk=True)
+    _state.pop('triangle_counts',None)
+    for entry in _state.get('entries',()):
+        entry.pop('projection',None)
 
-def _screen(points):
+def _projection():
     view=ui.M3dView.active3dView()
     matrix=np.asarray(view.modelViewMatrix()*view.projectionMatrix(),float).reshape(4,4)
+    size=(view.portWidth(),view.portHeight())
+    # Include all clip coordinates (including perspective w) and pixel dimensions.
+    return matrix,size,(matrix.tobytes(),size)
+
+def _screen(points,projection=None):
+    matrix,size,_=projection if projection is not None else _projection()
     clip=np.column_stack((points,np.ones(len(points))))@matrix
-    xy=(clip[:,:2]/clip[:,3,None]*.5+.5)*[view.portWidth(),view.portHeight()]
-    return xy,clip[:,3]
+    xy=(clip[:,:2]/clip[:,3,None]*.5+.5)*size
+    return xy,clip[:,3].copy()
+
+def _entry(node,value):
+    # Only the IDs and weights participate in evaluation. Keep derived
+    # arrays out of the persisted record and avoid copying its full history.
+    stroke=dict(ids=value['ids'],weights=value['weights'])
+    strokes.update(dict(_surface_strokes=[stroke]),_state['evaluated']['world_points'])
+    return dict(node=node,value=value,points=stroke['points'])
 
 def _world_t(t,w0,w1):
     denominator=(1-t)/w0+t/w1
@@ -23,15 +39,16 @@ def _world_t(t,w0,w1):
 
 def _binding(point):
     path=_state['path'];fn=_state['evaluated']['fn'];local=om.MPoint(*point)*path.inclusiveMatrixInverse();near,face=fn.getClosestPoint(local,om.MSpace.kObject)
-    counts=fn.getTriangles()[0]
+    if 'triangle_counts' not in _state:_state['triangle_counts']=fn.getTriangles()[0]
+    counts=_state['triangle_counts']
     for index in range(counts[face]):
-        ids=list(fn.getPolygonTriangleVertices(face,index));p=np.asarray([[fn.getPoint(v).x,fn.getPoint(v).y,fn.getPoint(v).z] for v in ids]);q=np.asarray([near.x,near.y,near.z]);v=np.linalg.lstsq((p[1:]-p[0]).T,q-p[0],rcond=None)[0];weights=np.r_[1-v.sum(),v]
+        ids=list(fn.getPolygonTriangleVertices(face,index));p=np.asarray([[v.x,v.y,v.z] for v in map(fn.getPoint,ids)]);q=np.asarray([near.x,near.y,near.z]);v=np.linalg.lstsq((p[1:]-p[0]).T,q-p[0],rcond=None)[0];weights=np.r_[1-v.sum(),v]
         if weights.min()>=-1e-6:
             weights=np.maximum(weights,0);weights/=weights.sum();return ids,weights.tolist()
     raise ValueError('Cannot project eraser cut to a source triangle')
 
 def _fragment(value,points,w,refs):
-    result=copy.deepcopy(value);ids=[];weights=[];source=[]
+    result=dict(value,brush=dict(value.get('brush',{})));ids=[];weights=[];source=[]
     for index,t_screen in refs:
         t=_world_t(t_screen,w[index],w[index+1]);source.append((index,t))
         if t<1e-9:ids.append(value['ids'][index]);weights.append(value['weights'][index])
@@ -39,7 +56,7 @@ def _fragment(value,points,w,refs):
         elif value['ids'][index]==value['ids'][index+1]:ids.append(value['ids'][index]);weights.append(((1-t)*np.asarray(value['weights'][index])+t*np.asarray(value['weights'][index+1])).tolist())
         else:
             tri,bary=_binding((1-t)*points[index]+t*points[index+1]);ids.append(tri);weights.append(bary)
-    result['ids']=ids;result['weights']=weights;brush=result.setdefault('brush',{})
+    result['ids']=ids;result['weights']=weights;brush=result['brush']
     old=value.get('brush',{});u=np.asarray(old.get('u',[]),float)
     if len(u)!=len(points):
         length=np.r_[0,np.cumsum(np.linalg.norm(np.diff(points,axis=0),axis=1))];u=length/max(length[-1],1e-20)
@@ -51,10 +68,22 @@ def _fragment(value,points,w,refs):
 
 def _erase_at(position):
     from . import surface_lines as sl
+    if not _state['entries']:return 0
     center=np.asarray(position[:2],float);radius=_state['radius'];remaining=[];changed=0
+    projection=_projection()
+    left,bottom=center-radius
+    right,top=center+radius
     for entry in _state['entries']:
-        node,value,points=entry['node'],entry['value'],entry['points'];xy,w=_screen(points)
-        if np.any(center+radius<xy.min(axis=0)) or np.any(center-radius>xy.max(axis=0)):remaining.append(entry);continue
+        # Entry points are immutable for this gesture. Each cut makes fresh entries.
+        cached=entry.get('projection')
+        if cached is None or cached[0]!=projection[2]:
+            xy,w=_screen(entry['points'],projection)
+            cached=entry['projection']=(projection[2],xy,w,*xy.min(axis=0),*xy.max(axis=0))
+        _,xy,w,xmin,ymin,xmax,ymax=cached
+        if right<xmin or top<ymin or left>xmax or bottom>ymax:
+            remaining.append(entry)
+            continue
+        node,value,points=entry['node'],entry['value'],entry['points']
         query={}
         def visible(index,t):
             pixel=(1-t)*xy[index]+t*xy[index+1];hit=sl._hit(*pixel,state=_state)
@@ -84,8 +113,10 @@ def _erase_at(position):
                     _state['occlusion_query_counts']={int(k):int(np.count_nonzero(owners==k)) for k in np.unique(owners)}
                     # Maya's source-mesh ray already verified this point. A GPU
                     # miss at a triangle seam must not invent a protected gap.
-                    allowed={key:owner<0 or owner==names.index(_state['shape']) for key,owner in zip(keys,owners)}
-                    pieces=numeric.outside_disk(xy,center,radius,lambda i,t:allowed.get((i,t),False))
+                    source=names.index(_state['shape'])
+                    allowed={key:owner<0 or owner==source for key,owner in zip(keys,owners)}
+                    if len(allowed)!=len(query) or not all(allowed.values()):
+                        pieces=numeric.outside_disk(xy,center,radius,lambda i,t:allowed.get((i,t),False))
         kept=sum((piece[-1][0]+piece[-1][1])-(piece[0][0]+piece[0][1]) for piece in pieces)
         if kept>=len(points)-1-1e-8:remaining.append(entry);continue
         changed+=1
@@ -94,7 +125,7 @@ def _erase_at(position):
             if index==0:target=node;cmds.setAttr(target+'.bindings',json.dumps(new),type='string')
             else:
                 target=sl.create(_state['shape'],_state['set'],new['ids'],new['weights'],new['level'],_state['evaluated']['faces'],new.get('brush'));cmds.setAttr(target+'.bindings',json.dumps(new),type='string')
-            mesh=dict(_surface_strokes=[copy.deepcopy(new)]);strokes.update(mesh,_state['evaluated']['world_points']);remaining.append(dict(node=target,value=new,points=mesh['_surface_strokes'][0]['points']))
+            remaining.append(_entry(target,new))
         if not pieces:cmds.delete(node)
     _state['entries']=remaining
     if changed:sl._changed()
@@ -103,9 +134,15 @@ def _erase_at(position):
 def _press(position):
     from . import surface_lines as sl
     shape=_state['shape'];line_set=_state['set'];_state['path'],_state['evaluated']=sl._evaluated(shape);_state['accel']=om.MFnMesh.autoUniformGridParams();entries=[]
+    _state.pop('triangle_counts',None)
+    topology=None
     for record in sl.records().get(shape,[]):
-        if record['style']!=line_set or record['level']!=_state['evaluated']['level'] or record['topology']!=strokes.topology_key(_state['evaluated']['faces']):continue
-        node=record['node'];value=json.loads(cmds.getAttr(node+'.bindings'));mesh=dict(_surface_strokes=[copy.deepcopy(value)]);strokes.update(mesh,_state['evaluated']['world_points']);entries.append(dict(node=node,value=value,points=mesh['_surface_strokes'][0]['points']))
+        if record['style']!=line_set or record['level']!=_state['evaluated']['level']:continue
+        if topology is None:topology=strokes.topology_key(_state['evaluated']['faces'])
+        if record['topology']!=topology:continue
+        # records() has already parsed bindings and added these DG-only keys.
+        value={k:v for k,v in record.items() if k not in ('node','style','line')}
+        entries.append(_entry(record['node'],value))
     _state['entries']=entries;cmds.undoInfo(openChunk=True,chunkName='Erase ReaPencil Surface Strokes');_state['chunk']=True
     _erase_at(position);_state['screen']=np.asarray(position[:2],float)
 
