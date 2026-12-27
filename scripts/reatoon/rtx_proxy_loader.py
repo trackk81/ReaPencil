@@ -73,11 +73,18 @@ class RtxMaterialC(c.Structure):
         ("thinFilmIOR", c.c_float),
         ("transDispersion", c.c_float),
         ("pad2", c.c_float),
-        ("pad3", c.c_float),
+        ("oslBindingIdx", c.c_int32),
     ]
+
+    def __init__(self, *args, **kwargs):
+        # Proxy materials have no scene OSL binding. Zero is a valid shader.
+        if len(args) < len(self._fields_):
+            kwargs.setdefault("oslBindingIdx", -1)
+        super().__init__(*args, **kwargs)
 
 
 assert c.sizeof(RtxMaterialC) == 256, f"RtxMaterialC size mismatch: {c.sizeof(RtxMaterialC)}"
+assert RtxMaterialC.oslBindingIdx.offset == 252
 
 
 def clear_cache():
@@ -133,7 +140,6 @@ def _make_default_mat(arnold_owned=True):
     m.thinFilmIOR = 1.5
     m.transDispersion = 0.0
     m.pad2 = 0.0
-    m.pad3 = 0.0
     return m
 
 
@@ -378,6 +384,68 @@ def _hsv_to_rgb_np(hsv):
     return np.stack([r, g, b], axis=-1).astype(np.float32)
 
 
+def _flat_projection_band(texture, bounds, matrix):
+    """Find a constant row/column band covering the projected bounding box."""
+    projected = 0.5 * (bounds @ matrix[:, :2] + 1.0)
+    for axis in (0, 1):
+        # Keep a half texel of margin for bilinear sampling. The other coordinate
+        # may wrap, so the complete perpendicular strip must agree.
+        pixels = texture if axis else texture.swapaxes(0, 1)
+        n = len(pixels)
+        lo = math.floor(float(projected[:, axis].min()) * n - 0.5)
+        hi = math.ceil(float(projected[:, axis].max()) * n + 0.5)
+        if lo < 0 or hi > n:
+            continue
+        color = pixels[lo, 0]
+        flat = np.all(pixels == color, axis=(1, 2))
+        if not flat[lo:hi].all():
+            continue
+        edges = np.flatnonzero(~flat)
+        start = int(edges[edges < lo].max(initial=-1)) + 1
+        end = int(edges[edges >= hi].min(initial=n))
+        return tuple(float(c) for c in color), matrix[:, axis].copy(), (start + 0.5) / n, (end - 0.5) / n
+    return None
+
+
+def _projected_constant(arnold, node, texture, cache):
+    """Fold only a solid region of a planar, unclamped projection."""
+    if ("projection_mesh" not in cache or texture is None
+            or arnold.AiNodeGetStr(node, "projection_type") != "planar"
+            or arnold.AiNodeGetBool(node, "clamp") or arnold.AiNodeIsLinked(node, "P")):
+        return None
+    mesh, positions, transform = cache["projection_mesh"]
+    space = arnold.AiNodeGetStr(node, "coord_space").lower()
+    if space == "pref":
+        # Arnold falls back to world P only when the named Pref is absent.
+        if arnold.AiNodeLookUpUserParameter(mesh, arnold.AiNodeGetStr(node, "pref_name")):
+            return None
+        space = "world"
+    if space not in ("object", "world"):
+        return None
+    if "projection_bounds" not in cache:
+        lo, hi = positions.min(axis=0), positions.max(axis=0)
+        cache["projection_bounds"] = np.array(
+            [(x, y, z, 1.) for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+    bounds = cache["projection_bounds"]
+    if space == "world":
+        bounds = bounds @ transform
+    band = _flat_projection_band(texture, bounds, _arnold_node_matrix(arnold, node))
+    if band is None:
+        return None
+    color, axis, low, high = band
+    if space == "world":
+        cache["projection_limits"].append((bounds, axis, low, high))
+    return color
+
+
+def _within_projection_limits(limits, transform):
+    for bounds, axis, low, high in limits:
+        values = 0.5 * (bounds @ transform @ axis + 1.0)
+        if not (low <= values.min() and values.max() <= high):
+            return False
+    return True
+
+
 def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=512):
     """Evaluate an Arnold shader graph node inside a proxy .ass into (rgba_tuple, tex_2d_or_None)."""
     if not node or depth > 16:
@@ -505,6 +573,16 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=512)
         else:
             mc, _ = _eval_param_rgba("missing_texture_color", (0.5, 0.5, 0.5, 1.0))
             res = (mc, None)
+
+    elif ename == "uv_projection":
+        # A UV bake has no per-hit position for Arnold's projection matrix.
+        # Preserve the projected network (including masks) in mesh UV space.
+        # default_color is the out-of-bounds color, not the texture input.
+        param = "projection_color" if _has("projection_color") else "default_color"
+        res = _eval_param_rgba(param)
+        color = _projected_constant(arnold, node, res[1], eval_cache)
+        if color is not None:
+            res = color, None
 
     elif ename == "uv_transform":
         cv, tx = _eval_param_rgba("passthrough", (0.0, 0.0, 0.0, 1.0))
@@ -840,7 +918,7 @@ def _eval_arnold_node(arnold, node, base_dir, eval_cache, depth=0, bake_res=512)
         do_clamp = bool(arnold.AiNodeGetBool(node, "clamp")) if _has("clamp") else False
         for k in range(1, 9):
             en_p = f"enable{k}"
-            if _has(en_p) and not arnold.AiNodeGetBool(node, en_p):
+            if not _has(f"input{k}") or (_has(en_p) and not arnold.AiNodeGetBool(node, en_p)):
                 continue
             in_v, in_t = _eval_param_rgba(f"input{k}", (0.0, 0.0, 0.0, 1.0))
             mx_v, mx_t = _eval_param_float(f"mix{k}", 1.0)
@@ -1088,8 +1166,12 @@ def _arnold_find_image_file(arnold, node, param_name, depth=0):
         if arnold.AiNodeEntryLookUpParameter(entry, "color_space"):
             cs = arnold.AiNodeGetStr(linked, "color_space") or ""
         return fname, (cs if cs else "srgb")
-    # Pass-through color / utility nodes
-    for inp in ("input", "color", "input1", "base_color", "default_color"):
+    # A projection's default color can itself be a texture. Never mistake it
+    # for the projected image when walking opacity or normal-map inputs.
+    inputs = ("input", "color", "input1", "base_color", "default_color")
+    if ename == "uv_projection" and arnold.AiNodeEntryLookUpParameter(entry, "projection_color"):
+        inputs = ("projection_color",)
+    for inp in inputs:
         if entry and arnold.AiNodeEntryLookUpParameter(entry, inp):
             fn, cs = _arnold_find_image_file(arnold, linked, inp, depth + 1)
             if fn:
@@ -1278,6 +1360,11 @@ def _extract_arnold_material(arnold, shader_node, base_dir="", eval_cache=None, 
             m.emissionColor[0], m.emissionColor[1], m.emissionColor[2] = ec_rgb
             if ec_tid >= 0:
                 m.emissionTexIdx = ec_tid
+
+        # Match the path tracer's unlit test for emission-only surfaces.
+        if (m.emissionWeight > 1e-4 and max(m.baseWeight, m.specWeight, m.metalness,
+                m.coatWeight, m.transmission, m.sssWeight) <= 1e-4):
+            m.flags |= 8
 
         # Normal map
         if _has("normal"):
@@ -1523,6 +1610,9 @@ def _triangulate_polymesh(arnold, pm_node, world_mat, mat_list, mat_map, base_di
     uvlist = _arnold_array_to_numpy(arnold, arnold.AiNodeGetArray(pm_node, "uvlist"), np.float32, 2)
     uvidxs = _arnold_array_to_numpy(arnold, arnold.AiNodeGetArray(pm_node, "uvidxs"), np.uint32, 1)
 
+    if eval_cache is not None and "projection_limits" in eval_cache:
+        eval_cache["projection_mesh"] = (pm_node, vlist, world_mat)
+
     # Resolve shaders assigned to this polymesh
     sh_arr = arnold.AiNodeGetArray(pm_node, "shader")
     shidxs = _arnold_array_to_numpy(arnold, arnold.AiNodeGetArray(pm_node, "shidxs"), np.uint8, 1)
@@ -1705,7 +1795,7 @@ def _triangulate_polymesh(arnold, pm_node, world_mat, mat_list, mat_map, base_di
     return verts, op_idx, op_mat, no_idx, no_mat
 
 
-def load_proxy_asset(raw_path, node_type="aiStandIn", frame_num=None, use_frame_ext=False, geom_path=""):
+def load_proxy_asset(raw_path, node_type="aiStandIn", frame_num=None, use_frame_ext=False, geom_path="", _mesh_uv=False):
     """Extract & cache a proxy file (.ass, .abc, .usd/.usda/.usdc) via an isolated Arnold AiUniverse()."""
     resolved = _resolve_proxy_path(raw_path, frame_num=frame_num, use_frame_ext=use_frame_ext)
     if not resolved or not os.path.exists(resolved):
@@ -1720,6 +1810,8 @@ def load_proxy_asset(raw_path, node_type="aiStandIn", frame_num=None, use_frame_
 
     frame_key = int(round(float(frame_num))) if (frame_num is not None and ext in (".abc", ".usd", ".usda", ".usdc")) else 0
     cache_key = (resolved, mtime_ns, frame_key, str(geom_path or ""))
+    if _mesh_uv:
+        cache_key += ("mesh_uv",)
     cached = _PROXY_ASSET_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -1859,6 +1951,9 @@ def load_proxy_asset(raw_path, node_type="aiStandIn", frame_num=None, use_frame_
         mat_list = []
         mat_map = {}
         eval_cache = {}
+        # Never fold a shared shader from just one of several mesh bounds.
+        if not _mesh_uv and len(polymeshes) == 1 and not ginstances:
+            eval_cache["projection_limits"] = []
         asset_sig = "|".join(str(x) for x in cache_key)
         verts_chunks = []
         op_idx_chunks = []
@@ -1928,6 +2023,7 @@ def load_proxy_asset(raw_path, node_type="aiStandIn", frame_num=None, use_frame_
             mats=mat_array,
             num_mats=len(mat_list),
             has_internal_shaders=any(k != 0 for k in mat_map.keys()),
+            projection_limits=eval_cache.get("projection_limits", ()),
         )
         _PROXY_ASSET_CACHE[cache_key] = asset
         return asset
@@ -2052,8 +2148,30 @@ def sync_proxies_to_cpp(lib):
             mtime_fast = 0
         fkey_fast = int(round(float(fnum))) if (fnum is not None and ext_fast in (".abc", ".usd", ".usda", ".usdc")) else 0
         ckey_fast = (resolved_fast, mtime_fast, fkey_fast, str(gpath or ""))
-        akey_fast = "|".join(str(x) for x in ckey_fast)
         meta_cached = _PROXY_ASSET_CACHE.get(ckey_fast)
+        mesh_uv = False
+        if meta_cached is None:
+            try:
+                meta_cached = load_proxy_asset(raw_path, ntype, fnum, use_fext, gpath)
+            except Exception:
+                continue
+            if meta_cached is None:
+                continue
+        limits = meta_cached.get("projection_limits")
+        if limits:
+            # Reuse at most two variants. A translated/scaled stand-in can
+            # leave the solid band even when the asset itself is inside it.
+            try:
+                selection = om.MSelectionList()
+                selection.add(node)
+                transform = np.asarray(selection.getDagPath(0).inclusiveMatrix()).reshape(4, 4)
+                mesh_uv = not _within_projection_limits(limits, transform)
+            except (RuntimeError, TypeError, ValueError):
+                mesh_uv = True
+            if mesh_uv:
+                ckey_fast += ("mesh_uv",)
+                meta_cached = _PROXY_ASSET_CACHE.get(ckey_fast)
+        akey_fast = "|".join(str(x) for x in ckey_fast)
         reused_cpp = False
         if (
             meta_cached is not None
@@ -2063,6 +2181,8 @@ def sync_proxies_to_cpp(lib):
             reused_cpp = True
             asset = meta_cached
             uploaded_keys.add(akey_fast)
+        elif meta_cached is not None and meta_cached.get("verts") is not None:
+            asset = meta_cached
         else:
             if meta_cached is not None and meta_cached.get("verts") is None:
                 _PROXY_ASSET_CACHE.pop(ckey_fast, None)
@@ -2073,6 +2193,7 @@ def sync_proxies_to_cpp(lib):
                     frame_num=fnum,
                     use_frame_ext=use_fext,
                     geom_path=gpath,
+                    _mesh_uv=mesh_uv,
                 )
             except Exception:
                 asset = None
@@ -2107,6 +2228,7 @@ def sync_proxies_to_cpp(lib):
                     verts=None,
                     num_mats=asset["num_mats"],
                     has_internal_shaders=asset["has_internal_shaders"],
+                    projection_limits=asset["projection_limits"],
                 )
 
         # Find optional Maya ShadingEngine connected to this proxy shape

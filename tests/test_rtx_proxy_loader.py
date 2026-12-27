@@ -128,6 +128,90 @@ class _FakeArnold:
 
 
 class TestRtxProxyLoader(unittest.TestCase):
+    def test_planar_extent_and_instance_transform(self):
+        # The low half of a projected ramp is constant across U. Its full
+        # image contains a gradient and cannot be collapsed indiscriminately.
+        tex = np.ones((16, 16, 4), np.float32)
+        tex[8:, :, :3] = np.linspace(.8, .1, 8)[:, None, None]
+        box = np.array([[-1., -.8, 0., 1.], [1., -.1, 0., 1.]])
+        color, axis, low, high = rpl._flat_projection_band(tex, box, np.eye(4))
+        self.assertEqual(color, (1., 1., 1., 1.))
+        limits = [(box, axis, low, high)]
+        self.assertTrue(rpl._within_projection_limits(limits, np.eye(4)))
+        shift = np.eye(4)
+        shift[3, 1] = .5
+        self.assertFalse(rpl._within_projection_limits(limits, shift))
+        self.assertIsNone(rpl._flat_projection_band(tex, box, shift))
+        tex[4, 3, 2] = .3
+        self.assertIsNone(rpl._flat_projection_band(tex, box, np.eye(4)))
+
+    def test_projection_respects_authored_pref_and_custom_positions(self):
+        ai = _FakeArnold()
+        node = ai.add(_FakeNode("proj", "uv_projection", {
+            "projection_type": "planar", "coord_space": "Pref", "pref_name": "rest"}))
+        cache = {"projection_mesh": (object(), np.array([[-1., -.8, 0.], [1., -.1, 0.]]), np.eye(4)),
+                 "projection_limits": []}
+        tex = np.ones((16, 16, 4), np.float32)
+        tex[8:, :, :3] = 0.
+        ai.AiNodeLookUpUserParameter = lambda mesh, name: name == "rest"
+        self.assertIsNone(rpl._projected_constant(ai, node, tex, cache))
+        ai.AiNodeLookUpUserParameter = lambda mesh, name: False
+        ai.AiNodeGetMatrix = lambda node, attr: type("Matrix", (), {"data": np.eye(4)})()
+        self.assertEqual(rpl._projected_constant(ai, node, tex, cache), (1., 1., 1., 1.))
+        self.assertEqual(len(cache["projection_limits"]), 1)
+        ai._deref(node).links["P"] = node
+        self.assertIsNone(rpl._projected_constant(ai, node, tex, cache))
+
+    def test_proxy_material_native_osl_binding_layout(self):
+        material = rpl.RtxMaterialC
+        self.assertEqual(c.sizeof(material), 256)
+        self.assertEqual(material.oslBindingIdx.offset, 252)
+        self.assertIs(dict(material._fields_)["oslBindingIdx"], c.c_int32)
+        # Check the packed bytes passed to rp_toon_rtx_proxy_add_asset,
+        # including array stride. Binding zero belongs to the scene.
+        data = (material * 3)(material(), rpl._make_default_mat(), material(oslBindingIdx=0))
+        self.assertEqual([c.c_int32.from_buffer(data, 256*i + 252).value for i in range(3)],
+                         [-1, -1, 0])
+
+    def test_projected_color_and_component_mask_drive_overwrite(self):
+        ai = _FakeArnold()
+        base = ai.add(_FakeNode("base", "uv_projection", {
+            "projection_color": _FakeRGBA(.2, .4, .6, 1.),
+            "default_color": _FakeRGBA(.9, .9, .9, 1.)}))
+        source = ai.add(_FakeNode("source", "image", {
+            "filename": "projected.png", "color_space": "raw"}))
+        mask = ai.add(_FakeNode("mask", "uv_projection", {
+            "default_color": _FakeRGBA(.5, .5, .5, 1.)}, {"projection_color": source}))
+        layer = ai.add(_FakeNode("stack", "layer_rgba", {
+            "input2": _FakeRGBA(1., .2, .2, 1.), "operation1": "overwrite",
+            "operation2": "overwrite", "enable3": False,
+            "input3": _FakeRGBA(0., 0., 0., 1.)},
+            {"input1": base, "mix2": (mask, 1)}))
+        pixels = np.array([[[1., 0., .3, 1.], [0., .25, .4, 1.], [0., 1., .5, 1.]]],
+                          dtype=np.float32)
+        _, tx = rpl._eval_arnold_node(ai, layer, "", {source.value: ((0., .5, 0., 1.), pixels)})
+        np.testing.assert_allclose(tx, [[[.2, .4, .6, 1.], [.4, .35, .5, 1.], [1., .2, .2, 1.]]])
+        shader = ai.add(_FakeNode("mat", "standard_surface", links={"opacity": mask}))
+        self.assertEqual(rpl._arnold_find_image_file(ai, shader, "opacity"), ("projected.png", "raw"))
+
+    def test_projection_missing_input_uses_default_color(self):
+        ai = _FakeArnold()
+        proj = ai.add(_FakeNode("proj", "uv_projection", {
+            "default_color": _FakeRGBA(.2, .5, .7, .8)}))
+        self.assertEqual(rpl._eval_arnold_node(ai, proj, "", {}), ((.2, .5, .7, .8), None))
+
+    def test_emission_only_proxy_keeps_unlit_and_no_osl_binding(self):
+        ai = _FakeArnold()
+        for weight, expected in ((0., True), (.25, False)):
+            sh = ai.add(_FakeNode("emitter", "standard_surface", {
+                "base": weight, "specular": 0., "emission": 1.,
+                "emission_color": _FakeRGB(.1, .2, .3)}))
+            m = rpl._extract_arnold_material(ai, sh)
+            self.assertEqual(m.oslBindingIdx, -1)
+            self.assertEqual(bool(m.flags & 8), expected)
+            self.assertEqual(m.emissionWeight, 1.)
+            np.testing.assert_allclose(m.emissionColor[:], [.1, .2, .3])
+
     def test_ambient_occlusion_complement_layer_rgba_not_black(self):
         """Regression for prox.ma rooftops: ambient_occlusion -> complement -> rgb_to_float -> layer_rgba multiply."""
         ai = _FakeArnold()

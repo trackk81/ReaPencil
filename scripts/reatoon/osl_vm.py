@@ -191,6 +191,9 @@ class CompiledOslProgram:
     num_regs: int
     uses_derivatives: bool = False
     warnings: List[str] = field(default_factory=list)
+    runtime_means: Optional[dict] = None
+    runtime_key: str = ''
+    runtime_probes: tuple = ()
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +214,8 @@ def find_oslc() -> Optional[str]:
         if v:
             candidates.append(os.path.join(v, "bin", "oslc.exe"))
             candidates.append(os.path.join(v, "oslc.exe"))
+    # Prefer the host's SDK over a newer or older MtoA installed in parallel.
+    candidates.append(r"C:\Program Files\Autodesk\Arnold\maya2025\bin\oslc.exe")
     for p in sorted(glob.glob(r"C:\Program Files\Autodesk\Arnold\maya*\bin\oslc.exe"), reverse=True):
         candidates.append(p)
     for p in os.environ.get("PATH", "").split(os.pathsep):
@@ -250,6 +255,7 @@ def _collect_include_dirs(extra_dirs: Sequence[str] = ()) -> List[str]:
             _add(part)
             _add(os.path.join(part, "src"))
             _add(os.path.join(os.path.dirname(part), "src"))
+    _add(str(Path(__file__).resolve().parent / "brush_studio" / "src"))
     oslc = find_oslc()
     if oslc:
         arnold_root = os.path.dirname(os.path.dirname(oslc))
@@ -258,30 +264,54 @@ def _collect_include_dirs(extra_dirs: Sequence[str] = ()) -> List[str]:
     return dirs
 
 
-def compile_osl_code_to_oso(code: str, include_dirs: Sequence[str] = ()) -> Tuple[str, str]:
-    """Compile inline OSL source string to .oso text, using persistent SHA-256 disk cache."""
-    inc = _collect_include_dirs(include_dirs)
-    # Include referenced #include header contents in hash so header edits invalidate cache
-    h = hashlib.sha256()
-    h.update(b"RP_OSL_V1\0")
-    h.update(code.encode("utf-8", errors="replace"))
-    for m in re.finditer(r'#include\s+"([^"]+)"', code):
-        hdr = m.group(1)
-        for d in inc:
-            hp = os.path.join(d, hdr)
-            if os.path.isfile(hp):
-                try:
-                    h.update(b"\0HDR:")
-                    h.update(Path(hp).read_bytes())
-                except OSError:
-                    pass
+def include_files(code: str, include_dirs=(), *, include_missing=False):
+    """Collect direct and nested includes, in compiler search order."""
+    seen = set()
+
+    def visit(text, dirs, depth):
+        if depth > 64:
+            raise RuntimeError('OSL header nesting exceeds 64')
+        for match in re.finditer(r'(?m)^[ \t]*#[ \t]*include\s*(["<])([^">\r\n]+)[">]', text):
+            name = match.group(2)
+            for directory in dirs:
+                path = Path(directory) / name
+                if not path.is_file():
+                    continue
+                path = path.resolve()
+                if path not in seen:
+                    seen.add(path)
+                    data = path.read_bytes()
+                    yield path, data
+                    yield from visit(data.decode('utf-8', errors='replace'),
+                                     (path.parent, *include_dirs), depth + 1)
                 break
+            else:
+                if include_missing:
+                    for directory in dirs:
+                        path = (Path(directory) / name).resolve()
+                        if path not in seen:
+                            seen.add(path)
+                            yield path, None
+
+    yield from visit(code, tuple(include_dirs), 0)
+
+
+def compile_osl_code_to_oso(code: str, include_dirs: Sequence[str] = ()) -> Tuple[str, str]:
+    """The compiler, source and dependencies are the cache identity."""
+    inc = _collect_include_dirs(include_dirs)
+    h = hashlib.sha256(b"RP_OSL_V2\0")
+    h.update(code.encode('utf-8'))
+    oslc = find_oslc()
+    if oslc:
+        h.update(repr((oslc, os.stat(oslc).st_mtime_ns)).encode('utf-8'))
+    for path, data in include_files(code, inc):
+        h.update(str(path).encode('utf-8'))
+        h.update(hashlib.sha256(data).digest())
     code_hash = h.hexdigest()[:24]
     cache_path = _osl_cache_dir() / f"{code_hash}.oso"
     if cache_path.is_file():
         return cache_path.read_text(encoding="utf-8", errors="replace"), code_hash
 
-    oslc = find_oslc()
     if not oslc:
         raise RuntimeError("Arnold oslc.exe not found; cannot compile inline OSL shader")
 
@@ -291,16 +321,17 @@ def compile_osl_code_to_oso(code: str, include_dirs: Sequence[str] = ()) -> Tupl
         Path(src_path).write_text(code, encoding="utf-8")
         cmd = [oslc, "-q"]
         for d in inc:
-            cmd.extend(["-I", d])
+            cmd.append("-I" + d)
         cmd.extend(["-o", oso_path, src_path])
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=creation_flags)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=35, creationflags=creation_flags)
         if proc.returncode != 0 or not os.path.isfile(oso_path):
             raise RuntimeError(f"oslc failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
         oso_text = Path(oso_path).read_text(encoding="utf-8", errors="replace")
 
     try:
-        tmp_out = cache_path.with_suffix(".oso.tmp")
+        tmp_out = cache_path.with_suffix(f".{os.getpid()}.oso.tmp")
         tmp_out.write_text(oso_text, encoding="utf-8")
         os.replace(tmp_out, cache_path)
     except OSError:
@@ -391,9 +422,10 @@ def parse_oso(oso_text: str) -> Tuple[str, Dict[str, OslSymbol], List[OslSymbol]
             continue
 
         # Strip trailing %meta{...}
-        meta_idx = s.find("%")
-        meta_str = s[meta_idx:] if meta_idx >= 0 else ""
-        core = s[:meta_idx].strip() if meta_idx >= 0 else s
+        # A quoted texture name or printf format may also contain a percent.
+        metadata = re.search(r'(?<!\S)%\w+\{', s)
+        meta_str = s[metadata.start():] if metadata else ""
+        core = s[:metadata.start()].strip() if metadata else s
         if not core:
             continue
 
@@ -456,6 +488,15 @@ def compile_oso_to_vm(oso_text: str, code_hash: str = "") -> CompiledOslProgram:
         code_hash = hashlib.sha256(oso_text.encode("utf-8", errors="replace")).hexdigest()[:24]
 
     warnings: List[str] = []
+    # A valid .oso can carry initializers, arrays, string operations and other
+    # semantics that aren't represented by a float3 bytecode interpreter.
+    if re.search(r'(?m)^\s*code\s+(?!___main___\b)\w+', oso_text):
+        warnings.append("OSL parameter initializer")
+    for sym in sym_list:
+        if sym.kind == 'global' and (sym.name not in GLOBAL_IDS or sym.name in ('time', 'Ps')):
+            warnings.append(f"OSL global {sym.name}")
+        if sym.vtype not in _VEC3_TYPES | _SCALAR_TYPES | {"string"}:
+            warnings.append(f"OSL type {sym.vtype}")
 
     # Helper to query string constant values
     def _str_val(sym_name: str) -> str:
@@ -900,7 +941,8 @@ def compile_oso_to_vm(oso_text: str, code_hash: str = "") -> CompiledOslProgram:
         elif op == "assign":
             dst = reg_alloc[args[0]]
             sub = 1 if (_is_vec3(args[0]) and not _is_vec3(args[1])) else 0
-            _emit(OP_ASSIGN, dst, _op_of(args[1]), sub_op=sub)
+            cast_int = symbols[args[0]].vtype == "int" and symbols[args[1]].vtype == "float"
+            _emit(OP_TRUNC if cast_int else OP_ASSIGN, dst, _op_of(args[1]), sub_op=sub)
             _emit_derivs(op, args)
         elif op == "compref":
             dst = reg_alloc[args[0]]
@@ -920,6 +962,10 @@ def compile_oso_to_vm(oso_text: str, code_hash: str = "") -> CompiledOslProgram:
                 if len(args) >= 5 and symbols.get(args[1]) and symbols[args[1]].vtype == "string":
                     _emit(OP_MAKE_VEC3, dst, _op_of(args[2]), _op_of(args[3]), _op_of(args[4]))
                     fsp = SPACE_IDS.get(_str_val(args[1]), 0)
+                    if op == "color" and _str_val(args[1]) not in ("rgb", "RGB"):
+                        warnings.append("OSL color space conversion")
+                    if op != "color" and _str_val(args[1]) not in SPACE_IDS:
+                        warnings.append("OSL named coordinate space")
                     if fsp != 0 and op != "color":
                         t_op = OP_TRANSFORM_P if op == "point" else (OP_TRANSFORM_N if op == "normal" else OP_TRANSFORM_V)
                         _emit(t_op, dst, dst, sub_op=(fsp << 4) | 0)
@@ -929,16 +975,50 @@ def compile_oso_to_vm(oso_text: str, code_hash: str = "") -> CompiledOslProgram:
         elif op == "fmod":
             _emit(OP_MOD, reg_alloc[args[0]], _op_of(args[1]), _op_of(args[2]), sub_op=1)
         elif op in ("eq", "neq"):
+            if any(symbols[t].vtype == "string" for t in args[1:] if t in symbols):
+                warnings.append("OSL string comparison")
             is_v = 1 if (_is_vec3(args[1]) or _is_vec3(args[2])) else 0
             _emit(OP_EQ if op == "eq" else OP_NEQ, reg_alloc[args[0]], _op_of(args[1]), _op_of(args[2]), sub_op=is_v)
         elif op in ("sinh", "cosh", "tanh", "cbrt", "inversesqrt"):
             sub_map = {"sinh": 0, "cosh": 1, "tanh": 2, "cbrt": 3, "inversesqrt": 4}
             _emit(OP_EXT_MATH, reg_alloc[args[0]], _op_of(args[1]), sub_op=sub_map[op])
+        elif op == "log10":
+            r = scratch_regs[0]
+            _emit(OP_LOG, r, _op_of(args[1]))
+            k = math.log10(math.e)
+            _emit(OP_MUL, reg_alloc[args[0]], r, _intern_const((k, k, k, 0.0)))
+        elif op in ("erf", "erfc"):
+            # Abramowitz & Stegun 7.1.26. Lower to existing scalar/vector
+            # primitives so VM, CPU and JIT use the same expression on P/N too.
+            x = _op_of(args[1])
+            t, poly = scratch_regs
+            def coeff(value):
+                return _intern_const((value, value, value, 0.0))
+            _emit(OP_ABS, t, x)
+            _emit(OP_MUL, t, t, coeff(0.3275911))
+            _emit(OP_ADD, t, t, ONE_CONST)
+            _emit(OP_DIV, t, ONE_CONST, t)
+            _emit(OP_ASSIGN, poly, coeff(1.061405429))
+            for val in (-1.453152027, 1.421413741, -0.284496736, 0.254829592):
+                _emit(OP_MUL, poly, poly, t)
+                _emit(OP_ADD, poly, poly, coeff(val))
+            _emit(OP_MUL, poly, poly, t)
+            _emit(OP_MUL, t, x, x)
+            _emit(OP_NEG, t, t)
+            _emit(OP_EXP, t, t)
+            _emit(OP_MUL, poly, poly, t)
+            _emit(OP_SUB, poly, ONE_CONST, poly)
+            _emit(OP_SIGN, t, x)
+            _emit(OP_MUL, reg_alloc[args[0]], poly, t)
+            if op == "erfc":
+                _emit(OP_SUB, reg_alloc[args[0]], ONE_CONST, reg_alloc[args[0]])
         elif op in _UNARY:
             _emit(_UNARY[op], reg_alloc[args[0]], _op_of(args[1]))
             _emit_derivs(op, args)
         elif op in _BINARY:
             _emit(_BINARY[op], reg_alloc[args[0]], _op_of(args[1]), _op_of(args[2]))
+            if op == "div" and symbols[args[0]].vtype == "int":
+                _emit(OP_TRUNC, reg_alloc[args[0]], reg_alloc[args[0]])
             _emit_derivs(op, args)
         elif op in _TERNARY:
             _emit(_TERNARY[op], reg_alloc[args[0]], _op_of(args[1]), _op_of(args[2]), _op_of(args[3]))
@@ -946,6 +1026,8 @@ def compile_oso_to_vm(oso_text: str, code_hash: str = "") -> CompiledOslProgram:
         elif op in ("transform", "transformv", "transformn"):
             dst = reg_alloc[args[0]]
             # 3-arg: transform dst to_space src  | 4-arg: transform dst from_space to_space src
+            if any(_str_val(space) not in SPACE_IDS for space in args[1:-1]):
+                warnings.append("OSL named coordinate space")
             if len(args) == 3:
                 fsp = 0
                 tsp = SPACE_IDS.get(_str_val(args[1]), 0)
@@ -976,8 +1058,13 @@ def compile_oso_to_vm(oso_text: str, code_hash: str = "") -> CompiledOslProgram:
             kind = 0 if op == "snoise" else (5 if op == "hashnoise" else 1)
             coord_args = args[1:]
             if op == "noise" and coord_args and symbols.get(coord_args[0]) and symbols[coord_args[0]].vtype == "string":
-                kind = NOISE_KINDS.get(_str_val(coord_args[0]).lower(), 0)
+                name = _str_val(coord_args[0]).lower()
+                if name not in NOISE_KINDS or name == 'gabor' or symbols[coord_args[0]].kind != 'const':
+                    warnings.append("OSL noise implementation")
+                kind = NOISE_KINDS.get(name, 0)
                 coord_args = coord_args[1:]
+            if len(coord_args) > 2 or (len(coord_args) == 2 and _is_vec3(coord_args[0])):
+                warnings.append("OSL noise dimensions or options")
             if len(coord_args) == 1:
                 dim = 3 if _is_vec3(coord_args[0]) else 1
                 _emit(OP_NOISE, dst, _op_of(coord_args[0]), 0, 0, sub_op=dim | (is_col << 2) | (kind << 3))
@@ -1023,6 +1110,8 @@ def compile_oso_to_vm(oso_text: str, code_hash: str = "") -> CompiledOslProgram:
         else:
             emitted[vm_idx] = (op_dst, a, target_vm, c)
 
+    if max_reg_used > 72 or len(params) > 96 or len(emitted) > 8192:
+        warnings.append("OSL program exceeds GPU resources")
     return CompiledOslProgram(
         shader_name=shader_name,
         code_hash=code_hash,
@@ -1166,7 +1255,7 @@ def eval_program_cpu(
 
         va = _rd(a)
         vb = _rd(b) if b or op in (OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_COMPREF, OP_COMPASSIGN, OP_POW, OP_ATAN2, OP_MIN, OP_MAX, OP_CLAMP, OP_MIX, OP_STEP, OP_SMOOTHSTEP, OP_DOT, OP_CROSS, OP_DISTANCE, OP_EQ, OP_NEQ, OP_LT, OP_LE, OP_GT, OP_GE, OP_BITAND, OP_BITOR, OP_BITXOR, OP_HYPOT, OP_MAKE_VEC3, OP_CELLNOISE, OP_NOISE) else [0.0, 0.0, 0.0]
-        vc = _rd(c) if op in (OP_MAKE_VEC3, OP_CLAMP, OP_MIX, OP_SMOOTHSTEP) else [0.0, 0.0, 0.0]
+        vc = _rd(c) if op in (OP_MAKE_VEC3, OP_CLAMP, OP_MIX, OP_SMOOTHSTEP, OP_TEXTURE) else [0.0, 0.0, 0.0]
 
         if op == OP_ASSIGN:
             regs[dst] = [va[0], va[0], va[0]] if sub == 1 else [va[0], va[1], va[2]]

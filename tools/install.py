@@ -34,6 +34,7 @@ def install(modules_dir=None, install_dir=None):
     files += list((ROOT / 'plug-ins').rglob('*.mll'))
     files += list((ROOT / 'plug-ins').rglob('*.dll'))
     files += list((ROOT / 'plug-ins').rglob('ReaPencilViewer.exe'))
+    files += list((ROOT / 'plug-ins').rglob('ReaPencilOsl.exe'))
     files += list((ROOT / 'scripts').glob('*.mel'))
     files += list((ROOT / 'scripts').rglob('*.ogsfx'))
     files += list((ROOT / 'scripts').rglob('*.ogsfh'))
@@ -46,6 +47,7 @@ def install(modules_dir=None, install_dir=None):
     osl_tpl = ROOT / 'scripts' / 'reatoon' / 'shaders' / 'rtx_osl_eval.hlsl'
     if osl_tpl.is_file():
         files.append(osl_tpl)
+        files.extend(osl_tpl.parent.glob('*.hlsli'))
     if (ROOT / 'THIRD_PARTY_NOTICES.txt').is_file():
         files.append(ROOT / 'THIRD_PARTY_NOTICES.txt')
     files += [p for p in (ROOT / 'THIRD_PARTY_LICENSES').rglob('*') if p.is_file()]

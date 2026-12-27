@@ -15,12 +15,7 @@ static const float TWO_PI = 6.28318530718f;
 #endif
 static const uint MAX_SRAM_REGS = MAX_SRAM_REGS_VAL;
 
-struct RtxVertex {
-    float3 pos;
-    uint octNormal;
-    float2 uv;
-    uint uv1Half2;
-};
+#include "rtx_vertex_pages.hlsli"
 
 struct RtxMaterial {
     float3 baseColor;
@@ -189,7 +184,6 @@ cbuffer FrameCB : register(b0) {
 
 // Shared scene SRVs (t0..t8)
 RaytracingAccelerationStructure gScene : register(t0);
-StructuredBuffer<RtxVertex> gVertices : register(t1);
 StructuredBuffer<uint> gIndices : register(t2);
 StructuredBuffer<uint> gTriMatIds : register(t3);
 StructuredBuffer<RtxMaterial> gMaterials : register(t4);
@@ -1047,7 +1041,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
                         uint ci2 = gIndices[cTriIdx * 3u + 2u];
                         float2 cb = q.CandidateTriangleBarycentrics();
                         float cb0 = 1.0f - cb.x - cb.y;
-                        RtxVertex cv0 = gVertices[ci0], cv1 = gVertices[ci1], cv2 = gVertices[ci2];
+                        RtxVertex cv0 = readSceneVertex(ci0), cv1 = readSceneVertex(ci1), cv2 = readSceneVertex(ci2);
                         float2 cuv = cv0.uv * cb0 + cv1.uv * cb.x + cv2.uv * cb.y;
                         if ((cMat.opacityTexIdx & 0x20000000) != 0 && cMat.oslBindingIdx >= 0) {
                             RtxOslBinding cBind = gOslBindings[cMat.oslBindingIdx];
@@ -1092,9 +1086,9 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             uint i0 = gIndices[triIdx * 3u + 0u];
             uint i1 = gIndices[triIdx * 3u + 1u];
             uint i2 = gIndices[triIdx * 3u + 2u];
-            RtxVertex v0 = gVertices[i0];
-            RtxVertex v1 = gVertices[i1];
-            RtxVertex v2 = gVertices[i2];
+            RtxVertex v0 = readSceneVertex(i0);
+            RtxVertex v1 = readSceneVertex(i1);
+            RtxVertex v2 = readSceneVertex(i2);
             float2 bary = q.CommittedTriangleBarycentrics();
             float b0 = 1.0f - bary.x - bary.y;
 

@@ -29,7 +29,7 @@ def copy(source,relative):
     target=stage/relative;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(source,target)
 for folder in ('scripts','plug-ins','rendererDesc'):
     for path in (ROOT/folder).rglob('*'):
-        if path.is_file() and path.suffix in ('.py','.mel','.mll','.exe','.dll','.xml','.ogsfx','.ogsfh','.dxil','.hlsl','.png','.osl','.h','.mtd') and '__pycache__' not in path.parts:
+        if path.is_file() and path.suffix in ('.py','.mel','.mll','.exe','.dll','.xml','.ogsfx','.ogsfh','.dxil','.hlsl','.hlsli','.png','.osl','.h','.mtd') and '__pycache__' not in path.parts:
             if path.suffix == '.dll' and path.name.lower().startswith(('amd_fidelityfx_', 'libxess', 'libxefg', 'libxell', 'nvngx_')):
                 continue
             copy(path,path.relative_to(ROOT))
@@ -62,6 +62,11 @@ for package in ('numba-0.61.2','llvmlite-0.44.0'):
                 target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(wheel.read(entry))
                 notices.append(target.relative_to(stage).as_posix())
 assert any('numba-' in p for p in notices) and any('llvmlite-' in p for p in notices)
+for required in ('plug-ins/2025/ReaPencilOsl.exe', 'scripts/reatoon/osl_runtime.py',
+                 'scripts/reatoon/osl_sources.py', 'scripts/reatoon/osl_ipr.py',
+                 'scripts/reatoon/shaders/rtx_osl_eval.hlsl', 'scripts/reatoon/shaders/rtx_vertex_pages.hlsli'):
+    if not (stage / required).is_file():
+        raise FileNotFoundError('OSL runtime file missing from package: ' + required)
 files=sorted(p for p in stage.rglob('*') if p.is_file())
 manifest=dict(product='ReaPencil',version=VERSION,platform='Windows x64',maya='2025',
               update_protocol=1,dependencies={'numba':'0.61.2','llvmlite':'0.44.0'},

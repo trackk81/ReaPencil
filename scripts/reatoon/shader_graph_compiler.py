@@ -372,7 +372,8 @@ class VmGraphBuilder:
 
     def alloc_reg(self) -> int:
         if self._next_reg >= 64:
-            raise RuntimeError('Unified graph exceeded 64-register SRAM budget')
+            from .osl_runtime import SceneRequired
+            raise SceneRequired('Unified graph exceeded the GPU register budget')
         r = self._next_reg
         self._next_reg += 1
         return r
@@ -469,6 +470,8 @@ class VmGraphBuilder:
             h.update(f'{ins[0]},{ins[1]},{ins[2]},{ins[3]};'.encode('ascii'))
         for c4 in self.consts:
             h.update(f'{c4[0]:.6f},{c4[1]:.6f},{c4[2]:.6f};'.encode('ascii'))
+        for param in self.params:
+            h.update(f'{param.slot}:{param.vtype};'.encode('ascii'))
         for k, (reg, vt) in sorted(self.output_regs.items()):
             h.update(f'{k}:{reg}:{vt};'.encode('ascii'))
         return osl_vm.CompiledOslProgram(
@@ -528,6 +531,7 @@ def compile_maya_graph_to_vm(
     """
     b = VmGraphBuilder(shader_name=shader_name)
     memo: Dict[Tuple[str, str], int] = {}
+    unresolved = []
     osl_deps: List[Tuple[int, str, str]] = []  # (param_slot, osl_node, osl_out_attr)
 
     def _apply_swizzle(op: int, out_attr: str) -> int:
@@ -542,6 +546,7 @@ def compile_maya_graph_to_vm(
 
     def _read_plug(node: str, attr: str, default_rgb: Tuple[float, float, float], is_scalar: bool, depth: int) -> int:
         if depth > max_depth:
+            unresolved.append(f'{node}.{attr}')
             return b.const_v(default_rgb)
         sn, sa, _ = src_plug_fn(node, attr)
         if not sn:
@@ -651,6 +656,8 @@ def compile_maya_graph_to_vm(
 
     def _compile_node(node: str, out_attr: str, default_rgb: Tuple[float, float, float], depth: int) -> int:
         if not node or depth > max_depth:
+            if node:
+                unresolved.append(f'{node}.{out_attr}')
             return b.const_v(default_rgb)
         key = (node, out_attr or '')
         if key in memo:
@@ -1147,6 +1154,8 @@ def compile_maya_graph_to_vm(
             if ok_st:
                 res = b.const_v(val3)
             else:
+                if node:
+                    unresolved.append(f'{node}.{out_attr}')
                 res = b.const_v(default_rgb)
 
         memo[key] = res
@@ -1157,7 +1166,7 @@ def compile_maya_graph_to_vm(
         # Ensure output is in a writable register (0..63)
         if val_op >= osl_vm.MAX_LOCAL_REGS:
             r_out = b.alloc_reg()
-            b.emit(osl_vm.OP_ASSIGN, r_out, val_op, sub_op=1)
+            b.emit(osl_vm.OP_ASSIGN, r_out, val_op)
             val_op = r_out
         b.output_regs[out_name] = (int(val_op), 'color')
 
@@ -1175,4 +1184,5 @@ def compile_maya_graph_to_vm(
         'patch_entries': tuple(b.patch_entries),
         'probe_patches': tuple(b.probe_patches),
         'osl_deps': tuple(osl_deps),
+        'unresolved': tuple(unresolved),
     }

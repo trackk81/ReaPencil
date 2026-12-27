@@ -9,12 +9,7 @@ static const float PI = 3.14159265358979323846f;
 static const float INV_PI = 0.31830988618379067154f;
 static const float TWO_PI = 6.28318530717958647692f;
 
-struct RtxVertex {
-    float3 pos;
-    uint octNormal;
-    float2 uv;
-    uint uv1Half2;
-};
+#include "rtx_vertex_pages.hlsli"
 
 float3 unpackOctNormal(uint packed) {
     int ix = int(packed << 16) >> 16;
@@ -266,7 +261,6 @@ cbuffer FrameCB : register(b0) {
 };
 
 RaytracingAccelerationStructure gScene : register(t0);
-StructuredBuffer<RtxVertex> gVertices : register(t1);
 StructuredBuffer<uint> gIndices : register(t2);
 StructuredBuffer<uint> gTriMat : register(t3);
 StructuredBuffer<RtxMaterial> gMaterials : register(t4);
@@ -993,9 +987,9 @@ float evalCurvatureDXR(float3 worldPos, float3 N, float radius, float bias, floa
             uint tri1 = gInstanceFirstTri[q1.CommittedInstanceID()] + q1.CommittedPrimitiveIndex();
             float2 b1 = q1.CommittedTriangleBarycentrics();
             float b10 = 1.0f - b1.x - b1.y;
-            RtxVertex v0 = gVertices[gIndices[tri1 * 3u + 0u]];
-            RtxVertex v1 = gVertices[gIndices[tri1 * 3u + 1u]];
-            RtxVertex v2 = gVertices[gIndices[tri1 * 3u + 2u]];
+            RtxVertex v0 = readSceneVertex(gIndices[tri1 * 3u + 0u]);
+            RtxVertex v1 = readSceneVertex(gIndices[tri1 * 3u + 1u]);
+            RtxVertex v2 = readSceneVertex(gIndices[tri1 * 3u + 2u]);
             float3 ln1 = unpackOctNormal(v0.octNormal) * b10 + unpackOctNormal(v1.octNormal) * b1.x + unpackOctNormal(v2.octNormal) * b1.y;
             float3x4 w2o1 = q1.CommittedWorldToObject3x4();
             float3 wn1 = float3(
@@ -1021,9 +1015,9 @@ float evalCurvatureDXR(float3 worldPos, float3 N, float radius, float bias, floa
                 uint tri2 = gInstanceFirstTri[q2.CommittedInstanceID()] + q2.CommittedPrimitiveIndex();
                 float2 b2 = q2.CommittedTriangleBarycentrics();
                 float b20 = 1.0f - b2.x - b2.y;
-                RtxVertex v0 = gVertices[gIndices[tri2 * 3u + 0u]];
-                RtxVertex v1 = gVertices[gIndices[tri2 * 3u + 1u]];
-                RtxVertex v2 = gVertices[gIndices[tri2 * 3u + 2u]];
+                RtxVertex v0 = readSceneVertex(gIndices[tri2 * 3u + 0u]);
+                RtxVertex v1 = readSceneVertex(gIndices[tri2 * 3u + 1u]);
+                RtxVertex v2 = readSceneVertex(gIndices[tri2 * 3u + 2u]);
                 float3 ln2 = unpackOctNormal(v0.octNormal) * b20 + unpackOctNormal(v1.octNormal) * b2.x + unpackOctNormal(v2.octNormal) * b2.y;
                 float3x4 w2o2 = q2.CommittedWorldToObject3x4();
                 float3 wn2 = float3(
@@ -1228,8 +1222,8 @@ float evalScalarGraph(uint start, uint end, uint target, float2 uv, uint3 ids, f
         RtxWorldProjLayer pl = gProjLayers[i];
         float2 st = uv;
         if (pl.flags & 0x800000u)
-            st = unpackHalf2(gVertices[ids.x].uv1Half2)*(1-bary.x-bary.y)
-               + unpackHalf2(gVertices[ids.y].uv1Half2)*bary.x + unpackHalf2(gVertices[ids.z].uv1Half2)*bary.y;
+            st = unpackHalf2(readSceneVertex(ids.x).uv1Half2)*(1-bary.x-bary.y)
+               + unpackHalf2(readSceneVertex(ids.y).uv1Half2)*bary.x + unpackHalf2(readSceneVertex(ids.z).uv1Half2)*bary.y;
         evalUvInstruction(pl, pl.flags >> 24u, st, live, top, below);
         uint dst = ((pl.flags >> 8u) & 7u) | ((pl.flags >> 4u) & 8u);
         if (dst == target) return saturate(live.r);
@@ -1444,13 +1438,13 @@ float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary, float3 ray
         uint i1 = gIndices[triIdx * 3u + 1u];
         uint i2 = gIndices[triIdx * 3u + 2u];
         float b0 = 1.0f - bary.x - bary.y;
-        float2 uv = gVertices[i0].uv * b0 + gVertices[i1].uv * bary.x + gVertices[i2].uv * bary.y;
+        float2 uv = readSceneVertex(i0).uv * b0 + readSceneVertex(i1).uv * bary.x + readSceneVertex(i2).uv * bary.y;
         if ((m.opacityTexIdx & 0x20000000) != 0 && m.oslBindingIdx >= 0) {
             RtxOslBinding cBind = gOslBindings[m.oslBindingIdx];
             if ((cBind.flags & 2u) != 0u && cBind.pad < cBind.stageCount) {
-                float3 p0 = mul(o2w, float4(gVertices[i0].pos, 1.0f));
-                float3 p1 = mul(o2w, float4(gVertices[i1].pos, 1.0f));
-                float3 p2 = mul(o2w, float4(gVertices[i2].pos, 1.0f));
+                float3 p0 = mul(o2w, float4(readSceneVertex(i0).pos, 1.0f));
+                float3 p1 = mul(o2w, float4(readSceneVertex(i1).pos, 1.0f));
+                float3 p2 = mul(o2w, float4(readSceneVertex(i2).pos, 1.0f));
                 float3 hitP = p0 * b0 + p1 * bary.x + p2 * bary.y;
                 float3 gN = cross(p1 - p0, p2 - p0);
                 float gLen = length(gN);
@@ -1552,9 +1546,9 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax, bool s
             uint i1v = gIndices[triIdx * 3u + 1u];
             uint i2v = gIndices[triIdx * 3u + 2u];
             float3x4 o2wv = q.CommittedObjectToWorld3x4();
-            float3 p0v = mul(o2wv, float4(gVertices[i0v].pos, 1.0f));
-            float3 p1v = mul(o2wv, float4(gVertices[i1v].pos, 1.0f));
-            float3 p2v = mul(o2wv, float4(gVertices[i2v].pos, 1.0f));
+            float3 p0v = mul(o2wv, float4(readSceneVertex(i0v).pos, 1.0f));
+            float3 p1v = mul(o2wv, float4(readSceneVertex(i1v).pos, 1.0f));
+            float3 p2v = mul(o2wv, float4(readSceneVertex(i2v).pos, 1.0f));
             bool isFrontV = (dot(cross(p1v - p0v, p2v - p0v), dir) < 0.0f);
             float absHitT = shdTraveled + hitT;
             if (isFrontV) {
@@ -1602,14 +1596,14 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax, bool s
         uint i1 = gIndices[triIdx * 3u + 1u];
         uint i2 = gIndices[triIdx * 3u + 2u];
         float3x4 o2w = q.CommittedObjectToWorld3x4();
-        float3 p0 = mul(o2w, float4(gVertices[i0].pos, 1.0f));
-        float3 p1 = mul(o2w, float4(gVertices[i1].pos, 1.0f));
-        float3 p2 = mul(o2w, float4(gVertices[i2].pos, 1.0f));
+        float3 p0 = mul(o2w, float4(readSceneVertex(i0).pos, 1.0f));
+        float3 p1 = mul(o2w, float4(readSceneVertex(i1).pos, 1.0f));
+        float3 p2 = mul(o2w, float4(readSceneVertex(i2).pos, 1.0f));
         float3 gN = cross(p1 - p0, p2 - p0);
         bool isFront = (dot(gN, dir) < 0.0f);
         if (m.transProjLayer >= 0) {
             float2 b = q.CommittedTriangleBarycentrics();
-            float2 hitUv = gVertices[i0].uv * (1.0f - b.x - b.y) + gVertices[i1].uv * b.x + gVertices[i2].uv * b.y;
+            float2 hitUv = readSceneVertex(i0).uv * (1.0f - b.x - b.y) + readSceneVertex(i1).uv * b.x + readSceneVertex(i2).uv * b.y;
             float3 hitPos = curOrig + dir * hitT;
             float pVal;
             float3 shdN = normalize(gN);
@@ -1622,7 +1616,7 @@ float3 traceShadowTransmittanceRGB(float3 origin, float3 dir, float tMax, bool s
             trW *= pVal;
         } else if (m.pbrTexIdx >= 0) {
             float2 b = q.CommittedTriangleBarycentrics();
-            float2 hitUv = gVertices[i0].uv * (1.0f - b.x - b.y) + gVertices[i1].uv * b.x + gVertices[i2].uv * b.y;
+            float2 hitUv = readSceneVertex(i0).uv * (1.0f - b.x - b.y) + readSceneVertex(i1).uv * b.x + readSceneVertex(i2).uv * b.y;
             trW *= sampleMatTex(m.pbrTexIdx, hitUv).a;
         }
         if (trW <= 0.02f) {
@@ -1709,9 +1703,9 @@ SssBoundaryHit traceSssBoundary(float3 origin, float3 dir, float tMax, uint srcO
         uint i0 = gIndices[triIdx * 3u + 0u];
         uint i1 = gIndices[triIdx * 3u + 1u];
         uint i2 = gIndices[triIdx * 3u + 2u];
-        RtxVertex v0 = gVertices[i0];
-        RtxVertex v1 = gVertices[i1];
-        RtxVertex v2 = gVertices[i2];
+        RtxVertex v0 = readSceneVertex(i0);
+        RtxVertex v1 = readSceneVertex(i1);
+        RtxVertex v2 = readSceneVertex(i2);
         float3x4 o2w = q.CommittedObjectToWorld3x4();
         float3x4 w2o = q.CommittedWorldToObject3x4();
         float3 p0 = mul(o2w, float4(v0.pos, 1.0f));
@@ -1748,7 +1742,9 @@ SssBoundaryHit traceSssBoundary(float3 origin, float3 dir, float tMax, uint srcO
 struct SurfaceHit {
     float3 barycentric;
     float edgeDistance;
-    bool valid;
+    // Keep the wavefront hit stride unchanged: 0 miss, 1 surface,
+    // 2 secondary surface visible in reflections but not in shadow rays.
+    uint valid;
     float t;
     float3 pos;
     float3 prevPos;
@@ -1826,7 +1822,7 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
                         uint ci0 = gIndices[cTriIdx * 3u + 0u];
                         uint ci1 = gIndices[cTriIdx * 3u + 1u];
                         uint ci2 = gIndices[cTriIdx * 3u + 2u];
-                        float2 cuv = gVertices[ci0].uv * (1.0f - cb.x - cb.y) + gVertices[ci1].uv * cb.x + gVertices[ci2].uv * cb.y;
+                        float2 cuv = readSceneVertex(ci0).uv * (1.0f - cb.x - cb.y) + readSceneVertex(ci1).uv * cb.x + readSceneVertex(ci2).uv * cb.y;
                         op = saturate(sampleMatTex(cMat.opacityTexIdx, cuv).r);
                     } else if (cTd.opacitySource == 2 && cTd.projTexIdx >= 0) {
                         float3 cPos = origin + dir * q.CandidateTriangleRayT();
@@ -1859,9 +1855,9 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
         uint i0 = gIndices[triIdx * 3u + 0u];
         uint i1 = gIndices[triIdx * 3u + 1u];
         uint i2 = gIndices[triIdx * 3u + 2u];
-        RtxVertex v0 = gVertices[i0];
-        RtxVertex v1 = gVertices[i1];
-        RtxVertex v2 = gVertices[i2];
+        RtxVertex v0 = readSceneVertex(i0);
+        RtxVertex v1 = readSceneVertex(i1);
+        RtxVertex v2 = readSceneVertex(i2);
 
         // Hardware DXR 1.1 Instance Transform (Identity for regular meshes; full 3x4 world transform for Proxies & MASH!)
         float3x4 o2w = q.CommittedObjectToWorld3x4();
@@ -1870,7 +1866,13 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
         float3 p1 = mul(o2w, float4(v1.pos, 1.0f));
         float3 p2 = mul(o2w, float4(v2.pos, 1.0f));
 
-        hit.valid = true;
+        hit.valid = 1u;
+        if (mask == 0x04u && (gSceneFlags & 256u) != 0u) {
+            uint slots, stride;
+            gInstanceFirstTri.GetDimensions(slots, stride);
+            uint instanceMask = gInstanceFirstTri[(slots >> 1u) + instId];
+            if ((instanceMask & 0x02u) == 0u) hit.valid = 2u;
+        }
         hit.t = q.CommittedRayT();
         hit.pos = p0 * b0 + p1 * bary.x + p2 * bary.y;
         hit.barycentric = float3(b0, bary);
@@ -1923,6 +1925,23 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
         }
         // Tangent-space normal map perturbation (with mirrored-UV bitangent handedness)
         RtxMaterial m = gMaterials[hit.matId];
+        // Single-UV vertex fields reserve uv1.y. Carry log2(UV units/pixel)
+        // with the hit without changing the shared wavefront buffer stride.
+        if ((m.flags & 1024u) != 0u && abs(hit.uv1.y + 16384.f) < 1.f) {
+            float4 clip = mul(gViewProj, float4(hit.pos, 1.f));
+            float4 dc1 = mul(gViewProj, float4(e1, 0.f));
+            float4 dc2 = mul(gViewProj, float4(e2, 0.f));
+            float invW = rcp(max(abs(clip.w), 1e-6f));
+            float2 ndc = clip.xy * invW;
+            float2 scale = .5f * float2(gWidth, gHeight) * invW;
+            float2 ds1 = (dc1.xy - ndc * dc1.w) * scale;
+            float2 ds2 = (dc2.xy - ndc * dc2.w) * scale;
+            float2 dt1 = v1.uv - v0.uv, dt2 = v2.uv - v0.uv;
+            float texArea = abs(dt1.x * dt2.y - dt1.y * dt2.x);
+            float pixelArea = abs(ds1.x * ds2.y - ds1.y * ds2.x);
+            float density = .5f * log2(max(texArea / max(pixelArea, 1e-12f), 1e-15f));
+            hit.uv1.y = -16384.f - clamp(density + 24.f, 0.f, 28.f);
+        }
         if (m.normalTexIdx >= 0 && m.normalStrength > 1e-4f) {
             float3 mapN = sampleMatTex(m.normalTexIdx, hit.uv).xyz * 2.0f - 1.0f;
             mapN.xy *= m.normalStrength;
@@ -2103,6 +2122,42 @@ float matteVisibility(float3 p, float3 n, uint objectId, inout uint rng) {
     return total>0 ? saturate(lit/total) : 1;
 }
 
+// Level 0 is a square, levels 1..log2(N) are stacked to its right.
+// Filter within each subrect; wrap the bilinear taps at UV seams so the
+// neighboring atlas levels never bleed into a magnified leaf.
+float3 bandMipLevel(uint id, uint n, uint level, float2 st) {
+    int size = int(n >> level);
+    int2 offset = level == 0u ? int2(0,0) : int2(n, n - 2u * uint(size));
+    float2 uv = frac(st) * float(size);
+    if (all(uv >= 0.5f) && all(uv <= float(size) - 0.5f)) {
+        float2 pos = (float2(offset) + uv) / float2(n+n/2u,n);
+        return gTextures[NonUniformResourceIndex(id)].SampleLevel(gLinearClamp,pos,0).rgb;
+    }
+    float2 coord = uv - 0.5f;
+    int2 p0 = int2(floor(coord));
+    int2 p1 = offset + ((p0 + 1) & (size - 1));
+    p0 = offset + (p0 & (size - 1));
+    float2 f = frac(coord);
+    float3 a = gTextures[NonUniformResourceIndex(id)].Load(int3(p0,0)).rgb;
+    float3 b = gTextures[NonUniformResourceIndex(id)].Load(int3(p1.x,p0.y,0)).rgb;
+    float3 c = gTextures[NonUniformResourceIndex(id)].Load(int3(p0.x,p1.y,0)).rgb;
+    float3 d = gTextures[NonUniformResourceIndex(id)].Load(int3(p1,0)).rgb;
+    return lerp(lerp(a,b,f.x),lerp(c,d,f.x),f.y);
+}
+
+float3 bandMipSample(uint id, float2 st, float logDensity) {
+    uint width,n;
+    gTextures[NonUniformResourceIndex(id)].GetDimensions(width,n);
+    if (n < 4u || (n & (n-1u)) != 0u || width != n+n/2u)
+        return sampleMatTex(int(id),st).rgb;
+    uint last = uint(firstbithigh(n));
+    float lod = clamp(logDensity + float(last),0.f,float(last));
+    uint lo = uint(lod);
+    float3 a = bandMipLevel(id,n,lo,st);
+    if (lo == last || frac(lod) < 0.001f) return a;
+    return lerp(a,bandMipLevel(id,n,lo+1u,st),frac(lod));
+}
+
 EvalMat evaluateMaterial(
     RtxMaterial m, float3 worldPos, float3 N, bool frontFace,
     float2 uv0, float2 uv1, float facingRatio, SurfaceHit surface, float3 rayDir, inout uint rng
@@ -2241,7 +2296,9 @@ EvalMat evaluateMaterial(
             }
         }
     }
-    float ior = max(m.specIOR, 1.0f);
+    // Sub-unity relative IOR is meaningful for Arnold reflection
+    // (including total internal reflection at oblique angles).
+    float ior = (m.transmission <= 1e-4f && m.specIOR > 1e-4f) ? m.specIOR : max(m.specIOR, 1.0f);
     float f0s = (ior - 1.0f) / max(ior + 1.0f, 1e-4f);
     f0s *= f0s;
 
@@ -2304,7 +2361,22 @@ EvalMat evaluateMaterial(
     em.coatF0 = f0c * f0c;
     em.emission = graphEmission * m.emissionWeight;
     if (m.emissionTexIdx >= 0 && m.emissionWeight > 0.0f) {
-        em.emission *= sampleMatTex(m.emissionTexIdx, baseUv).rgb;
+        int emissionMap = m.emissionTexIdx;
+        // Keep band boundaries sharp: interpolate the input field across the
+        // triangle first, then select its pre-evaluated textured color.
+        bool filteredBand = false;
+        if ((m.flags & 1024u) != 0 && uv1.y <= -16383.f && uv1.y >= -16412.f) {
+            RtxWorldProjLayer bands = gProjLayers[(uint)m.pad2];
+            float t = saturate(uv1.x);
+            uint band = t < bands.color.x ? 0u : t < bands.color.y ? 1u : t < bands.color.z ? 2u : 3u;
+            emissionMap = band == 0u ? bands.colorTexIdx : band == 1u ? bands.projTexIdx :
+                          band == 2u ? bands.uvMaskTexIdx : (int)bands.alpha;
+            filteredBand = (bands.flags & (1u << band)) != 0u;
+        }
+        if (filteredBand)
+            em.emission *= bandMipSample(uint(emissionMap),baseUv,-uv1.y - 16384.f - 24.f);
+        else
+            em.emission *= sampleMatTex(emissionMap, baseUv).rgb;
     }
     em.unlit = ((m.flags & 8u) != 0u) || (m.baseWeight <= 1e-4f && sW <= 1e-4f && met <= 1e-4f && em.coatWeight <= 1e-4f && em.transmission <= 1e-4f && rawSssW <= 1e-4f);
     em.skipDirectShadow = false;
@@ -2523,7 +2595,7 @@ void computeLobeProbs(
     // Unbiased importance-sampling floors to prevent extreme firefly weights on grazing/low-F0 dielectrics
     float baseSum = wCoat + wSpec + wTrans + wSss + wDiff + 1e-4f;
     if (em.coatWeight > 0.01f && em.coatIOR > 1.001f) wCoat = max(wCoat, 0.12f * baseSum);
-    if ((em.specWeight > 0.01f && (em.specIOR > 1.001f || em.thinFilmThickness > 1e-3f)) || em.metalness > 0.01f) wSpec = max(wSpec, 0.20f * baseSum);
+    if ((em.specWeight > 0.01f && (abs(em.specIOR - 1.0f) > 0.001f || em.thinFilmThickness > 1e-3f)) || em.metalness > 0.01f) wSpec = max(wSpec, 0.20f * baseSum);
     if (em.transmission > 0.01f) wTrans = max(wTrans, 0.25f * baseSum * em.transmission);
     if (em.sssWeight > 0.01f) wSss = max(wSss, 0.35f * baseSum * em.sssWeight);
 
@@ -3613,9 +3685,9 @@ bool detectInitialMeshVolume(float3 origin, out uint outVolMatId) {
     uint i1 = gIndices[triIdx * 3u + 1u];
     uint i2 = gIndices[triIdx * 3u + 2u];
     float3x4 o2w = q.CommittedObjectToWorld3x4();
-    float3 p0 = mul(o2w, float4(gVertices[i0].pos, 1.0f));
-    float3 p1 = mul(o2w, float4(gVertices[i1].pos, 1.0f));
-    float3 p2 = mul(o2w, float4(gVertices[i2].pos, 1.0f));
+    float3 p0 = mul(o2w, float4(readSceneVertex(i0).pos, 1.0f));
+    float3 p1 = mul(o2w, float4(readSceneVertex(i1).pos, 1.0f));
+    float3 p2 = mul(o2w, float4(readSceneVertex(i2).pos, 1.0f));
     float3 gN = cross(p1 - p0, p2 - p0);
     // Upward ray hitting the INSIDE (back face) of the nearest volume boundary means camera is inside it!
     if (dot(gN, float3(0.0f, 1.0f, 0.0f)) > 0.0f) {
@@ -5247,6 +5319,30 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 }
             }
 
+            // The light sample tests shadow visibility (0x02), while the
+            // complementary BSDF ray uses 0x04. A no-shadow backdrop may
+            // contribute its own reflection AND leave the dome light visible.
+            // Test real blockers behind it without terminating the surface path.
+            if (bounce > 0u && gSkyIntensity > 0.0f && (gSkyCameraVis & 2u) != 0u &&
+                    (!hit.valid || (hit.valid == 2u && prevBsdfPdf >= 0.0f && !inMedium))) {
+                float skyLobe = prevSampledSpec ? gSkySpecScale : gSkyDiffScale;
+                if (skyLobe > 1e-5f) {
+                    float skyPdf;
+                    float3 skyRad = evalSkyRadiance(rayDir, skyPdf) * skyLobe;
+                    float w = (prevBsdfPdf < 0.0f) ? 1.0f : misWeight(prevBsdfPdf, skyPdf);
+                    float3 contrib = throughput * skyRad * w;
+                    if (hit.valid == 2u) {
+                        contrib *= traceShadowTransmittanceRGB(rayOrig, rayDir, 1e15f, inVolMesh, volMeshMatId);
+                    }
+                    if (effClamp > 0.0f) {
+                        float peak = max(contrib.r, max(contrib.g, contrib.b));
+                        if (peak > effClamp) contrib *= effClamp / peak;
+                    }
+                    if (pathIsPrimarySpec) radSpec += contrib;
+                    else radDiff += contrib;
+                }
+            }
+
             if (!hit.valid) {
                 if (bounce == 1u && s == 0u && pathIsPrimarySpec) {
                     firstSpecHitDist = 1000.0f;
@@ -5284,20 +5380,6 @@ void main(uint3 tid : SV_DispatchThreadID) {
                                 firstNormal = -rayDir;
                                 firstRoughness = 1.0f;
                             }
-                        }
-                    } else if ((gSkyCameraVis & 2u) != 0u) {
-                        float skyLobe = prevSampledSpec ? gSkySpecScale : gSkyDiffScale;
-                        if (skyLobe > 1e-5f) {
-                            float skyPdf;
-                            float3 skyRad = evalSkyRadiance(rayDir, skyPdf) * skyLobe;
-                            float w = (prevBsdfPdf < 0.0f) ? 1.0f : misWeight(prevBsdfPdf, skyPdf);
-                            float3 contrib = throughput * skyRad * w;
-                            if (effClamp > 0.0f) {
-                                float peak = max(contrib.r, max(contrib.g, contrib.b));
-                                if (peak > effClamp) contrib *= effClamp / peak;
-                            }
-                            if (pathIsPrimarySpec) radSpec += contrib;
-                            else radDiff += contrib;
                         }
                     }
                 }
@@ -5779,10 +5861,14 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     float3 fS = specT * gSkySpecScale;
                     if (luminance(fD + fS) > 1e-7f) {
                         bool skyCastShd = ((gSkyCameraVis & 2u) != 0u);
+                        // At the depth limit the corresponding BSDF estimator
+                        // is absent. Keep the full light sample for that lobe.
+                        float skyMis = skyCastShd ? misWeight(skyPdf, bsdfPdf) : 1.0f;
+                        if (canBounceDiff) fD *= skyMis;
+                        if (canBounceSpec) fS *= skyMis;
                         float3 vis = (skyCastShd && !em.skipDirectShadow) ? traceShadowTransmittanceRGB(shadowOrig, Lsky, 1e15f, inVolMesh, volMeshMatId) : float3(1.0f, 1.0f, 1.0f);
                         if (any(vis > 0.0f)) {
-                            float w = skyCastShd ? misWeight(skyPdf, bsdfPdf) : 1.0f;
-                            float3 skyScale = throughput * skyRad * vis * (ndotl * w / skyPdf);
+                            float3 skyScale = throughput * skyRad * vis * (ndotl / skyPdf);
                             if (bounce == 0u) {
                                 radDiff += fD * skyScale;
                                 radSpec += fS * skyScale;

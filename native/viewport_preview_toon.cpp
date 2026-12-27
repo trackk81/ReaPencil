@@ -111,7 +111,20 @@ struct LightSlot {
     float shadowDensity = 1.0f;
 };
 
+// One uniform affine expression per DAG instance, evaluated on its face corners.
+// We keep the original UV0 and vertex stride. Only single-UV unlit materials
+// can borrow the unused UV1 pair (field, marker); all other paths fall back.
+struct VertexRamp {
+    std::vector<std::string> names;
+    std::unordered_map<std::string, std::vector<float>> rows;
+    float thresholds[3] = {2.f, 2.f, 2.f};
+    int tex[4] = {-1,-1,-1,-1};
+    uint32_t mipMask = 0;
+    uint64_t hash = 0;
+};
+
 struct MaterialParams {
+    std::shared_ptr<const VertexRamp> vertexRamp;
     int toonMode = 0;           // 0 = direct aiToon, 1 = layered aiMatte/aiLayerRgba, 2 = aiStandardSurface PBR
     float baseWeight = 1.0f;
     float baseColor[4] = {0.8f, 0.8f, 0.8f, 1.0f};
@@ -1956,6 +1969,7 @@ static GLint gRtxGlLocColor = -1;
 static GLint gRtxGlLocDepth = -1;
 static GLint gRtxGlLocDepthTexel = -1;
 static GLint gRtxGlLocDepthJitter = -1;
+static GLint gRtxGlLocResolveEdges = -1;
 static GLint gRtxGlLocMixedDepth = -1;
 static GLint gRtxGlLocAlphaFromDepth = -1;
 static GLint gRtxGlLocReprojEnable = -1;
@@ -6939,6 +6953,32 @@ static bool ensureRtxGlPipeline() {
         "uniform float uImagerExposure;\n"
         "uniform vec4 uImagerParams;\n"
         "out vec4 outColor;\n"
+        "uniform float uResolveEdges;\n"
+        "// Local structure tensor of four adjoining 2x2 cells. A coherent line\n"
+        "// has a single gradient direction, even when its opposite edges reverse.\n"
+        "vec3 cellEnergy(vec3 a, vec3 b, vec3 c, vec3 d) {\n"
+        "    const vec3 Y = vec3(.2722287,.6740818,.0536895);\n"
+        "    float x = dot(b+d-a-c,Y), y = dot(c+d-a-b,Y);\n"
+        "    return vec3(x*x-y*y,2.*x*y,x*x+y*y);\n"
+        "}\n"
+        "vec3 resolveSubpixelEdges(vec2 uv, vec3 c) {\n"
+        "    ivec2 size = textureSize(uColorTex,0);\n"
+        "    ivec2 p = ivec2(uv*vec2(size));\n"
+        "    if (any(lessThan(p,ivec2(1))) || any(greaterThanEqual(p,size-1))) return c;\n"
+        "    vec3 nw=texelFetch(uColorTex,p+ivec2(-1,-1),0).rgb;\n"
+        "    vec3 n =texelFetch(uColorTex,p+ivec2( 0,-1),0).rgb;\n"
+        "    vec3 ne=texelFetch(uColorTex,p+ivec2( 1,-1),0).rgb;\n"
+        "    vec3 w =texelFetch(uColorTex,p+ivec2(-1, 0),0).rgb;\n"
+        "    vec3 e =texelFetch(uColorTex,p+ivec2( 1, 0),0).rgb;\n"
+        "    vec3 sw=texelFetch(uColorTex,p+ivec2(-1, 1),0).rgb;\n"
+        "    vec3 s =texelFetch(uColorTex,p+ivec2( 0, 1),0).rgb;\n"
+        "    vec3 se=texelFetch(uColorTex,p+ivec2( 1, 1),0).rgb;\n"
+        "    vec3 j=cellEnergy(nw,n,w,c)+cellEnergy(n,ne,c,e)+cellEnergy(w,c,sw,s)+cellEnergy(c,e,s,se);\n"
+        "    float coherence=length(j.xy)/max(j.z,1e-8);\n"
+        "    float amount=(1.-smoothstep(.50,.95,coherence))*smoothstep(.00008,.003,j.z);\n"
+        "    vec3 filtered=(nw+ne+sw+se+2.*(n+s+e+w)+4.*c)/16.;\n"
+        "    return mix(c,filtered,amount);\n"
+        "}\n"
         "float fetchDepthAt(ivec2 p, ivec2 sz) {\n"
         "    return texelFetch(uDepthTex, clamp(p, ivec2(0), sz - ivec2(1)), 0).r;\n"
         "}\n"
@@ -7024,6 +7064,7 @@ static bool ensureRtxGlPipeline() {
         "        }\n"
         "    } else {\n"
         "        c = texture(uColorTex, vUv);\n"
+        "        if (uResolveEdges > .5) c.rgb = resolveSubpixelEdges(vUv,c.rgb);\n"
         "    }\n"
         "    if (uAlphaFromDepth < -0.5) {\n"
         "        if (c.a < 0.002) discard;\n"
@@ -7144,6 +7185,7 @@ static bool ensureRtxGlPipeline() {
     gRtxGlLocDepth = gGl.getUniformLocation(prog, "uDepthTex");
     gRtxGlLocDepthTexel = gGl.getUniformLocation(prog, "uDepthTexel");
     gRtxGlLocDepthJitter = gGl.getUniformLocation(prog, "uDepthJitter");
+    gRtxGlLocResolveEdges = gGl.getUniformLocation(prog, "uResolveEdges");
     gRtxGlLocMixedDepth = gGl.getUniformLocation(prog, "uMixedDepth");
     gRtxGlLocAlphaFromDepth = gGl.getUniformLocation(prog, "uAlphaFromDepth");
     gRtxGlLocReprojEnable = gGl.getUniformLocation(prog, "uReprojEnable");
@@ -9618,6 +9660,40 @@ static bool getMeshConnectedShadersFast(
     return true;
 }
 
+static std::vector<float> vertexRampCorners(MFnMesh& mesh, const MDagPath& path, int bucket, unsigned count) {
+    if (!count || bucket < 0 || size_t(bucket) >= gActiveBuckets.size()) return {};
+    const auto& ramp = gActiveBuckets[bucket]->params.vertexRamp;
+    if (!ramp) return {};
+    const auto it = ramp->rows.find(path.fullPathName().asUTF8());
+    if (it == ramp->rows.end()) return {};
+    const auto& row = it->second;
+    std::vector<float> values(count, row[0]);
+    MStringArray available;
+    mesh.getColorSetNames(available);
+    for (size_t j=0; j<ramp->names.size(); ++j) {
+        const float* w = &row[1+6*j];
+        if (w[0]==0 && w[1]==0 && w[2]==0) continue;
+        const MColor fallback(w[3], w[4], w[5]);
+        MColorArray colors;
+        for (unsigned k=0; k<available.length(); ++k) {
+            if (ramp->names[j] == available[k].asUTF8()) {
+                if (!mesh.getFaceVertexColors(colors, &available[k], &fallback)) colors.clear();
+                break;
+            }
+        }
+        if (colors.length() == count) {
+            for (unsigned k=0; k<count; ++k) {
+                const auto& c = colors[k];
+                values[k] += c.r*w[0] + c.g*w[1] + c.b*w[2];
+            }
+        } else {
+            const float offset = fallback.r*w[0] + fallback.g*w[1] + fallback.b*w[2];
+            for (auto& x : values) x += offset;
+        }
+    }
+    return values;
+}
+
 static bool extractMeshToRtxGroup(
     const MDagPath& path,
     int fullMatIdx,
@@ -9942,6 +10018,7 @@ static bool extractMeshToRtxGroup(
         if (hasUvs1) outBind->cornerUv1Ids.reserve(estCap);
     }
 
+    const auto field = vertexRampCorners(fnMesh, path, fullMatIdx, nPolyVerts);
     // O(1) flat-array vertex welding across shared smooth (vid, nid, uid, uid1) corners:
     // cuts smooth dynamic/static vertex counts, CPU deform scatter, and PCIe upload by ~4x with zero hash overhead!
     struct WeldKey { int32_t nid; int32_t uid; int32_t uid1; };
@@ -9984,17 +10061,25 @@ static bool extractMeshToRtxGroup(
                 usedUid1 = uid1;
             }
         }
+        // Preserve discontinuous color seams in the weld key. The UV1
+        // assignment itself stays untouched for any live UV edit bindings.
+        int32_t weldUv1 = usedUid1;
+        if (!field.empty() && loc >= 0 && (polyCursor + loc) < field.size()) {
+            u1 = field[polyCursor + loc];
+            v1 = -16384.f;
+            weldUv1 = int32_t(reatoon_rtx::floatToHalfBits(u1));
+        }
         if (usedNid >= 0) {
             int32_t existing = sFirstEmit[static_cast<size_t>(vid)];
             if (existing >= 0) {
                 const WeldKey& ek = sEmitKeys[static_cast<size_t>(existing)];
-                if (ek.nid == usedNid && ek.uid == usedUid && ek.uid1 == usedUid1) {
+                if (ek.nid == usedNid && ek.uid == usedUid && ek.uid1 == weldUv1) {
                     return startVertOffset + static_cast<uint32_t>(existing);
                 }
             }
         }
         const uint32_t newLocal = static_cast<uint32_t>(sEmitKeys.size());
-        sEmitKeys.push_back({ usedNid, usedUid, usedUid1 });
+        sEmitKeys.push_back({ usedNid, usedUid, weldUv1 });
         if (usedNid >= 0 && sFirstEmit[static_cast<size_t>(vid)] < 0) {
             sFirstEmit[static_cast<size_t>(vid)] = static_cast<int32_t>(newLocal);
         }
@@ -10222,6 +10307,7 @@ static inline uint64_t rtxHashMix64(uint64_t h, uint64_t v) {
 }
 
 static uint64_t bucketDispHashFromParams(const MaterialParams& p) {
+    if (p.vertexRamp) return p.vertexRamp->hash;
     if (p.dispTexId < 0 || p.dispMode <= 0 || std::fabs(p.dispScale) <= 1e-7f) return 0ull;
     uint32_t scaleBits = 0u;
     std::memcpy(&scaleBits, &p.dispScale, sizeof(uint32_t));
@@ -11242,6 +11328,10 @@ static int updateMeshBindingsCpu(
             const float* u1p = hasUv1 ? job.u1Raw.data() : nullptr;
             const float* v1p = hasUv1 ? job.v1Raw.data() : nullptr;
             const uint32_t nUv1 = job.nUv1;
+            const auto entry = gActiveMeshMap.find(b.key);
+            const int material = entry != gActiveMeshMap.end() ? entry->second.fullBucket : -1;
+            const bool vertexRamp = material >= 0 && size_t(material) < gActiveBuckets.size() &&
+                                    gActiveBuckets[material]->params.vertexRamp != nullptr;
             for (uint32_t k = kStart; k < kEnd; ++k) {
                 const int32_t uid = cu0[k];
                 float u = 0.0f, v = 0.0f;
@@ -11256,6 +11346,8 @@ static int updateMeshBindingsCpu(
                         newUv1 = reatoon_rtx::packHalf2(u1p[uid1], v1p[uid1]);
                     }
                 }
+                if (vertexRamp && (dst[k].uv1Half2 >> 16u) == reatoon_rtx::floatToHalfBits(-16384.f))
+                    newUv1 = dst[k].uv1Half2;
                 if (u != dst[k].uv[0] || v != dst[k].uv[1] || newUv1 != dst[k].uv1Half2) {
                     dst[k].uv[0] = u;
                     dst[k].uv[1] = v;
@@ -11802,7 +11894,10 @@ static void buildRtxMaterialsAndTextures(
         m.specColor[0] = p.specColor[0]; m.specColor[1] = p.specColor[1]; m.specColor[2] = p.specColor[2];
         m.specWeight = p.specWeight;
         m.specRoughness = p.specRoughness;
-        m.specIOR = (p.pbrSpecIOR >= 1.0f) ? p.pbrSpecIOR : 1.5f;
+        // Arnold supports relative IOR below unity on reflective surfaces.
+        // Keep the legacy refraction convention for transmitting media.
+        m.specIOR = (std::isfinite(p.pbrSpecIOR) && (p.pbrSpecIOR >= 1.0f ||
+            (p.pbrSpecIOR > 1e-4f && p.pbrTransmission <= 1e-4f))) ? p.pbrSpecIOR : 1.5f;
         m.metalness = p.pbrMetalness;
         m.diffRoughness = p.pbrDiffuseRoughness;
         m.coatColor[0] = p.pbrCoatColor[0]; m.coatColor[1] = p.pbrCoatColor[1]; m.coatColor[2] = p.pbrCoatColor[2];
@@ -11900,6 +11995,23 @@ static void buildRtxMaterialsAndTextures(
             }
         }
         gRtxActiveToonData.push_back(td);
+    }
+    // Attach discrete texture choices after regular projection layers so
+    // optional vertex ramps can never crowd out a projection or OSL program.
+    for (size_t i=0; i<gActiveBuckets.size() && allProjLayers.size()<512u; ++i) {
+        const auto& ramp = gActiveBuckets[i]->params.vertexRamp;
+        if (!ramp) continue;
+        auto& m = outMaterials[i];
+        reatoon_rtx::RtxWorldProjLayer table = {};
+        std::copy_n(ramp->thresholds, 3, table.color);
+        table.colorTexIdx = ramp->tex[0];
+        table.projTexIdx = ramp->tex[1];
+        table.uvMaskTexIdx = ramp->tex[2];
+        table.alpha = float(ramp->tex[3]);
+        table.flags = ramp->mipMask;
+        m.flags |= 1024u;
+        m.pad2 = float(allProjLayers.size());
+        allProjLayers.push_back(table);
     }
     if(gLiveCapture) gViewerLook.layers=allProjLayers;
     else if (!allProjLayers.empty()) {
@@ -14593,7 +14705,8 @@ static bool syncRtxSceneFromMaya(
         << "ms sky=" << static_cast<int>(ms(tInit, tSky))
         << "ms extract=" << static_cast<int>(ms(tSky, tExtract))
         << "ms gpuUpload+BVH=" << static_cast<int>(ms(tExtract, tUpload))
-        << "ms staticTris=" << staticTris << " dynTris=" << dynTris
+        << "ms verts=" << gRtxEngine.uploadedVertexCount()
+        << " staticTris=" << staticTris << " dynTris=" << dynTris
         << " dynMeshes=" << gRtxDynBindings.size()
         << " instMeshes=" << upload.instanceMeshes.size()
         << " instances=" << upload.instances.size()
@@ -14877,7 +14990,6 @@ public:
             fp.inPlayback = isPlaying;
             fp.waveMode = isPlaying ? gWaveMode : 0;
             fp.waveTime = curTimelineVal;
-            fp.targetSamples = gRtxTargetSamples;
             fp.indirectClamp = 30.0f;
 
             // Resolve active DLSS Frame Generation multiplier (playback-only!)
@@ -14920,6 +15032,9 @@ public:
                 ? std::min(gRtxTargetSamples, 24u)
                 : gRtxTargetSamples;
             gRtxEffTargetSamples = effTargetSamples;
+            // Pass the actual viewport budget to the backend. The batch path
+            // keeps its requested progressive target even with RR selected.
+            fp.targetSamples = effTargetSamples;
             if (inFastMotion || gRtxMatChangedThisFrame) {
                 fp.sppThisFrame = gRtxSppInteractive;
             } else if (!isInteractive) {
@@ -15767,6 +15882,12 @@ public:
                 ? 2.0f
                 : (effDlssAlpha ? 1.0f : 0.0f));
         gGl.uniform1f(gRtxGlLocAlphaFromDepth, alphaFromDepthMode);
+        const bool resolveEdges = isInteractive && effDlssAlpha && rtxOwnsAllShaded &&
+            !softDofAlpha && !isPlaying && !presentingGenFrameNow && !doReproject &&
+            gRtxDenoise && gRtxDenoiseMode == 3u && gRtxEngine.isDlssRrAvailable() &&
+            gRtxGlDepthW > 0u && gRtxGlDepthW < gRtxGlColorW;
+        if (gRtxGlLocResolveEdges >= 0)
+            gGl.uniform1f(gRtxGlLocResolveEdges, resolveEdges ? 1.f : 0.f);
         if (gRtxGlLocReprojEnable >= 0) {
             gGl.uniform1f(gRtxGlLocReprojEnable, doReproject ? 1.0f : 0.0f);
             if (doReproject) {
@@ -19597,6 +19718,21 @@ public:
         if (!isPlayingNow) gSubmittedPlayback.textures.valid = false;
         gUseRaytracedDofThisFrame = false;
         gUsePostDofThisFrame = false;
+        // On a cold driver cache the DXR pipeline may still be compiling after
+        // proxy import. Avoid simultaneously materializing a second VP2 copy of
+        // a multi-gigabyte scene. The existing compile monitor requests a redraw.
+        if (gRtxEnabled && gRtxInitStarted.load(std::memory_order_acquire) &&
+            !gRtxInitDone.load(std::memory_order_acquire) && !gLiveCapture &&
+            MGlobal::mayaState() == MGlobal::kInteractive) {
+            uint64_t proxyVerts = 0;
+            for (const auto& asset : gRtxActiveProxyAssets) proxyVerts += asset.second.geom.vertices.size();
+            if (proxyVerts >= reatoon_rtx::kVertexPageSize) {
+                ops.push_back(&clearBgPass);
+                ops.push_back(&hud);
+                ops.push_back(&present);
+                return MS::kSuccess;
+            }
+        }
         if (useToon) {
             if (gFrameIsoActive) {
                 filterSelectionListByIso(gNonToonObjects, gIsoNonToonObjects, gFrameIsoKeys);
@@ -21005,6 +21141,45 @@ extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_displacement(
     p.dispTexId = dispTexId;
     p.dispScale = dispScale;
     p.dispMode = dispMode;
+}
+
+// Rows: bias followed by (weightRGB, defaultRGB) for each named color set.
+// Copy the small coefficients here, read the large color arrays only at mesh extraction.
+extern "C" __declspec(dllexport) int rp_toon_supports_band_mips() { return 1; }
+
+extern "C" __declspec(dllexport) int rp_toon_set_last_bucket_vertex_ramp(
+    const char* names, const char* paths, int numNames, int numPaths, const float* rows,
+    const float* thresholds, const int* textures, int numBands) {
+    auto* tb = getEditableBucket();
+    if (!tb || !names || !paths || !rows || !thresholds || !textures ||
+        numNames <= 0 || numNames > 8 || numPaths <= 0 || numBands < 2 || numBands > 4) return 0;
+    auto& p = tb->params;
+    if (p.toonMode != 2 || p.rtxBaseUvSet || p.rtxDetailUvSet || p.dispTexId >= 0 ||
+        p.oslBindingIdx >= 0 || !p.rtxProjLayers.empty()) return 0;
+    auto ramp = std::make_shared<VertexRamp>();
+    for (int i=0; i<numBands; ++i) {
+        constexpr int atlasBit = 0x10000000;
+        const int id = textures[i] & ~atlasBit;
+        if (id < 0 || size_t(id) >= gTextures.size()) return 0;
+        // Store metadata separately; slot 3 travels through a float.
+        if (textures[i] & atlasBit) ramp->mipMask |= 1u << i;
+        ramp->tex[i] = id;
+        if (i) ramp->thresholds[i-1] = thresholds[i-1];
+    }
+    std::istringstream setList(names), meshList(paths);
+    std::string item;
+    while (std::getline(setList, item)) ramp->names.push_back(item);
+    if (ramp->names.size() != size_t(numNames)) return 0;
+    const int width = 1+6*numNames;
+    for (int i=0; i<numPaths; ++i,rows+=width) {
+        if (!std::getline(meshList, item) || item.empty()) return 0;
+        ramp->rows.emplace(item, std::vector<float>(rows, rows+width));
+    }
+    // A re-sync must also refresh painted values when shader connections are unchanged.
+    static uint64_t revision = 0;
+    ramp->hash = rtxHashMix64(0x72616d70ull, ++revision);
+    p.vertexRamp = std::move(ramp);
+    return 1;
 }
 
 extern "C" __declspec(dllexport) void rp_toon_set_last_bucket_osl(int oslBindingIdx) {

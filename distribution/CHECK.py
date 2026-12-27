@@ -19,6 +19,27 @@ try:
     manifest=package_manifest['files']
     assert all(hashlib.sha256((package/name).read_bytes()).hexdigest()==manifest[name] for name in marker['files'])
     report['checks']['installed_files']=len(marker['files'])
+    from reatoon import osl_vm, osl_runtime, osl_jit
+    shader_dir = package / 'scripts/reatoon/shaders'
+    assert (shader_dir / 'rtx_vertex_pages.hlsli').is_file()
+    assert (package / 'plug-ins/2025/ReaPencilOsl.exe').is_file()
+    osl_check = report['checks']['osl'] = {'dxc': bool(osl_jit.find_dxc())}
+    if osl_vm.find_oslc():
+        try:
+            source = 'shader RP_SelfTest(float a=0.5, output color c=0){c=color(erf(a),u,1.0-v);}'
+            oso, _ = osl_vm.compile_osl_code_to_oso(source)
+            req = osl_runtime.make_request([osl_runtime.Layer(oso, ())], [('c','color')], resolution=8)
+            sample = osl_runtime.evaluate(req)[0, 2, 5].tolist()
+            expected = (.52049988, 5.5/8, 1.0-2.5/8)
+            if max(abs(x-y) for x,y in zip(sample, expected)) > .0001:
+                raise ValueError('Unexpected Arnold output')
+            osl_check.update(state='ready', rgb=sample)
+        except Exception as exc:
+            osl_check.update(state='unavailable', reason=str(exc)[:300])
+            print('Arnold OSL check failed:', exc, flush=True)
+    else:
+        osl_check.update(state='unavailable', reason='Arnold oslc.exe not found')
+        print('Arnold OSL check skipped. Install MtoA for OSL support.', flush=True)
     from reatoon import accelerator
     report['accelerator_path']=accelerator.enable()
     import numpy as np,numba,llvmlite

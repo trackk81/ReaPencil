@@ -169,7 +169,10 @@ constexpr uint32_t kDescObjToWorld = 63;
 constexpr uint32_t kDescOslUavBaseLit = 64;
 constexpr uint32_t kDescOslUavNormRough = 65;
 constexpr uint32_t kDescOslUavEmitMetal = 66;
+constexpr uint32_t kDescVertexPages = 67;
 constexpr uint32_t kDescBindlessBase = 72;
+static_assert(kDescVertexPages + kVertexPageCount <= kDescBindlessBase);
+static_assert(uint64_t(kVertexPageSize) * sizeof(RtxVertex) < (1ull << 31));
 constexpr uint32_t kDescHeapSize = kDescBindlessBase + kMaxBindlessTextures;
 
 struct alignas(256) FrameCBData {
@@ -3166,7 +3169,7 @@ struct RtxEngine::Impl {
         ComPtr<ID3D12CommandSignature> dispatch;
         ComPtr<ID3D12Resource> args, probe;
         // 14 bounces + 10 crossings, 7 work and 7 scheduler intervals per iteration.
-        static constexpr unsigned maxStamps=3+24*14;
+        static constexpr unsigned maxStamps=3+24*16;
         ComPtr<ID3D12QueryHeap> queries;
         ComPtr<ID3D12Resource> ticks;
         UINT64 frequency=0;
@@ -3574,6 +3577,8 @@ struct RtxEngine::Impl {
         stamp(0,0);
         for(uint32_t i=0;i<cb.maxBounces+10;++i){
             consume(i&1u,1,i); // Intersect, partition by medium membership
+            if(i && (cb.sceneFlags & 256u) && cb.skyIntensity>0 && (cb.skyCameraVis & 2u))
+                consume(6,7,i); // BSDF sky visibility before Shade, reuse queue 6
             consume(3,6,i);   // Volume -> surface or continuation
             consume(4,2,i);   // Shade -> material records
             consume(2,3,i);   // Light -> independent shadow rays
@@ -3681,6 +3686,11 @@ struct RtxEngine::Impl {
         bool updatable = true;
     };
     ComPtr<ID3D12Resource> vbBuf;
+    // Two independent resources. Keep both SRV FirstElement and byte offsets
+    // below their DX12 limits, including copies which straddle the split.
+    ComPtr<ID3D12Resource> vbHigh;
+    static constexpr uint32_t kHighStart = 2u * kVertexPageSize;
+    static_assert(kHighStart == (1u << 27));
     ComPtr<ID3D12Resource> ibBuf;
     ComPtr<ID3D12Resource> triMatBuf;
     ComPtr<ID3D12Resource> matBuf;
@@ -3771,6 +3781,7 @@ struct RtxEngine::Impl {
     uint8_t* staticUvStagingPtr = nullptr;
     uint32_t staticUvStagingCap = 0;
     bool hasAnyNonOpaqueOrTrans = true;
+    bool hasNonShadowCasters = false;
     bool hasMappedVolume = true;
     bool hasAnyVolumeMesh = false;
     struct InstMeshPart {
@@ -3921,6 +3932,7 @@ struct RtxEngine::Impl {
     bool dlssResetPending = true;
     bool prevUsedOidn = false;
     bool prevUsedRr = false;
+    bool prevTemporalRr = false;
     uint32_t dlssFrameIndex = 0;
     uint32_t temporalFrameCounter = 0;
     uint32_t activeTemporalSeed = 0;
@@ -4336,15 +4348,52 @@ struct RtxEngine::Impl {
         return true;
     }
 
-    void writeBufferSrv(uint32_t slot, ID3D12Resource* res, uint32_t count, uint32_t stride) {
+    void writeBufferSrv(uint32_t slot, ID3D12Resource* res, uint32_t count, uint32_t stride, uint64_t first = 0) {
         D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
         d.Format = DXGI_FORMAT_UNKNOWN;
         d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
         d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        d.Buffer.FirstElement = 0;
+        d.Buffer.FirstElement = first;
         d.Buffer.NumElements = std::max(count, 1u);
         d.Buffer.StructureByteStride = stride;
         device->CreateShaderResourceView(res, &d, cpuHandle(slot));
+    }
+
+    bool allocateHighVertices(uint64_t capacity, ComPtr<ID3D12Resource>& high, HRESULT& hr) {
+        high.Reset();
+        if (capacity <= kHighStart) return true;
+        auto hp = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        auto desc = makeBufferDesc(std::max<uint64_t>((capacity - kHighStart) * sizeof(RtxVertex), 256u));
+        hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&high));
+        return SUCCEEDED(hr);
+    }
+
+    static void copyVertexRange(ID3D12GraphicsCommandList* list,
+                                ID3D12Resource* base, ID3D12Resource* high,
+                                uint64_t dst, ID3D12Resource* src, uint64_t srcOffset, uint64_t bytes) {
+        constexpr uint64_t boundary = uint64_t(kHighStart) * sizeof(RtxVertex);
+        const uint64_t skip = dst < boundary ? std::min(bytes, boundary - dst) : 0;
+        if (skip) list->CopyBufferRegion(base, dst, src, srcOffset, skip);
+        if (skip == bytes) return;
+        auto before = makeTransition(high, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1, &before);
+        list->CopyBufferRegion(high, dst + skip - boundary, src, srcOffset + skip, bytes - skip);
+        auto after = makeTransition(high, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &after);
+    }
+
+    void writeVertexPages() {
+        // Keep t1 populated for the fixed scene table. Empty pages alias one valid
+        // vertex, so shrinking or replacing a scene cannot leave stale descriptors.
+        writeBufferSrv(kDescVertices, vbBuf.Get(), std::min(vbCapVerts, kVertexPageSize), sizeof(RtxVertex));
+        for (uint32_t p = 0; p < kVertexPageCount; ++p) {
+            const uint32_t start = p * kVertexPageSize;
+            const uint32_t n = start < vbCapVerts ? std::min(kVertexPageSize, vbCapVerts - start) : 0u;
+            const bool high = n && start >= kHighStart;
+            const uint32_t local = high ? start - kHighStart : start;
+            writeBufferSrv(kDescVertexPages + p, high ? vbHigh.Get() : vbBuf.Get(), n, sizeof(RtxVertex), n ? local : 0u);
+        }
     }
 
     void writeTexture2DSrv(uint32_t slot, ID3D12Resource* res, DXGI_FORMAT fmt) {
@@ -4667,8 +4716,12 @@ struct RtxEngine::Impl {
         ptParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
         ptParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        ptParams[1].DescriptorTable.NumDescriptorRanges = 1;
-        ptParams[1].DescriptorTable.pDescriptorRanges = &rSrv;
+        D3D12_DESCRIPTOR_RANGE1 sceneRanges[2] = { rSrv, rSrv };
+        sceneRanges[1].NumDescriptors = kVertexPageCount;
+        sceneRanges[1].RegisterSpace = 3;
+        sceneRanges[1].OffsetInDescriptorsFromTableStart = kDescVertexPages;
+        ptParams[1].DescriptorTable.NumDescriptorRanges = 2;
+        ptParams[1].DescriptorTable.pDescriptorRanges = sceneRanges;
         ptParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
         ptParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -4851,10 +4904,11 @@ struct RtxEngine::Impl {
             oslParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
             oslParams[0].Descriptor.ShaderRegister = 0;
             oslParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            const D3D12_DESCRIPTOR_RANGE1* oslRanges[5] = { &rOslScene, &rOslInst, &rOslData, &rBindless, &rOslUav };
+            D3D12_DESCRIPTOR_RANGE1 oslSceneRanges[2] = { rOslScene, sceneRanges[1] };
+            const D3D12_DESCRIPTOR_RANGE1* oslRanges[5] = { oslSceneRanges, &rOslInst, &rOslData, &rBindless, &rOslUav };
             for (int i = 0; i < 5; ++i) {
                 oslParams[i + 1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-                oslParams[i + 1].DescriptorTable.NumDescriptorRanges = 1;
+                oslParams[i + 1].DescriptorTable.NumDescriptorRanges = i == 0 ? 2 : 1;
                 oslParams[i + 1].DescriptorTable.pDescriptorRanges = oslRanges[i];
                 oslParams[i + 1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             }
@@ -5191,7 +5245,7 @@ struct RtxEngine::Impl {
         blasList.clear();
         overlayBlasList.clear();
         overlayTlasInstances.clear(); overlayTlasFirstTri.clear();
-        vbBuf.Reset(); ibBuf.Reset(); triMatBuf.Reset(); matBuf.Reset();
+        vbHigh.Reset(); vbBuf.Reset(); ibBuf.Reset(); triMatBuf.Reset(); matBuf.Reset();
         totalVertCount = staticVertCount = dynVertCount = 0;
         frameCbBuf.Reset(); denoiseCbBuf.Reset(); lightBuf.Reset(); lightLinkBuf.Reset(); lightBlockerBuf.Reset(); projLayerBuf.Reset(); toonDataBuf.Reset();
         meshLightTriBuf.Reset(); meshLightTriCap = 0; lastMeshLightTriHash = 0;
@@ -5493,7 +5547,7 @@ struct RtxEngine::Impl {
             prevInstanceWorldBuf.Reset();
             tlasInstCapacity = std::max<uint32_t>(newCount * 2u, 64u);
             if (!createUploadBuffer(nullptr, static_cast<size_t>(tlasInstCapacity) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), tlasInstUpload) ||
-                !createUploadBuffer(nullptr, static_cast<size_t>(tlasInstCapacity) * sizeof(uint32_t), instanceFirstTriBuf) ||
+                !createUploadBuffer(nullptr, static_cast<size_t>(tlasInstCapacity) * 2u * sizeof(uint32_t), instanceFirstTriBuf) ||
                 !createUploadBuffer(nullptr, static_cast<size_t>(tlasInstCapacity) * sizeof(float) * 12u, prevInstanceWorldBuf)) {
                 tlasInstCapacity = 0;
                 return false;
@@ -5511,7 +5565,9 @@ struct RtxEngine::Impl {
                 prevInstanceWorldPtr[ii * 12u + 5u] = 1.0f;
                 prevInstanceWorldPtr[ii * 12u + 10u] = 1.0f;
             }
-            writeBufferSrv(kDescInstanceFirstTri, instanceFirstTriBuf.Get(), tlasInstCapacity, sizeof(uint32_t));
+            // Keep the first-triangle indices in the original slots (also read
+            // by OSL and ink). The second half stores the per-instance ray masks.
+            writeBufferSrv(kDescInstanceFirstTri, instanceFirstTriBuf.Get(), 2u * tlasInstCapacity, sizeof(uint32_t));
             writeBufferSrv(kDescPrevInstanceWorld, prevInstanceWorldBuf.Get(), tlasInstCapacity, sizeof(float) * 12u);
         }
         // Hash the CPU descriptors, never read write-combined upload memory.
@@ -5526,7 +5582,11 @@ struct RtxEngine::Impl {
         std::memcpy(tlasInstUploadPtr, descs.data(), static_cast<size_t>(newCount) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
         std::memcpy(instanceFirstTriPtr, firstTris.data(), static_cast<size_t>(newCount) * sizeof(uint32_t));
         curInstWorlds.resize(newCount);
+        hasNonShadowCasters = false;
         for (uint32_t i = 0; i < newCount; ++i) {
+            const uint32_t mask = descs[i].InstanceMask;
+            instanceFirstTriPtr[tlasInstCapacity + i] = mask;
+            hasNonShadowCasters |= ((mask & 0x06u) == 0x04u);
             std::memcpy(curInstWorlds[i].data(), &descs[i].Transform[0][0], sizeof(float) * 12u);
         }
         curInstFirstTris = firstTris;
@@ -5582,7 +5642,7 @@ struct RtxEngine::Impl {
         baseTlasInstances.clear();
         baseTlasFirstTri.clear();
         instMeshParts.clear();
-        vbBuf.Reset();
+        vbHigh.Reset(); vbBuf.Reset();
         ibBuf.Reset();
         triMatBuf.Reset();
         matBuf.Reset();
@@ -5606,6 +5666,8 @@ struct RtxEngine::Impl {
             bool opaque;
             bool isDynamic;
             int32_t instMeshIdx; // -1 for scene base groups; >=0 for instanced prototype asset
+            const RtxGeometryGroup* source;
+            const uint32_t* sourceIndices;
         };
 
         std::vector<GroupSpan> spans;
@@ -5629,13 +5691,15 @@ struct RtxEngine::Impl {
                 // Chunk huge static groups (>2M tris) into ~2M-tri BLAS slices:
                 // keeps VB/IB/TriMat layout 100% identical while slashing peak BLAS scratch & per-delete refit/rebuild cost!
                 const size_t kMaxStaticBlasTris = 2000000u;
-                const bool doChunk = (!isDynamic && instMeshIdx < 0 && totalTris > kMaxStaticBlasTris);
+                // Large proxy prototypes also support multiple parts. Bound scratch
+                // and pre-compaction allocations for forests and district blocks.
+                const bool doChunk = ((!isDynamic || curVerts > kHighStart) && totalTris > kMaxStaticBlasTris);
                 const size_t stepTris = doChunk ? kMaxStaticBlasTris : totalTris;
                 for (size_t tOff = 0; tOff < totalTris; tOff += stepTris) {
                     const size_t tCnt = std::min(stepTris, totalTris - tOff);
                     uint32_t minV = UINT32_MAX;
                     uint32_t maxV = 0u;
-                    if (instMeshIdx < 0) {
+                    if (instMeshIdx < 0 || curVerts > kHighStart) {
                         const uint32_t* pIdx = idxList.data() + tOff * 3u;
                         const size_t nIdx = tCnt * 3u;
                         for (size_t k = 0; k < nIdx; ++k) {
@@ -5645,7 +5709,7 @@ struct RtxEngine::Impl {
                         }
                     } else {
                         minV = sp.vBase;
-                        maxV = sp.vBase + static_cast<uint32_t>(grp->vertices.size());
+                        maxV = sp.vBase + static_cast<uint32_t>(grp->vertices.size()) - 1;
                     }
                     SubGeom sg = {};
                     sg.firstIndex = static_cast<uint32_t>(curIndices + tOff * 3u);
@@ -5657,6 +5721,8 @@ struct RtxEngine::Impl {
                     sg.opaque = isOpaque;
                     sg.isDynamic = isDynamic;
                     sg.instMeshIdx = instMeshIdx;
+                    sg.source = grp;
+                    sg.sourceIndices = idxList.data() + tOff * 3u;
                     subGeoms.push_back(sg);
                 }
                 curIndices += idxList.size();
@@ -5686,6 +5752,11 @@ struct RtxEngine::Impl {
         planGroup(&scene.dynGroupBoth, 0x07u, true, -1, 0u);
         planGroup(&scene.dynGroupShadowOnly, 0x06u, true, -1, 0u);
         planGroup(&scene.dynGroupPrimaryOnly, 0x05u, true, -1, 0u);
+        // Check the full 64-bit running counts before using any narrowed offsets.
+        if (curVerts > kMaxSceneVertices || curIndices >= (1ull << 29) || curTris >= (1ull << 29)) {
+            err = "RTX geometry capacity exceeded (" + std::to_string(curVerts) + " verts, " + std::to_string(curTris) + " tris)";
+            return false;
+        }
         dynVertCount = static_cast<uint32_t>(curVerts) - dynVertStart;
         const uint32_t dynIdxCount = static_cast<uint32_t>(curIndices) - dynIdxStart;
         const uint32_t dynTriCount = static_cast<uint32_t>(curTris) - dynTriStart;
@@ -5729,8 +5800,9 @@ struct RtxEngine::Impl {
         const uint64_t ibBytesTotal = static_cast<uint64_t>(ibCapIndices) * sizeof(uint32_t);
         const uint64_t tmBytesTotal = static_cast<uint64_t>(tmCapTris) * sizeof(uint32_t);
         const uint64_t matBytesTotal = static_cast<uint64_t>(matCapCount) * sizeof(RtxMaterial);
-        if (vbBytesTotal >= 2147483648ull || ibBytesTotal >= 2147483648ull || tmBytesTotal >= 2147483648ull) {
-            err = "RTX scene exceeds 2GB D3D12 single-buffer limit (" + std::to_string(curVerts) + " verts, " + std::to_string(curTris) + " tris)";
+        if (vbCapVerts > kMaxSceneVertices || ibBytesTotal >= 2147483648ull || tmBytesTotal >= 2147483648ull ||
+            vbCapVerts - dynVertStart > kVertexPageSize) {
+            err = "RTX vertex page, motion history or index capacity exceeded (" + std::to_string(curVerts) + " verts, " + std::to_string(curTris) + " tris)";
             return false;
         }
 
@@ -5744,8 +5816,9 @@ struct RtxEngine::Impl {
             return SUCCEEDED(lastAllocHr);
         };
         auto tryAllocGeom = [&]() -> bool {
-            vbBuf.Reset(); ibBuf.Reset(); triMatBuf.Reset(); matBuf.Reset();
-            return makeDefBuf(vbBytesTotal, vbBuf) &&
+            vbHigh.Reset(); vbBuf.Reset(); ibBuf.Reset(); triMatBuf.Reset(); matBuf.Reset();
+            return makeDefBuf(std::min<uint64_t>(vbBytesTotal, uint64_t(kHighStart) * sizeof(RtxVertex)), vbBuf) &&
+                   allocateHighVertices(vbCapVerts, vbHigh, lastAllocHr) &&
                    makeDefBuf(ibBytesTotal, ibBuf) &&
                    makeDefBuf(tmBytesTotal, triMatBuf) &&
                    makeDefBuf(matBytesTotal, matBuf);
@@ -5769,8 +5842,9 @@ struct RtxEngine::Impl {
             uint64_t retryVbBytes = static_cast<uint64_t>(vbCapVerts) * sizeof(RtxVertex);
             uint64_t retryIbBytes = static_cast<uint64_t>(ibCapIndices) * sizeof(uint32_t);
             uint64_t retryTmBytes = static_cast<uint64_t>(tmCapTris) * sizeof(uint32_t);
-            vbBuf.Reset(); ibBuf.Reset(); triMatBuf.Reset(); matBuf.Reset();
-            if (!(makeDefBuf(retryVbBytes, vbBuf) &&
+            vbHigh.Reset(); vbBuf.Reset(); ibBuf.Reset(); triMatBuf.Reset(); matBuf.Reset();
+            if (!(makeDefBuf(std::min<uint64_t>(retryVbBytes, uint64_t(kHighStart) * sizeof(RtxVertex)), vbBuf) &&
+                  allocateHighVertices(vbCapVerts, vbHigh, lastAllocHr) &&
                   makeDefBuf(retryIbBytes, ibBuf) &&
                   makeDefBuf(retryTmBytes, triMatBuf) &&
                   makeDefBuf(matBytesTotal, matBuf))) {
@@ -5838,7 +5912,11 @@ struct RtxEngine::Impl {
                 }
                 size_t take = std::min(rem, space);
                 std::memcpy(chunkPtr + chunkOff, sPtr, take);
-                cmdList->CopyBufferRegion(dstBuf, dOff, chunkStaging.Get(), chunkOff, take);
+                if (dstBuf == vbBuf.Get()) {
+                    copyVertexRange(cmdList.Get(), dstBuf, vbHigh.Get(), dOff, chunkStaging.Get(), chunkOff, take);
+                } else {
+                    cmdList->CopyBufferRegion(dstBuf, dOff, chunkStaging.Get(), chunkOff, take);
+                }
                 chunkOff += take;
                 sPtr += take;
                 dOff += take;
@@ -5926,7 +6004,7 @@ struct RtxEngine::Impl {
         // Phase 3: Build & Compact BLASes sequentially reusing ONE shared scratch buffer!
         // Chunks <= 2M tris allow fast 1ms in-place NaN-retirement refit up to 8M static tris;
         // > 8M static tris compact chunks to save ~45% VRAM and rebuild ONLY the single affected chunk (~15ms) on delete!
-        const bool allowStaticUpdate = (staticTriTotal <= 8000000ull);
+        const bool allowStaticUpdate = (!vbHigh && staticTriTotal <= 8000000ull);
         uint64_t maxBuildScratch = 0ull;
         uint64_t maxDynUpdateScratch = 0ull;
         uint64_t maxStaticUpdateScratch = 0ull;
@@ -5937,6 +6015,19 @@ struct RtxEngine::Impl {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info;
             bool tryCompact;
         };
+        // A BLAS input needs one contiguous vertex address. For a part touching
+        // the second resource, gather its triangle positions in original index
+        // order. Shader indices, materials, primitive IDs and UVs stay global.
+        // This also handles triangles whose own corners occupy different pages.
+        uint32_t maxBuildCorners = 0;
+        for (const auto& sg : subGeoms)
+            if (sg.maxVert >= kHighStart) maxBuildCorners = std::max(maxBuildCorners, sg.indexCount);
+        ComPtr<ID3D12Resource> buildCorners;
+        if (maxBuildCorners && !createUploadBuffer(nullptr, size_t(maxBuildCorners)*12, buildCorners)) {
+            cmdList->Close();
+            err = "Failed allocating RTX split geometry staging";
+            return false;
+        }
         std::vector<BlasPlan> blasPlans(subGeoms.size());
         for (size_t si = 0; si < subGeoms.size(); ++si) {
             const auto& sg = subGeoms[si];
@@ -5953,6 +6044,15 @@ struct RtxEngine::Impl {
             bp.gd.Triangles.IndexBuffer = ibBuf->GetGPUVirtualAddress() + static_cast<uint64_t>(sg.firstIndex) * sizeof(uint32_t);
             bp.gd.Triangles.IndexCount = sg.indexCount;
             bp.gd.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+            bp.gd.Triangles.VertexCount = std::min(bp.gd.Triangles.VertexCount, kHighStart);
+            if (sg.maxVert >= kHighStart) {
+                bp.gd.Triangles.VertexBuffer.StartAddress = buildCorners->GetGPUVirtualAddress();
+                bp.gd.Triangles.VertexBuffer.StrideInBytes = 12;
+                bp.gd.Triangles.VertexCount = sg.indexCount;
+                bp.gd.Triangles.IndexBuffer = 0;
+                bp.gd.Triangles.IndexCount = 0;
+                bp.gd.Triangles.IndexFormat = DXGI_FORMAT_UNKNOWN;
+            }
 
             bp.inputs = {};
             bp.inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
@@ -6057,6 +6157,28 @@ struct RtxEngine::Impl {
             }
 
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC buildDesc = {};
+            if (sg.maxVert >= kHighStart) {
+                void* mapped = nullptr;
+                D3D12_RANGE noRead{0,0};
+                if (FAILED(buildCorners->Map(0, &noRead, &mapped))) {
+                    cmdList->Close();
+                    err = "Failed mapping RTX split geometry staging";
+                    return false;
+                }
+                auto* dst = static_cast<float*>(mapped);
+                for (uint32_t j=0; j<sg.indexCount; ++j) {
+                    const uint32_t local = sg.sourceIndices[j];
+                    if (local >= sg.source->vertices.size()) {
+                        buildCorners->Unmap(0, nullptr);
+                        cmdList->Close();
+                        err = "Out-of-range RTX triangle index";
+                        return false;
+                    }
+                    std::memcpy(dst + size_t(j)*3, sg.source->vertices[local].pos, 12);
+                }
+                D3D12_RANGE written{0, size_t(sg.indexCount)*12};
+                buildCorners->Unmap(0, &written);
+            }
             buildDesc.Inputs = bp.inputs;
             buildDesc.ScratchAccelerationStructureData = sharedScratch->GetGPUVirtualAddress();
             buildDesc.DestAccelerationStructureData = blas->GetGPUVirtualAddress();
@@ -6118,6 +6240,8 @@ struct RtxEngine::Impl {
                     makeUavBarrier(sharedScratch.Get())
                 };
                 cmdList->ResourceBarrier(2, uavBars);
+                // Compacted parts already wait for the post-build size query.
+                if (sg.maxVert >= kHighStart) flushChunk(true);
             }
 
             if (sg.instMeshIdx >= 0) {
@@ -6174,6 +6298,7 @@ struct RtxEngine::Impl {
             queue->ExecuteCommandLists(1, fLists);
             waitGpu();
         }
+        buildCorners.Reset();
         sharedScratch.Reset();
         compactInfoBuf.Reset();
         compactInfoRb.Reset();
@@ -6293,7 +6418,11 @@ struct RtxEngine::Impl {
         tlasSrv.RaytracingAccelerationStructure.Location = tlasBuf->GetGPUVirtualAddress();
         device->CreateShaderResourceView(nullptr, &tlasSrv, cpuHandle(kDescTlas));
 
-        writeBufferSrv(kDescVertices, vbBuf.Get(), vbCapVerts, sizeof(RtxVertex));
+        writeVertexPages();
+        if (FAILED(device->GetDeviceRemovedReason())) {
+            err = "DX12 device error creating RTX vertex views";
+            return false;
+        }
         writeBufferSrv(kDescIndices, ibBuf.Get(), ibCapIndices, sizeof(uint32_t));
         writeBufferSrv(kDescTriMat, triMatBuf.Get(), tmCapTris, sizeof(uint32_t));
         writeBufferSrv(kDescMaterials, matBuf.Get(), matCapCount, sizeof(RtxMaterial));
@@ -6313,6 +6442,7 @@ struct RtxEngine::Impl {
             writeBufferSrv(kDescPrevDynVertices, dummyPrevVertBuf.Get(), 1u, sizeof(RtxVertex));
         }
 
+        err.clear();
         hasScene = true;
         pendingMatUpload = false;
         pendingDynRefit = false; pendingDynUvOnly = false; pendingDynStart = pendingDynCount = 0;
@@ -6466,7 +6596,7 @@ struct RtxEngine::Impl {
         if (!growVb && !growIb && !growTm) return true;
 
         constexpr uint64_t kMaxBufBytes = 2147483648ull - 4096ull;
-        const uint64_t maxVbElems = kMaxBufBytes / sizeof(RtxVertex);
+        const uint64_t maxVbElems = std::min<uint64_t>(kHighStart, uint64_t(dynVertStart) + kVertexPageSize);
         const uint64_t maxIbElems = kMaxBufBytes / sizeof(uint32_t);
         const uint64_t maxTmElems = kMaxBufBytes / sizeof(uint32_t);
 
@@ -6538,7 +6668,7 @@ struct RtxEngine::Impl {
             keepAlive.push_back(vbBuf);
             vbBuf = newVb;
             vbCapVerts = static_cast<uint32_t>(nextVbCap);
-            writeBufferSrv(kDescVertices, vbBuf.Get(), vbCapVerts, sizeof(RtxVertex));
+            writeVertexPages();
             const uint32_t needPrev = (vbCapVerts > dynVertStart) ? (vbCapVerts - dynVertStart) : 0u;
             if (needPrev > prevDynVbCap) {
                 ComPtr<ID3D12Resource> newPrev;
@@ -6652,7 +6782,9 @@ struct RtxEngine::Impl {
         const std::vector<RtxTriMatPatch>& triMatPatches,
         const std::vector<RtxInstanceDesc>& liveInstances
     ) {
-        if (!available || !hasScene || !vbBuf || !ibBuf || !triMatBuf || !matBuf) return false;
+        // Split scenes rebuild geometry on topology edits. A refit of a gathered
+        // position stream with global indices is not a valid DXR update.
+        if (!available || !hasScene || vbHigh || !vbBuf || !ibBuf || !triMatBuf || !matBuf) return false;
         if (materials.empty() || materials.size() > matCapCount) return false;
 
         struct OvSub {
@@ -6692,7 +6824,7 @@ struct RtxEngine::Impl {
         appendOv(ovPrimaryOnly, 0x05u);
 
         constexpr uint64_t kMaxBufBytes = 2147483648ull - 4096ull;
-        if ((static_cast<uint64_t>(overlayVertStart) + ovVerts.size()) * sizeof(RtxVertex) > kMaxBufBytes ||
+        if (static_cast<uint64_t>(overlayVertStart) + ovVerts.size() > kMaxSceneVertices ||
             (static_cast<uint64_t>(overlayIdxStart) + ovIndices.size()) * sizeof(uint32_t) > kMaxBufBytes ||
             (static_cast<uint64_t>(overlayTriStart) + ovTriMats.size()) * sizeof(uint32_t) > kMaxBufBytes) {
             return false; // Exceeds 2GB D3D12 single-buffer limit -> caller falls back to uploadScene()
@@ -6805,7 +6937,7 @@ struct RtxEngine::Impl {
                 makeTransition(triMatBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)
             };
             cmdList->ResourceBarrier(3, toCopy);
-            cmdList->CopyBufferRegion(vbBuf.Get(), static_cast<uint64_t>(overlayVertStart) * sizeof(RtxVertex), ovVbStaging.Get(), 0, ovVerts.size() * sizeof(RtxVertex));
+            copyVertexRange(cmdList.Get(), vbBuf.Get(), vbHigh.Get(), static_cast<uint64_t>(overlayVertStart) * sizeof(RtxVertex), ovVbStaging.Get(), 0, ovVerts.size() * sizeof(RtxVertex));
             cmdList->CopyBufferRegion(ibBuf.Get(), static_cast<uint64_t>(overlayIdxStart) * sizeof(uint32_t), ovIbStaging.Get(), 0, ovIndices.size() * sizeof(uint32_t));
             cmdList->CopyBufferRegion(triMatBuf.Get(), static_cast<uint64_t>(overlayTriStart) * sizeof(uint32_t), ovTmStaging.Get(), 0, ovTriMats.size() * sizeof(uint32_t));
             D3D12_RESOURCE_BARRIER toSrv[3] = {
@@ -6995,7 +7127,9 @@ struct RtxEngine::Impl {
         const std::vector<RtxInstanceDesc>& liveInstances,
         bool reuseExistingDyn = false
     ) {
-        if (!available || !hasScene || !vbBuf || !ibBuf || !triMatBuf || !matBuf) return false;
+        // Split scenes rebuild geometry on topology edits. A refit of a gathered
+        // position stream with global indices is not a valid DXR update.
+        if (!available || !hasScene || vbHigh || !vbBuf || !ibBuf || !triMatBuf || !matBuf) return false;
         if (materials.empty() || materials.size() > matCapCount) return false;
 
         struct SubRec {
@@ -7069,7 +7203,7 @@ struct RtxEngine::Impl {
         appendOv(ovPrimaryOnly, 0x05u);
 
         constexpr uint64_t kMaxBufBytes = 2147483648ull - 4096ull;
-        if ((static_cast<uint64_t>(overlayVertStart) + ovVerts.size()) * sizeof(RtxVertex) > kMaxBufBytes ||
+        if (static_cast<uint64_t>(overlayVertStart) + ovVerts.size() > kMaxSceneVertices ||
             (static_cast<uint64_t>(overlayIdxStart) + ovIndices.size()) * sizeof(uint32_t) > kMaxBufBytes ||
             (static_cast<uint64_t>(overlayTriStart) + ovTriMats.size()) * sizeof(uint32_t) > kMaxBufBytes) {
             return false;
@@ -7213,8 +7347,7 @@ struct RtxEngine::Impl {
                 size_t srcVert = 0;
                 for (const auto& r : retiredStaticVertRanges) {
                     if (r.vertCount == 0 || r.firstVert + r.vertCount > staticVertCount) continue;
-                    cmdList->CopyBufferRegion(
-                        vbBuf.Get(), static_cast<uint64_t>(r.firstVert) * sizeof(RtxVertex),
+                    copyVertexRange(cmdList.Get(), vbBuf.Get(), vbHigh.Get(), static_cast<uint64_t>(r.firstVert) * sizeof(RtxVertex),
                         stNan.Get(), static_cast<uint64_t>(srcVert) * sizeof(RtxVertex),
                         static_cast<uint64_t>(r.vertCount) * sizeof(RtxVertex));
                     srcVert += r.vertCount;
@@ -7223,12 +7356,12 @@ struct RtxEngine::Impl {
             if (hasDyn) {
                 if (dVerts.size() <= dynVbStagingCap && dynVbStaging && dynVbStagingPtr) {
                     std::memcpy(dynVbStagingPtr, dVerts.data(), dVerts.size() * sizeof(RtxVertex));
-                    cmdList->CopyBufferRegion(vbBuf.Get(), static_cast<uint64_t>(dynVertStart) * sizeof(RtxVertex), dynVbStaging.Get(), 0, dVerts.size() * sizeof(RtxVertex));
+                    copyVertexRange(cmdList.Get(), vbBuf.Get(), vbHigh.Get(), static_cast<uint64_t>(dynVertStart) * sizeof(RtxVertex), dynVbStaging.Get(), 0, dVerts.size() * sizeof(RtxVertex));
                 } else {
                     ComPtr<ID3D12Resource> stDV;
                     if (!createUploadBuffer(dVerts.data(), dVerts.size() * sizeof(RtxVertex), stDV)) { return failAfterGrow(); }
                     keepAlive.push_back(stDV);
-                    cmdList->CopyBufferRegion(vbBuf.Get(), static_cast<uint64_t>(dynVertStart) * sizeof(RtxVertex), stDV.Get(), 0, dVerts.size() * sizeof(RtxVertex));
+                    copyVertexRange(cmdList.Get(), vbBuf.Get(), vbHigh.Get(), static_cast<uint64_t>(dynVertStart) * sizeof(RtxVertex), stDV.Get(), 0, dVerts.size() * sizeof(RtxVertex));
                 }
                 ComPtr<ID3D12Resource> stDI, stDT;
                 if (!createUploadBuffer(dIndices.data(), dIndices.size() * sizeof(uint32_t), stDI) ||
@@ -7251,7 +7384,7 @@ struct RtxEngine::Impl {
                 std::memcpy(ovIbStagingPtr, ovIndices.data(), ovIndices.size() * sizeof(uint32_t));
                 std::memcpy(ovTmStagingPtr, ovTriMats.data(), ovTriMats.size() * sizeof(uint32_t));
                 ovStagingSeeded = true;
-                cmdList->CopyBufferRegion(vbBuf.Get(), static_cast<uint64_t>(overlayVertStart) * sizeof(RtxVertex), ovVbStaging.Get(), 0, ovVerts.size() * sizeof(RtxVertex));
+                copyVertexRange(cmdList.Get(), vbBuf.Get(), vbHigh.Get(), static_cast<uint64_t>(overlayVertStart) * sizeof(RtxVertex), ovVbStaging.Get(), 0, ovVerts.size() * sizeof(RtxVertex));
                 cmdList->CopyBufferRegion(ibBuf.Get(), static_cast<uint64_t>(overlayIdxStart) * sizeof(uint32_t), ovIbStaging.Get(), 0, ovIndices.size() * sizeof(uint32_t));
                 cmdList->CopyBufferRegion(triMatBuf.Get(), static_cast<uint64_t>(overlayTriStart) * sizeof(uint32_t), ovTmStaging.Get(), 0, ovTriMats.size() * sizeof(uint32_t));
             }
@@ -7716,6 +7849,7 @@ struct RtxEngine::Impl {
     }
 
     bool updatePlaybackVertices(const RtxVertex* verts, uint32_t count, uint64_t key, uint32_t start, uint32_t length) {
+        if (vbHigh) return false; // Caller rebuilds the position stream for changed poses.
         const uint64_t bytes = uint64_t(count)*sizeof(RtxVertex);
         if (!playbackLimit || !key || pendingDynRefit) {
             waitPlaybackUpload();
@@ -7783,6 +7917,7 @@ struct RtxEngine::Impl {
     }
 
     bool commitDynamicStaging(uint32_t expectedCount, uint32_t dirtyStart, uint32_t dirtyCount, bool uvOnly = false) {
+        if (vbHigh) return false; // Caller rebuilds the position stream for changed poses.
         if (!available || !hasScene || expectedCount == 0 || expectedCount != dynVertCount) return false;
         if (!dynVbStaging || !dynVbStagingPtr || expectedCount > dynVbStagingCap || !dynBlasScratch || dynBlasRecords.empty() || !tlasBuf || !tlasScratch || !tlasInstUpload) {
             return false;
@@ -7814,6 +7949,7 @@ struct RtxEngine::Impl {
 
     // Ultra-fast (<0.2ms CPU + fused GPU Refit inside renderFrame!) dynamic vertex staging
     bool updateDynamicVertices(const RtxVertex* dynVerts, uint32_t count, uint32_t dirtyStart = 0u, uint32_t dirtyCount = 0u, bool uvOnly = false) {
+        if (vbHigh) return false; // Caller rebuilds the position stream for changed poses.
         if (!available || !hasScene || !dynVerts || count == 0 || count != dynVertCount) return false;
         if (!dynVbStaging || !dynVbStagingPtr || count > dynVbStagingCap || !dynBlasScratch || dynBlasRecords.empty() || !tlasBuf || !tlasScratch || !tlasInstUpload) {
             return false;
@@ -7988,8 +8124,7 @@ struct RtxEngine::Impl {
         cl->ResourceBarrier(1, &bToCopy);
         curOff = 0u;
         for (const auto& p : pendingStaticUvPatches) {
-            cl->CopyBufferRegion(
-                vbBuf.Get(), static_cast<uint64_t>(p.firstVert) * sizeof(RtxVertex),
+            copyVertexRange(cl, vbBuf.Get(), vbHigh.Get(), static_cast<uint64_t>(p.firstVert) * sizeof(RtxVertex),
                 staticUvStaging.Get(), static_cast<uint64_t>(curOff) * sizeof(RtxVertex),
                 static_cast<uint64_t>(p.verts.size()) * sizeof(RtxVertex)
             );
@@ -8051,7 +8186,7 @@ struct RtxEngine::Impl {
             pendingPlaybackSlot = -1;
             pendingPlaybackFill = false;
         }
-        cl->CopyBufferRegion(vbBuf.Get(), dstOff, source, srcOff, dynBytes);
+        copyVertexRange(cl, vbBuf.Get(), vbHigh.Get(), dstOff, source, srcOff, dynBytes);
         auto bToSrv = makeTransition(vbBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         cl->ResourceBarrier(1, &bToSrv);
 
@@ -8119,7 +8254,7 @@ struct RtxEngine::Impl {
 
         auto bToCopy = makeTransition(vbBuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         cl->ResourceBarrier(1, &bToCopy);
-        cl->CopyBufferRegion(vbBuf.Get(), dstOff, ovVbStaging.Get(), srcOff, ovBytes);
+        copyVertexRange(cl, vbBuf.Get(), vbHigh.Get(), dstOff, ovVbStaging.Get(), srcOff, ovBytes);
         auto bToSrv = makeTransition(vbBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         cl->ResourceBarrier(1, &bToSrv);
 
@@ -8448,7 +8583,17 @@ struct RtxEngine::Impl {
         // Keep DLSS-RR temporal history intact across normal inInteraction transitions (no 1-spp noise flash!),
         // but reset DLSS-RR when exiting Fast Orbit Boost (where SSS/AO shading model switches back to full quality).
         const bool modeTransition = (fastOrbit != lastFastOrbit) || (params.inInteraction != lastInInteraction);
-        bool changed = params.forceResetAccum || (sampleIdx == 0) || modeTransition;
+        // A reduced-resolution RR preview reconstructs detail from *distinct*
+        // subpixel samples. Do not re-feed a running RGB average together with
+        // the very first depth/normal guides and a zero jitter offset.
+        // Preserve progressive accumulation for full-size, batch and volume paths.
+        const bool temporalRr = useDlssRr && params.sppThisFrame == 1u &&
+            (width < displayWidth || height < displayHeight) &&
+            params.targetSamples <= 24u && !params.inPlayback &&
+            params.volFogMode == 0u && !hasAnyVolumeMesh;
+        const bool reconstructionChanged = (temporalRr != prevTemporalRr);
+        if (reconstructionChanged) dlssResetPending = true;
+        bool changed = params.forceResetAccum || (sampleIdx == 0) || modeTransition || reconstructionChanged;
         if (lastFastOrbit && !fastOrbit) {
             dlssResetPending = true;
         }
@@ -8541,7 +8686,7 @@ struct RtxEngine::Impl {
         }
         // Advance spatiotemporal RNG/QMC seed on every moving/playback frame (sampleIdx == 0)
         // so DLSS-RR and volumetric fog temporal accumulation always integrate fresh decorrelated samples!
-        if (sampleIdx == 0u) {
+        if (sampleIdx == 0u || temporalRr) {
             activeTemporalSeed = temporalFrameCounter++;
         }
 
@@ -8569,18 +8714,23 @@ struct RtxEngine::Impl {
 
         ID3D12PipelineState* activeOslPso = oslJitPso ? oslJitPso.Get() : oslPso.Get();
         const bool runOslPass = (oslBindingCount > 0u) && (activeOslPso != nullptr) && (oslRootSig != nullptr);
-        const bool dispatchOsl = runOslPass && (sampleIdx < 8u || !rtSlots[activeRtSlot].oslValid);
+        // OSL, primary hits and reconstruction must all see the same ray.
+        const bool dispatchOsl = runOslPass && (temporalRr || sampleIdx < 8u || !rtSlots[activeRtSlot].oslValid);
         uint32_t spp = dispatchOsl ? 1u : std::max(params.sppThisFrame, 1u);
 
         // Halton(2,3) sub-pixel camera jitter for single-sample interactive DLSS frames;
         // multi-spp static accumulation already jitters per-sample around pixel center!
         float jitterX = 0.0f, jitterY = 0.0f;
-        if (useTemporalUpscale && sampleIdx == 0u && spp == 1u) {
+        // Keep counting submitted samples for the viewport idle cap. A fresh
+        // RR input overwrites only this frame's guides and radiance, never
+        // the reconstruction history or the host sample counter.
+        const uint32_t shaderSampleIndex = temporalRr ? 0u : sampleIdx;
+        if (useTemporalUpscale && shaderSampleIndex == 0u && spp == 1u) {
             uint32_t hIdx = (dlssFrameIndex % 16u) + 1u;
             jitterX = haltonSeq(hIdx, 2u) - 0.5f;
             jitterY = haltonSeq(hIdx, 3u) - 0.5f;
         }
-        if (sampleIdx == 0u) {
+        if (shaderSampleIndex == 0u) {
             compDepthJitterX = jitterX;
             compDepthJitterY = jitterY;
         }
@@ -8603,7 +8753,7 @@ struct RtxEngine::Impl {
         cb.height = height;
         cb.displayWidth = displayWidth;
         cb.displayHeight = displayHeight;
-        cb.sampleIndex = sampleIdx;
+        cb.sampleIndex = shaderSampleIndex;
         cb.sppThisFrame = spp;
         const bool reducedRays = params.inInteraction && !params.fullPlaybackQuality;
         cb.maxBounces = fastOrbit
@@ -8660,7 +8810,8 @@ struct RtxEngine::Impl {
                       | (frameHasPrevDyn ? 16u : 0u)
                       | (frameHasPrevOv ? 32u : 0u)
                       | (frameHasPrevInst ? 64u : 0u)
-                      | (runOslPass ? 128u : 0u);
+                      | (runOslPass ? 128u : 0u)
+                      | (hasNonShadowCasters ? 256u : 0u);
         std::memcpy(cb.camRight, params.camRight, sizeof(cb.camRight));
         cb.dofApertureRadius = raytracedDofActive ? std::max(params.dofApertureRadius, 0.0f) : 0.0f;
         std::memcpy(cb.camUp, params.camUp, sizeof(cb.camUp));
@@ -8925,7 +9076,7 @@ struct RtxEngine::Impl {
         uint32_t gy = (height + 7u) / 8u;
 
         // 0. Optional General GPU OSL VM Pre-Pass (evaluates arbitrary OSL bytecode + AO/Curvature probes + Dx/Dy into G-buffers)
-        // Refines probes/AA across samples 0..7, then skips oslPso at 0.00ms for all subsequent accumulation samples!
+        // Progressive inputs reuse the probe cache after eight samples. RR preview refreshes it with each jitter.
         if (runOslPass) {
             if (dispatchOsl) {
                 uint32_t gyOsl = (height + 3u) / 4u;
@@ -9778,6 +9929,7 @@ struct RtxEngine::Impl {
         hasPrevFrame = true;
         prevUsedOidn = useOidn;
         prevUsedRr = useDlssRr;
+        prevTemporalRr = temporalRr;
         dlssResetPending = false;
         ++dlssFrameIndex;
         dynLayoutRendered = true;
@@ -10461,6 +10613,7 @@ void RtxEngine::resetAccumulation() {
         m_impl->lastInInteraction = false;
         m_impl->prevUsedOidn = false;
         m_impl->prevUsedRr = false;
+        m_impl->prevTemporalRr = false;
         m_impl->lastRtxMvecValid = false;
         m_impl->rtSlots[0].hasVolHistory = false;
         m_impl->rtSlots[1].hasVolHistory = false;
@@ -10888,6 +11041,19 @@ bool RtxEngine::viewerGeometry(uint64_t* addresses) const {
         if (!resources[i]) return false;
         addresses[i]=resources[i]->GetGPUVirtualAddress();
     }
+    return true;
+}
+
+uint32_t RtxEngine::uploadedVertexCount() const {
+    return m_impl && m_impl->hasScene ? m_impl->totalVertCount : 0u;
+}
+
+bool RtxEngine::bindViewerVertexPages(void* commandList, uint32_t rootSlot) const {
+    if (!m_impl || !m_impl->hasScene || !m_impl->descHeap || !commandList) return false;
+    auto* list = static_cast<ID3D12GraphicsCommandList*>(commandList);
+    ID3D12DescriptorHeap* heap = m_impl->descHeap.Get();
+    list->SetDescriptorHeaps(1, &heap);
+    list->SetComputeRootDescriptorTable(rootSlot, m_impl->gpuHandle(kDescVertexPages));
     return true;
 }
 

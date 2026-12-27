@@ -33,6 +33,33 @@ class TestWavefront(unittest.TestCase):
         self.assertLessEqual(size('EvalMat')+4, 208)
         self.assertEqual(size('History'), 120)
 
+    def test_secondary_sky_probe_uses_shadow_stage_before_shade(self):
+        code = builder.generate()
+        engine = (ROOT/'native/rtx_engine.cpp').read_text(encoding='utf8')
+        schedule = (builder.SH/'wave_schedule.hlsl').read_text(encoding='utf8')
+        # Per-instance flags share the first-triangle buffer without
+        # reducing its index range or reserving bits in override IDs.
+        self.assertIn('instanceFirstTriPtr[tlasInstCapacity + i] = mask;', engine)
+        self.assertIn('2u * tlasInstCapacity, sizeof(uint32_t)', engine)
+        self.assertIn('gInstanceFirstTri[(slots >> 1u) + instId]', code)
+        self.assertIn('if ((instanceMask & 0x02u) == 0u) hit.valid = 2u;', code)
+        self.assertIn('paths[id].prevBsdfPdf>=0 && !paths[id].inMedium', code)
+        self.assertIn('orig=paths[id].rayOrig;', code)
+        self.assertIn('contrib *= shadows[id].diffuse;', code)
+        self.assertRegex(schedule, r'if\(queueId==3\)\{[^}]*queues\[6\]=0;')
+        stages = re.findall(r'consume\(([^,]+),(\d+),i\);', engine)
+        self.assertIn([('6','7'), ('3','6'), ('4','2'), ('2','3'), ('6','7')],
+                      [stages[i:i+5] for i in range(len(stages))])
+
+    def test_sky_mis_only_weights_lobes_with_continuations(self):
+        code = builder.generate()
+        self.assertIn('if (canBounceDiff) fD *= skyMis;', code)
+        self.assertIn('if (canBounceSpec) fS *= skyMis;', code)
+        self.assertIn('skyCastShd ? misWeight(skyPdf, bsdfPdf) : 1.0f', code)
+        self.assertIn('misWeight(prevBsdfPdf, skyPdf)', code)
+        self.assertIn('float3 scale=throughput*skyRad*(ndotl/skyPdf);', code)
+        self.assertIn('m.transmission <= 1e-4f && m.specIOR > 1e-4f', code)
+
     def test_queue_partition(self):
         code = builder.generate()
         kernels = dict(re.findall(

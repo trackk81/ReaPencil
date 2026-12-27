@@ -9,6 +9,12 @@
 
 namespace reatoon_rtx {
 
+// CPU layout shared with rtx_vertex_pages.hlsli. Each backing buffer holds two pages.
+// Each SRV addresses at most 1.75 GiB, even if the backing resource exceeds 4 GiB.
+constexpr uint32_t kVertexPageSize = 1u << 26;
+constexpr uint32_t kVertexPageCount = 4u;
+constexpr uint32_t kMaxSceneVertices = kVertexPageSize * kVertexPageCount;
+
 inline uint32_t packOctNormal(float nx, float ny, float nz) {
     float l1 = std::fabs(nx) + std::fabs(ny) + std::fabs(nz);
     float ox = 0.0f, oy = 1.0f;
@@ -645,6 +651,8 @@ public:
     void* viewerQueue();
 
     bool viewerGeometry(uint64_t* addresses) const;
+    bool bindViewerVertexPages(void* commandList, uint32_t rootSlot) const;
+    uint32_t uploadedVertexCount() const;
     void waitInteropDx12Done();
 
     // Renders frame and outputs either Zero-Copy DX12 shared handles (when outInterop != nullptr and supported)

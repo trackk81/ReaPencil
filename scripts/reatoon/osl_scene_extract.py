@@ -11,6 +11,7 @@ import os
 import struct
 
 from . import osl_vm
+from .osl_runtime import SceneRequired
 from . import shader_graph_compiler as _sgc
 
 try:
@@ -504,55 +505,11 @@ def unwrap_shader_node(node, depth=0, switch_checks=None):
     return node
 
 
-def _resolve_osl_source_from_node(osl_node, include_dirs=None):
-    """Compile an `aiOslShader` Maya node into an `osl_vm.OslVmProgram` (disk-cached!)."""
+def _resolve_osl_source_from_node(osl_node, include_dirs=None, *, opacity_output=None):
     if not osl_node or cmds is None:
         return None
-    code = ''
-    shader_file = ''
-    try:
-        if cmds.attributeQuery('code', node=osl_node, exists=True):
-            code = cmds.getAttr(f'{osl_node}.code') or ''
-    except Exception:
-        code = ''
-    for fn_attr in ('filename', 'shader', 'oslPath', 'file'):
-        try:
-            if cmds.attributeQuery(fn_attr, node=osl_node, exists=True):
-                v = cmds.getAttr(f'{osl_node}.{fn_attr}') or ''
-                if isinstance(v, str) and v.strip():
-                    shader_file = v.strip()
-                    break
-        except Exception:
-            continue
-
-    inc = list(include_dirs or ())
-    try:
-        scene_path = cmds.file(q=True, sn=True) or ''
-        if scene_path:
-            sdir = os.path.dirname(scene_path)
-            if sdir and os.path.isdir(sdir):
-                inc.append(sdir)
-                parent = os.path.dirname(sdir)
-                for sub in ('src', 'osl', 'shaders'):
-                    cand = os.path.join(parent, sub)
-                    if os.path.isdir(cand):
-                        inc.append(cand)
-                    cand2 = os.path.join(sdir, sub)
-                    if os.path.isdir(cand2):
-                        inc.append(cand2)
-    except Exception:
-        pass
-
-    if code.strip():
-        return osl_vm.compile_osl_source(code, include_dirs=inc)
-    if shader_file and os.path.isfile(shader_file):
-        if shader_file.lower().endswith('.oso'):
-            with open(shader_file, 'r', encoding='utf-8', errors='replace') as f:
-                oso_txt = f.read()
-            return osl_vm.compile_oso_to_vm(oso_txt)
-        with open(shader_file, 'r', encoding='utf-8', errors='replace') as f:
-            return osl_vm.compile_osl_source(f.read(), include_dirs=inc + [os.path.dirname(shader_file)])
-    return None
+    from . import osl_scene_extract, osl_sources
+    return osl_sources.resolve(osl_node, osl_scene_extract, include_dirs, opacity_output=opacity_output)
 
 
 def _match_maya_osl_attr(osl_node, osl_param_name):
@@ -648,33 +605,75 @@ def _extract_probe_node(probe_node, target_param_slot):
 
 
 def _unwrap_osl_source_plug(node, attr, depth=0):
-    """Follow simple pass-through relays (e.g. `aiMultiply(oslOut, 1)`) back to an `aiOslShader` output plug.
-
-    Returns (osl_node, osl_out_param_name) or (None, None).
-    """
-    if depth > 6 or not node:
-        return None, None
+    """Only a direct wire is an identity. Even a multiply by one can be edited."""
     sn, sa, _ = _src_plug(node, attr)
-    if not sn:
-        return None, None
-    nt = _node_type(sn)
-    if nt == 'aiOslShader':
+    if sn and _node_type(sn) == 'aiOslShader':
         return sn, _normalize_osl_output_attr(sn, sa)
-    if nt == 'aiMultiply':
-        # Relay like BS_PaintedNormal = aiMultiply(BS_Dabs.paramBrushNormal, 1)
-        s1, a1, _ = _src_plug(sn, 'input1')
-        s2, a2, _ = _src_plug(sn, 'input2')
-        if s1 and _node_type(s1) == 'aiOslShader':
-            return s1, _normalize_osl_output_attr(s1, a1)
-        if s2 and _node_type(s2) == 'aiOslShader':
-            return s2, _normalize_osl_output_attr(s2, a2)
-        r1 = _unwrap_osl_source_plug(sn, 'input1', depth + 1)
-        if r1[0]:
-            return r1
-        return _unwrap_osl_source_plug(sn, 'input2', depth + 1)
-    if nt in ('aiClamp', 'aiRange', 'aiColorCorrect', 'aiRgbToFloat'):
-        return _unwrap_osl_source_plug(sn, 'input', depth + 1)
     return None, None
+
+
+def _find_osl_driver(node, attr):
+    """Locate an OSL producer without discarding intervening graph operations."""
+    sn, sa, _ = _src_plug(node, attr)
+    stack = [(sn, sa, 0)]
+    visited = set()
+    while stack:
+        src, out, depth = stack.pop()
+        if not src or src in visited or depth > 16:
+            continue
+        visited.add(src)
+        nt = _node_type(src)
+        if nt == 'aiOslShader':
+            return src, _normalize_osl_output_attr(src, out), depth > 0
+        if nt not in _sgc._SHADING_TIME_NODE_TYPES or nt in ('file', 'aiImage'):
+            continue
+        links = cmds.listConnections(src, s=True, d=False, plugs=True,
+                                     skipConversionNodes=True) or []
+        for plug in reversed(links):
+            upstream, _, output = plug.partition('.')
+            if output and output != 'message':
+                stack.append((upstream, output, depth + 1))
+    return None, None, False
+
+
+def _ordered_osl_producers(stages):
+    """Supply all OSL leaves used by utility graphs or other OSL nodes, in order."""
+    result, available, visiting = [], set(), set()
+    def append(st):
+        current = st.get('osl_node')
+        if current in visiting:
+            raise SceneRequired(f'OSL cycle at {current}')
+        if current:
+            visiting.add(current)
+        graph = st.get('precompiled_graph') or {}
+        deps = [n for _, n, _ in graph.get('osl_deps', ())]
+        if (deps or st.get('pre_plug_targets')) and graph.get('unresolved'):
+            raise SceneRequired('Unresolved OSL utility input ' + graph['unresolved'][0])
+        if current and not st['prog'].runtime_key:
+            for p in st['prog'].params:
+                ma = _match_maya_osl_attr(current, p.name)
+                if ma:
+                    upstream, _ = _unwrap_osl_source_plug(current, ma)
+                    if upstream:
+                        deps.append(upstream)
+        for producer in deps:
+            if producer in available:
+                continue
+            if len(visiting) >= 8 or producer in visiting:
+                raise SceneRequired('OSL cycle or graph depth exceeds the GPU stage budget')
+            program = _resolve_osl_source_from_node(producer)
+            if program is None:
+                raise SceneRequired(f'Cannot resolve {producer}')
+            append(dict(osl_node=producer, prog=program, mode=0, out_base=255, out_norm=255,
+                        out_rough=255, out_metal=255, out_mix_emit=255, flags=0, bus_outputs={},
+                        overlay_color=(0.,)*4, overlay_pbr=(0.,)*4))
+        if current:
+            visiting.remove(current)
+            available.add(current)
+        result.append(st)
+    for st in stages:
+        append(st)
+    return result
 
 
 def _normalize_osl_output_attr(osl_node, attr_name):
@@ -683,6 +682,13 @@ def _normalize_osl_output_attr(osl_node, attr_name):
         return ''
     name = attr_name.split('.')[0]
     if cmds is not None and osl_node:
+        try:
+            parent = cmds.attributeQuery(attr_name.split('.')[-1], node=osl_node, listParent=True)
+        except RuntimeError:
+            parent = None
+        if parent:
+            from . import osl_sources
+            osl_sources.require_scene(osl_node, f'{osl_node}.{attr_name} selects one component')
         try:
             long_name = cmds.attributeQuery(name, node=osl_node, longName=True)
             if long_name:
@@ -929,6 +935,8 @@ def _extract_osl_stage_params(osl_node, prog, bus_lookup, tex_uploader=None, for
     Also returns pre-compiled OpenMaya MPlug `_patch_entries` + `_probe_patches` for <0.2ms live slider patching!
     """
     param_vals = [list(p.default_rgb) for p in prog.params]
+    if prog.runtime_key:
+        return param_vals, list(prog.runtime_probes), [], [], []
     probes = []
     bus_inputs = []   # list of (dst_param_slot, src_bus_slot)
     patch_entries = []  # (slot, reader_tuple)
@@ -958,13 +966,11 @@ def _extract_osl_stage_params(osl_node, prog, bus_lookup, tex_uploader=None, for
                     continue
             # 2. Connected output from an earlier OSL stage or compiled graph pre-stage (inter-stage bus)?
             if (osl_node, maya_attr) in bus_lookup:
-                if len(bus_inputs) < 4:
-                    bus_inputs.append((p.slot, bus_lookup[(osl_node, maya_attr)]))
+                bus_inputs.append((p.slot, bus_lookup[(osl_node, maya_attr)]))
                 continue
             osl_src, osl_out = _unwrap_osl_source_plug(osl_node, maya_attr)
             if osl_src and (osl_src, osl_out) in bus_lookup:
-                if len(bus_inputs) < 4:
-                    bus_inputs.append((p.slot, bus_lookup[(osl_src, osl_out)]))
+                bus_inputs.append((p.slot, bus_lookup[(osl_src, osl_out)]))
                 continue
             # 3. Direct 2D texture (`file`/`aiImage`), `aiRange(file|aiImage)`, or `aiTriplanar(aiImage|file)` probe?
             if tex_uploader is not None and len(probes) < 6:
@@ -1063,7 +1069,7 @@ def _find_output_reg(prog, out_name):
             if k.lower() == lo:
                 return int(reg)
     # Single-output shader (e.g. BrushHatch / BrushPencil / BrushHighlight -> `outValue` maps to sole output!)
-    if len(prog.output_regs) == 1:
+    if len(prog.output_regs) == 1 or not out_name:
         return int(next(iter(prog.output_regs.values()))[0])
     return 255
 
@@ -1247,6 +1253,180 @@ def _resolve_primary_osl_surface(node, depth=0):
     return node
 
 
+def _hsv_program(curves, limits):
+    """Compile a Maya remapHsv as a per-hit VM pass. Its input comes from an OSL output."""
+    b = _sgc.VmGraphBuilder(shader_name='RemapHsvAfterOsl')
+    f = b.const_f
+    zero, one = f(0), f(1)
+    rgb = b.add_param('InputColor', 'color', (0., 0., 0.))
+
+    def step(edge, x):
+        reg = b.alloc_reg()
+        b.emit(osl_vm.OP_STEP, reg, edge, x)
+        return reg
+
+    def curve(x, keys):
+        if not keys:
+            return x
+        y = f(keys[0][1])
+        for (lo, _, mode), (hi, value, _) in zip(keys, keys[1:]):
+            if mode == 0 or hi <= lo:
+                t = step(f(hi), x)
+            elif mode == 1:
+                t = b.op_clamp(b.op_div(b.op_sub(x, f(lo)), f(hi - lo)), zero, one)
+            elif mode == 2:
+                t = b.op_smoothstep(f(lo), f(hi), x)
+            else:
+                raise ValueError('Unsupported HSV spline')
+            y = b.op_mix(y, f(value), t)
+        return y
+
+    # Select the largest component and the corresponding hue sector.
+    r, g, blue = (b.op_comp(rgb, j) for j in range(3))
+    high, low = b.op_max(g, blue), b.op_min(g, blue)
+    g_first, r_first = step(blue, g), step(high, r)
+    v = b.op_max(r, high)
+    chroma = b.op_sub(v, b.op_min(r, low))
+    offset = b.op_mix(b.op_mix(f(2/3), f(-1/3), g_first),
+                      b.op_mix(f(-1), zero, g_first), r_first)
+    delta = b.op_sub(b.op_mix(r, high, r_first), low)
+    h = b.op_abs(b.op_add(offset, b.op_div(delta, b.op_max(b.op_mul(f(6), chroma), f(1e-6)))))
+    s = b.op_div(chroma, b.op_max(v, f(1e-6)))
+    imin, imax, omin, omax = limits
+    if abs(imax - imin) < 1e-6:
+        raise ValueError('Empty HSV input range')
+    norm = b.op_clamp(b.op_div(b.op_sub(v, f(imin)), f(imax - imin)), zero, one)
+    h, s = curve(h, curves[0]), curve(s, curves[1])
+    v = b.op_mix(f(omin), f(omax), curve(norm, curves[2]))
+    # The three hue ramps are shifted by a third of one revolution.
+    phase = b.op_add(h, b.const_v((0., 2/3, 1/3)))
+    floor = b.alloc_reg()
+    b.emit(osl_vm.OP_FLOOR, floor, phase)
+    wave = b.op_abs(b.op_sub(b.op_mul(b.op_sub(phase, floor), f(6)), f(3)))
+    tint = b.op_clamp(b.op_sub(wave, one), zero, one)
+    out = b.op_mul(v, b.op_mix(one, tint, s))
+    b.output_regs['base'] = (out, 'color')
+    return b.finalize()
+
+
+def _base_hsv_stage(surface):
+    """Recognize a direct OSL color -> remapHsv -> surface baseColor connection."""
+    node, out, _ = _src_plug(surface, 'baseColor')
+    if not node or out != 'outColor' or _node_type(node) != 'remapHsv':
+        return None
+    source, attr, _ = _src_plug(node, 'color')
+    if not source or _node_type(source) != 'aiOslShader':
+        return None
+    try:
+        keys = []
+        for name in ('hue', 'saturation', 'value'):
+            points = []
+            for i in cmds.getAttr(f'{node}.{name}', multiIndices=True) or ():
+                stem = f'{name}[{i}].{name}_'
+                points.append((_get_float_raw(node, stem + 'Position'),
+                               _get_float_raw(node, stem + 'FloatValue'),
+                               int(_get_float_raw(node, stem + 'Interp', 1))))
+            keys.append(sorted(points))
+        limits = [_get_float_raw(node, key, default) for key, default in
+                  (('inputMin', 0.), ('inputMax', 1.), ('outputMin', 0.), ('outputMax', 1.))]
+        prog = _hsv_program(keys, limits)
+    except (ValueError, RuntimeError):
+        # Preserve the existing fallback for unsupported splines or a graph over the VM budget.
+        return None
+    dep = (source, _normalize_osl_output_attr(source, attr))
+    graph = dict(prog=prog, param_vals=((0., 0., 0.),), probes=(), patch_entries=(),
+                 probe_patches=(), osl_deps=((0, *dep),))
+    return dep, dict(osl_node=None, prog=prog, mode=0, out_base=prog.output_regs['base'][0],
+                     out_norm=255, out_rough=255, out_metal=255, out_mix_emit=255,
+                     overlay_color=(0.,)*4, overlay_pbr=(0.,)*4, flags=1,
+                     bus_outputs={}, precompiled_graph=graph)
+
+
+def _check_surface_connections(node, node_type):
+    """Do not silently drop a non-colour socket, a component, or a dynamic
+    weight just because the five GPU material registers cannot address it.
+    """
+    from . import osl_sources
+    eligible = {attr for _, attr, _ in _ARNOLD_CHAN_TABLE.get(node_type, ())}
+    if node_type in ('aiStandardSurface', 'aiMatte', 'aiToon', 'aiStandardHair'):
+        eligible.add('opacity')
+    connections = cmds.listConnections(node, source=True, destination=False, connections=True,
+                                       plugs=True, skipConversionNodes=True) or ()
+    for dst, src in zip(connections[::2], connections[1::2]):
+        upstream, _, output = src.partition('.')
+        attr = dst.partition('.')[2]
+        if not output or output == 'message' or attr == 'message':
+            continue
+        if attr in eligible:
+            if _node_type(upstream) != 'aiOslShader':
+                continue
+            parent = cmds.attributeQuery(output.split('.')[-1], node=upstream, listParent=True)
+            if not parent:
+                continue
+            driver = upstream
+        elif _node_type(upstream) == 'aiOslShader':
+            driver = upstream
+        else:
+            driver, _, _ = _find_osl_driver(node, attr)
+        if driver:
+            osl_sources.require_scene(driver, f'{node}.{attr} uses {src}')
+
+
+def _build_osl_bus(raw_stages):
+    """Allocate outputs grouped by producer. The GPU stores only the first
+    slot for each pair. Discovery order across consumers need not be adjacent.
+    """
+    stage_by_node = {}
+    for si, st in enumerate(raw_stages):
+        if st.get('osl_node'):
+            stage_by_node.setdefault(st['osl_node'], si)
+
+    requests = [{} for _ in raw_stages]
+    for si, st in enumerate(raw_stages):
+        for out_name, dst_osl, dst_ma in st.get('pre_plug_targets', ()):
+            requests[si].setdefault(out_name, []).append((dst_osl, dst_ma))
+
+    def _alloc_bus_edge(prod_node, prod_out, consumer_idx):
+        if not prod_node:
+            return
+        producer_idx = stage_by_node.get(prod_node)
+        if producer_idx is None or producer_idx >= consumer_idx:
+            raise SceneRequired(f'Missing or unordered OSL input {prod_node}.{prod_out}')
+        requests[producer_idx].setdefault(prod_out, []).append((prod_node, prod_out))
+
+    for si, st in enumerate(raw_stages):
+        osl_node = st.get('osl_node')
+        prog = st['prog']
+        if osl_node and not prog.runtime_key:
+            for p in prog.params:
+                maya_attr = _match_maya_osl_attr(osl_node, p.name)
+                if not maya_attr:
+                    continue
+                prod_node, prod_out = _unwrap_osl_source_plug(osl_node, maya_attr)
+                _alloc_bus_edge(prod_node, prod_out, si)
+        for _, prod_node, prod_out in st.get('synthetic_bus_links', ()):
+            _alloc_bus_edge(prod_node, prod_out, si)
+        cg_bus = st.get('precompiled_graph')
+        if cg_bus is not None:
+            for _, dep_osl, dep_out in cg_bus.get('osl_deps', ()):
+                _alloc_bus_edge(dep_osl, _normalize_osl_output_attr(dep_osl, dep_out), si)
+
+    lookup = {}
+    slot = 0
+    for st, outputs in zip(raw_stages, requests):
+        if len(outputs) > 2 or slot + len(outputs) > 4:
+            raise SceneRequired('OSL graph exceeds the GPU inter-stage output budget')
+        for name, targets in outputs.items():
+            reg = _find_output_reg(st['prog'], name)
+            if not 0 <= reg < 96:
+                raise SceneRequired(f'OSL output {name} is unavailable')
+            for key in targets:
+                lookup[key] = slot
+            st['bus_outputs'][name] = (slot, reg)
+            slot += 1
+    return lookup
+
+
 def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_tex_baker=None):
     """Analyze a Maya shader graph rooted at `root_shader` for unified GPU OSL/Graph execution.
 
@@ -1371,6 +1551,7 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
     base_nt = _node_type(surface_node) if surface_node else ''
     base_stage_spec = None
     post_channel_stage_spec = None
+    hsv_stage = None
     opacity_stage_spec = None
     toon_base_override = None
 
@@ -1393,20 +1574,30 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
                 'bus_outputs': {},  # (osl_node, out_name) -> bus_slot
             }
     elif base_nt in _ARNOLD_CHAN_TABLE:
+        _check_surface_connections(surface_node, base_nt)
         chan_map = {}  # channel -> (osl_node, out_name)
         post_chan_plugs = []  # (ch_key, surface_node, attr_name, default_rgb) for post-OSL utility graphs
         _CHAN_DEFS = _ARNOLD_CHAN_TABLE[base_nt]
+        indirect = set()
+        if base_nt == 'aiStandardSurface':
+            remapped = _base_hsv_stage(surface_node)
+            if remapped:
+                chan_map['base'], hsv_stage = remapped
         for ch_key, attr_name, dflt_rgb in _CHAN_DEFS:
-            onode, oattr = _unwrap_osl_source_plug(surface_node, attr_name)
+            if ch_key in chan_map:
+                continue
+            onode, oattr, via_graph = _find_osl_driver(surface_node, attr_name)
             if onode:
                 chan_map[ch_key] = (onode, oattr)
+                if via_graph:
+                    indirect.add(ch_key)
         if chan_map:
             # Group by primary OSL driver node (typically one node like BS_Dabs drives base/norm/rough/metal or emit)
             primary_osl = chan_map.get('base', chan_map.get('emit', next(iter(chan_map.values()))))[0]
             prog = _resolve_osl_source_from_node(primary_osl)
             if prog is not None:
                 def _reg_for(k):
-                    if k in chan_map and chan_map[k][0] == primary_osl:
+                    if k in chan_map and k not in indirect and chan_map[k][0] == primary_osl:
                         return _find_output_reg(prog, chan_map[k][1])
                     return 255
 
@@ -1449,12 +1640,12 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
                 }
                 # Check remaining channels for post-OSL or dynamic shading-time graphs
                 for ch_key, attr_name, dflt_rgb in _CHAN_DEFS:
-                    if ch_key == 'norm':
+                    if ch_key == 'norm' and ch_key not in chan_map:
                         continue
-                    if ch_key in chan_map and chan_map[ch_key][0] == primary_osl:
+                    if ch_key in chan_map and ch_key not in indirect and chan_map[ch_key][0] == primary_osl:
                         continue
                     sn_c, _, _ = _src_plug(surface_node, attr_name)
-                    if sn_c and _has_shading_time_upstream(sn_c):
+                    if sn_c and (ch_key in chan_map or _has_shading_time_upstream(sn_c)):
                         post_chan_plugs.append((ch_key, surface_node, attr_name, dflt_rgb))
                 if post_chan_plugs:
                     compiled_post = _sgc.compile_maya_graph_to_vm(
@@ -1472,7 +1663,11 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
                         graph_tex_baker=graph_tex_baker,
                         shader_name='UnifiedPostChannelGraph',
                     )
+                    if compiled_post is None and indirect:
+                        raise SceneRequired(f'{surface_node} needs a shading utility')
                     if compiled_post is not None:
+                        if indirect and not compiled_post['osl_deps']:
+                            raise SceneRequired(f'{surface_node} lost an OSL utility input')
                         p_prog = compiled_post['prog']
                         def _post_reg(k):
                             return _find_output_reg(p_prog, k) if k in p_prog.output_regs else 255
@@ -1481,7 +1676,7 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
                             'prog': p_prog,
                             'mode': 0,
                             'out_base': _post_reg('base'),
-                            'out_norm': 255,
+                            'out_norm': _post_reg('norm'),
                             'out_rough': _post_reg('rough'),
                             'out_metal': _post_reg('metal'),
                             'out_mix_emit': _post_reg('emit'),
@@ -1498,7 +1693,7 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
             if not op_osl:
                 op_osl, op_osl_out = _unwrap_osl_source_plug(surface_node, 'opacityR')
             if op_osl:
-                op_prog = _resolve_osl_source_from_node(op_osl)
+                op_prog = _resolve_osl_source_from_node(op_osl, opacity_output=op_osl_out or '')
                 if op_prog is not None:
                     r_op = _find_output_reg(op_prog, op_osl_out)
                     if r_op < 96:
@@ -1513,6 +1708,10 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
                             'flags': (2 if _stage_out_reg_is_color(op_prog, op_osl_out) else 0),
                             'bus_outputs': {},
                         }
+            elif _find_osl_driver(surface_node, 'opacity')[0] or _find_osl_driver(surface_node, 'opacityR')[0]:
+                from . import osl_sources
+                driver = _find_osl_driver(surface_node, 'opacity')[0] or _find_osl_driver(surface_node, 'opacityR')[0]
+                osl_sources.require_scene(driver, 'OSL opacity uses a shading utility')
             elif (base_stage_spec is not None or overlays_top_down or paint_overlays_top_down or unified_stages) and tex_uploader is not None:
                 op_src, op_attr, _ = _src_plug(surface_node, 'opacity', 'opacityR')
                 if op_src and _has_shading_time_upstream(op_src):
@@ -1585,6 +1784,8 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
     raw_stages = []
     if base_stage_spec is not None:
         raw_stages.append(base_stage_spec)
+        if hsv_stage is not None:
+            raw_stages.append(hsv_stage)
     if post_channel_stage_spec is not None:
         raw_stages.append(post_channel_stage_spec)
     _append_overlay_specs(raw_stages, paint_overlays_top_down)
@@ -1593,6 +1794,7 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
 
     # Propagate force_white_params to any secondary/preview stage referencing the same BS_Dabs node
     # (prevents BS_Preview from compiling a redundant UnifiedInputGraph pre-stage for aiLayerRgba!)
+    raw_stages = _ordered_osl_producers(raw_stages)
     _fw_by_node = {}
     for st in raw_stages:
         if st.get('osl_node') and st.get('force_white_params'):
@@ -1614,12 +1816,11 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
         return _baked_cache[k_]
     _eff_baker = _cached_baker if graph_tex_baker is not None else None
 
-    if tex_uploader is not None and len(raw_stages) < 7:
-        existing_osl_nodes = {st.get('osl_node') for st in raw_stages if st.get('osl_node')}
+    if tex_uploader is not None:
         pre_plugs = []  # (out_name, osl_node, maya_attr, default_rgb)
         for st in raw_stages:
             onode = st.get('osl_node')
-            if not onode:
+            if not onode or st['prog'].runtime_key:
                 continue
             for p in st['prog'].params:
                 if p.name in (st.get('force_white_params') or ()):
@@ -1634,7 +1835,7 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
                 if nt in _AO_NODE_TYPES or nt in _CURV_NODE_TYPES:
                     continue
                 u_osl, _ = _unwrap_osl_source_plug(onode, ma)
-                if u_osl and u_osl in existing_osl_nodes:
+                if u_osl:
                     continue
                 if _sgc.extract_direct_texture_probe(sn, sa, p.slot, _node_type, _src_plug, _get_float_raw, _get_vec3_raw, tex_uploader) is not None:
                     continue
@@ -1645,7 +1846,9 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
                     bpr, bconst = _sgc.extract_baked_2d_graph_probe(sn, sa, p.slot, _node_type, _eff_baker)
                     if bpr is not None or bconst is not None:
                         continue
-                if nt in _sgc._SHADING_TIME_NODE_TYPES and len(pre_plugs) < 2:
+                if nt in _sgc._SHADING_TIME_NODE_TYPES:
+                    if len(pre_plugs) >= 2:
+                        raise SceneRequired('OSL graph exceeds the GPU utility input budget')
                     pre_plugs.append((f'Pre_{len(pre_plugs)}', onode, ma, p.default_rgb))
         if pre_plugs:
             compiled_pre = _sgc.compile_maya_graph_to_vm(
@@ -1663,25 +1866,25 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
                 graph_tex_baker=_eff_baker,
                 shader_name='UnifiedInputGraph',
             )
-            if compiled_pre is not None:
-                raw_stages.insert(0, {
-                    'osl_node': None,
-                    'prog': compiled_pre['prog'],
-                    'mode': 1,  # no-op bus producer (out_mix_emit=255)
-                    'out_base': 255, 'out_norm': 255, 'out_rough': 255, 'out_metal': 255,
-                    'out_mix_emit': 255,
-                    'overlay_color': (0.0, 0.0, 0.0, 0.0),
-                    'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
-                    'flags': 0,
-                    'bus_outputs': {},
-                    'precompiled_graph': compiled_pre,
-                    'pre_plug_targets': [(out_name, onode, ma) for out_name, onode, ma, _ in pre_plugs],
-                })
+            if compiled_pre is None:
+                raise SceneRequired('Unsupported shading input to OSL')
+            raw_stages.insert(0, {
+                'osl_node': None,
+                'prog': compiled_pre['prog'],
+                'mode': 1,  # no-op bus producer (out_mix_emit=255)
+                'out_base': 255, 'out_norm': 255, 'out_rough': 255, 'out_metal': 255,
+                'out_mix_emit': 255,
+                'overlay_color': (0.0, 0.0, 0.0, 0.0),
+                'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
+                'flags': 0,
+                'bus_outputs': {},
+                'precompiled_graph': compiled_pre,
+                'pre_plug_targets': [(out_name, onode, ma) for out_name, onode, ma, _ in pre_plugs],
+            })
 
+    raw_stages = _ordered_osl_producers(raw_stages)
     opacity_stage_idx = 0
     if opacity_stage_spec is not None:
-        if len(raw_stages) >= 8:
-            raw_stages = raw_stages[:7]
         opacity_stage_idx = len(raw_stages)
         raw_stages.append(opacity_stage_spec)
         binding_flags |= 2  # bit 1: hasOslOpacity (stage index stored in RtxOslBinding.pad)
@@ -1689,59 +1892,13 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
     if not raw_stages:
         return None
 
-    # Cap to GPU shader's 8-stage budget per material binding
-    raw_stages = raw_stages[:8]
+    if len(raw_stages) > 8:
+        raise SceneRequired(f'{root_shader} needs {len(raw_stages)} OSL stages (GPU limit 8)')
 
     # Discover inter-stage OSL-to-OSL bus dependencies (e.g. BS_Dabs.BrushNormal -> BS_Lines.PaintedNormal,
     # BS_UnifiedEdge.Coverage / BS_UnifiedStrokes.Coverage -> BSUnifiedFillMix / BSUnifiedLineMix,
     # or UnifiedInputGraph pre-stage -> OSL input parameters)
-    stage_by_node = {}
-    for si, st in enumerate(raw_stages):
-        if st.get('osl_node'):
-            stage_by_node[st['osl_node']] = si
-
-    bus_lookup = {}  # (producer_osl_node, out_param_name) OR (consumer_osl_node, maya_attr) -> bus_slot (0..3)
-    next_bus_slot = 0
-
-    for st in raw_stages:
-        for out_name, dst_osl, dst_ma in st.get('pre_plug_targets', ()):
-            if next_bus_slot < 4 and len(st['bus_outputs']) < 2:
-                reg = _find_output_reg(st['prog'], out_name)
-                if reg < 96:
-                    bus_lookup[(dst_osl, dst_ma)] = next_bus_slot
-                    st['bus_outputs'][out_name] = (next_bus_slot, reg)
-                    next_bus_slot += 1
-
-    def _alloc_bus_edge(prod_node, prod_out, consumer_idx):
-        nonlocal next_bus_slot
-        if not prod_node or prod_node not in stage_by_node or stage_by_node[prod_node] >= consumer_idx:
-            return
-        key = (prod_node, prod_out)
-        if key not in bus_lookup and next_bus_slot < 4:
-            prod_st = raw_stages[stage_by_node[prod_node]]
-            if len(prod_st['bus_outputs']) < 2:
-                reg = _find_output_reg(prod_st['prog'], prod_out)
-                if reg < 96:
-                    bus_lookup[key] = next_bus_slot
-                    prod_st['bus_outputs'][prod_out] = (next_bus_slot, reg)
-                    next_bus_slot += 1
-
-    for si, st in enumerate(raw_stages):
-        osl_node = st.get('osl_node')
-        prog = st['prog']
-        if osl_node:
-            for p in prog.params:
-                maya_attr = _match_maya_osl_attr(osl_node, p.name)
-                if not maya_attr:
-                    continue
-                prod_node, prod_out = _unwrap_osl_source_plug(osl_node, maya_attr)
-                _alloc_bus_edge(prod_node, prod_out, si)
-        for _, prod_node, prod_out in st.get('synthetic_bus_links', ()):
-            _alloc_bus_edge(prod_node, prod_out, si)
-        cg_bus = st.get('precompiled_graph')
-        if cg_bus is not None:
-            for _, dep_osl, dep_out in cg_bus.get('osl_deps', ()):
-                _alloc_bus_edge(dep_osl, _normalize_osl_output_attr(dep_osl, dep_out), si)
+    bus_lookup = _build_osl_bus(raw_stages)
 
     # Compute PBR base/emission ownership bits so overlay-only chains (e.g. Hatch on textured surfaceShader/aiMatte/aiStandardSurface)
     # preserve evaluateMaterial's textured/projected base & emission instead of overwriting with untextured defaults!
@@ -1776,7 +1933,7 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
                 key = (dep_osl, norm_out)
                 if key not in bus_lookup:
                     key = (dep_osl, dep_out)
-                if key in bus_lookup and len(bus_inputs) < 4:
+                if key in bus_lookup:
                     bus_inputs.append((pslot, bus_lookup[key]))
         else:
             prog = st['prog']
@@ -1789,7 +1946,7 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
             for pname, prod_node, prod_out in st.get('synthetic_bus_links', ()):
                 pslot = slot_by_name.get(pname)
                 key = (prod_node, prod_out)
-                if pslot is not None and key in bus_lookup and len(bus_inputs) < 4:
+                if pslot is not None and key in bus_lookup:
                     bus_inputs.append((pslot, bus_lookup[key]))
             for pname, src_node, src_attr, dflt in st.get('synthetic_param_links', ()):
                 pslot = slot_by_name.get(pname)
@@ -1798,6 +1955,12 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
                     v3 = _eval_compiled_reader(reader)
                     param_vals[pslot] = [v3[0], v3[1], v3[2]]
                     patch_entries.append((pslot, reader))
+        if any(not 0 <= slot < len(param_vals) for slot, _ in bus_inputs):
+            raise SceneRequired('OSL graph exceeds the available parameter slots')
+        if len(bus_inputs) > 4:
+            raise SceneRequired('OSL graph exceeds the GPU inter-stage input budget')
+        if st['mode'] == 3 and (bus_inputs or len(probes) > 1):
+            raise SceneRequired('OSL opacity needs multiple shading inputs')
         # Pack up to 2 bus outputs (must occupy consecutive bus slots busSlot0 and busSlot0+1)
         bus_items = sorted(st['bus_outputs'].values(), key=lambda x: x[0])
         r_bus0, r_bus1, bus_slot0 = 255, 255, 0
@@ -1857,7 +2020,9 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
         'binding_flags': int(binding_flags),
         'opacity_stage_idx': int(opacity_stage_idx),
         'signature': tuple(sig_parts),
-        '_switch_checks': tuple(compiled_switches),
+        # Curve knots are compiled constants. Re-extract on edits instead of patching OSL inputs only.
+        '_switch_checks': None if (hsv_stage or any(st['prog'].runtime_key for st in final_stages))
+                          else tuple(compiled_switches),
     }
 
 
@@ -1955,6 +2120,58 @@ def _fast_patch_osl_chain_impl(osl_chain):
 
     osl_chain['signature'] = tuple(sig_parts)
     return True
+
+
+def evaluate_pbr_channels(chain, cache):
+    """Evaluate representative PBR values in graph order for secondary rays.
+
+    Respect the four-slot bus and channel ownership, including post-processing.
+    UV-only Arnold programs already provide the mean of each sampled output.
+    """
+    result = {}
+    bus = {}
+    for st in chain['stages']:
+        if st['mode'] == 3:
+            continue
+        base, _, rough, metal, emit, reg0, reg1, bus0 = st['out_regs']
+        if st['mode'] != 0 and reg0 == 255:
+            continue
+        prog = st['prog']
+        vals = list(st['param_vals'])
+        for pr in st['probes']:
+            slot = pr['target_param_slot']
+            if 0 <= slot < len(vals):
+                if pr['type'] == 0:
+                    vals[slot] = tuple(pr.get('white', (1., 1., 1.))[:3])
+                elif pr['type'] in (2, 3):
+                    vals[slot] = tuple(pr.get('mean_rgb', (.5, .5, .5))[:3])
+                else:
+                    vals[slot] = (0., 0., 0.)
+        for slot, source in st['bus_inputs']:
+            if source in bus and 0 <= slot < len(vals):
+                vals[slot] = bus[source]
+        key = (prog.code_hash, prog.runtime_key, tuple(vals))
+        registers = cache.get(key)
+        if registers is None:
+            evaluated = prog.runtime_means or osl_vm.eval_program_cpu(
+                prog, {p.name: vals[p.slot] for p in prog.params if p.slot < len(vals)})
+            registers = {reg: evaluated[name] for name, (reg, _) in prog.output_regs.items()
+                         if name in evaluated}
+            if len(cache) >= 256:
+                cache.clear()
+            cache[key] = registers
+        for idx, reg in enumerate((reg0, reg1)):
+            if reg in registers:
+                bus[(bus0 + idx) % 4] = registers[reg]
+        if st['mode'] != 0:
+            continue
+        for name, reg in (('base_color', base), ('emission_color', emit)):
+            if reg in registers:
+                result[name] = tuple(max(0., float(c)) for c in registers[reg][:3])
+        for name, reg, lo in (('spec_roughness', rough, .02), ('pbr_metalness', metal, 0.)):
+            if reg in registers:
+                result[name] = max(lo, min(1., float(registers[reg][0])))
+    return result
 
 
 def pack_osl_scene_buffers(bindings_list, jit_id_map=None):

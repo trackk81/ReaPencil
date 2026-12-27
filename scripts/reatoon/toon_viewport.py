@@ -49,6 +49,8 @@ _sync_eval_cache = PixelCache(128 * _MIB, array_index=1)  # ephemeral per-sync (
 _in_sync_eval = False
 _sync_preblend_nodes = set()  # source names only, for replay after pixel eviction
 _collecting_layers = set()
+_COLOR_EVAL_MAX_DEPTH = 32
+_color_eval_path = {}  # active graph outputs -> safe to memoize for this sync
 _sync_dep_cache = {}   # ephemeral per-sync node_name -> MFnDependencyNode for fast OpenMaya API 2.0 reads
 _sync_stat_cache = {}  # ephemeral per-sync path_str -> mtime or None (avoids repeat Z:\ network os.stat!)
 _sync_udim_cache = {}  # ephemeral per-sync node_name -> dict[(tu, tv), path_str]
@@ -195,7 +197,7 @@ _TOON_NODE_TYPES = _ARNOLD_EXTRA + (
     'aiStandIn', 'gpuCache', 'mayaUsdProxyShape', 'instancer', 'MASH_Waiter', 'MASH_Repro',
     'aiColorCorrect', 'aiRange', 'aiComposite', 'aiMixRgba', 'aiAdd', 'aiSubtract', 'aiMultiply', 'aiClamp',
     'aiDivide', 'aiPow', 'aiNegate', 'aiComplement', 'aiAbs', 'aiMin', 'aiMax', 'aiShuffle',
-    'aiRgbToFloat', 'aiFloatToRgba', 'aiCompare', 'aiUserDataColor', 'aiUserDataFloat',
+    'aiRgbToFloat', 'aiFloatToRgba', 'aiDot', 'aiCompare', 'aiUserDataColor', 'aiUserDataFloat',
     'aiAmbientOcclusion', 'aiCurvature', 'aiTriplanar', 'aiNoise', 'aiCellNoise', 'aiFacingRatio',
     'aiNormalMap', 'aiBump2d', 'aiBump3d', 'bump2d', 'displacementShader', 'aiDisplacementShader', 'aiVectorMap',
     'luminance', 'fractal', 'noise', 'cloth', 'simplexNoise',
@@ -1086,10 +1088,13 @@ def _rtx_compile_poll_tick():
                 cmds.inViewMessage(amg='ReaPencil: <hl>DX12 셰이더 컴파일 완료</hl>', pos='topCenter', fade=True, fadeStayTime=1800)
             except Exception:
                 pass
-            try:
+        # A large proxy scene can defer its first frame even if initialization
+        # finishes before the progress banner becomes visible.
+        try:
+            if was_shown or (_last_proxy_sig and rtx_enabled()):
                 cmds.refresh(force=True)
-            except Exception:
-                pass
+        except Exception:
+            pass
         return
     elapsed = max(0.0, time.perf_counter() - _rtx_compile_started_at)
     if elapsed < 0.35 and not _rtx_compile_was_shown:
@@ -1919,6 +1924,10 @@ def release_gpu(*_, keep_cpu_cache=False):
     try:
         from . import osl_jit as _osl_jit
         _osl_jit.reset_active_jit()
+        from . import osl_sources
+        osl_sources.reset()
+        _osl_uploaded.clear()
+        _osl_messages.clear()
     except Exception:
         pass
     _dirty = True
@@ -1958,6 +1967,7 @@ def release_gpu(*_, keep_cpu_cache=False):
     _active_sgs.clear()
     _sg_order.clear()
     _sg_to_bucket_idx.clear()
+    _vertex_ramp_targets.clear()
     _last_sg_uv1_nodes.clear()
     _mesh_uv1_cache.clear()
     _watched_node_keys.clear()
@@ -1973,6 +1983,9 @@ def release_gpu(*_, keep_cpu_cache=False):
 
 
 def _scene_reset(*_):
+    if not cmds.about(batch=True):
+        from . import osl_ipr
+        osl_ipr.cleanup()
     release_gpu()
     try:
         from . import post_process
@@ -2358,7 +2371,12 @@ def _attr_changed(msg, plug, other_plug=None, *_):
             )
             if not is_scalar_pbr_edit:
                 _dirty_sgs_full.update(sgs)
-                if ntype in ('file', 'aiImage') or is_conn:
+                # A source replacement is not a scalar/colour edit. Do not patch a
+                # previously compiled program onto a node with different bytecode.
+                if (ntype in ('file', 'aiImage') or is_conn or
+                        (ntype == 'aiOslShader' and (
+                            attr_name.lower() in ('code', 'filename', 'shader', 'oslpath', 'file', 'shadername')
+                            or plug.attribute().hasFn(om.MFn.kTypedAttribute)))):
                     _dirty_sgs_has_file.update(sgs)
                 if is_conn:
                     _dirty_sgs_has_conn.update(sgs)
@@ -3011,7 +3029,12 @@ def register():
 
 
 def unregister():
-    from . import post_animation
+    from . import post_animation, osl_sources, osl_jit
+    if not cmds.about(batch=True):
+        from . import osl_ipr
+        osl_ipr.cleanup()
+    osl_jit.reset_active_jit()
+    osl_sources.reset()
     post_animation.uninstall()
     import sys
     ink = sys.modules.get(__package__+'.rtx_ink')
@@ -4787,19 +4810,19 @@ def _extract_plug_scalar(arr, const_rgb, src_node, src_plug, depth=0):
     plug = src_plug or ''
     nt = cmds.nodeType(src_node) if (src_node and cmds.objExists(src_node)) else ''
     use_alpha = ('Alpha' in plug)
+    channel = 0
+    if plug.endswith(('G', 'Y')) or 'outColorG' in plug:
+        channel = 1
+    elif plug.endswith(('B', 'Z')) or 'outColorB' in plug:
+        channel = 2
     if arr is None:
-        if plug.endswith('G') or 'outColorG' in plug:
-            val = float(const_rgb[1])
-        elif plug.endswith('B') or 'outColorB' in plug:
-            val = float(const_rgb[2])
-        elif use_alpha and nt == 'file':
-            val = float(0.2126 * const_rgb[0] + 0.7152 * const_rgb[1] + 0.0722 * const_rgb[2])
-        else:
-            val = float(const_rgb[0])
         if use_alpha and nt == 'file':
+            val = float(0.2126 * const_rgb[0] + 0.7152 * const_rgb[1] + 0.0722 * const_rgb[2])
             ag = _get_float(src_node, 'alphaGain', 1.0)
             ao = _get_float(src_node, 'alphaOffset', 0.0)
             val = val * ag + ao
+        else:
+            val = float(const_rgb[channel])
         return val, None
 
     if use_alpha:
@@ -4832,11 +4855,7 @@ def _extract_plug_scalar(arr, const_rgb, src_node, src_plug, depth=0):
             ch = (0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]).astype(np.float32)
             return 1.0, np.clip(ch, 0.0, 1.0).astype(np.float32)
         return 1.0, np.clip(arr[..., 3], 0.0, 1.0).astype(np.float32)
-    if plug.endswith('G') or 'outColorG' in plug:
-        return 1.0, arr[..., 1].astype(np.float32)
-    if plug.endswith('B') or 'outColorB' in plug:
-        return 1.0, arr[..., 2].astype(np.float32)
-    return 1.0, arr[..., 0].astype(np.float32)
+    return 1.0, arr[..., channel].astype(np.float32)
 
 
 def _collect_layered_texture(node, depth=0):
@@ -5302,6 +5321,10 @@ def _preblend_layered_textures(used_sgs, warm=True):
 
 
 def _eval_cache_plug_key(ntype, out_plug):
+    # Maya samples scalar placement outputs independently. Reusing outU
+    # for outV folds a two-dimensional region mask onto its diagonal.
+    if ntype == 'place2dTexture':
+        return out_plug or 'outUV'
     if ntype == 'remapValue':
         return 'outColor' if (out_plug and 'outColor' in out_plug) else 'outValue'
     if ntype == 'file':
@@ -5313,7 +5336,7 @@ def _eval_cache_plug_key(ntype, out_plug):
 
 def _evaluate_color_source(node, depth=0, out_plug=None):
     """Resolve a color/texture subgraph into (const_rgb, rgba_2d_or_None, signature)."""
-    if not node or depth > 6:
+    if not node:
         return (1.0, 1.0, 1.0), None, ('default',)
 
     dep = _om_dep(node)
@@ -5321,8 +5344,18 @@ def _evaluate_color_source(node, depth=0, out_plug=None):
         return (1.0, 1.0, 1.0), None, ('default',)
     ntype = dep.typeName
 
+    ep_key = _eval_cache_plug_key(ntype, out_plug)
+    path_key = (node, ep_key, _active_udim_tile)
+    # Preblend replay can restart depth at zero. Bound the live stack as well
+    # and only reject ancestors, so independent branches can reuse an input.
+    if (path_key in _color_eval_path or depth > _COLOR_EVAL_MAX_DEPTH
+            or len(_color_eval_path) > _COLOR_EVAL_MAX_DEPTH):
+        for ancestor in _color_eval_path:
+            _color_eval_path[ancestor] = False
+        reason = 'cycle' if path_key in _color_eval_path else 'depth_limit'
+        return (1.0, 1.0, 1.0), None, (reason, path_key)
+
     if _in_sync_eval:
-        ep_key = _eval_cache_plug_key(ntype, out_plug)
         if _preview_cpu:
             ep_key = (ep_key, bool(depth))
         ck = (node, ep_key) if _active_udim_tile is None else (node, ep_key, _active_udim_tile)
@@ -5330,12 +5363,16 @@ def _evaluate_color_source(node, depth=0, out_plug=None):
         if ep is not None:
             return ep
 
-    res = None
-    if (_in_sync_eval and node in _sync_preblend_nodes and _active_udim_tile is None
-            and (ntype == 'remapHsv' or (ntype == 'remapValue' and ep_key == 'outValue'))):
-        res = _replay_preblend_remap(node, ntype)
-    if res is None:
-        res = _evaluate_color_source_impl(node, ntype, depth, out_plug)
+    _color_eval_path[path_key] = True
+    try:
+        res = None
+        if (_in_sync_eval and node in _sync_preblend_nodes and _active_udim_tile is None
+                and (ntype == 'remapHsv' or (ntype == 'remapValue' and ep_key == 'outValue'))):
+            res = _replay_preblend_remap(node, ntype)
+        if res is None:
+            res = _evaluate_color_source_impl(node, ntype, depth, out_plug)
+    finally:
+        cacheable = _color_eval_path.pop(path_key)
     if _preview_cpu and res and res[1] is not None and (depth or ntype not in ('file', 'aiImage')):
         rgb, arr, sig = res
         h, w = arr.shape[:2]
@@ -5344,7 +5381,7 @@ def _evaluate_color_source(node, depth=0, out_plug=None):
             arr = _resize_2d(arr, max(1, round(h * scale)), max(1, round(w * scale)))
         res = rgb, arr, ('preview', node, out_plug, _active_udim_tile, sig)
         _preview_slots[id(arr)] = (arr, node, out_plug, _active_udim_tile)
-    if _in_sync_eval and res is not None:
+    if _in_sync_eval and cacheable and res is not None:
         _sync_eval_cache[ck] = res
     return res
 
@@ -6646,6 +6683,30 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
         _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
         return (1.0, 1.0, 1.0), out_arr, sig
 
+    if ntype == 'aiDot':
+        # Arnold vectors may be wired as a whole or on individual XYZ plugs.
+        # Keep signed/HDR coefficients when using dot products as matrix rows.
+        xyz = ('X', 'Y', 'Z')
+        zero = (0.0, 0.0, 0.0)
+        lc, la, ls = _eval_color_input(node, 'input1', zero, depth + 1, xyz)
+        rc, ra, rs = _eval_color_input(node, 'input2', zero, depth + 1, xyz)
+        sig = ('aiDot', ls, rs)
+        cached = _subgraph_cache.get(sig)
+        if cached is not None:
+            return cached[0], cached[1], sig
+        th, tw = _max_hw(la, ra)
+        left = np.asarray(lc, dtype=np.float32) if la is None else _to_rgb_2d(lc, la, th, tw)
+        right = np.asarray(rc, dtype=np.float32) if ra is None else _to_rgb_2d(rc, ra, th, tw)
+        dot = np.einsum('...i,...i->...', left, right)
+        if dot.ndim == 0:
+            res = (float(dot),) * 3
+            _subgraph_cache[sig] = (res, None)
+            return res, None, sig
+        out_arr = np.ones((th, tw, 4), dtype=np.float32)
+        out_arr[..., :3] = dot[..., None]
+        _subgraph_cache[sig] = ((1.0, 1.0, 1.0), out_arr)
+        return (1.0, 1.0, 1.0), out_arr, sig
+
     if ntype == 'aiFloatToRgba':
         rc, ra, rs = _eval_scalar_input(node, 'r', 0.0, depth + 1)
         gc, ga, gs = _eval_scalar_input(node, 'g', 0.0, depth + 1)
@@ -6698,7 +6759,7 @@ def _evaluate_color_source_impl(node, ntype, depth=0, out_plug=None):
         return _eval_color_input(node, f'input{idx}', (0.0, 0.0, 0.0), depth + 1)
 
     if ntype == 'aiUserDataColor':
-        dc = _get_rgb(node, 'default', (0.5, 0.5, 0.5))
+        dc = _get_rgb(node, 'defaultValue', _get_rgb(node, 'default', (0.5, 0.5, 0.5)))
         return dc, None, ('aiUserDataColor', dc)
 
     if ntype == 'aiUserDataFloat':
@@ -11403,13 +11464,29 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
             return None, None
         return src, output
 
-    met_src, met_plug = scalar_map('metalness')
-    rough_src, rough_plug = scalar_map('specularRoughness')
+    # Metalness mixes reflection lobes. On an emission-only surface a leftover
+    # metal map would enable a separate Fresnel lobe in the preview. Check
+    # connections too: a mapped weight can be zero only at the sampled UV.
+    emis_weight = _get_float(shader, field('emission'), 0.0)
+    emission_only = (
+        emis_weight > 0. and base_weight == spec_weight == 0.
+        and not any(scalar_map(a)[0] for a in ('base', 'specular'))
+        and not any(_get_float(shader, field(a), 0.) or scalar_map(a)[0]
+                    for a in ('transmission', 'subsurface', 'coat', 'sheen'))
+    )
+    if emission_only:
+        met_val = 0.
+        met_src = met_plug = rough_src = rough_plug = None
+    else:
+        met_src, met_plug = scalar_map('metalness')
+        rough_src, rough_plug = scalar_map('specularRoughness')
     def gpu_input(attr, dst, node, output):
         return _material_channel(shader, (field(attr),), ('gpu', dst),
                                  lambda: _gpu_chain(node, output, dst, uv1_nodes))
 
     for dst, node, output in ((2, rough_src, rough_plug), (3, met_src, met_plug)):
+        if not node:
+            continue
         graph = gpu_input('specularRoughness' if dst == 2 else 'metalness', dst, node, output)
         if graph:
             rtx_proj_layers.extend(graph)
@@ -11500,7 +11577,6 @@ def _extract_standard_surface_impl(shader, uv1_nodes=None):
     sheen_rough = _get_float(shader, field('sheenRoughness'), 0.3)
 
     # Emission -> reuse emissionColor + highlightTexture slot when textured
-    emis_weight = _get_float(shader, field('emission'), 0.0)
     emis_col, emis_tex = (0., 0., 0.), -1
     if emis_weight > 0.:
         emis_col = (1., 1., 1.)
@@ -12408,6 +12484,54 @@ _SURFACE_BRANCHES = set(_ARNOLD_EXTRA) | {'aiStandardSurface','aiFlat','aiMixSha
     'aiMatte','aiLayerShader','standardSurface','lambert','blinn','phong','phongE','surfaceShader'}
 
 
+_osl_messages = {}
+_osl_uploaded = {}
+
+
+def _osl_upload_runtime(rgba, node, output, key):
+    # A stable slot per output avoids keeping one texture per slider move.
+    slot = ('runtime_osl', node, output)
+    tex = _upload_texture_array(rgba, slot, replace=_osl_uploaded.get(slot) != key)
+    if tex >= 0:
+        _osl_uploaded[slot] = key
+    return tex
+
+
+def _invalidate_osl_nodes(nodes):
+    if _library is None:
+        return
+    affected = set()
+    for node in nodes:
+        affected.update(_node_to_sgs.get(node, ()))
+    affected.intersection_update(_active_sgs)
+    if not affected:
+        return
+    _dirty_sgs.update(affected)
+    _dirty_sgs_full.update(affected)
+    _dirty_sgs_has_file.update(affected)
+    _dirty_sgs_has_conn.update(affected)
+    mark_dirty()
+    _schedule_vp_refresh(16)
+
+
+def _osl_notice(shader, message, warning=False):
+    if _osl_messages.get(shader) == message:
+        return
+    _osl_messages[shader] = message
+    if warning:
+        cmds.warning(f'ReaPencil OSL [{shader}] {message}')
+    if not cmds.about(batch=True):
+        import html
+        safe = html.escape(f'OSL · {shader} · {message}'[:155])
+        def notify():
+            if _osl_messages.get(shader) == message:
+                try:
+                    cmds.inViewMessage(amg=safe, pos='topCenter', fade=True, fadeStayTime=2500)
+                except RuntimeError:
+                    pass
+        utils.executeDeferred(notify)
+
+
 def _osl_upload_maya_texture(tex_node):
     """Upload a Maya `file` or Arnold `aiImage` node into the shared bindless GPU texture table (cached)."""
     if not tex_node or not cmds.objExists(tex_node):
@@ -12509,6 +12633,10 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
         'aiMatte', 'aiFlat', 'aiToon', 'aiCarPaint', 'aiStandardHair', 'aiWireframe',
         'aiShadowMatte', 'aiLayerShader', 'aiTwoSided', 'aiRaySwitch', 'aiPassthrough',
     ):
+        from . import osl_runtime
+        if not cmds.about(batch=True):
+            from . import osl_ipr
+            osl_ipr.cancel(shader)
         try:
             from . import osl_scene_extract as _osl_ext
             osl_chain = _osl_ext.extract_osl_chain(
@@ -12517,7 +12645,18 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
                 ramp_uploader=_osl_upload_maya_ramp,
                 graph_tex_baker=_osl_bake_2d_graph,
             )
-        except Exception:
+            if shader in _osl_messages and osl_chain:
+                _osl_notice(shader, 'Updated')
+        except osl_runtime.Pending as exc:
+            _osl_notice(shader, f'{exc} · Compiling…')
+            osl_chain = None
+        except osl_runtime.SceneRequired as exc:
+            _osl_notice(shader, f'Arnold scene required · {exc}', True)
+            if not cmds.about(batch=True):
+                osl_ipr.request(shader, str(exc))
+            osl_chain = None
+        except Exception as exc:
+            _osl_notice(shader, str(exc), True)
             osl_chain = None
         if osl_chain is not None:
             base_sh = osl_chain.get('base_shader')
@@ -12561,80 +12700,11 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
                 )
             if base_spec.get('toon_mode', 2) not in (0, 1):
                 base_spec['toon_mode'] = 2
-            # Populate physically accurate fallback PBR albedo/roughness/metalness for secondary GI bounces
-            # ONLY for PBR (toon_mode==2); never overwrite Toon / Layered Toon base_color!
-            try:
-                _st0 = osl_chain['stages'][0] if (base_spec.get('toon_mode', 2) == 2 and osl_chain.get('stages')) else None
-                if _st0 and _st0.get('mode') == 0:
-                    _p0 = _st0['prog']
-                    _pv0 = _st0['param_vals']
-                    _gk = (_p0.code_hash, _pv0)
-                    _cached_gi = _OSL_GI_FALLBACK_CACHE.get(_gk)
-                    if _cached_gi is None:
-                        _ov0 = {pd.name: _pv0[pd.slot] for pd in _p0.params if pd.slot < len(_pv0)}
-                        for _pr in _st0.get('probes', ()):
-                            _ps = _pr.get('target_param_slot', -1)
-                            if 0 <= _ps < len(_p0.params):
-                                _pt = _pr.get('type', 0)
-                                if _pt == 0:
-                                    _ov0[_p0.params[_ps].name] = _pr.get('white', (1.0, 1.0, 1.0))[:3]
-                                elif _pt in (2, 3):
-                                    _ov0[_p0.params[_ps].name] = _pr.get('mean_rgb', (0.5, 0.5, 0.5))[:3]
-                                else:
-                                    _ov0[_p0.params[_ps].name] = (0.0, 0.0, 0.0)
-                        from . import osl_vm as _osl_vm
-                        _ev0 = _osl_vm.eval_program_cpu(_p0, _ov0)
-                        _or0 = _st0['out_regs']
-                        _r2n = {r: nm for nm, (r, _) in _p0.output_regs.items()}
-                        _gi_bc = None
-                        _gi_rg = None
-                        _gi_mt = None
-                        _gi_em = None
-                        if _or0[0] < 96 and _or0[0] in _r2n:
-                            _bc = _ev0.get(_r2n[_or0[0]])
-                            if _bc:
-                                _gi_bc = (max(0.0, float(_bc[0])), max(0.0, float(_bc[1])), max(0.0, float(_bc[2])))
-                        if _or0[2] < 96 and _or0[2] in _r2n:
-                            _rg = _ev0.get(_r2n[_or0[2]])
-                            if _rg:
-                                _gi_rg = max(0.02, min(1.0, float(_rg[0])))
-                        if _or0[3] < 96 and _or0[3] in _r2n:
-                            _mt = _ev0.get(_r2n[_or0[3]])
-                            if _mt:
-                                _gi_mt = max(0.0, min(1.0, float(_mt[0])))
-                        if _or0[4] < 96 and _or0[4] in _r2n:
-                            _em = _ev0.get(_r2n[_or0[4]])
-                            if _em:
-                                _gi_em = (max(0.0, float(_em[0])), max(0.0, float(_em[1])), max(0.0, float(_em[2])))
-                        _cached_gi = (_gi_bc, _gi_rg, _gi_mt, _gi_em)
-                        if len(_OSL_GI_FALLBACK_CACHE) > 256:
-                            _OSL_GI_FALLBACK_CACHE.clear()
-                        _OSL_GI_FALLBACK_CACHE[_gk] = _cached_gi
-                    if _cached_gi[0] is not None:
-                        base_spec['base_color'] = _cached_gi[0]
-                    if _cached_gi[1] is not None:
-                        base_spec['spec_roughness'] = _cached_gi[1]
-                    if _cached_gi[2] is not None:
-                        base_spec['pbr_metalness'] = _cached_gi[2]
-                    if len(_cached_gi) > 3 and _cached_gi[3] is not None:
-                        base_spec['emission_color'] = _cached_gi[3]
-                    elif _cached_gi[0] is not None and len(osl_chain.get('stages', ())) > 1:
-                        _st1 = osl_chain['stages'][1]
-                        if _st1.get('mode') == 0 and _st1['out_regs'][4] < 96 and _st1['prog'].shader_name == 'UnifiedPostChannelGraph':
-                            from . import osl_vm as _osl_vm
-                            _p1 = _st1['prog']
-                            _pv1 = _st1['param_vals']
-                            _ov1 = {pd.name: _pv1[pd.slot] for pd in _p1.params if pd.slot < len(_pv1)}
-                            for _pslot, _bslot in _st1.get('bus_inputs', ()):
-                                if _bslot == 0 and 0 <= _pslot < len(_p1.params):
-                                    _ov1[_p1.params[_pslot].name] = _cached_gi[0]
-                            _ev1 = _osl_vm.eval_program_cpu(_p1, _ov1)
-                            _r2n1 = {r: nm for nm, (r, _) in _p1.output_regs.items()}
-                            _em1 = _ev1.get(_r2n1.get(_st1['out_regs'][4], ''))
-                            if _em1:
-                                base_spec['emission_color'] = (max(0.0, float(_em1[0])), max(0.0, float(_em1[1])), max(0.0, float(_em1[2])))
-            except Exception:
-                pass
+            if base_spec.get('toon_mode', 2) == 2:
+                try:
+                    base_spec.update(_osl_ext.evaluate_pbr_channels(osl_chain, _OSL_GI_FALLBACK_CACHE))
+                except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+                    _osl_notice(shader, f'Indirect OSL · {exc}', True)
             if osl_chain.get('binding_flags', 0) & 2:
                 base_spec['opacity_tex_id'] = 0x20000000
                 base_spec['pbr_scalar_opacity'] = 1.0
@@ -12643,6 +12713,11 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
             base_spec['source_kind'] = 'aiOslShader'
             base_spec['source_node'] = shader
             return base_spec
+        if ntype == 'aiOslShader' and shader in _osl_messages:
+            # Keep the SG in the active set so the worker can wake this material.
+            return dict(source_kind=ntype, source_node=shader, toon_mode=2,
+                        base_weight=0.0, base_color=(0.0, 0.0, 0.0), spec_weight=0.0,
+                        emission_weight=1.0, emission_color=(0.18, 0.18, 0.18))
     if ntype in ('aiAxfShader','aiMaterialXShader'):
         return _external_surface(shader, ntype, uv1_nodes)
     if ntype in _ARNOLD_FIELDS:
@@ -12893,6 +12968,209 @@ def _register_sg_upstream(sg):
         _animated_sg_inputs.pop(sg, None)
 
 
+_vertex_ramp_targets = {}
+
+
+def _step_ramps(root):
+    """Find discrete, input-driven Arnold color ramps above an emission texture."""
+    seen, stack = set(), [root]
+    while stack and len(seen) < 256:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        kind = cmds.nodeType(node)
+        if kind == 'aiRampRgb' and int(_get_float(node, 'type', 0)) == 0:
+            attr = 'ramp' if _attr_exists(node, 'ramp') else 'aiRamp'
+            items = []
+            for i in cmds.getAttr(f'{node}.{attr}', multiIndices=True) or ():
+                key = f'{attr}[{i}].'
+                p = _get_float(node, key + attr + '_Position', _get_float(node, key + 'aiRampp'))
+                rgb = _get_rgb(node, key + attr + '_Color', _get_rgb(node, key + 'aiRampcv'))
+                interp = _get_float(node, key + attr + '_Interp', _get_float(node, key + 'aiRampi', 1))
+                items.append((p, rgb, interp))
+            items.sort()
+            if (2 <= len(items) <= 4 and all(it[2] == 0 for it in items[:-1])
+                    and all(0 <= a[0] < b[0] <= 1 for a, b in zip(items, items[1:]))):
+                yield node, items
+        if kind not in ('file', 'aiImage', 'aiUserDataColor', 'place2dTexture', 'transform'):
+            stack.extend(cmds.listConnections(node, source=True, destination=False) or ())
+
+
+_BAND_MIP_FLAG = 0x10000000
+
+
+def _band_opacity_file(shader):
+    """Recognize a common file alpha, optionally passed through a unit multiply."""
+    src, plug = _source_node(shader, 'opacity')
+    if not src:
+        channels = {_source_node(shader, 'opacity' + ch) for ch in 'RGB'}
+        if len(channels) != 1:
+            return None
+        src, plug = channels.pop()
+    if src and _om_type(src) == 'multiplyDivide' and plug in ('outputX', 'outputY', 'outputZ'):
+        suffix = plug[-1]
+        if (_get_float(src, 'operation', 1.) != 1. or _source_node(src, 'input2' + suffix)[0]
+                or _get_float(src, 'input2' + suffix, 1.) != 1.):
+            return None
+        src, plug = _source_node(src, 'input1' + suffix)
+    if (src and plug == 'outAlpha' and _om_type(src) == 'file'
+            and not _get_bool(src, 'alphaIsLuminance', False)
+            and not _get_bool(src, 'invert', False)
+            and _get_float(src, 'alphaGain', 1.) == 1.
+            and _get_float(src, 'alphaOffset', 0.) == 0.):
+        return src
+    return None
+
+
+def _band_mip_inputs(shader, cache, size):
+    """Find coverage shared by the cutout and its raw color texture."""
+    if size < 4 or size & (size - 1):
+        return None
+    mask = _band_opacity_file(shader)
+    if not mask:
+        return None
+    path, space, tiles = _get_node_texture_path_and_cs(mask)
+    # The PNG decoder supplies straight RGB. Other formats can already be associated.
+    if tiles or not path or space not in ('raw', 'utility - raw') or not path.lower().endswith('.png'):
+        return None
+    matched = None
+    nodes = {key[0] for key in cache}
+    for (node, output), (_, image, sig) in cache.items():
+        if output != 'outColor' or _om_type(node) != 'file':
+            continue
+        if image is None or image.shape != (size, size, 4):
+            return None
+        other, cs, udim = _get_node_texture_path_and_cs(node)
+        if udim:
+            return None
+        if node == mask or (other and cs == space and os.path.normcase(os.path.normpath(other)) ==
+                            os.path.normcase(os.path.normpath(path))
+                            and _get_place2d_params(node) == _get_place2d_params(mask)):
+            consumers = cmds.listConnections(node + '.outColor', source=False, destination=True) or ()
+            if nodes.intersection(consumers) and np.any(image[..., 3] < 1.):
+                matched = (image[..., 3:4], sig)
+    return matched
+
+
+def _band_mip_atlas(image, coverage):
+    """Integrate scene-linear emission over the footprint of each smaller texel."""
+    size = image.shape[0]
+    if coverage.shape != (size, size, 1) or image.shape != (size, size, 4):
+        return None
+    atlas = np.zeros((size, size + size // 2, 4), dtype=np.float32)
+    # At full resolution the cutout ray already tests this exact texel.
+    atlas[:size, :size] = image
+    # Color ramps may include a non-linear transfer function. Applying coverage
+    # before that function would raise the coverage to its exponent as well.
+    radiance = image[..., :3] * np.clip(coverage, 0., 1.)
+    n = size
+    while n > 1:
+        y = size - n
+        n //= 2
+        radiance = (radiance[::2, ::2] + radiance[1::2, ::2] +
+                    radiance[::2, 1::2] + radiance[1::2, 1::2]) * .25
+        atlas[y:y+n, size:size+n, :3] = radiance
+        atlas[y:y+n, size:size+n, 3] = 1.
+    return atlas
+
+
+def _band_textures(root, plug, ramp, items, shader=None):
+    """Bake each plateau independently, including all color transforms and UV detail."""
+    global _sync_eval_cache, _in_sync_eval, _preview_cpu, _subgraph_cache
+    previous = _sync_eval_cache, _in_sync_eval, _preview_cpu, _subgraph_cache
+    textures = []
+    try:
+        _in_sync_eval, _preview_cpu = True, False
+        _subgraph_cache = PixelCache(192 * _MIB, array_index=1)
+        allow_mips = (shader and hasattr(_library, 'rp_toon_supports_band_mips')
+                      and _active_udim_tile is None)
+        originals, atlases = [], {}
+        inputs = None
+        for _, color, _ in items:
+            # The ramp is a uniform at this level. Never leak the temporary
+            # node result into the general CPU texture or material cache.
+            _sync_eval_cache = {(ramp, '*'): (color, None, ('vertex_band', color))}
+            rgb, image, signature = _evaluate_color_source(root, out_plug=plug)
+            if image is None:
+                image = np.array([[(*rgb, 1.)]], dtype=np.float32)
+            originals.append((image, signature))
+            if allow_mips and image.shape[0] == image.shape[1]:
+                try:
+                    if len(originals) == 1:
+                        inputs = _band_mip_inputs(shader, _sync_eval_cache, image.shape[0])
+                    if inputs and signature not in atlases:
+                        atlas_key = ('vertex_band_mips', 'linear', signature, inputs[1])
+                        if atlas_key in _tex_cache:
+                            # The upload helper returns the resident slot before reading the array.
+                            atlases[signature] = (image, atlas_key)
+                        else:
+                            atlas = _band_mip_atlas(image, inputs[0])
+                            if atlas is not None:
+                                atlases[signature] = (atlas, atlas_key)
+                except (RuntimeError, TypeError, ValueError):
+                    allow_mips = False
+        # All plateaus must use the same filtering model.
+        use_mips = allow_mips and all(sig in atlases for _, sig in originals)
+        for image, signature in originals:
+            if use_mips:
+                image, key = atlases[signature]
+            else:
+                key = ('vertex_band_map', signature)
+            tex = _upload_texture_array(image, key)
+            if tex < 0:
+                return []
+            textures.append(tex | _BAND_MIP_FLAG if use_mips else tex)
+        return textures
+    finally:
+        _sync_eval_cache, _in_sync_eval, _preview_cpu, _subgraph_cache = previous
+
+
+def _bind_vertex_ramp(sg, spec, targets):
+    # Interpolated secondary UVs are used only on unlit, single-UV PBR graphs.
+    if targets:
+        _vertex_ramp_targets.pop(sg, None)
+    if (spec.get('toon_mode') != 2 or spec.get('emission_weight', 0) <= 0
+            or spec.get('base_weight', 1) > 1.e-4 or spec.get('spec_weight', 1) > 1.e-4
+            or spec.get('highlight_tex_id', -1) < 0 or spec.get('rtx_proj_layers')
+            or spec.get('rtx_base_uv_set') or spec.get('rtx_detail_uv_set')
+            or spec.get('disp_tex_id', -1) >= 0 or spec.get('_osl_binding_idx', -1) >= 0
+            or not hasattr(_library, 'rp_toon_set_last_bucket_vertex_ramp')):
+        return
+    paths = targets.splitlines() if targets else _vertex_ramp_targets.get(sg)
+    if not paths or any('.f[' in path for path in paths):
+        return
+    shader = spec.get('_channel_owner') or spec.get('source_node')
+    root, plug = _source_node(shader, 'emissionColor')
+    if not root or cmds.nodeType(root) in ('file', 'aiImage'):
+        return
+    from .vertex_field import compile_fields
+    import sys
+    for ramp, items in _step_ramps(root):
+        compiled = compile_fields(sys.modules[__name__], ramp, paths)
+        if not compiled:
+            continue
+        names, rows = compiled
+        rows = np.ascontiguousarray(rows, dtype=np.float32)
+        if (not 1 <= len(names) <= 8 or rows.shape != (len(paths), 1+6*len(names))
+                or not np.isfinite(rows).all() or _next_tex_id + len(items) >= UDIM_TEX_ID_BASE):
+            cmds.warning(f'ReaPencil: invalid vertex field or texture limit for {sg}, using emission map')
+            continue
+        maps = _band_textures(root, plug, ramp, items, shader)
+        if len(set(maps)) < 2:
+            continue
+        fn = _library.rp_toon_set_last_bucket_vertex_ramp
+        fn.argtypes = [c.c_char_p, c.c_char_p, c.c_int, c.c_int, c.c_void_p,
+                       c.POINTER(c.c_float), c.POINTER(c.c_int), c.c_int]
+        fn.restype = c.c_int
+        levels = (c.c_float * 3)(*(p for p, _, _ in items[1:]))
+        if fn('\n'.join(names).encode('utf-8'), '\n'.join(paths).encode('utf-8'),
+              len(names), len(paths), rows.ctypes.data, levels, (c.c_int * 4)(*maps), len(maps)):
+            _vertex_ramp_targets[sg] = paths
+            return
+        cmds.warning(f'ReaPencil: vertex ramp was rejected for {sg}, using emission map')
+
+
 def _push_bucket_to_cpp(sg, spec, targets_str):
     """Upload one bucket's material parameters (and targets when not in in-place material edit mode)."""
     f3 = c.c_float * 3
@@ -13026,6 +13304,10 @@ def _push_bucket_to_cpp(sg, spec, targets_str):
                 -1, 0,
                 None, None, None, None, None, None, None, None,
             )
+    try:
+        _bind_vertex_ramp(sg, spec, targets_str)
+    except Exception as exc:
+        cmds.warning(f'ReaPencil: vertex ramp fallback for {sg}: {exc}')
     return True
 
 
@@ -13186,6 +13468,7 @@ def _sync_osl_bindings_to_cpp(ordered_sgs, sg_specs, bucket_targets=None):
                 int(packed['binding_count']),
             )
         else:
+            _maybe_dispatch_osl_jit([])
             _library.rp_toon_set_osl_data(None, 0, None, 0, None, 0, None, 0, None, 0, None, 0)
     return shifted
 
@@ -13195,7 +13478,12 @@ def _maybe_dispatch_osl_jit(osl_chains):
     try:
         from . import osl_jit as _osl_jit
         return _osl_jit.ensure_jit_for_chains(osl_chains, _library)
-    except Exception:
+    except Exception as exc:
+        if '_osl_jit' in locals():
+            _osl_jit.reset_active_jit()
+        if hasattr(_library, 'rp_toon_set_osl_jit_dxil'):
+            _library.rp_toon_set_osl_jit_dxil(None, 0, c.c_uint64(0))
+        cmds.warning("ReaPencil OSL JIT → GPU VM: " + str(exc))
         return None
 
 
@@ -13288,15 +13576,27 @@ def _sync_scene(force=False, progress_cb=None):
                         if _osl_ext_mod is None:
                             from . import osl_scene_extract as _osl_ext_mod
                         if _osl_ext_mod.fast_patch_osl_chain(cached_spec['_osl_chain'], eval_memo=_osl_eval_memo):
-                            cached_spec['osl_sig'] = cached_spec['_osl_chain']['signature']
+                            chain = cached_spec['_osl_chain']
+                            cached_spec['osl_sig'] = chain['signature']
+                            if cached_spec.get('toon_mode') == 2 and not _drag_nodes:
+                                try:
+                                    pbr = _osl_ext_mod.evaluate_pbr_channels(chain, _OSL_GI_FALLBACK_CACHE)
+                                    if any(cached_spec.get(k) != v for k, v in pbr.items()):
+                                        cached_spec.update(pbr)
+                                        osl_fast_only = False
+                                except (KeyError, TypeError, ValueError, ArithmeticError):
+                                    full_sgs.add(sg)
+                                    osl_fast_only = False
+                                    continue
                             updated_specs.append((sg, _sg_to_bucket_idx[sg], cached_spec))
                             continue
                     osl_fast_only = False
-                    if cached_spec is not None and cached_spec.get('_osl_chain') is None and (
+                    if (cached_spec is not None and cached_spec.get('_osl_chain') is None
+                            and sg not in _dirty_sgs_has_file and (
                             _patch_graph_inputs(sg, cached_spec)
                             or _patch_material_channels(sg, cached_spec, uv1_set)
                             or (sg not in _dirty_sgs_full and not cached_spec.get('_channels')
-                                and _patch_pbr_scalar_spec(cached_spec))):
+                                and _patch_pbr_scalar_spec(cached_spec)))):
                         if sg in _dirty_sgs_has_conn:
                             _register_sg_upstream(sg)
                         updated_specs.append((sg, _sg_to_bucket_idx[sg], cached_spec))
@@ -13674,6 +13974,7 @@ def _sync_scene(force=False, progress_cb=None):
         return _last_summary
 
     _sg_to_bucket_idx.clear()
+    _vertex_ramp_targets.clear()
 
     active_buckets = []
     if _library is not None:

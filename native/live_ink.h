@@ -147,6 +147,9 @@ struct LiveInk {
             parameters[i+1].ParameterType=i<6?D3D12_ROOT_PARAMETER_TYPE_SRV:D3D12_ROOT_PARAMETER_TYPE_UAV;
             parameters[i+1].Descriptor={i<6?i:i-6,0};
         }
+        D3D12_DESCRIPTOR_RANGE pages{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reatoon_rtx::kVertexPageCount, 0, 3, 0};
+        parameters[5].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameters[5].DescriptorTable={1,&pages};
         parameters[10].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
         parameters[10].Descriptor={6,0};
         parameters[11].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -220,7 +223,8 @@ struct LiveInk {
         list->SetComputeRoot32BitConstants(0,1,&camera.camFar,19);
         UINT info[]={width,height,0,radius|(samples<<8)};
         list->SetComputeRoot32BitConstants(0,4,info,20);
-        for(UINT i=0;i<5;i++)list->SetComputeRootShaderResourceView(i+1,buffers[i]);
+        for(UINT i=0;i<4;i++)list->SetComputeRootShaderResourceView(i+1,buffers[i]);
+        if(!engine.bindViewerVertexPages(list,5))return false;
         list->SetComputeRootShaderResourceView(6,styles->GetGPUVirtualAddress());
         list->SetComputeRootUnorderedAccessView(7,hits->GetGPUVirtualAddress());
         list->SetComputeRootUnorderedAccessView(9,edges->GetGPUVirtualAddress());

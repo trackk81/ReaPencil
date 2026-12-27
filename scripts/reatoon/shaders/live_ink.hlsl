@@ -13,7 +13,7 @@ RaytracingAccelerationStructure scene : register(t0);
 StructuredBuffer<uint> firstTri : register(t1);
 StructuredBuffer<uint> materials : register(t2);
 StructuredBuffer<uint> indices : register(t3);
-ByteAddressBuffer vertices : register(t4);
+#include "rtx_vertex_pages.hlsli"
 struct Style { float3 rgb; float width; float cosine; float opacity; uint mask; float cosineMax; };
 StructuredBuffer<Style> styles : register(t5);
 RWStructuredBuffer<uint4> hits : register(u0);
@@ -22,7 +22,7 @@ RWByteAddressBuffer lines : register(u1);
 RWStructuredBuffer<uint> edges : register(u2);
 #define SAMPLES (options>>8)
 #define PITCH (width*SAMPLES)
-float3 vertex(uint i) { return asfloat(vertices.Load3(28*indices[i])); }
+float3 vertex(uint i) { return readSceneVertex(indices[i]).pos; }
 uint packNormal(float3 n) {
     uint3 v=uint3(saturate(n*.5+.5)*511+.5);
     return v.x|(v.y<<9)|(v.z<<18);

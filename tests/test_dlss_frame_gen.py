@@ -234,6 +234,8 @@ class MockedMayaPlaybackAndUiTests(unittest.TestCase):
         cmds.checkBox = lambda *a, **kw: 'cb'
         cmds.button = lambda *a, **kw: 'btn'
         cmds.text = lambda *a, **kw: 'txt'
+        cmds.scrollField = lambda *a, **kw: 'status'
+        cmds.rowLayout = lambda *a, **kw: 'row'
         cmds.setParent = lambda *a, **kw: None
         cmds.layout = lambda *a, **kw: False
 
@@ -377,6 +379,7 @@ class MockedMayaPlaybackAndUiTests(unittest.TestCase):
                 created_menus.clear()
                 ps.show()
                 self.assertNotIn('reaPencilPreviewRtxDlssFgModeControl', created_menus)
+                self.assertIn('reaPencilOslResolution', created_menus)
         finally:
             for k, v in saved_modules.items():
                 if v is None:

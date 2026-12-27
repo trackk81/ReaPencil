@@ -12,7 +12,10 @@ void Schedule() {
         queues[1-queueId]=0;
         [unroll] for(uint j=2;j<=6;j++)queues[j]=0;
     }
-    if(queueId==3)queues[7]+=n;
+    if(queueId==3){
+        queues[7]+=n;
+        queues[6]=0; // Sky visibility probes finished before Volume.
+    }
     if(queueId==5)queues[8]+=n;
     if(queueId==6)queues[9]+=n;
 }

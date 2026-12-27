@@ -87,7 +87,10 @@ def generate():
     volume, shade = split(shade, '// BSDF-sampled bounce rays')
     shade = '// BSDF-sampled bounce rays' + shade
     clamp = volume[volume.index('float baseIndClamp'):volume.index('// Interior homogeneous')]
-    shade = clamp + shade
+    # Visibility is traced by the Shadow queue before Shade, including
+    # for emissive hits that terminate before Light.
+    head_sky, tail_sky = split(shade, 'contrib *= traceShadowTransmittanceRGB(rayOrig, rayDir, 1e15f, inVolMesh, volMeshMatId);')
+    shade = clamp + head_sky + 'contrib *= shadows[id].diffuse;' + tail_sky
     # Both lobes integrate the same medium with identical RNG and throughput.
     # Route the result after integration to avoid two inlined copies.
     head, calls = split(volume, '                if (pathIsPrimarySpec) {')
@@ -143,8 +146,7 @@ def generate():
     sky, scatter = split(rest, '// 3. Indirect Bounce')
     sky = '// 2. Direct SkyDome' + sky
     sky = split(sky,'float3 vis = (skyCastShd && !em.skipDirectShadow) ?')[0] + '''
-                        float w = skyCastShd ? misWeight(skyPdf,bsdfPdf) : 1;
-                        float3 scale=throughput*skyRad*(ndotl*w/skyPdf);
+                        float3 scale=throughput*skyRad*(ndotl/skyPdf);
                         emitShadow(Lsky,1e15f,(skyCastShd && !em.skipDirectShadow)?1:0,fD*scale,fS*scale);
                     }
                 }

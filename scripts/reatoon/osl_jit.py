@@ -26,19 +26,25 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from . import osl_vm
 
-_JIT_FORMAT_VERSION = "RP_OSL_JIT_V3"
+_JIT_FORMAT_VERSION = "RP_OSL_JIT_V4"
+_REQUESTED_JIT_KEY: Optional[str] = None
+_LAST_DIAGNOSTIC = ""
+_REQUESTED_LIBRARY = None
+_NEXT_JIT = None
 
 _DXC_PATH_CACHE: Optional[str] = None
 _ACTIVE_JIT_KEY: Optional[str] = None
 _INFLIGHT_LOCK = threading.Lock()
 _INFLIGHT_KEYS: Set[str] = set()
 _COMPILED_DXIL_MEM_CACHE: Dict[str, bytes] = {}
-_FAILED_KEYS: Set[str] = set()
+_FAILED_KEYS: Dict[str, Tuple[float, str]] = {}
+_RETRY_AFTER = 30.0
 
 
 # ---------------------------------------------------------------------------
@@ -928,6 +934,9 @@ def compute_jit_program_map(osl_chains: Sequence[dict]) -> Tuple[Dict[str, int],
     sh.update(_JIT_FORMAT_VERSION.encode("ascii"))
     sh.update(b"\0")
     sh.update(hashlib.sha256(tpl_bytes).digest())
+    for header in sorted(tpl_path.parent.glob("*.hlsli")):
+        sh.update(header.name.encode("utf-8"))
+        sh.update(hashlib.sha256(header.read_bytes()).digest())
     for h in sorted_hashes:
         sh.update(b"\0")
         sh.update(h.encode("ascii"))
@@ -982,6 +991,13 @@ def generate_specialized_osl_hlsl(
     return out
 
 
+def _remember_dxil(key, data):
+    with _INFLIGHT_LOCK:
+        if len(_COMPILED_DXIL_MEM_CACHE) >= 64:
+            _COMPILED_DXIL_MEM_CACHE.pop(next(iter(_COMPILED_DXIL_MEM_CACHE)))
+        _COMPILED_DXIL_MEM_CACHE[key] = data
+
+
 def compile_specialized_dxil(
     ordered_progs: Sequence[Tuple[int, osl_vm.CompiledOslProgram]],
     set_key: str,
@@ -995,8 +1011,8 @@ def compile_specialized_dxil(
     if cache_path.is_file():
         try:
             data = cache_path.read_bytes()
-            if len(data) > 64:
-                _COMPILED_DXIL_MEM_CACHE[set_key] = data
+            if len(data) > 64 and data.startswith(b"DXBC"):
+                _remember_dxil(set_key, data)
                 return data
         except OSError:
             pass
@@ -1010,18 +1026,20 @@ def compile_specialized_dxil(
         src_path = os.path.join(td, "rtx_osl_jit.hlsl")
         dxil_path = os.path.join(td, "rtx_osl_jit.dxil")
         Path(src_path).write_text(hlsl_src, encoding="utf-8")
-        cmd = [dxc, "-T", "cs_6_5", "-E", "main", "-O3", "-Fo", dxil_path, src_path]
+        cmd = [dxc, "-T", "cs_6_5", "-E", "main", "-O3", "-I", str(_template_hlsl_path().parent),
+               "-Fo", dxil_path, src_path]
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=creation_flags)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8',
+                              errors='replace', timeout=90, creationflags=creation_flags)
         if proc.returncode != 0 or not os.path.isfile(dxil_path):
-            return None
+            raise RuntimeError((proc.stderr or proc.stdout or "DXC produced no output")[:800])
         data = Path(dxil_path).read_bytes()
 
-    if len(data) <= 64:
-        return None
-    _COMPILED_DXIL_MEM_CACHE[set_key] = data
+    if len(data) <= 64 or not data.startswith(b"DXBC"):
+        raise RuntimeError("DXC produced invalid DXIL")
+    _remember_dxil(set_key, data)
     try:
-        tmp_out = cache_path.with_suffix(".dxil.tmp")
+        tmp_out = cache_path.with_suffix(f".{os.getpid()}.dxil.tmp")
         tmp_out.write_bytes(data)
         os.replace(tmp_out, cache_path)
     except OSError:
@@ -1043,74 +1061,88 @@ def _push_jit_dxil_to_cpp(library, dxil_bytes: bytes, set_key: str) -> None:
 
 
 def reset_active_jit() -> None:
-    """Clear active GPU JIT tracking (e.g. when DX12 device is released/recreated)."""
-    global _ACTIVE_JIT_KEY
-    _ACTIVE_JIT_KEY = None
+    """Retire pending swaps before losing the native library or changing scene."""
+    global _ACTIVE_JIT_KEY, _REQUESTED_JIT_KEY, _REQUESTED_LIBRARY, _NEXT_JIT, _LAST_DIAGNOSTIC
+    with _INFLIGHT_LOCK:
+        _ACTIVE_JIT_KEY = _REQUESTED_JIT_KEY = _REQUESTED_LIBRARY = _NEXT_JIT = None
+        _LAST_DIAGNOSTIC = ""
+
+
+def retry_failed():
+    global _LAST_DIAGNOSTIC, _DXC_PATH_CACHE
+    with _INFLIGHT_LOCK:
+        _FAILED_KEYS.clear()
+        _DXC_PATH_CACHE = None
+        _LAST_DIAGNOSTIC = ""
+
+
+def _jit_worker(key, ordered):
+    """One compiler and at most one replacement job, even during continuous edits."""
+    global _LAST_DIAGNOSTIC, _NEXT_JIT
+    while True:
+        error = None
+        try:
+            data = compile_specialized_dxil(ordered, key)
+            if data is None:
+                raise RuntimeError("DXC unavailable")
+        except Exception as exc:
+            error = str(exc)
+        # Complete the swap and retire its key atomically. No scheduler can
+        # see a job as pending after the final opportunity to deliver its data.
+        with _INFLIGHT_LOCK:
+            if error is None and _REQUESTED_JIT_KEY == key and _ACTIVE_JIT_KEY != key:
+                try:
+                    _push_jit_dxil_to_cpp(_REQUESTED_LIBRARY, data, key)
+                    _LAST_DIAGNOSTIC = ""
+                except Exception as exc:
+                    error = str(exc)
+            if error is not None:
+                if len(_FAILED_KEYS) >= 64:
+                    _FAILED_KEYS.pop(next(iter(_FAILED_KEYS)))
+                _FAILED_KEYS[key] = (time.monotonic() + _RETRY_AFTER, error)
+                if _REQUESTED_JIT_KEY == key:
+                    _LAST_DIAGNOSTIC = error
+                    print("[ReaPencil OSL] GPU VM active. JIT:", error)
+            _INFLIGHT_KEYS.discard(key)
+            if _NEXT_JIT is None:
+                return
+            key, ordered = _NEXT_JIT
+            _NEXT_JIT = None
+            _INFLIGHT_KEYS.add(key)
 
 
 def ensure_jit_for_chains(osl_chains: Sequence[dict], library) -> Dict[str, int]:
-    """Return `hash -> jit_id` map and ensure native JIT DXIL is loaded or compiling asynchronously.
-
-    - If cached on disk (or in memory): installs immediately (~1ms) before first frame!
-    - If not cached yet: clears stale JIT PSO (falling back to bytecode VM), compiles on a
-      background thread (~0.6-1.2s), and hot-swaps automatically when ready!
-    """
-    global _ACTIVE_JIT_KEY
-    if not osl_chains:
-        return {}
-    hash_to_id, ordered, set_key = compute_jit_program_map(osl_chains)
-    if not ordered:
-        return {}
+    """Until a matching kernel is ready, the native backend executes the VM."""
+    global _ACTIVE_JIT_KEY, _REQUESTED_JIT_KEY, _REQUESTED_LIBRARY, _NEXT_JIT, _LAST_DIAGNOSTIC
+    ids, ordered, key = compute_jit_program_map(osl_chains) if osl_chains else ({}, [], None)
     if library is None or not hasattr(library, "rp_toon_set_osl_jit_dxil"):
-        return hash_to_id
-    if _ACTIVE_JIT_KEY == set_key:
-        return hash_to_id
-    if set_key in _FAILED_KEYS:
-        return hash_to_id
-
-    # Fast synchronous path: already in memory or persistent disk cache (~1ms!)
-    mem_hit = _COMPILED_DXIL_MEM_CACHE.get(set_key)
-    if mem_hit is not None:
-        _push_jit_dxil_to_cpp(library, mem_hit, set_key)
-        return hash_to_id
-
-    cache_path = _jit_cache_dir() / f"osl_jit_{set_key}.dxil"
-    if cache_path.is_file():
-        try:
-            data = cache_path.read_bytes()
-            if len(data) > 64:
-                _COMPILED_DXIL_MEM_CACHE[set_key] = data
-                _push_jit_dxil_to_cpp(library, data, set_key)
-                return hash_to_id
-        except OSError:
-            pass
-
-    if not find_dxc():
-        return hash_to_id
-
-    # Different OSL shader set: revert C++ to bytecode VM while background compile runs
-    if _ACTIVE_JIT_KEY is not None:
-        library.rp_toon_set_osl_jit_dxil(None, 0, c.c_uint64(0))
-        _ACTIVE_JIT_KEY = None
-
+        reset_active_jit()
+        return ids
     with _INFLIGHT_LOCK:
-        if set_key in _INFLIGHT_KEYS:
-            return hash_to_id
-        _INFLIGHT_KEYS.add(set_key)
-
-    def _worker():
-        try:
-            dxil = compile_specialized_dxil(ordered, set_key)
-            if dxil is not None:
-                _push_jit_dxil_to_cpp(library, dxil, set_key)
-            else:
-                _FAILED_KEYS.add(set_key)
-        except Exception:
-            _FAILED_KEYS.add(set_key)
-        finally:
-            with _INFLIGHT_LOCK:
-                _INFLIGHT_KEYS.discard(set_key)
-
-    t = threading.Thread(target=_worker, name=f"ReaPencilOslJit-{set_key[:8]}", daemon=True)
-    t.start()
-    return hash_to_id
+        _REQUESTED_JIT_KEY = key if ordered else None
+        if _REQUESTED_LIBRARY is not library:
+            _ACTIVE_JIT_KEY = None
+        _REQUESTED_LIBRARY = library
+        _NEXT_JIT = None
+        failure = _FAILED_KEYS.get(_REQUESTED_JIT_KEY)
+        if failure and time.monotonic() >= failure[0]:
+            _FAILED_KEYS.pop(_REQUESTED_JIT_KEY)
+            failure = None
+        _LAST_DIAGNOSTIC = failure[1] if failure else ""
+        if _ACTIVE_JIT_KEY == _REQUESTED_JIT_KEY:
+            return ids
+        if _ACTIVE_JIT_KEY is not None:
+            library.rp_toon_set_osl_jit_dxil(None, 0, c.c_uint64(0))
+            _ACTIVE_JIT_KEY = None
+        if not ordered or key in _INFLIGHT_KEYS or key in _FAILED_KEYS:
+            return ids
+        data = _COMPILED_DXIL_MEM_CACHE.get(key)
+        if data is not None:
+            _push_jit_dxil_to_cpp(library, data, key)
+            return ids
+        if _INFLIGHT_KEYS:
+            _NEXT_JIT = (key, ordered)
+            return ids
+        _INFLIGHT_KEYS.add(key)
+    threading.Thread(target=_jit_worker, args=(key, ordered), name="ReaPencilOslJit", daemon=True).start()
+    return ids

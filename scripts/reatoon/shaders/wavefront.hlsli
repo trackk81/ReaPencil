@@ -58,6 +58,18 @@ void Intersect(uint i:SV_DispatchThreadID) {
         return;
     }
     hits[id]=h;
+    // Before Shade, reuse slot zero for visibility along a BSDF ray
+    // that hit a non-shadow caster. Light repopulates the slots later.
+    if(h.valid==2u && gSkyIntensity>0 && (gSkyCameraVis&2u)!=0u &&
+            paths[id].prevBsdfPdf>=0 && !paths[id].inMedium){
+        ShadowWork probe=(ShadowWork)0;
+        probe.direction=paths[id].rayDir;
+        probe.distance=1e15f;
+        probe.density=-1.0f; // trace from the previous vertex
+        probe.diffuse=float3(1,1,1);
+        shadows[id]=probe;
+        enqueue(6,id);
+    }
     bool medium=inside || paths[id].inMedium ||
         (gVolFogMode!=0 && !paths[id].didAtmoVol && paths[id].bounce==0);
     if(medium)enqueue(3,id);
@@ -143,6 +155,10 @@ void Shadow(uint3 tid:SV_DispatchThreadID) {
     uint id=slot%(gWidth*gHeight);
     ShadowWork work=shadows[slot];
     float3 orig=hits[id].pos+hits[id].geomN*2e-3f;
+    if(work.density<0){
+        orig=paths[id].rayOrig;
+        work.density=1;
+    }
     float3 vis=traceShadowTransmittanceRGB(orig,work.direction,work.distance,paths[id].inVolMesh,paths[id].volMeshMatId);
     vis=lerp(float3(1,1,1),vis,work.density);
     shadows[slot].diffuse=work.diffuse*vis;
