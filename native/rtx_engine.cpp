@@ -3161,6 +3161,12 @@ struct RtxEngine::Impl {
 
     ComPtr<ID3D12RootSignature> ptRootSig;
     ComPtr<ID3D12PipelineState> ptPso;
+    ComPtr<ID3D12RootSignature> pickRoot;
+    ComPtr<ID3D12PipelineState> pickPso;
+    ComPtr<ID3D12Resource> pickOutput, pickReadback;
+    bool pickInitTried = false;
+    // A single ASS node can own many TLAS slots (chunks, opaque and cutout).
+    std::vector<int> pickOwners;
     // Optional single-sample GPU wavefront path. The normal PT root
     // signature and progressive editor pipeline remain independent.
     struct Wavefront {
@@ -5151,6 +5157,9 @@ struct RtxEngine::Impl {
 
         // Defer Intel OIDN initialization until Hybrid OIDN mode is actually needed (saves 1-3s on DLSS-RR startup!)
         cachedShaderDir = shaderDir;
+        // Create the small cursor pipeline during DXR initialization, never
+        // on the first user click. Missing support leaves Maya picking intact.
+        ensurePickShader();
         HMODULE self = nullptr;
         wchar_t modulePath[MAX_PATH] = {};
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -5255,6 +5264,9 @@ struct RtxEngine::Impl {
         oslInstrCap = oslConstCap = oslParamCap = oslProbeCap = oslStageCap = oslBindingCap = oslBindingCount = objTransformCap = 0;
         lastOslDataHash = lastObjTransformHash = 0;
         wave=Wavefront{};
+        pickPso.Reset(); pickRoot.Reset(); pickOutput.Reset(); pickReadback.Reset();
+        pickInitTried = false;
+        pickOwners.clear();
         ptPso.Reset(); ptRootSig.Reset(); denoisePso.Reset(); denoiseRootSig.Reset();
         oslPso.Reset(); oslJitPso.Reset(); oslJitKey = 0ull; oslRootSig.Reset();
         descHeap.Reset();
@@ -5527,6 +5539,87 @@ struct RtxEngine::Impl {
 
     // Stage TLAS instance descriptors + full 32-bit per-instance triangle base table (gInstanceFirstTri t12).
     // Sets inst.InstanceID = sequential slot index (supports up to 16.7M instances AND 4.29B triangles!).
+    void preparePickOwners(size_t base, const std::vector<RtxInstanceDesc>& live) {
+        pickOwners.clear();
+        if (base + live.size() > 65536u) return;
+        pickOwners.resize(base, -1);
+        for (size_t i = 0; i < live.size(); ++i) {
+            const auto idx = live[i].meshIdx;
+            if (idx >= instMeshParts.size()) continue;
+            if (instMeshParts[idx].size() > 65536u - pickOwners.size()) {
+                pickOwners.clear();
+                return;
+            }
+            pickOwners.insert(pickOwners.end(), instMeshParts[idx].size(), static_cast<int>(i));
+        }
+    }
+
+    // rtx_pick.hlsl dispatches one group centered on the pointer.
+    static constexpr size_t kPickSamples = 17u * 17u; // rtx_pick.hlsl, half-pixel grid
+    struct CursorHit { uint32_t instancePlusOne, packed; };
+    static constexpr size_t kPickBytes = kPickSamples * sizeof(CursorHit);
+    bool ensurePickShader() {
+        if (pickInitTried) return pickPso.Get() != nullptr;
+        pickInitTried = true;
+        std::vector<uint8_t> bytes;
+        if (!readBinaryFile(cachedShaderDir + "\\rtx_pick.dxil", bytes) || bytes.empty()) return false;
+        if (FAILED(device->CreateRootSignature(0, bytes.data(), bytes.size(), IID_PPV_ARGS(&pickRoot)))) return false;
+        auto hp = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        auto rd = makeBufferDesc(kPickBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&pickOutput)))) return false;
+        hp = makeHeapProps(D3D12_HEAP_TYPE_READBACK);
+        rd = makeBufferDesc(kPickBytes);
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&pickReadback)))) return false;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
+        desc.pRootSignature = pickRoot.Get();
+        desc.CS = {bytes.data(), bytes.size()};
+        return SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pickPso)));
+    }
+
+    bool pickSurface(const float ray[24], uint32_t& packedMaterial, int& instance) {
+        if (!available || !hasScene || !tlasBuf || !triMatBuf || !instanceFirstTriBuf ||
+            pendingDynRefit || pendingOvRefit || pendingInstTlas || pickOwners.empty() ||
+            pickOwners.size() != tlasInstanceCount || !ensurePickShader()) return false;
+        waitGpu();
+        if (FAILED(cmdAlloc->Reset()) || FAILED(cmdList->Reset(cmdAlloc.Get(), pickPso.Get()))) return false;
+        cmdList->SetComputeRootSignature(pickRoot.Get());
+        cmdList->SetComputeRoot32BitConstants(0, 24, ray, 0);
+        cmdList->SetComputeRootShaderResourceView(1, tlasBuf->GetGPUVirtualAddress());
+        cmdList->SetComputeRootShaderResourceView(2, instanceFirstTriBuf->GetGPUVirtualAddress());
+        cmdList->SetComputeRootShaderResourceView(3, triMatBuf->GetGPUVirtualAddress());
+        cmdList->SetComputeRootUnorderedAccessView(4, pickOutput->GetGPUVirtualAddress());
+        cmdList->Dispatch(1, 1, 1);
+        auto toCopy = makeTransition(pickOutput.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                     D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmdList->ResourceBarrier(1, &toCopy);
+        cmdList->CopyBufferRegion(pickReadback.Get(), 0, pickOutput.Get(), 0, kPickBytes);
+        std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
+        cmdList->ResourceBarrier(1, &toCopy);
+        if (FAILED(cmdList->Close())) return false;
+        ID3D12CommandList* lists[] = {cmdList.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        waitGpu();
+        void* ptr = nullptr;
+        const D3D12_RANGE read = {0, kPickBytes}, written = {0, 0};
+        if (FAILED(pickReadback->Map(0, &read, &ptr))) return false;
+        CursorHit hits[kPickSamples];
+        std::memcpy(hits, ptr, sizeof(hits));
+        pickReadback->Unmap(0, &written);
+        const auto& center = hits[kPickSamples / 2];
+        const uint32_t slot = center.instancePlusOne - 1u;
+        if (slot >= pickOwners.size()) return false;
+        packedMaterial = center.packed;
+        instance = pickOwners[slot];
+        for (const auto& hit : hits) {
+            const uint32_t other = hit.instancePlusOne - 1u;
+            if (other >= pickOwners.size() || pickOwners[other] != instance) return false;
+            if (instance < 0 && (hit.packed >> 16) != (packedMaterial >> 16)) return false;
+        }
+        return true;
+    }
+
     bool stageTlasInstances(
         std::vector<D3D12_RAYTRACING_INSTANCE_DESC>& descs,
         const std::vector<uint32_t>& firstTris,
@@ -6323,6 +6416,7 @@ struct RtxEngine::Impl {
         std::vector<uint32_t> instanceFirstTris = baseTlasFirstTri;
         instances.reserve(baseTlasInstances.size() + scene.instances.size() * 2u);
         instanceFirstTris.reserve(baseTlasFirstTri.size() + scene.instances.size() * 2u);
+        preparePickOwners(instances.size(), scene.instances);
         for (const auto& idesc : scene.instances) {
             if (idesc.meshIdx >= instMeshParts.size()) continue;
             for (const auto& part : instMeshParts[idesc.meshIdx]) {
@@ -6780,7 +6874,8 @@ struct RtxEngine::Impl {
         const std::vector<RtxMaterial>& materials,
         const std::vector<RtxTextureUpload>& textures,
         const std::vector<RtxTriMatPatch>& triMatPatches,
-        const std::vector<RtxInstanceDesc>& liveInstances
+        const std::vector<RtxInstanceDesc>& liveInstances,
+        bool isolatedOnly
     ) {
         // Split scenes rebuild geometry on topology edits. A refit of a gathered
         // position stream with global indices is not a valid DXR update.
@@ -7017,10 +7112,17 @@ struct RtxEngine::Impl {
         }
 
         // 6. Rebuild lightweight TLAS over base + overlay + live instances (~0.1ms!)
-        std::vector<D3D12_RAYTRACING_INSTANCE_DESC> allInsts = baseTlasInstances;
-        std::vector<uint32_t> allFirstTris = baseTlasFirstTri;
+        // Isolate Select is local to a view. Keep all world BLASes and
+        // their visibility records resident while drawing just this subset.
+        std::vector<D3D12_RAYTRACING_INSTANCE_DESC> allInsts;
+        std::vector<uint32_t> allFirstTris;
+        if (!isolatedOnly) {
+            allInsts = baseTlasInstances;
+            allFirstTris = baseTlasFirstTri;
+        }
         allInsts.insert(allInsts.end(), overlayTlasInstances.begin(), overlayTlasInstances.end());
         allFirstTris.insert(allFirstTris.end(), overlayTlasFirstTri.begin(), overlayTlasFirstTri.end());
+        preparePickOwners(allInsts.size(), liveInstances);
         for (const auto& idesc : liveInstances) {
             if (idesc.meshIdx >= instMeshParts.size()) continue;
             for (const auto& part : instMeshParts[idesc.meshIdx]) {
@@ -7033,6 +7135,26 @@ struct RtxEngine::Impl {
                 inst.AccelerationStructure = part.blasGpuVA;
                 allInsts.push_back(inst);
                 allFirstTris.push_back(part.firstTri);
+            }
+        }
+        // Maya can supply a valid, empty isolation set. A masked resident
+        // BLAS gives D3D12 a valid TLAS without revealing any other objects.
+        if (isolatedOnly && allInsts.empty()) {
+            if (!baseTlasInstances.empty()) {
+                auto masked = baseTlasInstances.front();
+                masked.InstanceMask = 0u;
+                allInsts.push_back(masked);
+                allFirstTris.push_back(baseTlasFirstTri.front());
+            } else {
+                for (const auto& parts : instMeshParts) {
+                    if (parts.empty()) continue;
+                    D3D12_RAYTRACING_INSTANCE_DESC masked = {};
+                    masked.Transform[0][0] = masked.Transform[1][1] = masked.Transform[2][2] = 1.0f;
+                    masked.AccelerationStructure = parts.front().blasGpuVA;
+                    allInsts.push_back(masked);
+                    allFirstTris.push_back(0u);
+                    break;
+                }
             }
         }
         if (allInsts.empty() || !stageTlasInstances(allInsts, allFirstTris, false)) { return failAfterGrow(); }
@@ -7657,6 +7779,7 @@ struct RtxEngine::Impl {
         std::vector<uint32_t> allFirstTris = baseTlasFirstTri;
         allInsts.insert(allInsts.end(), overlayTlasInstances.begin(), overlayTlasInstances.end());
         allFirstTris.insert(allFirstTris.end(), overlayTlasFirstTri.begin(), overlayTlasFirstTri.end());
+        preparePickOwners(allInsts.size(), liveInstances);
         for (const auto& idesc : liveInstances) {
             if (idesc.meshIdx >= instMeshParts.size()) continue;
             for (const auto& part : instMeshParts[idesc.meshIdx]) {
@@ -8316,6 +8439,7 @@ struct RtxEngine::Impl {
         allFirstTris.insert(allFirstTris.end(), overlayTlasFirstTri.begin(), overlayTlasFirstTri.end());
         allInsts.reserve(allInsts.size() + newInstances.size() * 2u);
         allFirstTris.reserve(allFirstTris.size() + newInstances.size() * 2u);
+        preparePickOwners(allInsts.size(), newInstances);
         for (const auto& idesc : newInstances) {
             if (idesc.meshIdx >= instMeshParts.size()) continue;
             for (const auto& part : instMeshParts[idesc.meshIdx]) {
@@ -10214,10 +10338,11 @@ bool RtxEngine::updateOverlay(
     const std::vector<RtxMaterial>& materials,
     const std::vector<RtxTextureUpload>& textures,
     const std::vector<RtxTriMatPatch>& triMatPatches,
-    const std::vector<RtxInstanceDesc>& liveInstances
+    const std::vector<RtxInstanceDesc>& liveInstances,
+    bool isolatedOnly
 ) {
     if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();
-    return m_impl->updateOverlay(ovBoth, ovShadowOnly, ovPrimaryOnly, materials, textures, triMatPatches, liveInstances);
+    return m_impl->updateOverlay(ovBoth, ovShadowOnly, ovPrimaryOnly, materials, textures, triMatPatches, liveInstances, isolatedOnly);
 }
 bool RtxEngine::updateDynamicAndOverlay(
     const RtxGeometryGroup& dynBoth,
@@ -10292,6 +10417,10 @@ bool RtxEngine::updateStaticVerticesRange(uint32_t firstVert, const RtxVertex* v
 uint32_t RtxEngine::dynamicVertexCount() const { return m_impl ? m_impl->dynVertCount : 0u; }
 uint32_t RtxEngine::overlayVertexCount() const { return m_impl ? m_impl->overlayVertCount : 0u; }
 bool RtxEngine::hasVolumeMesh() const { return m_impl ? m_impl->hasAnyVolumeMesh : false; }
+bool RtxEngine::pickSurface(const float ray[24], uint32_t& packedMaterial, int& instance) {
+    return m_impl && m_impl->pickSurface(ray, packedMaterial, instance);
+}
+
 bool RtxEngine::updateInstances(const std::vector<RtxInstanceDesc>& newInstances) {
     if (m_impl && m_impl->dx12InFlight) m_impl->waitGpu();
     return m_impl->updateInstances(newInstances);

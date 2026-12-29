@@ -325,8 +325,8 @@ static void captureCages(uint32_t only=0, MeshMaterialLookup* replacement=nullpt
             }
             if(primary<0){
                 for(auto& part:entry.partialBuckets){
-                    if(part.faces.count(faces.first))primary=part.bucketIdx;
-                    if(part.faces.count(faces.second))other=part.bucketIdx;
+                    if(part.containsFace(faces.first))primary=part.bucketIdx;
+                    if(part.containsFace(faces.second))other=part.bucketIdx;
                 }
             }
             cage.pairs.push_back({ids[0],ids[1],(id<<16)|(primary&65535u),(id<<16)|(other&65535u)});
@@ -659,7 +659,7 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
                         else entry.partialBuckets.push_back({idx,MObject::kNullObj,{}});
                     }
                     if(entry.fullBucket<0)for(unsigned f=0;f<faces.length();++f)
-                        if(faces[f]>=0&&unsigned(faces[f])<shaders.length())entry.partialBuckets[faces[f]].faces.insert(f);
+                        if(faces[f]>=0&&unsigned(faces[f])<shaders.length())entry.partialBuckets[faces[f]].faces.push_back(static_cast<int>(f));
                     if(!patch)patch.reset(new live::Stream(gViewerDir/"edit.tmp",false));
                     patch->pod(id);patch->pod(kind);patch->pod(slot);
                     auto extract=[&](bool full){

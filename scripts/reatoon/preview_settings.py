@@ -189,12 +189,9 @@ def set_option(name,enabled):
     else:rebuild()
 
 def _osl_controls(label):
-    from . import osl_ipr, osl_jit, osl_runtime, osl_sources, toon_viewport as tv
+    from . import osl_jit, osl_runtime, osl_sources, toon_viewport as tv
     cmds.frameLayout(label=label('OSL shaders', 'OSL 셰이더'), collapsable=True, collapse=False)
     cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
-    cmds.checkBox('reaPencilOslUseArnold', value=osl_ipr.enabled(), changeCommand=osl_ipr.set_enabled,
-                  label=label('Use Arnold IPR for scene-dependent OSL',
-                              '장면 정보가 필요한 OSL에 Arnold IPR 자동 사용'))
     res = cmds.optionMenuGrp('reaPencilOslResolution', label=label('Arnold UV resolution', 'Arnold UV 해상도'))
     for size in osl_sources.RESOLUTIONS:
         cmds.menuItem(label=str(size))
@@ -209,14 +206,14 @@ def _osl_controls(label):
                 route = 'GPU · JIT' if osl_jit._ACTIVE_JIT_KEY else 'GPU · VM'
                 reason = ''
             elif route == 'GPU approximation':
-                route = ('Arnold IPR' if osl_ipr.status() else label('GPU approximation', 'GPU 근사값'))
+                route = label('GPU approximation', 'GPU 근사값')
+            elif route == 'Arnold scene':
+                route = label('Scene evaluation unavailable in preview', '프리뷰에서 장면 평가 미지원')
             elif route == 'Arnold UV':
                 route += ' · ' + str(osl_sources.resolution())
             lines.append(f'{node}   {route}' + ('  —  ' + reason[:140] if reason else ''))
         if osl_jit._LAST_DIAGNOSTIC and lines:
             lines.append('JIT · ' + osl_jit._LAST_DIAGNOSTIC[:200])
-        if osl_ipr.status():
-            lines.append('Arnold IPR · ' + osl_ipr.status())
         if not lines:
             lines.append(label('No active OSL shaders.', '현재 프리뷰에 활성 OSL 셰이더가 없습니다.'))
         cmds.scrollField('reaPencilOslStatus', edit=True, text='\n'.join(lines))
@@ -224,7 +221,6 @@ def _osl_controls(label):
     def reload_sources(*_):
         osl_runtime.reset()
         osl_jit.retry_failed()
-        osl_ipr.reload_sources()
         tv._invalidate_osl_nodes(osl_sources.status())
         refresh_status()
 
@@ -240,11 +236,6 @@ def _osl_controls(label):
     cmds.button(label=label('Refresh status', '실행 상태 확인'), command=refresh_status)
     cmds.button(label=label('Reload OSL', 'OSL 다시 읽기'), command=reload_sources)
     cmds.setParent('..')
-    cmds.button('reaPencilOslStopIpr', label=label('Stop automatic Arnold IPR and return to ReaPencil',
-                                                '자동 Arnold IPR 중지하고 레아펜슬로 복귀'),
-                command=osl_ipr.stop_for_preview,
-                annotation=label('Use Reload OSL to allow automatic switching again.',
-                                 '이 패널에서 자동 전환을 다시 사용하려면 OSL 다시 읽기를 누르세요.'))
     cmds.setParent('..')
     cmds.setParent('..')
     refresh_status()

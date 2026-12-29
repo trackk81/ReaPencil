@@ -1043,6 +1043,39 @@ def _watch_scene():
     _watchers_stale = False
 
 
+_TRS_ATTRS = frozenset(name + axis for name in ('translate', 'rotate', 'scale')
+                       for axis in ('', 'X', 'Y', 'Z'))
+
+
+def _simple_transform_id(plug, attr):
+    if attr not in _TRS_ATTRS:
+        return None
+    try:
+        obj = plug.node()
+        fn = om.MFnDagNode(obj)
+        if fn.typeName != 'transform' or fn.childCount() != 1 or fn.isInstanced(True):
+            return None
+        # A constraint, expression, rig driver or linked object can move
+        # unselected meshes. These retain the general geometry invalidation.
+        for output in fn.getConnections():
+            if not output.isSource:
+                continue
+            source = output.partialName(useLongNames=True).split('[')[0]
+            if source == 'message':
+                continue
+            # Isolate Select connects a transform to an object set. The
+            # membership plug does not propagate TRS edits to another rig.
+            if source == 'instObjGroups' and all(
+                    om.MFnDependencyNode(dst.node()).typeName == 'objectSet'
+                    and dst.partialName(useLongNames=True).startswith('dagSetMembers')
+                    for dst in output.connectedTo(False, True)):
+                continue
+            return None
+        return om.MObjectHandle(obj).hashCode()
+    except (RuntimeError, TypeError):
+        return None
+
+
 def _on_selected_attr_changed(message, *args):
     global _rig_drag_dirty
     if not (message & om.MNodeMessage.kAttributeSet):
@@ -1063,7 +1096,8 @@ def _on_selected_attr_changed(message, *args):
     _invalidate(ink_selected=args[0].node() if args else None,ink_attr=base_name if args else None)
     try:
         from . import toon_viewport
-        toon_viewport._invalidate_shadows()
+        transform_id = _simple_transform_id(args[0], base_name) if args else None
+        toon_viewport._invalidate_shadows(transform_id=transform_id)
     except Exception:
         pass
 

@@ -2073,21 +2073,20 @@ def proxy_scene_signature():
     return tuple(sig)
 
 
-def sync_proxies_to_cpp(lib):
+def sync_proxies_to_cpp(lib, *, signature=None):
     """Scan Maya scene for aiStandIn / gpuCache / mayaUsdProxyShape nodes, extract unique cached assets,
     and register them with C++ via rp_toon_rtx_proxy_* ABI. Returns number of active proxy nodes."""
     if lib is None or not hasattr(lib, "rp_toon_rtx_proxy_begin"):
         return 0
 
-    proxy_types = ("aiStandIn", "gpuCache", "mayaUsdProxyShape")
-    existing_types = set(cmds.allNodeTypes() or [])
-    active_types = [t for t in proxy_types if t in existing_types]
-    if not active_types:
-        lib.rp_toon_rtx_proxy_begin()
-        lib.rp_toon_rtx_proxy_end()
-        return 0
-
-    nodes = cmds.ls(type=active_types, long=True, allPaths=True) or []
+    # A membership refresh has just enumerated every DAG instance. Reuse
+    # that exact list, including multiple paths to the same shape.
+    if signature is not None:
+        nodes = [rec[0] for rec in signature if rec[1] != 'instancer']
+    else:
+        existing_types = set(cmds.allNodeTypes() or ())
+        active_types = [t for t in ("aiStandIn", "gpuCache", "mayaUsdProxyShape") if t in existing_types]
+        nodes = (cmds.ls(type=active_types, long=True, allPaths=True) or []) if active_types else []
     lib.rp_toon_rtx_proxy_begin()
     if not nodes:
         lib.rp_toon_rtx_proxy_end()
@@ -2096,6 +2095,10 @@ def sync_proxies_to_cpp(lib):
     cur_time = cmds.currentTime(q=True)
     uploaded_keys = set()
     registered_count = 0
+    # A town can contain hundreds of copies of one ASS file on a network
+    # share. Resolve and stat each distinct source only once in this pass.
+    # Start fresh next sync so re-exports are still detected.
+    resolved_sources = {}
 
     for node in nodes:
         ntype = cmds.nodeType(node)
@@ -2138,15 +2141,19 @@ def sync_proxies_to_cpp(lib):
             continue
 
         # Fast O(1) zero-copy reuse if C++ already holds this proxy asset (avoids keeping GBs in Python RAM!)
-        resolved_fast = _resolve_proxy_path(raw_path, frame_num=fnum, use_frame_ext=use_fext)
-        ext_fast = os.path.splitext(resolved_fast)[1].lower() if resolved_fast else ""
-        if resolved_fast and resolved_fast.lower().endswith(".ass.gz"):
-            ext_fast = ".ass"
-        try:
-            mtime_fast = os.stat(resolved_fast).st_mtime_ns if (resolved_fast and os.path.exists(resolved_fast)) else 0
-        except OSError:
-            mtime_fast = 0
-        fkey_fast = int(round(float(fnum))) if (fnum is not None and ext_fast in (".abc", ".usd", ".usda", ".usdc")) else 0
+        source = (raw_path, fnum, use_fext)
+        resolved = resolved_sources.get(source)
+        if resolved is None:
+            resolved_fast = _resolve_proxy_path(raw_path, frame_num=fnum, use_frame_ext=use_fext)
+            ext_fast = os.path.splitext(resolved_fast)[1].lower() if resolved_fast else ""
+            try:
+                mtime_fast = os.stat(resolved_fast).st_mtime_ns if resolved_fast else 0
+            except OSError:
+                mtime_fast = 0
+            fkey_fast = int(round(float(fnum))) if (fnum is not None and ext_fast in (".abc", ".usd", ".usda", ".usdc")) else 0
+            resolved = (resolved_fast, mtime_fast, fkey_fast)
+            resolved_sources[source] = resolved
+        resolved_fast, mtime_fast, fkey_fast = resolved
         ckey_fast = (resolved_fast, mtime_fast, fkey_fast, str(gpath or ""))
         meta_cached = _PROXY_ASSET_CACHE.get(ckey_fast)
         mesh_uv = False

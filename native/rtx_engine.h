@@ -548,7 +548,8 @@ public:
         const std::vector<RtxMaterial>& materials,
         const std::vector<RtxTextureUpload>& textures,
         const std::vector<RtxTriMatPatch>& triMatPatches,
-        const std::vector<RtxInstanceDesc>& liveInstances
+        const std::vector<RtxInstanceDesc>& liveInstances,
+        bool isolatedOnly = false
     );
     // Ultra-fast (~1-4ms) incremental Dynamic BLAS rebuild + optional Static NaN-retirement refit + Overlay + TLAS update
     // Handles static->dynamic promotion, topology edits (extrude/bevel/delete/edge-loop), and mesh add/remove
@@ -589,6 +590,9 @@ public:
     uint32_t overlayVertexCount() const;
     // Ultra-fast (~0.1ms) TLAS-only update when proxies move or MASH instancers animate (zero BLAS rebuild!)
     bool updateInstances(const std::vector<RtxInstanceDesc>& newInstances);
+    // A synchronous object-mode click, using only the current, completed TLAS.
+    // A nonnegative instance index refers to the CPU-side live instance list.
+    bool pickSurface(const float ray[24], uint32_t& packedMaterial, int& instance);
     bool uploadSkyEnv(int width, int height, const float* rgba32f);
     void uploadLightLinkMasks(const uint32_t* masks, uint32_t objCount);
     void uploadLightBlockers(const RtxLightBlocker* blockers, uint32_t count);

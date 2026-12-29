@@ -20,7 +20,7 @@ ASSET_ONLY_DLLS = {
 def prepare():
     stage=ROOT/'validation/github_public_source';stage.mkdir(parents=True,exist_ok=True)
     for name in (
-        'plug-ins/reaToon.py','scripts/revtoon_start.py','scripts/reatoon/plugin_migration.py',
+        'scripts/reatoon/osl_ipr.py','plug-ins/reaToon.py','scripts/revtoon_start.py','scripts/reatoon/plugin_migration.py',
         'plug-ins/2025/nvngx_dlss.dll','plug-ins/2025/nvngx_dlssd.dll','plug-ins/2025/nvngx_dlssg.dll',
         'native/viewport_fast.cpp','native/viewport_fast159.cpp','native/fast_edge_disk.h','native/fast_edge_smooth.h','native/fast_gpu159.h',
         'tools/build_fast136.ps1','tools/build_fast159.ps1',
@@ -59,6 +59,7 @@ def prepare():
         'tests/test_live_ink_compare.py',
         'tests/test_resident_strokes.py',
         'tests/maya_live_viewer.py',
+        'docs/release_1166.md', 'tests/test_interaction_1166.py',
         'docs/release_1165.md', 'native/osl_worker.cpp', 'tools/build_osl_worker.ps1', 'tests/test_osl_1165.py',
         'docs/release_1164.md','docs/release_1163.md', 'tests/maya_standard_file_alpha.py', 'tests/test_directional_angle.py','tests/test_vertex_pages.py','tests/native_vertex_pages.cpp','tests/vertex_pages_probe.hlsl',
         'tests/test_surface_eraser.py', 'tests/test_surface_motion.py',

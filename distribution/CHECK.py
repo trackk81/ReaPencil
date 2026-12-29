@@ -22,6 +22,9 @@ try:
     from reatoon import osl_vm, osl_runtime, osl_jit
     shader_dir = package / 'scripts/reatoon/shaders'
     assert (shader_dir / 'rtx_vertex_pages.hlsli').is_file()
+    assert (shader_dir / 'rtx_pick.dxil').read_bytes().startswith(b'DXBC')
+    assert (shader_dir.parent / 'preview_picking.py').is_file()
+    assert not (shader_dir.parent / 'osl_ipr.py').exists()
     assert (package / 'plug-ins/2025/ReaPencilOsl.exe').is_file()
     osl_check = report['checks']['osl'] = {'dxc': bool(osl_jit.find_dxc())}
     if osl_vm.find_oslc():

@@ -65,6 +65,7 @@ def install(modules_dir=None, install_dir=None):
         copied.append(relative.as_posix())
     # Retired pre-release & removed Fast Preview entry points: back up and remove transactionally.
     retired = [
+        'scripts/reatoon/osl_ipr.py',
         'plug-ins/reaToon.py',
         'scripts/revtoon_start.py',
         'scripts/reatoon/plugin_migration.py',
@@ -75,6 +76,9 @@ def install(modules_dir=None, install_dir=None):
     ]
     for old_fast in (destination / 'plug-ins').rglob('reaPencilFast*.mll') if (destination / 'plug-ins').is_dir() else ():
         retired.append(old_fast.relative_to(destination).as_posix())
+    retired.append('scripts/reatoon/osl_ipr.pyc')
+    cache = destination / 'scripts' / 'reatoon' / '__pycache__'
+    retired.extend(p.relative_to(destination).as_posix() for p in cache.glob('osl_ipr.*.pyc') if p.is_file())
     for name in retired:
         if (destination/name).is_file():payloads.append((destination/name,None))
     tree=ast.parse((ROOT/'scripts/reatoon/__init__.py').read_text(encoding='utf-8'))

@@ -67,6 +67,7 @@
 #include <maya/MHWGeometry.h>
 #include <maya/MIntArray.h>
 #include <maya/MItDag.h>
+#include <maya/MSelectionMask.h>
 #include <maya/MItDependencyGraph.h>
 #include <maya/MItDependencyNodes.h>
 #include <maya/MItMeshPolygon.h>
@@ -84,7 +85,6 @@
 #include <maya/MPlug.h>
 #include <maya/MPlugArray.h>
 #include <maya/MPoint.h>
-#include <maya/MPointArray.h>
 #include <maya/MRenderTargetManager.h>
 #include <maya/MSelectionList.h>
 #include <maya/MShaderManager.h>
@@ -319,11 +319,20 @@ struct ToonBucket {
 // Fast per-mesh / per-face-component lookup for single-pass & multi-shader Toon passes
 struct MeshMaterialLookup {
     MDagPath dagPath;
+    // The Maya path itself may no longer resolve on Undo. Remember the
+    // spelling used in the last assignment table while the shape is alive.
+    std::string assignedPath;
+    unsigned sceneOrder = ~0u;
     int fullBucket = -1; // >= 0 if entire mesh uses one toon bucket
     struct FaceRangeBucket {
         int bucketIdx = -1;
         MObject comp;
-        std::unordered_set<int> faces;
+        // Contiguous, sorted once per assignment. The pending and active
+        // tables can contain millions of faces, with frequent full-table copies.
+        std::vector<int> faces;
+        bool containsFace(int face) const {
+            return std::binary_search(faces.begin(), faces.end(), face);
+        }
     };
     std::vector<FaceRangeBucket> partialBuckets;
     std::unordered_map<unsigned, int> compCache; // MObjectHandle(shadingComponent).hashCode() -> bucketIdx
@@ -883,7 +892,12 @@ static std::vector<std::unique_ptr<ToonBucket>> gPendingBuckets;
 static std::vector<std::unique_ptr<ToonBucket>> gActiveBuckets;
 static std::unordered_map<unsigned long long, MeshMaterialLookup> gPendingMeshMap;
 static std::unordered_map<unsigned long long, MeshMaterialLookup> gActiveMeshMap;
-static MSelectionList gPendingToonObjects;
+static std::unordered_map<unsigned long long, unsigned> gMeshScanOrder;
+
+static bool earlierInScene(const MeshMaterialLookup& a, const MeshMaterialLookup& b) {
+    if (a.sceneOrder != b.sceneOrder) return a.sceneOrder < b.sceneOrder;
+    return a.assignedPath < b.assignedPath;
+}
 static MSelectionList gActiveToonObjects;
 static MSelectionList gActiveOpaqueToonObjects;
 static MSelectionList gActiveTransparentToonObjects;
@@ -980,7 +994,22 @@ extern "C" __declspec(dllexport) void rp_toon_wave_mode(unsigned mode) {
     gWaveMode = mode<=4 ? mode:0;
 }
 static unsigned gRtxUploadedRev = ~0u;
+struct RtxPanelSubset {
+    bool active = false;
+    uint64_t members = 0, state = 0;
+    unsigned bucketRev = ~0u, proxyRev = ~0u, geomGen = ~0u;
+    std::vector<unsigned long long> meshes;
+    std::vector<size_t> proxies;
+};
+static RtxPanelSubset gRtxPanelSubset;
+static uint64_t gIsoListsHash = 0;
+static unsigned gIsoListsRev = ~0u, gIsoListsGeneration = ~0u;
+static bool gIsoListsMultipass = false;
 static unsigned gRtxUploadedGeomGen = ~0u;
+// Track a consecutive group of TRS-only callbacks. Any intervening general
+// invalidation or selection change forces normal scene-wide validation.
+static unsigned gTrsBaseGeneration = ~0u, gTrsEndGeneration = ~0u;
+static unsigned gTrsNode = 0;
 static uint64_t gRtxUploadedVisHash = 0ull;
 static bool gRtxUploadedHasIso = false;
 static bool gRtxUploadedHasAnyMesh = false;
@@ -1255,6 +1284,9 @@ static unsigned gCachedInstFrame = ~0u;
 
 // Real-Time Proxy (aiStandIn / gpuCache / USD) & MASH Instancer (MFnInstancer) Hardware DXR 1.1 Instancing State
 struct RtxProxyAssetData {
+    // Follows the asset when proxy_reuse_asset transfers its CPU buffers.
+    // New/reloaded assets must go through a real BLAS upload.
+    int32_t residentMesh = -1;
     std::string key;
     reatoon_rtx::RtxGeometryGroup geom;
     std::vector<reatoon_rtx::RtxMaterial> materials;
@@ -1324,6 +1356,11 @@ static unsigned gRtxProxyRevision = 0;
 static unsigned gRtxUploadedProxyRev = ~0u;
 static uint64_t gRtxUploadedInstHash = 0ull;
 static std::vector<RtxLiveProxyBinding> gRtxLiveProxies;
+// Proxy / prototype materials have absolute indices baked into the GPU triangle
+// buffer. A partial bucket upload must preserve the original material suffix.
+static size_t gResidentBucketCount = 0;
+static std::vector<reatoon_rtx::RtxMaterial> gResidentExtraMaterials;
+static std::unordered_map<std::string, int> gResidentOverrideMaterials;
 static std::vector<RtxLiveInstancerBinding> gRtxLiveInstancers;
 // DG callbacks can run on worker threads. Never access bindings from a callback.
 static std::atomic<uint64_t> gInstanceInputRevision{1};
@@ -2647,6 +2684,10 @@ static unsigned gRtxLightLinkLastFrame = ~0u;
 static unsigned gRtxLightLinkLastRev = ~0u;
 static unsigned gRtxLightLinkLastGeomGen = ~0u;
 static uint32_t gRtxLightLinkLastObjCount = 0u;
+// Only the very next revision of a validated membership-only patch can
+// reuse object masks. Shader reassignment and custom sets need a full pass.
+static unsigned gMembershipRevision = ~0u;
+static std::vector<uint8_t> gKnownLightMasks;
 
 static uint32_t registerRtxLightLinkObj(const MDagPath& dp) {
     if (gRtxLightLinkObjPaths.empty()) {
@@ -2655,7 +2696,15 @@ static uint32_t registerRtxLightLinkObj(const MDagPath& dp) {
     if (!dp.isValid()) return 0u;
     std::string fp = dp.fullPathName().asChar();
     auto it = gRtxLightLinkPathToId.find(fp);
-    if (it != gRtxLightLinkPathToId.end()) return it->second;
+    if (it != gRtxLightLinkPathToId.end()) {
+        auto& prev = gRtxLightLinkObjPaths[it->second];
+        if (!prev.isValid() || !(prev == dp)) {
+            prev = dp;
+            if (it->second < gKnownLightMasks.size()) gKnownLightMasks[it->second] = 0;
+            gRtxLightLinkLastGeomGen = ~0u;
+        }
+        return it->second;
+    }
     if (gRtxLightLinkObjPaths.size() >= kMaxRtxLightLinkObjs) return 0u;
     uint32_t id = static_cast<uint32_t>(gRtxLightLinkObjPaths.size());
     gRtxLightLinkObjPaths.push_back(dp);
@@ -2667,6 +2716,7 @@ static void resetRtxLightLinkObjs() {
     gRtxLightLinkObjPaths.clear();
     gRtxLightLinkObjPaths.emplace_back(); // slot 0 = fallback
     gRtxLightLinkPathToId.clear();
+    gKnownLightMasks.clear();
     gRtxLightLinkLastObjCount = 0u;
     gRtxLightLinkLastFrame = ~0u;
     gRtxLightLinkHash = 0ull;
@@ -2677,7 +2727,7 @@ static uint64_t gRtxLightLinkLinkerHash = 0ull;
 
 // Fast O(1) check of Maya's lightLinker node(s) before invoking slow O(N_meshes * N_lights) MLightLinks:
 // 99% of scenes only have defaultLightSet -> defaultObjectSet and zero ignore entries.
-static bool checkMayaHasCustomLightLinking(uint64_t& outLinkerHash) {
+static bool checkMayaHasCustomLightLinking(uint64_t& outLinkerHash, bool& mayReuse, bool& linksAll) {
     uint64_t h = 1469598103934665603ULL;
     bool hasCustom = false;
     MStatus st;
@@ -2696,6 +2746,7 @@ static bool checkMayaHasCustomLightLinking(uint64_t& outLinkerHash) {
                 bool b1 = el.child(1).connectedTo(c1, true, false) && c1.length() > 0;
                 if (b0 && b1) {
                     hasCustom = true;
+                    mayReuse = false;
                     h ^= (static_cast<uint64_t>(i + 1u) * 0x9e3779b97f4a7c15ULL);
                     h *= 1099511628211ULL;
                 }
@@ -2715,9 +2766,17 @@ static bool checkMayaHasCustomLightLinking(uint64_t& outLinkerHash) {
                 MFnDependencyNode n1(c1[0].node());
                 MString s0 = n0.name();
                 MString s1 = n1.name();
-                if (!(s0 == "defaultLightSet" && s1 == "defaultObjectSet")) {
-                    hasCustom = true;
-                }
+                // Imported files sometimes have stale lightLinker connections
+                // to non-DAG metadata or a shading group in the light slot.
+                // Only DAG paths and object sets can affect existing masks.
+                auto requiresFullPass = [](const MObject& obj, const MString& name, const char* defaultSet) {
+                    if (name == defaultSet || obj.hasFn(MFn::kShadingEngine)) return false;
+                    return obj.hasFn(MFn::kDagNode) || obj.hasFn(MFn::kSet);
+                };
+                if (requiresFullPass(n0.object(), s0, "defaultLightSet") ||
+                    requiresFullPass(n1.object(), s1, "defaultObjectSet")) mayReuse = false;
+                if (s0 == "defaultLightSet" && s1 == "defaultObjectSet") linksAll = true;
+                else hasCustom = true;
                 const char* p0 = s0.asChar();
                 const char* p1 = s1.asChar();
                 for (; *p0; ++p0) { h ^= static_cast<unsigned char>(*p0); h *= 1099511628211ULL; }
@@ -2845,7 +2904,11 @@ static void updateRtxObjectTransforms() {
     gRtxEngine.uploadObjectTransforms(invBuf.data(), toBuf.data(), objCount);
 }
 
+static unsigned gLightMaskReuseCount = 0;
+static int gMaskCacheReason = 0;
 static void updateRtxLightLinkMasks() {
+    gLightMaskReuseCount = 0;
+    gMaskCacheReason = 0;
     const uint32_t objCount = static_cast<uint32_t>(std::min<size_t>(gRtxLightLinkObjPaths.size(), kMaxRtxLightLinkObjs));
     if (objCount <= 1u || gPbrLightCount <= 0) {
         if (gRtxLightLinkActiveObjCount != 0u) {
@@ -2860,7 +2923,8 @@ static void updateRtxLightLinkMasks() {
     uint64_t curLightsHash = static_cast<uint64_t>(gPbrLightCount) * 0x9e3779b97f4a7c15ULL;
     for (int li = 0; li < gPbrLightCount; ++li) {
         if (gPbrLights[li].dagPath.isValid()) {
-            const char* s = gPbrLights[li].dagPath.fullPathName().asChar();
+            const MString lightName = gPbrLights[li].dagPath.fullPathName();
+            const char* s = lightName.asUTF8();
             uint64_t h = 1469598103934665603ULL;
             for (; *s; ++s) { h ^= static_cast<unsigned char>(*s); h *= 1099511628211ULL; }
             curLightsHash ^= h + 0x9e3779b97f4a7c15ULL + (curLightsHash << 6) + (curLightsHash >> 2);
@@ -2875,8 +2939,22 @@ static void updateRtxLightLinkMasks() {
     if (!needCheck) return;
 
     uint64_t curLinkerHash = 0ull;
-    bool hasCustomLinks = checkMayaHasCustomLightLinking(curLinkerHash);
+    bool mayReuse = !gLiveCapture && gMembershipRevision == gBucketRevision &&
+        gRtxLightLinkLastRev + 1u == gBucketRevision && gRtxLightLinkLastObjCount > 0u &&
+        gRtxLightLinkLastObjCount <= objCount && curLightsHash == gRtxLightLinkLightsHash &&
+        gKnownLightMasks.size() == gRtxLightLinkLastObjCount &&
+        gRtxLightLinkMasks.size() == size_t(gRtxLightLinkLastObjCount) * kRtxLightLinkWordsPerObj;
+    gMaskCacheReason = mayReuse ? 1 : 2;
+    const bool wasValid = mayReuse;
+    bool linksAll = false;
+    bool hasCustomLinks = checkMayaHasCustomLightLinking(curLinkerHash, mayReuse, linksAll);
+    if (wasValid && !mayReuse) gMaskCacheReason = 3;
+    if (mayReuse && gRtxLightLinkLinkerHash != curLinkerHash) {
+        mayReuse = false;
+        gMaskCacheReason = 4;
+    }
     if (!hasCustomLinks) {
+        gKnownLightMasks.clear();
         gRtxLightLinkLightsHash = curLightsHash;
         gRtxLightLinkLastObjCount = objCount;
         gRtxLightLinkLastRev = gBucketRevision;
@@ -2905,12 +2983,6 @@ static void updateRtxLightLinkMasks() {
     gRtxLightLinkLastRev = gBucketRevision;
     gRtxLightLinkLastGeomGen = gSceneGeomGeneration;
     gRtxLightLinkLinkerHash = curLinkerHash;
-
-    MLightLinks ll;
-    if (!ll.parseLinks(MObject::kNullObj, false, nullptr, true, false)) {
-        gRtxLightLinkActiveObjCount = 0u;
-        return;
-    }
 
     std::unordered_map<std::string, int> lightPathToIdx;
     lightPathToIdx.reserve(static_cast<size_t>(gPbrLightCount) * 2u);
@@ -2971,7 +3043,17 @@ static void updateRtxLightLinkMasks() {
         }
     }
 
-    gRtxLightLinkMasks.assign(static_cast<size_t>(objCount) * kRtxLightLinkWordsPerObj, 0u);
+    if (!mayReuse || std::memcmp(gRtxLightLinkMasks.data(), defaultSlot0, sizeof(defaultSlot0)) != 0)
+        gKnownLightMasks.clear();
+    // The defaultLightSet -> defaultObjectSet link already covers every
+    // newly added shape if every active light is in the default set. An
+    // ignore, custom set or DAG connection always disqualifies this path.
+    const bool inheritAll = linksAll && gotDefaultSet && !gKnownLightMasks.empty() &&
+        gRtxLightLinkActiveObjCount == 0u && std::memcmp(defaultSlot0, fullMask, sizeof(fullMask)) == 0;
+    MLightLinks ll;
+    bool parsed = false;
+    gKnownLightMasks.resize(objCount, 0u);
+    gRtxLightLinkMasks.resize(static_cast<size_t>(objCount) * kRtxLightLinkWordsPerObj, 0u);
     std::memcpy(gRtxLightLinkMasks.data(), defaultSlot0, sizeof(defaultSlot0));
 
     bool anyCustom = false;
@@ -2984,11 +3066,35 @@ static void updateRtxLightLinkMasks() {
         uint32_t* dst = gRtxLightLinkMasks.data() + static_cast<size_t>(objId) * kRtxLightLinkWordsPerObj;
         const MDagPath& mp = gRtxLightLinkObjPaths[objId];
         if (!mp.isValid()) {
+            gKnownLightMasks[objId] = 0;
             std::memcpy(dst, defaultSlot0, sizeof(defaultSlot0));
             continue;
         }
+        if (gKnownLightMasks[objId]) {
+            ++gLightMaskReuseCount;
+            if (std::memcmp(dst, fullMask, sizeof(fullMask)) != 0) anyCustom = true;
+            continue;
+        }
+        if (inheritAll) {
+            std::memcpy(dst, fullMask, sizeof(fullMask));
+            gKnownLightMasks[objId] = 1;
+            continue;
+        }
+        // A deletion with no changed bindings needs no Maya link parsing.
+        if (!parsed) {
+            if (!ll.parseLinks(MObject::kNullObj, false, nullptr, true, false)) {
+                gKnownLightMasks.clear();
+                gRtxLightLinkActiveObjCount = 0u;
+                gRtxLightLinkLastRev = ~0u;
+                gRtxLightLinkHash = 0;
+                return;
+            }
+            parsed = true;
+        }
+        std::memset(dst, 0, sizeof(fullMask));
         linked.clear();
         if (ll.getLinkedLights(mp, MObject::kNullObj, linked)) {
+            gKnownLightMasks[objId] = 1;
             for (unsigned k = 0; k < linked.length(); ++k) {
                 auto it = lightPathToIdx.find(linked[k].fullPathName().asChar());
                 if (it != lightPathToIdx.end()) {
@@ -3010,7 +3116,7 @@ static void updateRtxLightLinkMasks() {
     }
 
     if (!anyCustom) {
-        gRtxLightLinkMasks.clear();
+        // Keep the all-on masks for the next append. No GPU buffer is bound.
         if (gRtxLightLinkActiveObjCount != 0u) {
             gRtxAsync.waitIdle();
             gRtxLightLinkActiveObjCount = 0u;
@@ -3057,6 +3163,7 @@ struct FrameProfileStats {
     double transPassMs = 0.0;
     double imgPlaneMs = 0.0;
     double rtxRenderMs = 0.0;
+    double linkMs = 0.0, oslUploadMs = 0.0, matrixMs = 0.0;
     double rtxGlMs = 0.0;
     double fullFgMs = 0.0;
     double selWireMs = 0.0;
@@ -4657,7 +4764,7 @@ static int lookupItemBucket(const MRenderItem* item) {
     if (fnComp.getElements(faces) && faces.length() > 0) {
         int sampleFace = faces[0];
         for (const auto& pb : entry.partialBuckets) {
-            if (pb.faces.count(sampleFace)) {
+            if (pb.containsFace(sampleFace)) {
                 foundBucket = pb.bucketIdx;
                 break;
             }
@@ -4665,7 +4772,7 @@ static int lookupItemBucket(const MRenderItem* item) {
         if (foundBucket < 0) {
             for (unsigned i = 1; i < faces.length() && foundBucket < 0; ++i) {
                 for (const auto& pb : entry.partialBuckets) {
-                    if (pb.faces.count(faces[i])) {
+                    if (pb.containsFace(faces[i])) {
                         foundBucket = pb.bucketIdx;
                         break;
                     }
@@ -5065,7 +5172,26 @@ static bool syncBucketsToGpu() {
         MPlug pl = fn.findPlug("castsShadows", true, &st);
         return (!st) || pl.asBool();
     };
-    gActiveMeshMap = gPendingMeshMap;
+    // One distinct DAG path per map key. Maya merge-on-insert scans
+    // the entire list and would make each bucket activation quadratic.
+    if (gMembershipRevision == gBucketRevision && gUploadedRevision + 1u == gBucketRevision) {
+        // The patch contract excludes changes to any surviving mesh. Retain
+        // cached ancestor plugs and mixed-face arrays for unchanged shapes.
+        for (auto it = gActiveMeshMap.begin(); it != gActiveMeshMap.end();) {
+            const auto replacement = gPendingMeshMap.find(it->first);
+            if (replacement == gPendingMeshMap.end() ||
+                !(it->second.dagPath == replacement->second.dagPath) ||
+                it->second.assignedPath != replacement->second.assignedPath)
+                it = gActiveMeshMap.erase(it);
+            else {
+                it->second.sceneOrder = replacement->second.sceneOrder;
+                ++it;
+            }
+        }
+        for (const auto& kv : gPendingMeshMap) gActiveMeshMap.try_emplace(kv.first, kv.second);
+    } else {
+        gActiveMeshMap = gPendingMeshMap;
+    }
     gActiveToonObjects.clear();
     for (const auto& kv : gActiveMeshMap) {
         const auto& entry = kv.second;
@@ -5074,25 +5200,25 @@ static bool syncBucketsToGpu() {
             const auto& bp = gActiveBuckets[entry.fullBucket]->params;
             bool isTrans = bp.isTransparent;
             bool isAiToon = (bp.toonMode != 2);
-            gActiveToonObjects.add(entry.dagPath, MObject::kNullObj, true);
+            gActiveToonObjects.add(entry.dagPath, MObject::kNullObj, false);
             if (isAiToon) {
-                gActiveAiToonAllObjects.add(entry.dagPath, MObject::kNullObj, true);
+                gActiveAiToonAllObjects.add(entry.dagPath, MObject::kNullObj, false);
             }
             if (isTrans) {
-                gActiveTransparentToonObjects.add(entry.dagPath, MObject::kNullObj, true);
+                gActiveTransparentToonObjects.add(entry.dagPath, MObject::kNullObj, false);
                 gHasTransparentToon = true;
                 if (isAiToon) {
-                    gActiveAiToonTransparentObjects.add(entry.dagPath, MObject::kNullObj, true);
+                    gActiveAiToonTransparentObjects.add(entry.dagPath, MObject::kNullObj, false);
                     gHasAiToonTransparent = true;
                 }
             } else {
-                gActiveOpaqueToonObjects.add(entry.dagPath, MObject::kNullObj, true);
+                gActiveOpaqueToonObjects.add(entry.dagPath, MObject::kNullObj, false);
                 if (isAiToon) {
-                    gActiveAiToonOpaqueObjects.add(entry.dagPath, MObject::kNullObj, true);
+                    gActiveAiToonOpaqueObjects.add(entry.dagPath, MObject::kNullObj, false);
                     gHasAiToonOpaque = true;
                 }
                 if (castsShadowMesh(entry.dagPath)) {
-                    gShadowCasterObjects.add(entry.dagPath, MObject::kNullObj, true);
+                    gShadowCasterObjects.add(entry.dagPath, MObject::kNullObj, false);
                 }
                 gHasOpaqueToon = true;
             }
@@ -5117,7 +5243,7 @@ static bool syncBucketsToGpu() {
                 gHasMultiShaderOpaque = true;
                 if (anyAiOpaque) gHasAiToonMultiOpaque = true;
                 if (castsShadowMesh(entry.dagPath)) {
-                    gShadowCasterObjects.add(entry.dagPath, MObject::kNullObj, true);
+                    gShadowCasterObjects.add(entry.dagPath, MObject::kNullObj, false);
                 }
             }
             if (anyTrans) {
@@ -12088,6 +12214,9 @@ static void buildRtxMaterialsAndTextures(
 }
 
 static void appendLiveMeshLightMaterials(std::vector<reatoon_rtx::RtxMaterial>& mats) {
+    if (!gLiveCapture && mats.size() == gResidentBucketCount) {
+        mats.insert(mats.end(), gResidentExtraMaterials.begin(), gResidentExtraMaterials.end());
+    }
     for (const auto& lml : gRtxLiveMeshLights) {
         if (lml.matIdx < 0) continue;
         if (static_cast<size_t>(lml.matIdx) >= mats.size()) {
@@ -12139,6 +12268,29 @@ static int fullViewportFgMultiplierLimit() {
     }
     if (gRtxUpscaler == 0u && gRtxEngine.isDlssFgAvailable()) return gRtxEngine.dlssFgMaxMultiplier();
     return 1;
+}
+
+static bool residentProxyBinding(const RtxProxyNodeRecord& pn, bool pv, bool cs, RtxLiveProxyBinding& binding) {
+    auto asset = gRtxActiveProxyAssets.find(pn.assetKey);
+    if (asset == gRtxActiveProxyAssets.end() || asset->second.residentMesh < 0) {
+        return false;
+    }
+    binding.dagPath = pn.dagPath;
+    binding.instMeshIdx = static_cast<uint32_t>(asset->second.residentMesh);
+    binding.instanceMask = static_cast<uint8_t>(4u | (pv ? 1u : 0u) | (cs ? 2u : 0u));
+    if (pn.forceOverrideShader && !pn.overrideSgName.empty()) {
+        for (size_t i = 0; i < gActiveBuckets.size(); ++i) {
+            if (gActiveBuckets[i] && gActiveBuckets[i]->name == pn.overrideSgName) {
+                binding.overrideMatIdx = static_cast<int32_t>(i); break;
+            }
+        }
+        if (binding.overrideMatIdx < 0) {
+            auto ov = gResidentOverrideMaterials.find(pn.overrideSgName);
+            if (ov == gResidentOverrideMaterials.end()) { return false; }
+            binding.overrideMatIdx = ov->second;
+        }
+    }
+    return true;
 }
 
 static bool syncRtxSceneFromMaya(
@@ -12277,6 +12429,123 @@ static bool syncRtxSceneFromMaya(
         return (mode & 3) | (lvl << 2);
     };
 
+    // A panel filter must not retire the entire static world or replace proxy
+    // BLASes. Use the overlay range for the temporary meshes. The regular
+    // incremental path restores the previous overlay (including edits) on exit.
+    auto& subset = gRtxPanelSubset;
+    auto syncSubset = [&]() -> bool {
+        if (!hasIsoFilter || gLiveCapture || !gRtxUploadedHasAnyMesh || !gRtxHasBaseLayout ||
+            gRtxUploadedHasIso || gHasNonToonObjects || gCachedHasInstancers ||
+            !gRtxLiveInstancers.empty() || !gRtxLiveMeshLights.empty() ||
+            (!gResidentExtraMaterials.empty() && gActiveBuckets.size() != gResidentBucketCount)) return false;
+        for (int li = 0; li < gPbrLightCount; ++li) if (gPbrLights[li].type == 4) return false;
+        const auto members = computeIsoKeyHash(true, isoKeys);
+        const bool changed = !subset.active || members != subset.members ||
+            subset.bucketRev != gBucketRevision || subset.proxyRev != gRtxProxyRevision ||
+            subset.geomGen != gSceneGeomGeneration;
+        if (changed) {
+            subset.meshes.clear();
+            subset.proxies.clear();
+            for (const auto& kv : gActiveMeshMap) {
+                const auto& dp = kv.second.dagPath;
+                if (dp.isValid() && isPathInIsoKeys(dp, isoKeys) && !isLegacyMeshLightPath(dp)) {
+                    subset.meshes.push_back(kv.first);
+                }
+            }
+            std::sort(subset.meshes.begin(), subset.meshes.end(), [](auto a, auto b) {
+                return earlierInScene(gActiveMeshMap.at(a), gActiveMeshMap.at(b));
+            });
+            for (size_t n = 0; n < gRtxActiveProxyNodes.size(); ++n) {
+                const auto& dp = gRtxActiveProxyNodes[n].dagPath;
+                if (dp.isValid() && isPathInIsoKeys(dp, isoKeys)) subset.proxies.push_back(n);
+            }
+        }
+        auto signature = rtxHashMix64(members, gMaterialRevision);
+        const double time = MAnimControl::currentTime().value();
+        uint64_t timeBits;
+        std::memcpy(&timeBits, &time, sizeof(timeBits));
+        signature = rtxHashMix64(signature, timeBits);
+        std::vector<std::pair<const MeshMaterialLookup*, unsigned>> meshes;
+        for (auto key : subset.meshes) {
+            auto it = gActiveMeshMap.find(key);
+            if (it == gActiveMeshMap.end()) return false;
+            auto& entry = it->second;
+            if (!entry.dagPath.isValid()) return false;
+            bool v, pv, cs;
+            readVisFlags(entry.dagPath, v, pv, cs);
+            if (!v || (!pv && !cs)) continue;
+            const unsigned mask = (pv ? 1u : 0u) | (cs ? 2u : 0u);
+            uint32_t np, nf;
+            signature = rtxHashMix64(signature, key);
+            signature = rtxHashMix64(signature, computeMeshPoseHash(entry.dagPath, np, nf));
+            signature = rtxHashMix64(signature, mask);
+            meshes.emplace_back(&entry, mask);
+        }
+        std::vector<reatoon_rtx::RtxInstanceDesc> instances;
+        for (auto n : subset.proxies) {
+            if (n >= gRtxActiveProxyNodes.size()) return false;
+            const auto& pn = gRtxActiveProxyNodes[n];
+            if (!pn.dagPath.isValid()) return false;
+            bool v, pv, cs;
+            readVisFlags(pn.dagPath, v, pv, cs);
+            if (!v || (!pv && !cs)) continue;
+            RtxLiveProxyBinding b;
+            if (!residentProxyBinding(pn, pv, cs, b)) return false;
+            reatoon_rtx::RtxInstanceDesc d = {};
+            d.meshIdx = b.instMeshIdx;
+            d.instanceMask = b.instanceMask;
+            d.overrideMatIdx = b.overrideMatIdx;
+            MStatus st;
+            auto matrix = pn.dagPath.inclusiveMatrix(&st);
+            if (!st) return false;
+            mayaMatrixToDxr3x4(matrix, d.transform);
+            signature = hashDxr3x4(rtxHashMix64(signature, pn.dagKey ^ d.instanceMask), d.transform);
+            instances.push_back(d);
+        }
+        gRtxDeformedThisFrame = false;
+        gRtxMatChangedThisFrame = false;
+        if (!changed && subset.state == signature && !gRtxPendingMatUpload) return true;
+        gRtxAsync.waitIdle();
+        gRtxAsync.discardCompleted();
+        reatoon_rtx::RtxGeometryGroup both, shadow, primary;
+        std::vector<reatoon_rtx::RtxMaterial> mats;
+        std::vector<reatoon_rtx::RtxTextureUpload> texs;
+        buildRtxMaterialsAndTextures(mats, texs);
+        appendLiveMeshLightMaterials(mats);
+        for (const auto& item : meshes) {
+            const auto& entry = *item.first;
+            auto& group = item.second == 3u ? both : item.second == 2u ? shadow : primary;
+            if (!extractMeshToRtxGroup(entry.dagPath, entry.fullBucket,
+                    entry.partialBuckets.empty() ? nullptr : &entry.partialBuckets,
+                    mats, group, nullptr, nullptr, registerRtxLightLinkObj(entry.dagPath))) return false;
+        }
+        if (!gRtxEngine.updateOverlay(both, shadow, primary, mats, texs, {}, instances, true)) return false;
+        subset.active = true;
+        subset.members = members;
+        subset.bucketRev = gBucketRevision;
+        subset.proxyRev = gRtxProxyRevision;
+        subset.geomGen = gSceneGeomGeneration;
+        subset.state = signature;
+        gRtxPendingMatUpload = false;
+        gRtxGlValid = false;
+        gRtxDeformedThisFrame = true;
+        gRtxPerfLog = "ISOLATE meshes=" + std::to_string(meshes.size()) +
+                      " proxies=" + std::to_string(instances.size());
+        return true;
+    };
+    if (syncSubset()) {
+        gFrameProf.rtxSyncMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tStart).count();
+        return true;
+    }
+    if (subset.active) {
+        gRtxAsync.waitIdle();
+        gRtxAsync.discardCompleted();
+        gRtxGlValid = false;
+        subset.active = false;
+        // Force a single overlay reconciliation before any clean-frame shortcut.
+        gRtxUploadedRev = ~0u;
+    }
+
     auto tVisStart = std::chrono::steady_clock::now();
     const double curTimeNow = MAnimControl::currentTime().value();
     const bool playingNow = isPlaybackActive();
@@ -12298,6 +12567,9 @@ static bool syncRtxSceneFromMaya(
     uint64_t curSelHash = 0ull;
     uint64_t curSelTransformHash = 0ull;
     bool selHasLargeGroup = false;
+    bool singleLeafEdit = false;
+    bool selectedProxy = false;
+    std::unordered_set<unsigned long long> selectedMeshKeys;
     {
         MSelectionList selFast;
         if (MGlobal::getActiveSelectionList(selFast) && selFast.length() > 0) {
@@ -12339,12 +12611,30 @@ static bool syncRtxSceneFromMaya(
                             }
                         }
                     }
+                    selectedMeshKeys.insert(dagPathKey(dp));
                     ++checkedMeshes;
                 }
             };
             for (unsigned si = 0; si < lim; ++si) {
                 MDagPath sp;
                 if (!selFast.getDagPath(si, sp) || !sp.isValid()) continue;
+                // Stand-ins derive from locator. Test their actual shape before
+                // excluding ordinary helpers. Avoid a subtree iterator per leaf.
+                MDagPath leaf = sp;
+                const bool tr = sp.node().hasFn(MFn::kTransform);
+                bool simple = !tr;
+                if (tr && sp.childCount() == 1u) {
+                    simple = leaf.push(sp.child(0)) == MS::kSuccess;
+                }
+                if (simple && (leaf.node().hasFn(MFn::kMesh) || gRtxProxyNodeByDagKey.count(dagPathKey(leaf)))) {
+                    if (!curSelHash) curSelHash = 0x517cc1b727220a95ULL;
+                    curSelHash = hashMix(curSelHash, dagPathKey(sp));
+                    singleLeafEdit = selFast.length() == 1u && tr && !sp.isInstanced() && !leaf.isInstanced() &&
+                        MObjectHandle(sp.node()).hashCode() == gTrsNode;
+                    selectedProxy |= !leaf.node().hasFn(MFn::kMesh);
+                    hashSelectedDag(leaf);
+                    continue;
+                }
                 // Ignore pure camera/light/locator/curve selections on stationary frames
                 if (sp.node().hasFn(MFn::kCamera) || sp.node().hasFn(MFn::kLight) ||
                     sp.node().hasFn(MFn::kLocator) || sp.node().hasFn(MFn::kNurbsCurve)) {
@@ -12381,6 +12671,11 @@ static bool syncRtxSceneFromMaya(
         }
     }
     const bool selSetChanged = (curSelHash != gLastRtxSyncSelHash);
+    const bool localTrs = singleLeafEdit && !selSetChanged && !playingNow && !timeChangedNow &&
+        gTrsBaseGeneration == gRtxUploadedGeomGen && gTrsEndGeneration == gSceneGeomGeneration &&
+        gRtxUploadedGeomGen != gSceneGeomGeneration && gRtxUploadedHasAnyMesh &&
+        gRtxUploadedRev == gBucketRevision && gRtxUploadedProxyRev == gRtxProxyRevision &&
+        gRtxUploadedMatRev == gMaterialRevision && !gRtxPendingMatUpload && !hasIsoFilter && !gRtxUploadedHasIso;
     if (selSetChanged) {
         gSelJustChangedThisFrame = true;
         gLastSelChangeTime = std::chrono::steady_clock::now();
@@ -12404,8 +12699,19 @@ static bool syncRtxSceneFromMaya(
     // which case the selected-transform hash alone cannot detect it.
     bool smoothChanged = false;
     if (gRtxSmoothMeshEnabled && (selSetChanged || !selUnmoved) && !playingNow) {
-        for (const auto& kv : gActiveMeshMap) {
-            const auto& ent = kv.second;
+        if (selHasLargeGroup) {
+            for (const auto& kv : gActiveMeshMap) {
+                const auto& ent = kv.second;
+                if (ent.visPlugsCached && ent.cachedVis && readSmoothSigFast(ent) != ent.lastSmoothSig) {
+                    smoothChanged = true;
+                    break;
+                }
+            }
+        }
+        for (auto key : selectedMeshKeys) {
+            auto found = gActiveMeshMap.find(key);
+            if (found == gActiveMeshMap.end()) continue;
+            const auto& ent = found->second;
             if (ent.visPlugsCached && ent.cachedVis && readSmoothSigFast(ent) != ent.lastSmoothSig) {
                 smoothChanged = true;
                 break;
@@ -12480,7 +12786,8 @@ static bool syncRtxSceneFromMaya(
         }
     }
 
-    const bool fastMotionVisThrottle = cleanThrottleEligible && gInInteractionThisFrame && !timeChangedNow && ((gFrameCounter & 7u) != 0u);
+    const bool fastMotionVisThrottle = localTrs ||
+        (cleanThrottleEligible && gInInteractionThisFrame && !timeChangedNow && ((gFrameCounter & 7u) != 0u));
     const bool timelineVisSliceMode =
         gRtxUploadedHasAnyMesh &&
         (gRtxUploadedRev == gBucketRevision) &&
@@ -12502,6 +12809,7 @@ static bool syncRtxSceneFromMaya(
         }
     }
 
+    uint64_t scannedProxyHash = 0x3c6ef372fe94f82bULL;
     uint64_t visHash = gRtxUploadedVisHash;
     if (!fastMotionVisThrottle || forceExactVisHash) {
         visHash = computeIsoKeyHash(hasIsoFilter, isoKeys);
@@ -12524,9 +12832,10 @@ static bool syncRtxSceneFromMaya(
                 pv = ent.cachedPv;
                 cs = ent.cachedCs;
             } else {
+                const bool knownVisible = ent.visPlugsCached && ent.cachedVis;
                 readVisFlagsCached(ent, v, pv, cs);
                 sm = v ? readSmoothSigFast(ent) : 0;
-                if (sm != ent.lastSmoothSig) gRtxRefreshPickGeometry = true;
+                if (knownVisible && v && sm != ent.lastSmoothSig) gRtxRefreshPickGeometry = true;
                 ent.lastSmoothSig = sm;
             }
             // Already-bound dynamic & rigid-instanced meshes handle animated visibility toggles in-place via 0.02ms
@@ -12557,7 +12866,9 @@ static bool syncRtxSceneFromMaya(
             bool v = false, pv = false, cs = false;
             readVisFlags(pn.dagPath, v, pv, cs);
             uint64_t bits = (v ? 1ULL : 0ULL) | (pv ? 2ULL : 0ULL) | (cs ? 4ULL : 0ULL);
-            visHash = hashMix(visHash, (pn.dagKey * 1099511628211ULL) ^ ((bits + 16ULL) * 0xbf58476d1ce4e5b9ULL));
+            const auto token = (pn.dagKey * 1099511628211ULL) ^ ((bits + 16ULL) * 0xbf58476d1ce4e5b9ULL);
+            visHash = hashMix(visHash, token);
+            scannedProxyHash = hashMix(scannedProxyHash, token);
         }
         if (gCachedHasInstancers || !gRtxLiveInstancers.empty()) {
             MStatus ist;
@@ -12609,6 +12920,36 @@ static bool syncRtxSceneFromMaya(
         curMeshLightSig *= 1099511628211ULL;
     }
 
+    // Duplicate, remove, or undo a stand-in without re-exporting its asset.
+    // Only commit the new table after every visible index and override checks out.
+    bool reboundProxies = false;
+    if (!gLiveCapture && !hasIsoFilter && !gRtxUploadedHasIso && gRtxHasBaseLayout &&
+        gRtxUploadedHasAnyMesh && gRtxUploadedProxyRev != gRtxProxyRevision &&
+        !gCachedHasInstancers && gRtxLiveInstancers.empty() &&
+        gActiveBuckets.size() == gResidentBucketCount &&
+        gRtxUploadedMatRev == gMaterialRevision && gRtxUploadedMeshLightSig == curMeshLightSig) {
+        std::vector<RtxLiveProxyBinding> next;
+        next.reserve(gRtxActiveProxyNodes.size());
+        bool complete = true;
+        for (const auto& pn : gRtxActiveProxyNodes) {
+            if (!pn.dagPath.isValid()) { complete = false; break; }
+            bool v, pv, cs;
+            readVisFlags(pn.dagPath, v, pv, cs);
+            if (!v || (!pv && !cs)) continue;
+            RtxLiveProxyBinding binding;
+            if (!residentProxyBinding(pn, pv, cs, binding)) { complete = false; break; }
+            next.push_back(std::move(binding));
+        }
+        if (complete) {
+            // hashMix is XOR. Replace just the proxy terms, leaving unrelated
+            // display-layer, mesh, smoothing and material changes detectable.
+            gRtxUploadedVisHash ^= gRtxBaseProxyInstHash ^ scannedProxyHash;
+            gRtxBaseProxyInstHash = scannedProxyHash;
+            gRtxUploadedProxyRev = gRtxProxyRevision;
+            gRtxLiveProxies.swap(next);
+            reboundProxies = true;
+        }
+    }
     bool fullRebuildNeeded = (gRtxUploadedRev != gBucketRevision)
                           || (gRtxUploadedVisHash != visHash)
                           || (gRtxUploadedProxyRev != gRtxProxyRevision)
@@ -12654,7 +12995,9 @@ static bool syncRtxSceneFromMaya(
     std::unordered_set<unsigned long long> selectedStaticKeys;
     {
         MSelectionList curSel;
-        if (MGlobal::getActiveSelectionList(curSel) && curSel.length() > 0) {
+        if (localTrs || (!selHasLargeGroup && (!selectedMeshKeys.empty() || selectedProxy))) {
+            selectedStaticKeys = selectedMeshKeys;
+        } else if (MGlobal::getActiveSelectionList(curSel) && curSel.length() > 0) {
             for (unsigned si = 0; si < curSel.length() && selectedStaticKeys.size() < 512u; ++si) {
                 MDagPath sp;
                 if (!curSel.getDagPath(si, sp) || !sp.isValid()) continue;
@@ -12696,11 +13039,12 @@ static bool syncRtxSceneFromMaya(
     // - Edited static meshes promote to gRtxOverlayDynKeys so existing rigged characters' dynBlas is NEVER rebuilt!
     // - Unselected static meshes: rotating quick-hash slice (1/4th on throttled frames) + 1/16th full-hash slice
     auto tStaticStart = std::chrono::steady_clock::now();
-    if (!fullRebuildNeeded && gRtxUploadedHasAnyMesh && !gRtxStaticPoseHashes.empty()) {
+    if (!fullRebuildNeeded && gRtxUploadedHasAnyMesh && !gRtxStaticPoseHashes.empty() && !(localTrs && selectedProxy)) {
         bool promotedStatic = false;
         unsigned sliceIdx = 0u;
         const bool steadyPlayback = playingNow || (timeChangedNow && selectedStaticKeys.empty() && (gRtxConsecDeformFrames >= 1u));
-        const bool orbitOnlyCheckSel = !playingNow && !timeChangedNow && !selectedStaticKeys.empty() && (gSceneGeomGeneration == gRtxUploadedGeomGen);
+        const bool orbitOnlyCheckSel = localTrs || (!playingNow && !timeChangedNow && !selectedStaticKeys.empty() &&
+            (gSceneGeomGeneration == gRtxUploadedGeomGen));
         const unsigned frameMod64 = gFrameCounter & 63u;
         const unsigned frameMod16 = gFrameCounter & 15u;
         const unsigned frameMod4 = gFrameCounter & 3u;
@@ -12849,9 +13193,9 @@ static bool syncRtxSceneFromMaya(
         if (dynRes < 0 || ovRes < 0) {
             fullRebuildNeeded = true;
         } else {
-            const bool hasInstances = !gRtxLiveProxies.empty() || !gRtxLiveInstancers.empty() ||
+            const bool hasInstances = reboundProxies || !gRtxLiveProxies.empty() || !gRtxLiveInstancers.empty() ||
                 !gRtxLiveRigidMeshes.empty() || !gRtxLiveMeshLights.empty();
-            const bool readInstances = hasInstances && !(
+            const bool readInstances = reboundProxies || hasInstances && !(
                 gRtxLiveProxies.empty() && gRtxLiveRigidMeshes.empty() &&
                 gRtxLiveMeshLights.empty() && allLiveInstancersConfirmedStatic());
             std::vector<reatoon_rtx::RtxInstanceDesc> liveInsts;
@@ -12916,7 +13260,7 @@ static bool syncRtxSceneFromMaya(
                 if (readInstances) {
                     if (unknownProto) {
                         fullRebuildNeeded = true;
-                    } else if (instHash != gRtxUploadedInstHash) {
+                    } else if (reboundProxies || instHash != gRtxUploadedInstHash) {
                         gRtxAsync.waitIdle();
                         if (gRtxEngine.updateInstances(liveInsts)) {
                             gRtxUploadedInstHash = instHash;
@@ -13069,6 +13413,7 @@ static bool syncRtxSceneFromMaya(
     //                 or deleting/hiding a static mesh — ZERO Base Static BLAS rebuild!
     if (gRtxUploadedHasAnyMesh && gRtxHasBaseLayout && !gRtxBaseStaticMeshes.empty()
         && gRtxUploadedProxyRev == gRtxProxyRevision
+        && (gResidentExtraMaterials.empty() || gActiveBuckets.size() == gResidentBucketCount)
         && gRtxUploadedMeshLightSig == curMeshLightSig
         && !(gRtxUploadedHasIso && !hasIsoFilter)) {
         const unsigned curNonToonCount = gHasNonToonObjects ? gNonToonObjects.length() : 0u;
@@ -13282,6 +13627,22 @@ static bool syncRtxSceneFromMaya(
                 }
             }
 
+            // A duplicate is generally moved immediately. Give newly selected
+            // meshes a refittable overlay so every drag event updates vertices
+            // instead of repeating a whole-scene membership comparison.
+            if (gRtxUploadedRev != gBucketRevision && !hasIsoFilter) {
+                for (auto it = gRtxOverlayDynKeys.begin(); it != gRtxOverlayDynKeys.end();) {
+                    if (gActiveMeshMap.count(*it)) { ++it; continue; }
+                    gRtxDynGeomCache.erase(*it);
+                    it = gRtxOverlayDynKeys.erase(it);
+                }
+                for (auto key : selectedStaticKeys) {
+                    if (gActiveMeshMap.count(key) && !gRtxBaseStaticMeshes.count(key) &&
+                        !gRtxBaseDynKeys.count(key) && !gRtxRigidAnimKeys.count(key) &&
+                        !gRtxDynamicMeshKeys.count(key) && !gRtxOverlayPoseHashes.count(key))
+                        gRtxOverlayDynKeys.insert(key);
+                }
+            }
             // FAST PATH 1A: Pure Overlay + triMat patch (no static retirement, no dynamic BLAS rebuild, no overlay-dyn bindings)
             if (!needDynRebuild && retiredStaticKeys.empty() && gRtxOverlayDynKeys.empty()) {
                 reatoon_rtx::RtxGeometryGroup ovBoth, ovShadow, ovPrimary;
@@ -13743,17 +14104,21 @@ static bool syncRtxSceneFromMaya(
     std::unordered_set<unsigned long long> visited;
     size_t visibleArnoldMeshes = 0;
     const MMatrix kIdentityMtx;
-    // SG membership changes reorder the hash table. In Live, order object IDs
-    // and animated streams by stable DAG keys so cached frames remain usable.
+    // Hash-table iteration varies across sessions and changes when an object
+    // is copied. Preserve Maya's scene traversal order for equal-depth hits.
+    // Live caches keep the existing ID order for animated streams.
     std::vector<decltype(gActiveMeshMap)::const_iterator> ordered;
-    if(gLiveCapture){
-        ordered.reserve(gActiveMeshMap.size());
-        for(auto i=gActiveMeshMap.cbegin();i!=gActiveMeshMap.cend();++i)ordered.push_back(i);
-        std::sort(ordered.begin(),ordered.end(),[](auto a,auto b){return a->first<b->first;});
+    ordered.reserve(gActiveMeshMap.size());
+    for (auto it = gActiveMeshMap.cbegin(); it != gActiveMeshMap.cend(); ++it) ordered.push_back(it);
+    if (gLiveCapture) {
+        std::sort(ordered.begin(), ordered.end(), [](auto a, auto b) { return a->first < b->first; });
+    } else {
+        std::sort(ordered.begin(), ordered.end(), [](auto a, auto b) {
+            return earlierInScene(a->second, b->second);
+        });
     }
-    auto original=gActiveMeshMap.cbegin();
-    for(size_t mi=0;mi<gActiveMeshMap.size();++mi){
-        const auto& kv=*(gLiveCapture?ordered[mi]:original++);
+    for (const auto& it : ordered) {
+        const auto& kv = *it;
         const auto& entry = kv.second;
         if (hasIsoFilter && !isPathInIsoKeys(entry.dagPath, isoKeys)) continue;
         if (isLegacyMeshLightPath(entry.dagPath)) continue;
@@ -13837,14 +14202,12 @@ static bool syncRtxSceneFromMaya(
                     const size_t off = grp->opaqueIndices.size();
                     grp->opaqueIndices.resize(off + c.opaqueIndices.size());
                     for (size_t ii = 0; ii < c.opaqueIndices.size(); ++ii) grp->opaqueIndices[off + ii] = vBase + c.opaqueIndices[ii];
-                    grp->opaqueTriMats.reserve(grp->opaqueTriMats.size() + c.opaqueTriMats.size());
                     for (uint32_t lm : c.opaqueTriMats) grp->opaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                 }
                 if (!c.nonOpaqueIndices.empty()) {
                     const size_t off = grp->nonOpaqueIndices.size();
                     grp->nonOpaqueIndices.resize(off + c.nonOpaqueIndices.size());
                     for (size_t ii = 0; ii < c.nonOpaqueIndices.size(); ++ii) grp->nonOpaqueIndices[off + ii] = vBase + c.nonOpaqueIndices[ii];
-                    grp->nonOpaqueTriMats.reserve(grp->nonOpaqueTriMats.size() + c.nonOpaqueTriMats.size());
                     for (uint32_t lm : c.nonOpaqueTriMats) grp->nonOpaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                 }
                 outBind.key = kv.first;
@@ -13946,7 +14309,6 @@ static bool syncRtxSceneFromMaya(
                     for (size_t ii = 0; ii < c.opaqueIndices.size(); ++ii) {
                         grp->opaqueIndices[dstOff + ii] = vBase + c.opaqueIndices[ii];
                     }
-                    grp->opaqueTriMats.reserve(grp->opaqueTriMats.size() + c.opaqueTriMats.size());
                     for (uint32_t lm : c.opaqueTriMats) grp->opaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                 }
                 if (!c.nonOpaqueIndices.empty()) {
@@ -13955,7 +14317,6 @@ static bool syncRtxSceneFromMaya(
                     for (size_t ii = 0; ii < c.nonOpaqueIndices.size(); ++ii) {
                         grp->nonOpaqueIndices[dstOff + ii] = vBase + c.nonOpaqueIndices[ii];
                     }
-                    grp->nonOpaqueTriMats.reserve(grp->nonOpaqueTriMats.size() + c.nonOpaqueTriMats.size());
                     for (uint32_t lm : c.nonOpaqueTriMats) grp->nonOpaqueTriMats.push_back(objHi | (lm & 0xFFFFu));
                 }
                 RtxBaseStaticRecord rec;
@@ -14220,6 +14581,9 @@ static bool syncRtxSceneFromMaya(
     // 5. Hardware DXR 1.1 Instanced Proxies (aiStandIn / gpuCache / mayaUsdProxyShape) + MASH Instancers (MFn::kInstancer)!
     gRtxLiveProxies.clear();
     clearLiveInstancers();
+    if (!gLiveCapture) {
+        for (auto& item : gRtxActiveProxyAssets) item.second.residentMesh = -1;
+    }
     std::unordered_map<std::string, uint32_t> proxyAssetToInstMesh;
     std::unordered_map<std::string, int> bucketNameToMatIdx;
     for (size_t i = 0; i < gActiveBuckets.size(); ++i) {
@@ -14725,6 +15089,13 @@ static bool syncRtxSceneFromMaya(
     gRtxBaseNonToonCount = gHasNonToonObjects ? gNonToonObjects.length() : 0u;
     gRtxBaseNonToonHash = curNonToonHash;
     gRtxBaseProxyInstHash = curProxyInstHash;
+    for (const auto& item : proxyAssetToInstMesh) {
+        auto it = gRtxActiveProxyAssets.find(item.first);
+        if (it != gRtxActiveProxyAssets.end()) it->second.residentMesh = static_cast<int32_t>(item.second);
+    }
+    gResidentBucketCount = std::min(gActiveBuckets.size(), upload.materials.size());
+    gResidentExtraMaterials.assign(upload.materials.begin() + gResidentBucketCount, upload.materials.end());
+    gResidentOverrideMaterials = std::move(proxyMayaOverrideMatCache);
     gRtxHasBaseLayout = true;
     refreshRtxBoundDynFlags();
     gRtxUploadedHasAnyMesh = true;
@@ -15075,9 +15446,18 @@ public:
             fp.volFogGroundN[2] = gVolFogResolved.groundN[2];
             fp.volFogSamples = gVolFogResolved.samples;
             fp.skyVolumeScale = gSkyVolumeScale;
-            updateRtxLightLinkMasks();
-            uploadPendingOslDataToRtx();
-            updateRtxObjectTransforms();
+            {
+                const auto t0 = std::chrono::steady_clock::now();
+                updateRtxLightLinkMasks();
+                const auto t1 = std::chrono::steady_clock::now();
+                uploadPendingOslDataToRtx();
+                const auto t2 = std::chrono::steady_clock::now();
+                updateRtxObjectTransforms();
+                const auto t3 = std::chrono::steady_clock::now();
+                gFrameProf.linkMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                gFrameProf.oslUploadMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+                gFrameProf.matrixMs = std::chrono::duration<double, std::milli>(t3 - t2).count();
+            }
             fp.lightLinkObjCount = gRtxLightLinkActiveObjCount;
             fp.lightBlockerCount = static_cast<uint32_t>(std::min<size_t>(gRtxLightBlockers.size(), 64u));
 
@@ -18977,6 +19357,159 @@ public:
 
 static std::string gLastOpTimings;
 
+static unsigned long long gPickSerial = 0;
+static std::string gPickStats;
+extern "C" __declspec(dllexport) const char* rp_toon_pick_stats() {
+    return gPickStats.c_str();
+}
+
+// A geometric hit is not enough to decide cutouts or partially transparent
+// surfaces. Let Maya handle the original event for those materials.
+static bool isPickableSurface(uint32_t index) {
+    if (index < gActiveBuckets.size()) {
+        if (!gActiveBuckets[index]) return false;
+        const auto& p = gActiveBuckets[index]->params;
+        if (p.toonMode != 2)
+            return !(p.opacitySource == 1 && p.opacityTexId >= 0) &&
+                   !(p.opacitySource == 2 && p.projTexId >= 0);
+        return p.pbrScalarOpacity >= 0.995f && p.opacityTexId < 0;
+    }
+    if (gResidentBucketCount != gActiveBuckets.size()) return false;
+    const auto extra = index - gResidentBucketCount;
+    if (extra >= gResidentExtraMaterials.size()) return false;
+    const auto& m = gResidentExtraMaterials[extra];
+    return m.opacity >= 0.995f && m.opacityTexIdx < 0;
+}
+
+static bool tracePreviewObject(M3dView& view, int x, int y, MDagPath& target) {
+    if (gLiveCapture || !gRtxEnabled || !gRtxActiveThisFrame || !gRtxUploadedHasAnyMesh ||
+        !gRtxHasBaseLayout || gRtxPanelSubset.active || gRtxUploadedHasIso || gFrameIsoActive ||
+        gRtxUploadedRev != gBucketRevision || gRtxUploadedProxyRev != gRtxProxyRevision ||
+        gRtxUploadedGeomGen != gSceneGeomGeneration || gHasNonToonObjects ||
+        !gRtxLiveInstancers.empty() || isPlaybackActive() || gHasSelectedMeshComponents ||
+        MGlobal::selectionMode() != MGlobal::kSelectObjectMode) return false;
+    MSelectionList hilite;
+    if (!MGlobal::getHiliteList(hilite) || hilite.length()) return false;
+    MPoint n, f, nx, fx, ny, fy;
+    if (x < 4 || y < 4 || x + 4 >= view.portWidth() || y + 4 >= view.portHeight() ||
+        !view.viewToWorld(short(x), short(y), n, f) ||
+        !view.viewToWorld(short(x + 1), short(y), nx, fx) ||
+        !view.viewToWorld(short(x), short(y + 1), ny, fy)) return false;
+    const MVector span = f - n;
+    const MVector ox = nx - n, oy = ny - n;
+    const MVector sx = (fx - nx) - span, sy = (fy - ny) - span;
+    const double length = span.length();
+    if (!(length > 1e-6 && std::isfinite(length))) return false;
+    // Maya can select an edge several pixels from the cursor. Keep the entire
+    // four-pixel neighborhood unambiguous, including the outermost samples.
+    const float ray[24] = {float(n.x), float(n.y), float(n.z), 4.0f,
+                           float(span.x), float(span.y), float(span.z), 0,
+                           float(ox.x), float(ox.y), float(ox.z), 0,
+                           float(oy.x), float(oy.y), float(oy.z), 0,
+                           float(sx.x), float(sx.y), float(sx.z), 0,
+                           float(sy.x), float(sy.y), float(sy.z), 0};
+    gRtxAsync.waitIdle();
+    uint32_t packed = 0;
+    int slot = -1;
+    gPickStats += " ray";
+    if (!gRtxEngine.pickSurface(ray, packed, slot)) return false;
+    gPickStats += " surface";
+    if (!isPickableSurface(packed & 0xFFFFu)) {
+        gPickStats += " alpha";
+        return false;
+    }
+    const uint32_t object = packed >> 16;
+    const size_t rigid = gRtxLiveRigidMeshes.size();
+    bool proxy = false;
+    if (slot >= 0 && size_t(slot) >= rigid) {
+        const size_t index = size_t(slot) - rigid;
+        if (index >= gRtxLiveProxies.size()) return false;
+        target = gRtxLiveProxies[index].dagPath;
+        proxy = true;
+    } else if (slot >= 0) {
+        target = gRtxLiveRigidMeshes[size_t(slot)].dagPath;
+    } else {
+        if (!object || object >= gRtxLightLinkObjPaths.size()) return false;
+        target = gRtxLightLinkObjPaths[object];
+    }
+    if (!target.isValid() || !target.isVisible() || target.isTemplated()) return false;
+    const auto flags = target.getDrawOverrideInfo();
+    if (flags.fOverrideEnabled && (flags.fDisplayType != MDAGDrawOverrideInfo::kDisplayTypeNormal ||
+                                  !flags.fEnableVisible)) return false;
+    const auto type = proxy ? MSelectionMask::kSelectLocators : MSelectionMask::kSelectMeshes;
+    if (!MGlobal::objectSelectionMask().intersects(type)) return false;
+    if (proxy) {
+        if (!gRtxProxyNodeByDagKey.count(dagPathKey(target))) return false;
+    } else if (!target.node().hasFn(MFn::kMesh) || !gActiveMeshMap.count(dagPathKey(target))) return false;
+    return true;
+}
+
+// Resolve only simple object clicks in the current, fully rendered model
+// panel. Snapping, marquee selection and auxiliary controls belong to Maya.
+static bool previewPickView(M3dView& view) {
+    if (gActiveMeshMap.size() + gRtxActiveProxyNodes.size() < 512u ||
+        gTemporalPanel.empty() || gRtxGlPanelName != gTemporalPanel || !gRtxGlValid ||
+        gPythonNeedsSetup || !gSelectOnlyToolActive || gModelingToolActive ||
+        gWireOnShadedThisFrame || gQuadDrawActive || !gRtxSelectionHighlight) return false;
+    MDagPath camera;
+    if (!M3dView::getM3dViewFromModelPanel(utf8ToMString(gTemporalPanel), view) || !view.isVisible() ||
+        !view.getCamera(camera) || !(camera == gTemporalCamera) || view.viewIsFiltered()) return false;
+    return true;
+}
+
+static bool overlapsHelper(M3dView& view, int x, int y) {
+    const auto mask = view.objectDisplay();
+    for (unsigned i = 0; i < gOverlayNonMeshCache.length(); ++i) {
+        MDagPath dp;
+        if (!gOverlayNonMeshCache.getDagPath(i, dp) || !dp.isValid()) continue;
+        if (gRtxProxyNodeByDagKey.count(dagPathKey(dp)) || dp == gTemporalCamera) continue;
+        auto node = dp.node();
+        if ((node.hasFn(MFn::kLight) && !(mask & M3dView::kDisplayLights)) ||
+            (node.hasFn(MFn::kCamera) && !(mask & M3dView::kDisplayCameras)) ||
+            (node.hasFn(MFn::kLocator) && !(mask & M3dView::kDisplayLocators)) ||
+            (node.hasFn(MFn::kNurbsCurve) && !(mask & M3dView::kDisplayNurbsCurves))) continue;
+        if (!dp.isVisible() || dp.isTemplated()) continue;
+        MStatus st;
+        MFnDagNode fn(dp, &st);
+        if (!st) continue;
+        const auto bb = fn.boundingBox(&st);
+        if (!st) return true;
+        auto mat = dp.inclusiveMatrix(&st);
+        if (!st) return true;
+        const auto lo = bb.min(), hi = bb.max();
+        double xmin=1e30, ymin=1e30, xmax=-1e30, ymax=-1e30;
+        for (int k=0; k<8; ++k) {
+            MPoint p(k & 1 ? hi.x : lo.x, k & 2 ? hi.y : lo.y, k & 4 ? hi.z : lo.z);
+            short px = 0, py = 0;
+            view.worldToView(p * mat, px, py, &st);
+            if (!st) return true;
+            xmin = std::min(xmin, double(px)); xmax = std::max(xmax, double(px));
+            ymin = std::min(ymin, double(py)); ymax = std::max(ymax, double(py));
+        }
+        if (x >= xmin-12 && x <= xmax+12 && y >= ymin-12 && y <= ymax+12) return true;
+    }
+    return false;
+}
+
+extern "C" __declspec(dllexport) const char* rp_toon_pick_object(
+        const char* panel, const void* widget, int x, int y) {
+    static std::string target;
+    gPickStats = "cursor=" + std::to_string(++gPickSerial);
+    M3dView view;
+    if (!panel || panel != gTemporalPanel || !previewPickView(view)) return nullptr;
+    if (view.widget() != widget || x < 0 || y < 0 || x >= view.portWidth() || y >= view.portHeight()) return nullptr;
+    y = view.portHeight() - 1 - y;
+    gPickStats += " ready";
+    if (overlapsHelper(view,x,y)) { gPickStats += " helper"; return nullptr; }
+    MDagPath path;
+    if (!tracePreviewObject(view, x, y, path)) return nullptr;
+    if (path.node().hasFn(MFn::kMesh) && !(view.objectDisplay() & M3dView::kDisplayMeshes)) return nullptr;
+    if (!path.pop() || !path.length() || !path.node().hasFn(MFn::kTransform)) return nullptr;
+    target = path.fullPathName().asUTF8();
+    gPickStats += " hit";
+    return target.c_str();
+}
+
 class PreviewToonOverride : public MRenderOverride {
     ShadowDepthPass shadowPasses[kMaxShadowSlots]{
         ShadowDepthPass(0), ShadowDepthPass(1), ShadowDepthPass(2), ShadowDepthPass(3)
@@ -19734,7 +20267,19 @@ public:
             }
         }
         if (useToon) {
-            if (gFrameIsoActive) {
+            if ((gHasPbrBuckets || (gHasAiToonBuckets && gRtxHandlesAiToon) || hasProxyOrInstancer || volFogActive) && gRtxEnabled) {
+                gRtxActiveThisFrame = syncRtxSceneFromMaya(panelDest, gFrameIsoActive, gFrameIsoKeys);
+            }
+            // Only the VP2 raster passes consume these lists. A fully ray-
+            // traced panel has already selected its own isolated members.
+            const bool needIsoRasterLists = !gRtxActiveThisFrame ||
+                (!gRtxHandlesAiToon && (gHasAiToonBuckets || gHasNonToonObjects));
+            if (gFrameIsoActive && needIsoRasterLists && (gIsoListsHash != curFrameIsoHash || gIsoListsRev != gBucketRevision ||
+                gIsoListsGeneration != gSceneGeomGeneration || gIsoListsMultipass != gForceMultiPass)) {
+                gIsoListsHash = curFrameIsoHash;
+                gIsoListsRev = gBucketRevision;
+                gIsoListsGeneration = gSceneGeomGeneration;
+                gIsoListsMultipass = gForceMultiPass;
                 filterSelectionListByIso(gNonToonObjects, gIsoNonToonObjects, gFrameIsoKeys);
                 filterSelectionListByIso(gActiveToonObjects, gIsoToonObjects, gFrameIsoKeys);
                 filterSelectionListByIso(gActiveOpaqueToonObjects, gIsoOpaqueToonObjects, gFrameIsoKeys);
@@ -19749,9 +20294,6 @@ public:
                         filterSelectionListByIso(gActiveBuckets[i]->selection, gIsoBucketSelections[i], gFrameIsoKeys);
                     }
                 }
-            }
-            if ((gHasPbrBuckets || (gHasAiToonBuckets && gRtxHandlesAiToon) || hasProxyOrInstancer || volFogActive) && gRtxEnabled) {
-                gRtxActiveThisFrame = syncRtxSceneFromMaya(panelDest, gFrameIsoActive, gFrameIsoKeys);
             }
             if (gRtxActiveThisFrame && gRtxRefreshPickGeometry) {
                 // Run the regular shaded and wire passes once. The following
@@ -20008,7 +20550,7 @@ public:
                                 }
                                 MDagPath dp;
                                 if (itO.getPath(dp) && dp.isValid()) {
-                                    gOverlayNonMeshCache.add(dp, MObject::kNullObj, true);
+                                    gOverlayNonMeshCache.add(dp, MObject::kNullObj, false);
                                     if (obj.hasFn(MFn::kLight)) {
                                         gOverlayNonMeshTypeMask |= MFrameContext::kExcludeLights;
                                     } else if (obj.hasFn(MFn::kCamera)) {
@@ -20449,6 +20991,23 @@ extern "C" __declspec(dllexport) void rp_toon_invalidate_shadows() {
     gSkyVisValid = false;
 }
 
+extern "C" __declspec(dllexport) void rp_toon_invalidate_transform(unsigned node) {
+    if (gSceneGeomGeneration == gRtxUploadedGeomGen) {
+        gTrsBaseGeneration = gSceneGeomGeneration;
+        gTrsNode = node;
+    } else if (gTrsEndGeneration != gSceneGeomGeneration || gTrsNode != node) {
+        gTrsBaseGeneration = ~0u;
+    }
+    const unsigned previous = gSceneGeomGeneration;
+    rp_toon_invalidate_shadows();
+    gTrsEndGeneration = gSceneGeomGeneration;
+    // A TRS change does not alter the set of locators, cameras or isolated
+    // paths. The objects themselves still read their live matrices each draw.
+    if (gOverlayCacheGeomGen == previous) gOverlayCacheGeomGen = gSceneGeomGeneration;
+    if (gIsoListsGeneration == previous) gIsoListsGeneration = gSceneGeomGeneration;
+    if (gRtxPanelSubset.geomGen == previous) gRtxPanelSubset.geomGen = gSceneGeomGeneration;
+}
+
 extern "C" __declspec(dllexport) void rp_toon_invalidate_lights() {
     gCachedDirLightRev = ~0u;
     gCachedPbrLightRev = ~0u;
@@ -20518,14 +21077,16 @@ extern "C" __declspec(dllexport) const char* rp_toon_last_frame_profile() {
     char buf[768];
     std::snprintf(
         buf, sizeof(buf),
-        "tot=%.2f setup=%.2f vis=%.2f staticH=%.2f dynCpu=%.2f rtxSync=%.2f base=%.2f rtxRender=%.2f rtxGl=%.2f fg=%.2f toon=%.2f multi=%.2f trans=%.2f imgP=%.2f ov=%.2f zc=%d dlssMode=%u fullPlaybackRays=%d overlap=%d stageWait=%.3f stageCopy=%.3f instRead=%.3f",
+        "tot=%.2f setup=%.2f vis=%.2f staticH=%.2f dynCpu=%.2f rtxSync=%.2f base=%.2f rtxRender=%.2f rtxGl=%.2f fg=%.2f toon=%.2f multi=%.2f trans=%.2f imgP=%.2f ov=%.2f zc=%d dlssMode=%u fullPlaybackRays=%d overlap=%d stageWait=%.3f stageCopy=%.3f instRead=%.3f links=%.2f oslUpload=%.2f matrix=%.2f linkReuse=%u linkMode=%d",
         gFrameProf.overrideTotalMs, gFrameProf.setupTotalMs, gFrameProf.visHashMs,
         gFrameProf.staticHashMs, gFrameProf.dynCpuMs, gFrameProf.rtxSyncMs,
         gFrameProf.basePassMs, gFrameProf.rtxRenderMs, gFrameProf.rtxGlMs, gFrameProf.fullFgMs,
         gFrameProf.toonPassMs, gFrameProf.multiPassMs, gFrameProf.transPassMs, gFrameProf.imgPlaneMs,
         gFrameProf.ovPassMs, gRtxLastFrameZeroCopy ? 1 : 0,
         gFrameProf.playbackDlss, gFrameProf.playbackFullRays ? 1 : 0, gShowingPrevious ? 1 : 0,
-        gFrameProf.playbackWaitMs, gFrameProf.playbackCopyMs, gFrameProf.instanceReadMs
+        gFrameProf.playbackWaitMs, gFrameProf.playbackCopyMs, gFrameProf.instanceReadMs,
+        gFrameProf.linkMs, gFrameProf.oslUploadMs, gFrameProf.matrixMs,
+        gLightMaskReuseCount, gMaskCacheReason
     );
     gFrameProfStr = buf;
     return gFrameProfStr.c_str();
@@ -20634,6 +21195,8 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     releaseTextures();
     releaseRtxGlResources();
     gRtxUploadedRev = ~0u;
+    gRtxPanelSubset = {};
+    gIsoListsRev = ~0u;
     gRtxUploadedGeomGen = ~0u;
     gRtxUploadedVisHash = 0ull;
     gRtxUploadedHasIso = false;
@@ -20692,6 +21255,9 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gRtxOverlayDynBindings.clear();
     gRtxOverlayDynVerts.clear();
     gRtxPendingProxyAssets.clear();
+    gResidentBucketCount = 0;
+    gResidentExtraMaterials.clear();
+    gResidentOverrideMaterials.clear();
     gRtxActiveProxyAssets.clear();
     gRtxPendingProxyNodes.clear();
     gRtxActiveProxyNodes.clear();
@@ -20706,6 +21272,7 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gActiveBuckets.clear();
     gPendingBuckets.clear();
     gActiveMeshMap.clear();
+    gMeshScanOrder.clear();
     gPendingMeshMap.clear();
     gActiveToonObjects.clear();
     gActiveOpaqueToonObjects.clear();
@@ -20714,7 +21281,6 @@ extern "C" __declspec(dllexport) void rp_toon_release_gpu() {
     gActiveAiToonOpaqueObjects.clear();
     gActiveAiToonTransparentObjects.clear();
     gShadowCasterObjects.clear();
-    gPendingToonObjects.clear();
     gNonToonObjects.clear();
     gQuadDrawBgObjects.clear();
     gQuadDrawActiveObjects.clear();
@@ -20830,11 +21396,11 @@ extern "C" __declspec(dllexport) int rp_toon_end_materials_only() {
 }
 
 extern "C" __declspec(dllexport) void rp_toon_begin() {
+    gMembershipRevision = ~0u;
     gEditBucketIdx = -1;
     gEditedBucketPrevOpaque.clear();
     gPendingBuckets.clear();
     gPendingMeshMap.clear();
-    gPendingToonObjects.clear();
     gNonToonObjects.clear();
     gHasNonToonObjects = false;
     gLastError.clear();
@@ -20853,6 +21419,115 @@ extern "C" __declspec(dllexport) void rp_toon_set_non_toon(const char* newlinePa
             }
         }
     }
+}
+
+static bool loadBucketTargets(ToonBucket* bucket, int bucketIdx, const char* newlineTargets) {
+    MSelectionList rawSel;
+    std::unordered_set<unsigned long long> added;
+    std::istringstream stream(newlineTargets);
+    std::string row;
+    while (std::getline(stream, row)) {
+        if (!row.empty()) rawSel.add(utf8ToMString(row));
+    }
+    if (rawSel.length() == 0) return 0;
+
+    for (unsigned i = 0; i < rawSel.length(); ++i) {
+        MDagPath path;
+        MObject comp;
+        if (!rawSel.getDagPath(i, path, comp) || !path.isValid()) continue;
+        // Full shape targets are already unique. Maya's merge flag performs
+        // a linear search per insertion, quadratic on large animation scenes.
+        const auto key=dagPathKey(path);
+        if (added.insert(key).second) bucket->selection.add(path, MObject::kNullObj, false);
+
+        auto& entry = gPendingMeshMap[key];
+        entry.dagPath = path;
+        if (entry.assignedPath.empty()) entry.assignedPath = path.fullPathName().asUTF8();
+        if (comp.isNull()) {
+            entry.fullBucket = bucketIdx;
+        } else {
+            bucket->hasPartialFaces = true;
+            entry.fullBucket = -1;
+            MeshMaterialLookup::FaceRangeBucket* target = nullptr;
+            for (auto& pb : entry.partialBuckets) {
+                if (pb.bucketIdx == bucketIdx) { target = &pb; break; }
+            }
+            if (!target) {
+                entry.partialBuckets.push_back({bucketIdx, MObject::kNullObj, {}});
+                target = &entry.partialBuckets.back();
+            }
+            MIntArray ids;
+            MFnSingleIndexedComponent fnComp(comp);
+            if (fnComp.getElements(ids) && ids.length()) {
+                auto& faces = target->faces;
+                const auto first = faces.size();
+                faces.resize(first + ids.length());
+                ids.get(faces.data() + first);
+            }
+            if (target->comp.isNull()) {
+                target->comp = comp;
+            } else if (ids.length() > 0) {
+                MFnSingleIndexedComponent dstComp(target->comp);
+                dstComp.addElements(ids);
+            }
+        }
+    }
+
+    if (bucket->selection.length() == 0) return 0;
+    if (bucket->hasPartialFaces) {
+        for (auto key : added) {
+            auto& parts = gPendingMeshMap.at(key).partialBuckets;
+            if (parts.empty() || parts.back().bucketIdx != bucketIdx) continue;
+            auto& faces = parts.back().faces;
+            if (!std::is_sorted(faces.begin(), faces.end())) std::sort(faces.begin(), faces.end());
+            faces.erase(std::unique(faces.begin(), faces.end()), faces.end());
+        }
+    }
+    return true;
+}
+
+// Only complete shape additions/removals, with stable material indices.
+// Changes remain pending until rp_toon_end. On failure the caller replaces
+// the pending table in full before the next draw.
+extern "C" __declspec(dllexport) int rp_toon_patch_targets(
+        int index, const char* name, const char* additions, const char* removals) {
+    if (!name || !additions || !removals || gEditBucketIdx >= 0 || index < 0 ||
+        static_cast<size_t>(index) >= gPendingBuckets.size()) return 0;
+    auto* bucket = gPendingBuckets[index].get();
+    if (!bucket || bucket->name != name) return 0;
+    if (*removals) {
+        std::istringstream stream(removals);
+        std::unordered_set<std::string> drop;
+        std::string row;
+        while (std::getline(stream, row)) if (!row.empty()) drop.insert(row);
+        bucket->selection.clear();
+        bucket->hasPartialFaces = false;
+        for (auto it = gPendingMeshMap.begin(); it != gPendingMeshMap.end();) {
+            auto& m = it->second;
+            auto& parts = m.partialBuckets;
+            const auto part = std::find_if(parts.begin(), parts.end(),
+                [index](const auto& p) { return p.bucketIdx == index; });
+            if (m.fullBucket == index || part != parts.end()) {
+                if (drop.erase(m.assignedPath)) {
+                    if (part != parts.end()) parts.erase(part);
+                    if (m.fullBucket == index || parts.empty()) {
+                        it = gPendingMeshMap.erase(it);
+                        continue;
+                    }
+                } else {
+                    if (!m.dagPath.isValid() ||
+                        !bucket->selection.add(m.dagPath, MObject::kNullObj, false)) return 0;
+                    if (part != parts.end()) bucket->hasPartialFaces = true;
+                }
+            }
+            ++it;
+        }
+        if (!drop.empty()) return 0;
+    }
+    if (*additions && !loadBucketTargets(bucket, index, additions)) return 0;
+    if (!bucket->selection.length()) return 0;
+    gMembershipRevision = gBucketRevision + 1u;
+    return 1;
 }
 
 extern "C" __declspec(dllexport) int rp_toon_add_bucket(
@@ -20917,56 +21592,7 @@ extern "C" __declspec(dllexport) int rp_toon_add_bucket(
         return 1;
     }
 
-    MSelectionList rawSel;
-    std::istringstream stream(newlineTargets);
-    std::string row;
-    while (std::getline(stream, row)) {
-        if (!row.empty()) rawSel.add(utf8ToMString(row));
-    }
-    if (rawSel.length() == 0) return 0;
-
-    for (unsigned i = 0; i < rawSel.length(); ++i) {
-        MDagPath path;
-        MObject comp;
-        if (!rawSel.getDagPath(i, path, comp) || !path.isValid()) continue;
-        // Full shape targets are already unique. Maya's merge flag performs
-        // a linear search per insertion, quadratic on large animation scenes.
-        const auto key=dagPathKey(path);
-        bucket->selection.add(path, MObject::kNullObj, !comp.isNull());
-        if(!gPendingMeshMap.count(key))gPendingToonObjects.add(path,MObject::kNullObj,false);
-
-        auto& entry = gPendingMeshMap[key];
-        entry.dagPath = path;
-        if (comp.isNull()) {
-            entry.fullBucket = bucketIdx;
-        } else {
-            bucket->hasPartialFaces = true;
-            entry.fullBucket = -1;
-            MeshMaterialLookup::FaceRangeBucket* target = nullptr;
-            for (auto& pb : entry.partialBuckets) {
-                if (pb.bucketIdx == bucketIdx) { target = &pb; break; }
-            }
-            if (!target) {
-                entry.partialBuckets.push_back({bucketIdx, MObject::kNullObj, {}});
-                target = &entry.partialBuckets.back();
-            }
-            MIntArray ids;
-            MFnSingleIndexedComponent fnComp(comp);
-            if (fnComp.getElements(ids)) {
-                for (unsigned j = 0; j < ids.length(); ++j) {
-                    target->faces.insert(ids[j]);
-                }
-            }
-            if (target->comp.isNull()) {
-                target->comp = comp;
-            } else if (ids.length() > 0) {
-                MFnSingleIndexedComponent dstComp(target->comp);
-                dstComp.addElements(ids);
-            }
-        }
-    }
-
-    if (bucket->selection.length() == 0) return 0;
+    if (!loadBucketTargets(bucket, bucketIdx, newlineTargets)) return 0;
     gPendingBuckets.push_back(std::move(newBucket));
     return 1;
 }
@@ -21688,6 +22314,7 @@ extern "C" __declspec(dllexport) void rp_toon_rtx_proxy_end() {
     gRtxActiveProxyAssets = std::move(gRtxPendingProxyAssets);
     gRtxActiveProxyNodes = std::move(gRtxPendingProxyNodes);
     gRtxProxyNodeByDagKey.clear();
+    gOverlayCacheRev = ~0u;
     for (size_t i = 0; i < gRtxActiveProxyNodes.size(); ++i) {
         gRtxProxyNodeByDagKey[gRtxActiveProxyNodes[i].dagKey] = i;
     }
@@ -22116,6 +22743,10 @@ extern "C" __declspec(dllexport) int rp_toon_load_rtx_sky_hdr(const char* utf8Pa
 }
 
 extern "C" __declspec(dllexport) void rp_toon_end() {
+    for (auto& kv : gPendingMeshMap) {
+        const auto order = gMeshScanOrder.find(kv.first);
+        kv.second.sceneOrder = order != gMeshScanOrder.end() ? order->second : ~0u;
+    }
     for (auto& b : gPendingBuckets) {
         if (b) b->lastDispHash = bucketDispHashFromParams(b->params);
     }
@@ -22961,6 +23592,7 @@ extern "C" __declspec(dllexport) void rp_toon_decode_u8_rgba(
 static std::string gSceneMeshScanBuf;
 extern "C" __declspec(dllexport) const char* rp_toon_scan_scene_meshes() {
     gSceneMeshScanBuf.clear();
+    gMeshScanOrder.clear();
     gSceneMeshScanBuf.reserve(65536u);
     MStatus st;
     MItDag it(MItDag::kDepthFirst, MFn::kMesh, &st);
@@ -23005,8 +23637,9 @@ extern "C" __declspec(dllexport) const char* rp_toon_scan_scene_meshes() {
             }
         }
 
+        gMeshScanOrder.emplace(dagPathKey(path), static_cast<unsigned>(gMeshScanOrder.size()));
         const MString fpM = path.fullPathName(&st);
-        const char* fp = fpM.asChar();
+        const char* fp = fpM.asUTF8();
         const unsigned nEng = engines.length();
         if (nEng == 0u) {
             gSceneMeshScanBuf.append("N\t");
@@ -23020,7 +23653,8 @@ extern "C" __declspec(dllexport) const char* rp_toon_scan_scene_meshes() {
         }
         if (nEng == 1u) {
             MFnDependencyNode fnSg(engines[0], &st);
-            const char* sgName = st ? fnSg.name().asChar() : "";
+            const MString sgLabel = st ? fnSg.name() : MString();
+            const char* sgName = sgLabel.asUTF8();
             bool hasUnassigned = false;
             if (!allSingleFull) {
                 const unsigned nF = faceSgIds.length();
@@ -23084,7 +23718,8 @@ extern "C" __declspec(dllexport) const char* rp_toon_scan_scene_meshes() {
         for (unsigned si = 0; si < nEng; ++si) {
             if (slotFaceCounts[si] <= 0) continue;
             MFnDependencyNode fnSg(engines[si], &st);
-            const char* sgName = st ? fnSg.name().asChar() : "";
+            const MString sgLabel = st ? fnSg.name() : MString();
+            const char* sgName = sgLabel.asUTF8();
             gSceneMeshScanBuf.push_back('\t');
             gSceneMeshScanBuf.append(sgName);
             gSceneMeshScanBuf.push_back('|');
@@ -23171,6 +23806,7 @@ MStatus uninitializePlugin(MObject) {
     gActiveBuckets.clear();
     gPendingBuckets.clear();
     gActiveMeshMap.clear();
+    gMeshScanOrder.clear();
     gPendingMeshMap.clear();
     gActiveToonObjects.clear();
     gActiveOpaqueToonObjects.clear();
@@ -23193,7 +23829,6 @@ MStatus uninitializePlugin(MObject) {
     gHasQuadDrawActive = false;
     gHasOpaqueToon = false;
     gHasTransparentToon = false;
-    gPendingToonObjects.clear();
     gNonToonObjects.clear();
     gHasNonToonObjects = false;
     releaseShadowResources();

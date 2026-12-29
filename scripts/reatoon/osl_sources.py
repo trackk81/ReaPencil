@@ -69,8 +69,6 @@ def _poll_files():
     if not _files:
         _timer.stop()
     if dirty:
-        from . import osl_ipr
-        osl_ipr.external_changed(dirty)
         tv._invalidate_osl_nodes(dirty)
 
 
@@ -267,9 +265,7 @@ def resolve(node, scene, include_dirs=(), *, opacity_output=None):
     from . import toon_viewport as tv
     watch = not scene.cmds.about(batch=True)
     if watch:
-        from . import osl_ipr
         rt.cancel(node)
-        osl_ipr.cancel(node)
     try:
         source = _read(node, scene, include_dirs, watch)
         oso, key, _ = source
@@ -285,9 +281,7 @@ def resolve(node, scene, include_dirs=(), *, opacity_output=None):
                 reason = reason or 'OSL has no register output'
         except (ValueError, TypeError, ArithmeticError, KeyError, IndexError, RuntimeError) as exc:
             reason = str(exc) or type(exc).__name__
-        # The GPU hash is not Arnold's noise lattice. UV noise is sampled
-        # directly. For spatial noise, retain a usable preview while MtoA
-        # acquires the panel, or if the artist declines the handoff.
+        # Keep 3D noise on the GPU if the UV worker cannot evaluate it.
         noise_preview = not reason and opacity_output is None and _arnold_noise(prog, node, scene)
         if noise_preview:
             reason = 'Arnold noise'
@@ -303,8 +297,6 @@ def resolve(node, scene, include_dirs=(), *, opacity_output=None):
                 raise
             reason = f'3D noise · {exc}'
             _status[node] = ('GPU approximation', reason)
-            if watch:
-                osl_ipr.request(node, reason)
             return prog
         _status[node] = ('Compiling', reason)
         try:

@@ -2,9 +2,13 @@
 
 Maya 2025 / Windows x64용 선 렌더링 플러그인입니다. 뷰포트 프리뷰와 최종 CPU 렌더, 라인셋, 독립 브러시, Merge Groups, 렌더 요소와 PNG·SVG·EPS 출력을 지원합니다.
 
+## 1.1.66 업데이트
+
+ReaPencil Preview를 사용하는 동안 OSL 재질이 있어도 선택한 렌더러가 유지됩니다. [프리뷰 설정과 대형 장면 편집](docs/release_1166.md)
+
 ## 1.1.65 업데이트
 
-Maya에서 새 `aiOslShader`를 연결하거나 코드를 고치면 RTX 프리뷰가 실행 방법을 자동으로 선택합니다. GPU에서 처리하기 어려운 색상과 UV 패턴은 설치된 Arnold로 계산합니다. 실제 장면이 필요한 경우에는 사용 중인 프리뷰 패널을 Arnold IPR로 전환할 수 있습니다. [OSL 설정과 지원 범위](docs/release_1165.md)
+Maya에서 새 `aiOslShader`를 연결하거나 코드를 고치면 RTX 프리뷰가 실행 방법을 자동으로 선택합니다. GPU에서 처리하기 어려운 색상과 UV 패턴은 설치된 Arnold로 계산합니다. [1.1.65 당시의 동작](docs/release_1165.md)
 
 ## 1.1.64 업데이트
 

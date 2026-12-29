@@ -63,10 +63,12 @@ for package in ('numba-0.61.2','llvmlite-0.44.0'):
                 notices.append(target.relative_to(stage).as_posix())
 assert any('numba-' in p for p in notices) and any('llvmlite-' in p for p in notices)
 for required in ('plug-ins/2025/ReaPencilOsl.exe', 'scripts/reatoon/osl_runtime.py',
-                 'scripts/reatoon/osl_sources.py', 'scripts/reatoon/osl_ipr.py',
+                 'scripts/reatoon/osl_sources.py', 'scripts/reatoon/preview_picking.py',
+                 'docs/release_1166.md',
+                 'scripts/reatoon/shaders/rtx_pick.hlsl', 'scripts/reatoon/shaders/rtx_pick.dxil',
                  'scripts/reatoon/shaders/rtx_osl_eval.hlsl', 'scripts/reatoon/shaders/rtx_vertex_pages.hlsli'):
     if not (stage / required).is_file():
-        raise FileNotFoundError('OSL runtime file missing from package: ' + required)
+        raise FileNotFoundError('Required file missing from package: ' + required)
 files=sorted(p for p in stage.rglob('*') if p.is_file())
 manifest=dict(product='ReaPencil',version=VERSION,platform='Windows x64',maya='2025',
               update_protocol=1,dependencies={'numba':'0.61.2','llvmlite':'0.44.0'},
