@@ -10,6 +10,7 @@ from __future__ import annotations
 import glob
 import hashlib
 import math
+from . import osl_noise
 import os
 import re
 import subprocess
@@ -1050,6 +1051,8 @@ def compile_oso_to_vm(oso_text: str, code_hash: str = "") -> CompiledOslProgram:
                 dim = 3 if _is_vec3(args[1]) else 1
                 _emit(OP_CELLNOISE, dst, _op_of(args[1]), 0, 0, sub_op=dim | (is_col << 2))
             else:
+                if len(args) != 3 or _is_vec3(args[1]):
+                    warnings.append("OSL cellnoise dimensions or options")
                 # 2D cellnoise(x, y)
                 _emit(OP_CELLNOISE, dst, _op_of(args[1]), _op_of(args[2]), 0, sub_op=2 | (is_col << 2))
         elif op in ("noise", "snoise", "hashnoise"):
@@ -1140,53 +1143,6 @@ def compile_osl_source(code: str, include_dirs: Sequence[str] = ()) -> CompiledO
 # ---------------------------------------------------------------------------
 # CPU Reference VM Interpreter (for deterministic unit testing & validation)
 # ---------------------------------------------------------------------------
-
-def _hash31(ix: int, iy: int, iz: int) -> float:
-    n = ((ix * 1619 + iy * 31337 + iz * 6971 + 1013904223) & 0xFFFFFFFF)
-    n = ((n ^ (n >> 13)) * 1274126177) & 0xFFFFFFFF
-    n = (n ^ (n >> 16)) & 0xFFFFFFFF
-    return (n & 0x00FFFFFF) / 16777216.0
-
-
-def _cellnoise3(x: float, y: float, z: float, is_col: bool) -> Tuple[float, float, float]:
-    ix, iy, iz = math.floor(x), math.floor(y), math.floor(z)
-    r = _hash31(ix, iy, iz)
-    if not is_col:
-        return (r, r, r)
-    g = _hash31(ix + 17, iy + 31, iz + 53)
-    b = _hash31(ix + 67, iy + 89, iz + 113)
-    return (r, g, b)
-
-
-def _perlin3(x: float, y: float, z: float) -> float:
-    ix, iy, iz = math.floor(x), math.floor(y), math.floor(z)
-    fx, fy, fz = x - ix, y - iy, z - iz
-    ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
-    uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
-    uz = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0)
-
-    def _grad(gx: int, gy: int, gz: int, dx: float, dy: float, dz: float) -> float:
-        h = int(_hash31(gx, gy, gz) * 16.0) & 15
-        u = dx if h < 8 else dy
-        v = dy if h < 4 else (dx if h in (12, 14) else dz)
-        return (u if (h & 1) == 0 else -u) + (v if (h & 2) == 0 else -v)
-
-    c000 = _grad(ix, iy, iz, fx, fy, fz)
-    c100 = _grad(ix + 1, iy, iz, fx - 1, fy, fz)
-    c010 = _grad(ix, iy + 1, iz, fx, fy - 1, fz)
-    c110 = _grad(ix + 1, iy + 1, iz, fx - 1, fy - 1, fz)
-    c001 = _grad(ix, iy, iz + 1, fx, fy, fz - 1)
-    c101 = _grad(ix + 1, iy, iz + 1, fx - 1, fy, fz - 1)
-    c011 = _grad(ix, iy + 1, iz + 1, fx, fy - 1, fz - 1)
-    c111 = _grad(ix + 1, iy + 1, iz + 1, fx - 1, fy - 1, fz - 1)
-    x00 = c000 + (c100 - c000) * ux
-    x10 = c010 + (c110 - c010) * ux
-    x01 = c001 + (c101 - c001) * ux
-    x11 = c011 + (c111 - c011) * ux
-    y0 = x00 + (x10 - x00) * uy
-    y1 = x01 + (x11 - x01) * uy
-    return y0 + (y1 - y0) * uz
-
 
 def eval_program_cpu(
     prog: CompiledOslProgram,
@@ -1416,37 +1372,11 @@ def eval_program_cpu(
                     regs[dst] = [float(s4[0]), float(s4[1]), float(s4[2])]
             else:
                 regs[dst] = [0.0, 0.0, 0.0]
-        elif op == OP_CELLNOISE:
+        elif op in (OP_CELLNOISE, OP_NOISE):
             dim = sub & 3
-            is_col = bool((sub >> 2) & 1)
-            if dim == 1:
-                r = _cellnoise3(va[0], 0.0, 0.0, is_col)
-            elif dim == 2:
-                r = _cellnoise3(va[0], vb[0], 0.0, is_col)
-            else:
-                r = _cellnoise3(va[0], va[1], va[2], is_col)
-            regs[dst] = [r[0], r[1], r[2]]
-        elif op == OP_NOISE:
-            dim = sub & 3
-            is_col = bool((sub >> 2) & 1)
-            kind = (sub >> 3) & 7
-            px, py, pz = (va[0], 0.0, 0.0) if dim == 1 else ((va[0], vb[0], 0.0) if dim == 2 else (va[0], va[1], va[2]))
-            if kind == 2:
-                r = _cellnoise3(px, py, pz, is_col)
-                regs[dst] = [r[0], r[1], r[2]]
-            else:
-                v0 = _perlin3(px, py, pz)
-                if kind in (1, 4):
-                    v0 = 0.5 + 0.5 * v0
-                if not is_col:
-                    regs[dst] = [v0, v0, v0]
-                else:
-                    v1 = _perlin3(px + 31.7, py + 17.3, pz + 11.1)
-                    v2 = _perlin3(px + 63.1, py + 47.9, pz + 29.3)
-                    if kind in (1, 4):
-                        v1 = 0.5 + 0.5 * v1
-                        v2 = 0.5 + 0.5 * v2
-                    regs[dst] = [v0, v1, v2]
+            kind = 2 if op == OP_CELLNOISE else (sub >> 3) & 7
+            coords = (va[0],) if dim == 1 else (va[0], vb[0]) if dim == 2 else va
+            regs[dst] = osl_noise.evaluate(coords, kind, bool(sub & 4))
         elif op == OP_HYPOT:
             regs[dst] = [math.hypot(va[k], vb[k]) for k in range(3)]
         elif op == OP_EXT_MATH:

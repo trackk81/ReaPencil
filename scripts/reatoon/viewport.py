@@ -23,6 +23,7 @@ from maya.api import OpenMayaRender as omr
 from maya.api import OpenMayaUI as omui
 # Load our callback dependency before Maya enters scene-file security scope.
 from .view_scope import is_display_set
+from .preview_members import consume_invalidated_set, invalidate_queued_sets
 
 NODE_NAME = "reaToonViewport"
 TYPE_ID = om.MTypeId(0x0007F7F7)
@@ -776,6 +777,13 @@ _pending_target_handles = []
 _target_flush_scheduled = False
 
 
+def _invalidate_patched_targets(groups):
+    # A retained line renderer still needs the old/new component diff for
+    # incremental re-export. With no retained scene a redraw is sufficient.
+    if _gpu_scene is None:
+        invalidate_queued_sets(groups, _pending_target_handles, _sg_member_snapshots)
+
+
 def _flush_targets_changed():
     global _target_flush_scheduled
     global _fast_target_revision
@@ -798,6 +806,9 @@ def _flush_targets_changed():
             if sg_key in seen:
                 continue
             seen.add(sg_key)
+            if consume_invalidated_set(_sg_member_snapshots, sg_key):
+                changed = True
+                continue
             obj = handle.object()
             if obj.hasFn(om.MFn.kSet):
                 prev_members = _sg_member_snapshots.get(sg_key)
@@ -1419,19 +1430,18 @@ def build_draw_data(camera_path, old_data=None, aspect=1.0, clip=None):
     if os.environ.get('REVTOON_VIEWPORT_BACKEND','gpu').lower() != 'cpu':
         try:
             from .gpu_viewport import LiveScene
-            from . import line_graph, preview_settings, surface_lines
+            from . import line_graph, preview_settings
             lines=line_graph.list_lines()
-            legacy_sets=maya_scene._tagged('lineSet', 'objectSet')
-            # Active strokes require an owning line. Avoid reading every JSON
-            # binding on every redraw when a line already enables the path.
-            has_surface=not lines and not legacy_sets and bool(surface_lines.records())
+            # A surface stroke without an owning Line cannot be drawn.
+            # Defer actual stroke discovery to the geometry export.
+            has_lines = bool(lines or maya_scene._tagged('lineSet', 'objectSet'))
             nodes=helper_nodes()
             _graph_mode |= bool(lines) or any(cmds.getAttr(n+'.lineGraphMode') for n in nodes)
             if _graph_mode:
                 for n in nodes:
                     if not cmds.getAttr(n+'.lineGraphMode'):cmds.setAttr(n+'.lineGraphMode',True)
             # Never draw phantom lines when Line Preview master switch is OFF or ReaPencil Line Window is empty!
-            if (not preview_settings.lines_enabled()) or (not lines and not legacy_sets and not has_surface):
+            if not preview_settings.lines_enabled() or not has_lines:
                 data.groups=[];data.report=dict(state='ready',backend='opencl_gpu',segments=0,submitted_segments=0,
                     reason='lines_disabled_or_empty',evaluated_frame=float(cmds.currentTime(query=True)))
                 _last_report=dict(data.report)

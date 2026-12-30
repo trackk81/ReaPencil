@@ -258,79 +258,7 @@ void buildOrthonormalBasis(float3 N, out float3 T, out float3 B) {
 }
 
 // --- OSL Procedural Noise (CellNoise, Perlin / UPerlin, Hash) ---
-uint oslHashInt3(int3 p) {
-    uint h = (uint)p.x * 1619u + (uint)p.y * 31337u + (uint)p.z * 6971u + 1013904223u;
-    h = (h ^ (h >> 13u)) * 1274126177u;
-    return h ^ (h >> 16u);
-}
-
-float oslHashFloat3(int3 p) {
-    return (float)(oslHashInt3(p) & 0x00FFFFFFu) * (1.0f / 16777216.0f);
-}
-
-float3 oslCellNoise3(float3 p, bool isCol) {
-    int3 ip = (int3)floor(p);
-    float r = oslHashFloat3(ip);
-    if (!isCol) return float3(r, r, r);
-    float g = oslHashFloat3(ip + int3(17, 31, 53));
-    float b = oslHashFloat3(ip + int3(67, 89, 113));
-    return float3(r, g, b);
-}
-
-float oslPerlinGrad(int3 g, float3 d) {
-    uint h = oslHashInt3(g) & 15u;
-    float u = (h < 8u) ? d.x : d.y;
-    float v = (h < 4u) ? d.y : ((h == 12u || h == 14u) ? d.x : d.z);
-    return (((h & 1u) == 0u) ? u : -u) + (((h & 2u) == 0u) ? v : -v);
-}
-
-float oslPerlin2(float2 p) {
-    int2 ip = (int2)floor(p);
-    float2 f = p - (float2)ip;
-    float2 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
-    float c00 = oslPerlinGrad(int3(ip.x,     ip.y,     0), float3(f.x,        f.y,        0.0f));
-    float c10 = oslPerlinGrad(int3(ip.x + 1, ip.y,     0), float3(f.x - 1.0f, f.y,        0.0f));
-    float c01 = oslPerlinGrad(int3(ip.x,     ip.y + 1, 0), float3(f.x,        f.y - 1.0f, 0.0f));
-    float c11 = oslPerlinGrad(int3(ip.x + 1, ip.y + 1, 0), float3(f.x - 1.0f, f.y - 1.0f, 0.0f));
-    return lerp(lerp(c00, c10, u.x), lerp(c01, c11, u.x), u.y);
-}
-
-float oslPerlin3(float3 p) {
-    int3 ip = (int3)floor(p);
-    float3 f = p - (float3)ip;
-    float3 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
-    float c000 = oslPerlinGrad(ip + int3(0, 0, 0), f - float3(0, 0, 0));
-    float c100 = oslPerlinGrad(ip + int3(1, 0, 0), f - float3(1, 0, 0));
-    float c010 = oslPerlinGrad(ip + int3(0, 1, 0), f - float3(0, 1, 0));
-    float c110 = oslPerlinGrad(ip + int3(1, 1, 0), f - float3(1, 1, 0));
-    float c001 = oslPerlinGrad(ip + int3(0, 0, 1), f - float3(0, 0, 1));
-    float c101 = oslPerlinGrad(ip + int3(1, 0, 1), f - float3(1, 0, 1));
-    float c011 = oslPerlinGrad(ip + int3(0, 1, 1), f - float3(0, 1, 1));
-    float c111 = oslPerlinGrad(ip + int3(1, 1, 1), f - float3(1, 1, 1));
-    float x00 = lerp(c000, c100, u.x);
-    float x10 = lerp(c010, c110, u.x);
-    float x01 = lerp(c001, c101, u.x);
-    float x11 = lerp(c011, c111, u.x);
-    return lerp(lerp(x00, x10, u.y), lerp(x01, x11, u.y), u.z);
-}
-
-float3 oslNoiseEval(float3 p, uint dim, uint kind, bool isCol) {
-    if (kind == 2u || kind == 5u) {
-        return oslCellNoise3(p, isCol);
-    }
-    bool unsignedKind = (kind == 1u || kind == 4u);
-    // Fast 2D Perlin path (4 corners instead of 8 -> 2x faster for 2D OSL noise calls!)
-    float v0 = (dim <= 2u) ? oslPerlin2(p.xy) : oslPerlin3(p);
-    if (unsignedKind) v0 = 0.5f + 0.5f * v0;
-    if (!isCol) return float3(v0, v0, v0);
-    float v1 = (dim <= 2u) ? oslPerlin2(p.xy + float2(31.7f, 17.3f)) : oslPerlin3(p + float3(31.7f, 17.3f, 11.1f));
-    float v2 = (dim <= 2u) ? oslPerlin2(p.xy + float2(63.1f, 47.9f)) : oslPerlin3(p + float3(63.1f, 47.9f, 29.3f));
-    if (unsignedKind) {
-        v1 = 0.5f + 0.5f * v1;
-        v2 = 0.5f + 0.5f * v2;
-    }
-    return float3(v0, v1, v2);
-}
+#include "rtx_osl_noise.hlsli"
 
 // --- Coordinate Space Transforms (0=world/common, 1=object, 2=camera, 3=screen, 4=NDC, 5=raster) ---
 float3 mulPoint3x4(float3x4 m, float3 p) {
@@ -736,7 +664,7 @@ void runOslVmProgramSram(
                 uint dim = sub & 3u;
                 bool isCol = (((sub >> 2u) & 1u) != 0u);
                 float3 coord = (dim == 1u) ? float3(va.x, 0.0f, 0.0f) : ((dim == 2u) ? float3(va.x, readOslOp(ins.b, lane, stg.paramStart, stg.constStart, ov, ctx).x, 0.0f) : va);
-                res = oslCellNoise3(coord, isCol);
+                res = oslNoiseEval(coord, dim, 2u, isCol);
                 break;
             }
             case 59u: { // OP_NOISE
@@ -906,7 +834,7 @@ float evalOslOpacityStageLocal(RtxOslStage stg, OslExecCtx ctx) {
         float3 res = float3(0, 0, 0);
         [branch]
         switch (op) {
-            case 1u: res = (sub == 1u) ? va : va.xxx; break;
+            case 1u: res = (sub == 1u) ? va.xxx : va; break;
             case 2u: res = va + readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx); break;
             case 3u: res = va - readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx); break;
             case 4u: res = va * readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx); break;
@@ -943,7 +871,7 @@ float evalOslOpacityStageLocal(RtxOslStage stg, OslExecCtx ctx) {
                 uint dim = sub & 3u;
                 bool isCol = (((sub >> 2u) & 1u) != 0u);
                 float3 coord = (dim == 1u) ? float3(va.x, 0, 0) : ((dim == 2u) ? float3(va.x, readLocalOp(ins.b, regs, stg.paramStart, stg.constStart, ov, ctx).x, 0) : va);
-                res = oslCellNoise3(coord, isCol);
+                res = oslNoiseEval(coord, dim, 2u, isCol);
                 break;
             }
             case 59u: {

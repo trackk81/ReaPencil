@@ -367,7 +367,11 @@ class MockedMayaPlaybackAndUiTests(unittest.TestCase):
             fake_vag = types.SimpleNamespace(OPTION='vagOpt')
             fake_ms = types.SimpleNamespace(load_settings=lambda: {'enabled_smooth_mesh': True})
             fake_vp = types.SimpleNamespace()
-            with mock.patch.dict(sys.modules, {
+            # Relative imports can reuse an attribute already present on the
+            # package when an earlier test has imported the real Maya module.
+            with mock.patch.multiple(sys.modules['reatoon'], create=True,
+                    i18n=fake_i18n, viewport_alpha=fake_va, viewport_alpha_gpu=fake_vag,
+                    maya_scene=fake_ms, viewport=fake_vp), mock.patch.dict(sys.modules, {
                 'reatoon.i18n': fake_i18n,
                 'reatoon.viewport_alpha': fake_va,
                 'reatoon.viewport_alpha_gpu': fake_vag,

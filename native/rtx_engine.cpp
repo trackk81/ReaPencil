@@ -3682,6 +3682,8 @@ struct RtxEngine::Impl {
     // Scene geometry & BVH (Static + Dynamic ALLOW_UPDATE BLASes)
     struct DynBlasRecord {
         ComPtr<ID3D12Resource> blas;
+        uint64_t byteOffset = 0;
+        uint32_t objectId = 0;
         uint32_t firstIndex = 0;
         uint32_t indexCount = 0;
         uint32_t blasVertexCount = 0;
@@ -3731,6 +3733,7 @@ struct RtxEngine::Impl {
     uint64_t ovBlasScratchCap = 0;
     std::vector<ComPtr<ID3D12Resource>> blasList;
     std::vector<DynBlasRecord> staticBlasRecords;
+    std::vector<uint8_t> absentStaticObjects;
     ComPtr<ID3D12Resource> staticBlasScratch;
     std::vector<D3D12_RAYTRACING_INSTANCE_DESC> staticTlasInstances;
     std::vector<uint32_t> staticTlasFirstTri;
@@ -5236,7 +5239,7 @@ struct RtxEngine::Impl {
         lastRenderedInstWorlds.clear(); lastRenderedInstFirstTris.clear();
         dynLayoutRendered = ovLayoutRendered = instLayoutRendered = false;
         lastRtxMvecValid = false;
-        staticBlasRecords.clear(); staticBlasScratch.Reset();
+        staticBlasRecords.clear(); staticBlasScratch.Reset(); absentStaticObjects.clear();
         staticTlasInstances.clear(); staticTlasFirstTri.clear(); dynTlasInstances.clear(); dynTlasFirstTri.clear();
         pendingDynRefit = false; pendingDynUvOnly = false; pendingDynStart = pendingDynCount = 0;
         pendingInstTlas = false;
@@ -5629,6 +5632,14 @@ struct RtxEngine::Impl {
         const uint32_t newCount = static_cast<uint32_t>(descs.size());
         for (uint32_t i = 0; i < newCount; ++i) {
             descs[i].InstanceID = i;
+            // A panel subset can omit the entire static prefix. Never apply
+            // the mask to a proxy or overlay that happens to occupy its slot.
+            if (!absentStaticObjects.empty() && i < staticBlasRecords.size() &&
+                descs[i].AccelerationStructure == staticTlasInstances[i].AccelerationStructure) {
+                const auto id = staticBlasRecords[i].objectId;
+                if (id < absentStaticObjects.size() && absentStaticObjects[id])
+                    descs[i].InstanceMask = 0;
+            }
         }
         if (newCount > tlasInstCapacity || !tlasInstUpload || !tlasInstUploadPtr || !instanceFirstTriBuf || !instanceFirstTriPtr || !prevInstanceWorldBuf || !prevInstanceWorldPtr) {
             if (waitBeforeRealloc) waitGpu();
@@ -5713,6 +5724,7 @@ struct RtxEngine::Impl {
         dynBlasScratch.Reset();
         dynBlasScratchCap = 0;
         staticBlasRecords.clear();
+        absentStaticObjects.clear();
         staticBlasScratch.Reset();
         staticTlasInstances.clear();
         staticTlasFirstTri.clear();
@@ -5750,6 +5762,7 @@ struct RtxEngine::Impl {
             uint32_t matBase = 0; // non-zero for zero-copy borrowed proxy assets
         };
         struct SubGeom {
+            uint32_t objectId = 0;
             uint32_t firstIndex;
             uint32_t indexCount;
             uint32_t firstTri;
@@ -5770,15 +5783,15 @@ struct RtxEngine::Impl {
         uint64_t curTris = 0ull;
 
         auto planGroup = [&](const RtxGeometryGroup* grp, uint8_t mask, bool isDynamic, int32_t instMeshIdx, uint32_t matBase) {
-            if (!grp || grp->vertices.empty()) return;
+            if (!grp || grp->sourceVertices().empty()) return;
             GroupSpan sp;
             sp.grp = grp;
             sp.vBase = static_cast<uint32_t>(curVerts);
             sp.matBase = matBase;
             spans.push_back(sp);
-            curVerts += grp->vertices.size();
+            curVerts += grp->sourceVertices().size();
 
-            auto planPart = [&](const std::vector<uint32_t>& idxList, const std::vector<uint32_t>& matList, bool isOpaque) {
+            auto planPart = [&](RtxInputSpan<uint32_t> idxList, const std::vector<uint32_t>& matList, bool isOpaque) {
                 if (idxList.size() < 3 || matList.empty()) return;
                 const size_t totalTris = std::min(idxList.size() / 3u, matList.size());
                 // Chunk huge static groups (>2M tris) into ~2M-tri BLAS slices:
@@ -5788,8 +5801,18 @@ struct RtxEngine::Impl {
                 // and pre-compaction allocations for forests and district blocks.
                 const bool doChunk = ((!isDynamic || curVerts > kHighStart) && totalTris > kMaxStaticBlasTris);
                 const size_t stepTris = doChunk ? kMaxStaticBlasTris : totalTris;
-                for (size_t tOff = 0; tOff < totalTris; tOff += stepTris) {
-                    const size_t tCnt = std::min(stepTris, totalTris - tOff);
+                // Preserve vertex, index and material offsets. Give each
+                // static object its own instance mask, including both parts
+                // of mixed opacity meshes and all chunks of a giant mesh.
+                for (size_t tOff = 0; tOff < totalTris;) {
+                    size_t tCnt = std::min(stepTris, totalTris - tOff);
+                    uint32_t objectId = 0;
+                    if (!isDynamic && instMeshIdx < 0) {
+                        objectId = matList[tOff] >> 16;
+                        size_t end = tOff + 1;
+                        while (end < tOff + tCnt && (matList[end] >> 16) == objectId) ++end;
+                        tCnt = end - tOff;
+                    }
                     uint32_t minV = UINT32_MAX;
                     uint32_t maxV = 0u;
                     if (instMeshIdx < 0 || curVerts > kHighStart) {
@@ -5802,7 +5825,7 @@ struct RtxEngine::Impl {
                         }
                     } else {
                         minV = sp.vBase;
-                        maxV = sp.vBase + static_cast<uint32_t>(grp->vertices.size()) - 1;
+                        maxV = sp.vBase + static_cast<uint32_t>(grp->sourceVertices().size()) - 1;
                     }
                     SubGeom sg = {};
                     sg.firstIndex = static_cast<uint32_t>(curIndices + tOff * 3u);
@@ -5816,13 +5839,15 @@ struct RtxEngine::Impl {
                     sg.instMeshIdx = instMeshIdx;
                     sg.source = grp;
                     sg.sourceIndices = idxList.data() + tOff * 3u;
+                    sg.objectId = objectId;
                     subGeoms.push_back(sg);
+                    tOff += tCnt;
                 }
                 curIndices += idxList.size();
                 curTris += matList.size();
             };
-            planPart(grp->opaqueIndices, grp->opaqueTriMats, true);
-            planPart(grp->nonOpaqueIndices, grp->nonOpaqueTriMats, false);
+            planPart(grp->sourceIndices(true), grp->opaqueTriMats, true);
+            planPart(grp->sourceIndices(false), grp->nonOpaqueTriMats, false);
         };
 
         planGroup(&scene.groupBoth, 0x07u, false, -1, 0u);
@@ -6048,19 +6073,19 @@ struct RtxEngine::Impl {
         uint64_t vbOff = 0ull, ibOff = 0ull, tmOff = 0ull;
         for (const auto& sp : spans) {
             const auto& g = *sp.grp;
-            const size_t vBytes = g.vertices.size() * sizeof(RtxVertex);
-            streamCopyRaw(vbBuf.Get(), vbOff, g.vertices.data(), vBytes);
+            const size_t vBytes = g.sourceVertices().size() * sizeof(RtxVertex);
+            streamCopyRaw(vbBuf.Get(), vbOff, g.sourceVertices().data(), vBytes);
             vbOff += vBytes;
 
-            if (g.opaqueIndices.size() >= 3 && !g.opaqueTriMats.empty()) {
-                streamCopyUint32Offset(ibBuf.Get(), ibOff, g.opaqueIndices.data(), g.opaqueIndices.size(), sp.vBase);
-                ibOff += g.opaqueIndices.size() * sizeof(uint32_t);
+            if (g.sourceIndices(true).size() >= 3 && !g.opaqueTriMats.empty()) {
+                streamCopyUint32Offset(ibBuf.Get(), ibOff, g.sourceIndices(true).data(), g.sourceIndices(true).size(), sp.vBase);
+                ibOff += g.sourceIndices(true).size() * sizeof(uint32_t);
                 streamCopyUint32Offset(triMatBuf.Get(), tmOff, g.opaqueTriMats.data(), g.opaqueTriMats.size(), sp.matBase);
                 tmOff += g.opaqueTriMats.size() * sizeof(uint32_t);
             }
-            if (g.nonOpaqueIndices.size() >= 3 && !g.nonOpaqueTriMats.empty()) {
-                streamCopyUint32Offset(ibBuf.Get(), ibOff, g.nonOpaqueIndices.data(), g.nonOpaqueIndices.size(), sp.vBase);
-                ibOff += g.nonOpaqueIndices.size() * sizeof(uint32_t);
+            if (g.sourceIndices(false).size() >= 3 && !g.nonOpaqueTriMats.empty()) {
+                streamCopyUint32Offset(ibBuf.Get(), ibOff, g.sourceIndices(false).data(), g.sourceIndices(false).size(), sp.vBase);
+                ibOff += g.sourceIndices(false).size() * sizeof(uint32_t);
                 streamCopyUint32Offset(triMatBuf.Get(), tmOff, g.nonOpaqueTriMats.data(), g.nonOpaqueTriMats.size(), sp.matBase);
                 tmOff += g.nonOpaqueTriMats.size() * sizeof(uint32_t);
             }
@@ -6220,12 +6245,34 @@ struct RtxEngine::Impl {
             }
         }
 
+        // Suballocate small static BLASes. A separate committed resource for
+        // every prop would waste up to 64 KiB per allocation.
+        ComPtr<ID3D12Resource> staticPage;
+        uint64_t pageUsed = 0, pageSize = 0;
         for (size_t si = 0; si < subGeoms.size(); ++si) {
             const auto& sg = subGeoms[si];
             const auto& bp = blasPlans[si];
             ComPtr<ID3D12Resource> blas;
-            auto rdBlas = makeBufferDesc(std::max<uint64_t>(bp.info.ResultDataMaxSizeInBytes, 256u), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-            HRESULT hrBlas = device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdBlas, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, IID_PPV_ARGS(&blas));
+            constexpr uint64_t align = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
+            const uint64_t bytes = (std::max<uint64_t>(bp.info.ResultDataMaxSizeInBytes, align)+align-1) & ~(align-1);
+            const bool pack = sg.objectId && !bp.tryCompact && bytes <= (512u << 10);
+            uint64_t blasOffset = 0;
+            auto rdBlas = makeBufferDesc(pack ? (4u << 20) : bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            HRESULT hrBlas = S_OK;
+            if (pack && staticPage && pageUsed + bytes <= pageSize) {
+                blas = staticPage;
+                blasOffset = pageUsed;
+                pageUsed += bytes;
+            } else {
+                hrBlas = device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &rdBlas, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, IID_PPV_ARGS(&blas));
+                if (pack && SUCCEEDED(hrBlas)) {
+                    staticPage = blas;
+                    pageUsed = bytes;
+                    pageSize = rdBlas.Width;
+                } else if (FAILED(hrBlas)) {
+                    rdBlas.Width = bytes;
+                }
+            }
             if (FAILED(hrBlas)) {
                 dlssFg.releaseFeature();
                 rtSlots[0].reset();
@@ -6261,20 +6308,20 @@ struct RtxEngine::Impl {
                 auto* dst = static_cast<float*>(mapped);
                 for (uint32_t j=0; j<sg.indexCount; ++j) {
                     const uint32_t local = sg.sourceIndices[j];
-                    if (local >= sg.source->vertices.size()) {
+                    if (local >= sg.source->sourceVertices().size()) {
                         buildCorners->Unmap(0, nullptr);
                         cmdList->Close();
                         err = "Out-of-range RTX triangle index";
                         return false;
                     }
-                    std::memcpy(dst + size_t(j)*3, sg.source->vertices[local].pos, 12);
+                    std::memcpy(dst + size_t(j)*3, sg.source->sourceVertices()[local].pos, 12);
                 }
                 D3D12_RANGE written{0, size_t(sg.indexCount)*12};
                 buildCorners->Unmap(0, &written);
             }
             buildDesc.Inputs = bp.inputs;
             buildDesc.ScratchAccelerationStructureData = sharedScratch->GetGPUVirtualAddress();
-            buildDesc.DestAccelerationStructureData = blas->GetGPUVirtualAddress();
+            buildDesc.DestAccelerationStructureData = blas->GetGPUVirtualAddress() + blasOffset;
 
             if (bp.tryCompact) {
                 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC postDesc = {};
@@ -6353,7 +6400,7 @@ struct RtxEngine::Impl {
                 inst.InstanceMask = sg.instanceMask;
                 inst.InstanceContributionToHitGroupIndex = 0;
                 inst.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
-                inst.AccelerationStructure = blas->GetGPUVirtualAddress();
+                inst.AccelerationStructure = blas->GetGPUVirtualAddress() + blasOffset;
                 if (sg.isDynamic) {
                     dynTlasInstances.push_back(inst);
                     dynTlasFirstTri.push_back(sg.firstTri);
@@ -6378,6 +6425,8 @@ struct RtxEngine::Impl {
                     rec.minVert = sg.minVert;
                     rec.maxVert = sg.maxVert;
                     rec.tlasSlotIdx = stSlot;
+                    rec.objectId = sg.objectId;
+                    rec.byteOffset = blasOffset;
                     rec.opaque = sg.opaque;
                     rec.updatable = allowStaticUpdate;
                     staticBlasRecords.push_back(rec);
@@ -7561,8 +7610,8 @@ struct RtxEngine::Impl {
 
                     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC refitDesc = {};
                     refitDesc.Inputs = inputs;
-                    refitDesc.SourceAccelerationStructureData = sr.blas->GetGPUVirtualAddress();
-                    refitDesc.DestAccelerationStructureData = sr.blas->GetGPUVirtualAddress();
+                    refitDesc.SourceAccelerationStructureData = sr.blas->GetGPUVirtualAddress() + sr.byteOffset;
+                    refitDesc.DestAccelerationStructureData = refitDesc.SourceAccelerationStructureData;
                     refitDesc.ScratchAccelerationStructureData = staticBlasScratch->GetGPUVirtualAddress();
                     cmdList->BuildRaytracingAccelerationStructure(&refitDesc, 0, nullptr);
 
@@ -7599,6 +7648,7 @@ struct RtxEngine::Impl {
                     auto uBar = makeUavBarrier(newBlas.Get());
                     cmdList->ResourceBarrier(1, &uBar);
                     sr.blas = newBlas;
+                    sr.byteOffset = 0;
                     if (sr.tlasSlotIdx < staticTlasInstances.size()) {
                         staticTlasInstances[sr.tlasSlotIdx].AccelerationStructure = newBlas->GetGPUVirtualAddress();
                     }
@@ -10419,6 +10469,17 @@ uint32_t RtxEngine::overlayVertexCount() const { return m_impl ? m_impl->overlay
 bool RtxEngine::hasVolumeMesh() const { return m_impl ? m_impl->hasAnyVolumeMesh : false; }
 bool RtxEngine::pickSurface(const float ray[24], uint32_t& packedMaterial, int& instance) {
     return m_impl && m_impl->pickSurface(ray, packedMaterial, instance);
+}
+
+void RtxEngine::setAbsentStaticObjects(const std::vector<uint32_t>& ids) {
+    if (!m_impl) return;
+    auto& flags = m_impl->absentStaticObjects;
+    flags.clear();
+    for (auto id : ids) {
+        if (!id || id > 0xffffu) continue;
+        if (flags.size() <= id) flags.resize(id + 1u, 0);
+        flags[id] = 1;
+    }
 }
 
 bool RtxEngine::updateInstances(const std::vector<RtxInstanceDesc>& newInstances) {

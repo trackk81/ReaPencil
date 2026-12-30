@@ -289,9 +289,8 @@ def make_opacity(req, pixels, upload, node, output):
     b = VmGraphBuilder('ArnoldOpacity')
     slot = b.add_param('Mask', 'color', (1., 1., 1.))
     reg = b.alloc_reg()
-    # Both native hit interpreters use sub=1 for a vector copy. Mode 3
-    # never runs in the main material VM or the JIT material dispatch.
-    b.emit(vm.OP_ASSIGN, reg, slot, sub_op=1)
+    # The hit and material VMs both use sub=0 for RGB and sub=1 for a splat.
+    b.emit(vm.OP_ASSIGN, reg, slot, sub_op=0)
     b.output_regs[name] = (reg, kind)
     prog = b.finalize()
     prog.runtime_key = req.key

@@ -1705,7 +1705,10 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
                             'out_mix_emit': r_op,
                             'overlay_color': (0.0, 0.0, 0.0, 0.0),
                             'overlay_pbr': (0.0, 0.0, 0.0, 0.0),
-                            'flags': (2 if _stage_out_reg_is_color(op_prog, op_osl_out) else 0),
+                            # Bit 2 evaluates spatial opacity for shadow and GI
+                            # queries too. A precomputed UV mask uses the fast probe.
+                            'flags': ((2 if _stage_out_reg_is_color(op_prog, op_osl_out) else 0)
+                                      | (0 if op_prog.runtime_key else 4)),
                             'bus_outputs': {},
                         }
             elif _find_osl_driver(surface_node, 'opacity')[0] or _find_osl_driver(surface_node, 'opacityR')[0]:
@@ -1722,7 +1725,7 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
                         vb = _sgc.VmGraphBuilder(shader_name='UnifiedProbeOpacity')
                         p0 = vb.add_param('Mask', 'color', (1.0, 1.0, 1.0))
                         r0 = vb.alloc_reg()
-                        vb.emit(osl_vm.OP_ASSIGN, r0, p0, sub_op=1)
+                        vb.emit(osl_vm.OP_ASSIGN, r0, p0)
                         vb.output_regs['Opacity'] = (r0, 'color')
                         op_prog = vb.finalize()
                         opacity_stage_spec = {
@@ -1961,6 +1964,9 @@ def extract_osl_chain(root_shader, tex_uploader=None, ramp_uploader=None, graph_
             raise SceneRequired('OSL graph exceeds the GPU inter-stage input budget')
         if st['mode'] == 3 and (bus_inputs or len(probes) > 1):
             raise SceneRequired('OSL opacity needs multiple shading inputs')
+        if st['mode'] == 3 and (st['flags'] & 4) and any(
+                pr['type'] not in (2, 3) or pr['target_param_slot'] >= 64 for pr in probes):
+            raise SceneRequired('OSL opacity needs an unsupported hit probe')
         # Pack up to 2 bus outputs (must occupy consecutive bus slots busSlot0 and busSlot0+1)
         bus_items = sorted(st['bus_outputs'].values(), key=lambda x: x[0])
         r_bus0, r_bus1, bus_slot0 = 255, 255, 0

@@ -27,6 +27,17 @@ static std::istringstream readState(const Path& path){
     if(h==INVALID_HANDLE_VALUE)return std::istringstream{};
     char bytes[1024];DWORD n=0;
     BOOL ok=ReadFile(h,bytes,sizeof(bytes),&n,nullptr);
+    if(ok && n==sizeof(bytes)){
+        LARGE_INTEGER size{};
+        if(GetFileSizeEx(h,&size) && size.QuadPart>=n && size.QuadPart<=2*1024*1024){
+            std::string full(size_t(size.QuadPart),'\0');
+            memcpy(full.data(),bytes,n);
+            DWORD rest=0;
+            ok=ReadFile(h,full.data()+n,DWORD(full.size()-n),&rest,nullptr);
+            CloseHandle(h);
+            return std::istringstream(ok&&rest+n==full.size()?std::move(full):std::string{});
+        }
+    }
     CloseHandle(h);
     return std::istringstream(ok&&n<sizeof(bytes)?std::string(bytes,n):std::string{});
 }
@@ -277,6 +288,20 @@ static void interpolateVertices(const std::vector<RtxVertex>& a,const std::vecto
         out[i]=r;
     }
 }
+static void blendWorld(const float* a,const float* b,float w0,float w1,float* d){
+    for(int m=0;m<12;++m)d[m]=a[m]*w0+b[m]*w1;
+    // Preserve column scale during 3x3 rotational interpolation so rigid meshes never shrink mid-frame.
+    for(int c=0;c<3;++c){
+        float la=std::sqrt(a[c]*a[c]+a[4+c]*a[4+c]+a[8+c]*a[8+c]);
+        float lb=std::sqrt(b[c]*b[c]+b[4+c]*b[4+c]+b[8+c]*b[8+c]);
+        float ld=std::sqrt(d[c]*d[c]+d[4+c]*d[4+c]+d[8+c]*d[8+c]);
+        float lt=la*w0+lb*w1;
+        if(ld>1e-6f&&lt>1e-6f){
+            float s=lt/ld;
+            d[c]*=s;d[4+c]*=s;d[8+c]*=s;
+        }
+    }
+}
 static void interpolateInstances(const std::vector<RtxInstanceDesc>& a,const std::vector<RtxInstanceDesc>& b,float alpha,std::vector<RtxInstanceDesc>& out){
     if(a.size()!=b.size()){out=(alpha<0.5f)?a:b;return;}
     const size_t n=a.size();
@@ -288,18 +313,7 @@ static void interpolateInstances(const std::vector<RtxInstanceDesc>& a,const std
             continue;
         }
         RtxInstanceDesc d=a[i];
-        for(int m=0;m<12;++m)d.transform[m]=a[i].transform[m]*w0+b[i].transform[m]*w1;
-        // Preserve column scale during 3x3 rotational interpolation so rigid meshes never shrink mid-frame.
-        for(int c=0;c<3;++c){
-            float la=std::sqrt(a[i].transform[c]*a[i].transform[c]+a[i].transform[4+c]*a[i].transform[4+c]+a[i].transform[8+c]*a[i].transform[8+c]);
-            float lb=std::sqrt(b[i].transform[c]*b[i].transform[c]+b[i].transform[4+c]*b[i].transform[4+c]+b[i].transform[8+c]*b[i].transform[8+c]);
-            float ld=std::sqrt(d.transform[c]*d.transform[c]+d.transform[4+c]*d.transform[4+c]+d.transform[8+c]*d.transform[8+c]);
-            float lt=la*w0+lb*w1;
-            if(ld>1e-6f&&lt>1e-6f){
-                float s=lt/ld;
-                d.transform[c]*=s;d.transform[4+c]*=s;d.transform[8+c]*=s;
-            }
-        }
+        blendWorld(a[i].transform,b[i].transform,w0,w1,d.transform);
         out[i]=d;
     }
 }
@@ -442,14 +456,21 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
     Path sceneDir=dir;
     int sceneVersion=0;
     std::map<int,Layout> layouts;
-    std::vector<HardEdge> hard;
+    int membershipRevision=0,presentedMembership=0;
+    std::vector<uint32_t> absentStatic,absentInstances;
+    bool instanceRefresh=false,staticHardDirty=true;
+    auto maskInstances=[&](std::vector<RtxInstanceDesc>& descriptors){
+        for(auto id:absentInstances)if(id<descriptors.size())descriptors[id].instanceMask=0;
+    };
     size_t counts[3]{};
     std::vector<RtxVertex> combined,verts;
     std::vector<RtxInstanceDesc> inst;
     ObjectEdits objects;
     auto loadGeometry=[&](){
         layouts.clear();
-        hard.clear();
+        membershipRevision=presentedMembership=0;
+        absentStatic.clear();absentInstances.clear();inst.clear();
+        instanceRefresh=false;staticHardDirty=true;
         base=RtxSceneUpload{};
         Stream(sceneDir/"base",true).base(base);
         layouts[first].append(base,nullptr);
@@ -463,15 +484,9 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             variant.group(other.dynGroupPrimaryOnly);
             layouts[i].append(base,&other);
         }
-        if(std::filesystem::exists(sceneDir/"hardStatic")){
-            Stream fixed(sceneDir/"hardStatic",true);
-            fixed.vec(hard);
-        }
         objects=ObjectEdits{};
         objects.index(base);
-        objects.fixed=hard;
-        display.gpuInk.uploadHard(display.dev.Get(),hard,0);
-        hard.clear();
+        display.gpuInk.uploadHard(display.dev.Get(),{},0);
         counts[0]=base.dynGroupBoth.vertices.size();
         counts[1]=base.dynGroupShadowOnly.vertices.size();
         counts[2]=base.dynGroupPrimaryOnly.vertices.size();
@@ -487,13 +502,38 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         if(id>=look.routing.size() || look.routing[id]<0)return packed;
         return (packed&0xffff0000u)|uint32_t(look.routing[id]);
     };
-    auto routeEdges=[&](){
-        if(!look.routing.empty())for(auto& e:hard){e.info=routed(e.info);e.second=routed(e.second);}
+    // Static hard edges can be larger than the texture set. Stream them on
+    // demand instead of retaining three copies while lines are disabled.
+    auto uploadStaticHard=[&](LiveInk& target){
+        std::vector<HardEdge> edges;
+        if(target.drawHard){
+            if(std::filesystem::exists(sceneDir/"hardStatic")){
+                Stream input(sceneDir/"hardStatic",true);
+                input.vec(edges);
+            }
+            objects.lines(edges,inst,0,false);
+            if(!absentStatic.empty())
+                edges.erase(std::remove_if(edges.begin(),edges.end(),[&](const auto& e){
+                    return std::binary_search(absentStatic.begin(),absentStatic.end(),e.info>>16);
+                }),edges.end());
+            if(!look.routing.empty())for(auto& e:edges){e.info=routed(e.info);e.second=routed(e.second);}
+        }
+        target.uploadHard(display.dev.Get(),edges,0);
+    };
+    auto rebuildScene=[&](){
+        require(engine.uploadScene(base));
+        if(!absentStatic.empty() || !absentInstances.empty()){
+            engine.setAbsentStaticObjects(absentStatic);
+            instanceRefresh=true;
+        }
     };
     bool edited=false;
     auto update=[&](){
         auto oldRoutes=look.routing;
         look.sync(sceneDir,revision,base);
+        look.osl.upload(engine);
+        if(test)log<<"OSL bindings "<<look.osl.bindings.size()<<" stages "<<look.osl.stages.size()
+                   <<" instructions "<<look.osl.instructions.size()<<" transforms "<<look.osl.world.size()/12<<std::endl;
         display.setImager(look.imager);
         engine.uploadProjLayers(look.layers.data(),UINT(look.layers.size()));
         engine.uploadUdimTables(look.sets.data(),UINT(look.sets.size()),look.tiles.data(),UINT(look.tiles.size()));
@@ -502,7 +542,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         engine.uploadLightBlockers(look.blockers.data(),UINT(look.blockers.size()));
         engine.uploadMeshLightTris(look.mesh.data(),UINT(look.mesh.size()));
         if(look.width&&look.height)require(engine.uploadSkyEnv(look.width,look.height,look.pixels.data()));
-        if(!revision)require(engine.uploadScene(base));
+        if(!revision)rebuildScene();
         else {
             require(engine.updateMaterials(base.materials,base.textures));
             auto path=sceneDir/("edit"+std::to_string(revision));
@@ -527,16 +567,14 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                     RtxGeometryGroup empty;
                     bool incremental=engine.updateDynamicAndOverlay(base.dynGroupBoth,base.dynGroupShadowOnly,
                             base.dynGroupPrimaryOnly,empty,empty,empty,objects.retired,base.materials,base.textures,changes,inst);
-                    if(!incremental)require(engine.uploadScene(base));
+                    if(!incremental)rebuildScene();
                     if(test)log<<"geometry incremental "<<incremental<<" retired "<<objects.retired.size()<<std::endl;
                 }
                 else if(!changes.empty()){
                     RtxGeometryGroup empty;
                     require(engine.updateOverlay(empty,empty,empty,base.materials,base.textures,changes,inst));
                 }
-                hard=objects.fixed;
-                objects.lines(hard,inst,0,false);
-                routeEdges();display.gpuInk.uploadHard(display.dev.Get(),hard,0);
+                staticHardDirty=true;
                 if(test)log<<"material patches "<<changes.size()<<" topology "<<rebuild<<" objects "<<objects.edits.size()<<std::endl;
             }
         }
@@ -620,9 +658,12 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         std::vector<RtxVertex> stream;
         std::vector<RtxInstanceDesc> inst;
         std::vector<HardEdge> hard;
+        std::vector<OslPose> poses;
         bool valid=false;
     };
     FrameSnap frameCache[2];
+    bool hadMovingOsl=false;
+    std::vector<float> posedInv,posedWorld;
     uint64_t frameCacheTick=0;
     int hardUploadedFrame=-1;
     std::vector<RtxVertex> interpVerts;
@@ -678,10 +719,51 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                 log<<"scene revision "<<sceneVersion<<std::endl;
                 std::ofstream(dir/("sceneReady"+std::to_string(sceneVersion)))<<1;
             }
+            // Published atomically by Maya. Slot numbers never cross a scene
+            // boundary. Keep frame snapshots pristine so Undo only changes masks.
+            int maskScene=0,maskSerial=0;
+            uint32_t pairs=0;
+            auto membership=readState(dir/"membership");
+            if(membership>>maskScene>>maskSerial>>pairs && maskScene==sceneVersion &&
+               maskSerial>membershipRevision && pairs<=65535u+base.instances.size()){
+                std::vector<uint32_t> statics,proxies;
+                for(uint32_t i=0;i<pairs;++i){
+                    char kind;uint32_t slot;
+                    if(!(membership>>kind>>slot))break;
+                    if(kind=='S'&&slot&&slot<=65535)statics.push_back(slot);
+                    else if(kind=='P'&&slot<base.instances.size())proxies.push_back(slot);
+                    else break;
+                }
+                // A new whole-object material can accompany a restore.
+                // Defer that mask until the matching look is resident. Still
+                // process look files below, including older pending edits.
+                int requiredLook=0;
+                std::string barrier;
+                bool ready=true;
+                if(membership>>barrier)
+                    ready=barrier=="L" && (membership>>requiredLook) && requiredLook>0 && requiredLook<=revision;
+                if(ready && statics.size()+proxies.size()==pairs){
+                    membershipRevision=maskSerial;
+                    std::sort(statics.begin(),statics.end());
+                    if(statics!=absentStatic)staticHardDirty=true;
+                    absentStatic=std::move(statics);
+                    absentInstances=std::move(proxies);
+                    engine.setAbsentStaticObjects(absentStatic);
+                    instanceRefresh=true;
+                    engine.resetAccumulation();
+                    engine.resetFrameGen();
+                    previous=first-1;
+                    display.gpuInk.clearVectors();
+                    dirty=true;
+                    if(test)log<<"membership "<<maskSerial<<" static "<<absentStatic.size()
+                               <<" instances "<<absentInstances.size()<<" required "<<requiredLook
+                               <<" look "<<revision<<std::endl;
+                }
+            }
             int nextStyle=0;
             if(readState(dir/"styleVersion")>>nextStyle&&nextStyle!=styleVersion&&
                display.gpuInk.load(dir/("styles"+std::to_string(nextStyle)))){
-                styleVersion=nextStyle;dirty=true;
+                styleVersion=nextStyle;dirty=true;staticHardDirty=true;
                 int mode=0;
                 if(!compareInk&&readState(dir/"lineMode")>>mode&&mode!=autoLineMode){
                     // Keep explicit choices across edits within the same feature set.
@@ -742,6 +824,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                         input.pod(index);input.pod(count);input.pod(kind);input.vec(data);
                         if(slot>2||kind>2)throw std::runtime_error("Invalid mesh range");
                         auto& group=slot==0?base.groupBoth:slot==1?base.groupShadowOnly:base.groupPrimaryOnly;
+                        group.materialize();
                         auto v=resolve(slot,0,index,count,uint32_t(data.size()));
                         auto splice=[](auto& dst,size_t at,size_t old,const auto& src){
                             if(at>dst.size()||old>dst.size()-at)throw std::runtime_error("Invalid mesh span");
@@ -782,7 +865,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                 std::filesystem::remove(path);
             }
             if(changedShape){
-                objects.index(base);require(engine.uploadScene(base));engine.resetAccumulation();
+                objects.index(base);rebuildScene();engine.resetAccumulation();staticHardDirty=true;
                 previous=first-1;invalidateFrameCache();dirty=true;
                 if(test)log<<"mesh revision "<<shapeRevision<<std::endl;
             }
@@ -864,6 +947,10 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             display.lines=lines;dirty=true;
             log<<"lines "<<lines<<std::endl;
         }
+        if(lines&&staticHardDirty){
+            uploadStaticHard(display.gpuInk);
+            staticHardDirty=false;
+        }
         if(display.shading!=shading){
             display.shading=shading;dirty=true;
             log<<"shading "<<shading<<std::endl;
@@ -920,6 +1007,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
         if(latest!=revision){
             revision=latest;edited=false;update();
             if(edited){previous=first-1;invalidateFrameCache();}
+            else if(hadMovingOsl||!look.osl.bindings.empty())previous=first-1;
             for(auto i=latest-1;i>=0&&std::filesystem::exists(sceneDir/("look"+std::to_string(i)));--i)
                 std::filesystem::remove(sceneDir/("look"+std::to_string(i)));
         }
@@ -995,6 +1083,8 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             file.vec(s.inst);
             s.hard.clear();
             if(file.version>=0x52505604)file.vec(s.hard);
+            s.poses.clear();
+            if(file.hasTail())file.bounded(s.poses,32768u);
             objects.lines(s.hard,s.inst,frameNum-first,true);
             if(!look.routing.empty())for(auto& e:s.hard){e.info=routed(e.info);e.second=routed(e.second);}
             const auto& layout=layouts.count(frameNum)?layouts.at(frameNum):layouts.at(first);
@@ -1012,17 +1102,54 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             s.valid=true;
             return s;
         };
+        auto applyOslPoses=[&](const FrameSnap& a,const FrameSnap* b=nullptr,float alpha=0.f){
+            const auto& state=look.osl;
+            if(state.bindings.empty()||state.world.empty())return;
+            if(a.poses.empty()){
+                if(hadMovingOsl)
+                    engine.uploadObjectTransforms(state.inv.data(),state.world.data(),UINT(state.world.size()/12));
+                hadMovingOsl=false;
+                return;
+            }
+            hadMovingOsl=true;
+            posedWorld=state.world;
+            posedInv=state.inv;
+            for(size_t i=0;i<a.poses.size();++i){
+                const auto& p=a.poses[i];
+                if(!p.id||p.id>=state.world.size()/12)throw std::runtime_error("Bad Live OSL object");
+                float* world=posedWorld.data()+p.id*12;
+                float* inv=posedInv.data()+p.id*12;
+                if(b&&i<b->poses.size()&&p.id==b->poses[i].id){
+                    blendWorld(p.world,b->poses[i].world,1.f-alpha,alpha,world);
+                    double m[16]{},inverse[16]{};
+                    std::copy_n(world,12,m);
+                    m[15]=1.0;
+                    if(invert4x4d(m,inverse)){
+                        for(int k=0;k<12;++k)inv[k]=float(inverse[k]);
+                        continue;
+                    }
+                }
+                std::copy_n(p.world,12,world);
+                std::copy_n(p.inv,12,inv);
+            }
+            engine.uploadObjectTransforms(posedInv.data(),posedWorld.data(),UINT(posedWorld.size()/12));
+        };
         auto loadFrameGeometry=[&](int frameNum,LiveInk* extraInk){
             const FrameSnap& s=readFrameSnapshot(frameNum);
+            applyOslPoses(s);
             cameras=s.cameras;
             inst=s.inst;
+            maskInstances(inst);
             if(hardUploadedFrame!=frameNum||extraInk){
                 display.gpuInk.uploadHard(display.dev.Get(),s.hard,1);
                 if(extraInk)extraInk->uploadHard(display.dev.Get(),s.hard,1);
                 hardUploadedFrame=frameNum;
             }
             if(!s.stream.empty())require(engine.updateDynamicVertices(s.stream.data(),UINT(s.stream.size())));
-            if(!s.inst.empty())require(engine.updateInstances(s.inst));
+            if(instanceRefresh||!inst.empty()){
+                require(engine.updateInstances(inst));
+                instanceRefresh=false;
+            }
             previous=frameNum;
         };
         if(renderJobPending&&!test){
@@ -1080,9 +1207,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                     customInk->init(display.dev.Get(),intW,intH);
                     auto sPath=dir/("styles"+std::to_string(std::max(1,styleVersion)));
                     if(!customInk->load(sPath))customInk->load(dir/"styles1");
-                    auto staticHard=objects.fixed;
-                    if(!look.routing.empty())for(auto& e:staticHard){e.info=routed(e.info);e.second=routed(e.second);}
-                    customInk->uploadHard(display.dev.Get(),staticHard,0);
+                    uploadStaticHard(*customInk);
                 }
                 if(cfg.outputMode==1u&&cfg.format==2u){
                     mp4Target=buildFrameOutputPath(cfg.outputPath,rFirst,cfg.padding,cfg.outputMode,cfg.format);
@@ -1382,6 +1507,7 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             }else{
                 const FrameSnap& s0=readFrameSnapshot(subF0);
                 const FrameSnap& s1=readFrameSnapshot(subF1);
+                applyOslPoses(s0,&s1,subAlpha);
                 if(hardUploadedFrame!=subF0){
                     display.gpuInk.uploadHard(display.dev.Get(),s0.hard,1);
                     hardUploadedFrame=subF0;
@@ -1396,7 +1522,11 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                 }
                 if(!s0.inst.empty()){
                     interpolateInstances(s0.inst,s1.inst,subAlpha,interpInst);
+                    maskInstances(interpInst);
                     require(engine.updateInstances(interpInst));
+                    instanceRefresh=false;
+                }else if(instanceRefresh){
+                    require(engine.updateInstances(s0.inst));instanceRefresh=false;
                 }
                 previous=first-1; // Ensure pausing immediately loads exact integer frame geometry
                 auto cameraSample=[&](auto& table,int f)->const RtxFrameParams&{
@@ -1487,7 +1617,8 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
             renderInfo.accumSamples=engine.sampleCount();
             renderInfo.usedCpuFallback=!frame.valid;
             if(test && (current==first||current==180||current==last)){
-                auto path=dir/((vectorLines?std::string("vector_"):lines?std::string("lines_"):std::string())+(selectedCamera?"cam"+std::to_string(selectedCamera)+"_":std::string())+std::to_string(revision)+"_fx"+std::to_string(fxVersion)+"_"+std::to_string(current)+".rgba");
+                std::string prefix=membershipRevision?"membership"+std::to_string(membershipRevision)+"_":"";
+                auto path=dir/(prefix+(vectorLines?std::string("vector_"):lines?std::string("lines_"):std::string())+(selectedCamera?"cam"+std::to_string(selectedCamera)+"_":std::string())+std::to_string(revision)+"_fx"+std::to_string(fxVersion)+"_"+std::to_string(current)+".rgba");
                 if(!std::filesystem::exists(path))image=path;
             }
             std::copy_n(fx.data()+size_t(current-first)*46,46,display.params);
@@ -1560,6 +1691,12 @@ static void run(HINSTANCE app,Path dir,UINT w,UINT h,bool test,bool acescg,std::
                 fgPrevMult=fgMult;
                 fgPrevUpscaler=renderSettings.upscaler;
             }
+        if(test && presentedMembership!=membershipRevision){
+            presentedMembership=membershipRevision;
+            log<<"membership presented "<<membershipRevision<<" frame "<<current<<" us "
+               <<std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count()<<std::endl;
+        }
         if(test && presentedRevision!=revision){
             presentedRevision=revision;
             log<<"look presented "<<revision<<" frame "<<current<<" us "<<std::chrono::duration_cast<std::chrono::microseconds>(

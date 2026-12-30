@@ -23,6 +23,7 @@ vendor_notices = (
     'intel-xess-sdk-3.0.2/LICENSE.txt',
     'intel-xess-sdk-3.0.2/third-party-programs.txt',
     'nvidia-dlss-sdk-310.9.16/LICENSE.txt',
+    'OpenShadingLanguage/LICENSE.md',
 )
 
 def copy(source,relative):
@@ -64,7 +65,12 @@ for package in ('numba-0.61.2','llvmlite-0.44.0'):
 assert any('numba-' in p for p in notices) and any('llvmlite-' in p for p in notices)
 for required in ('plug-ins/2025/ReaPencilOsl.exe', 'scripts/reatoon/osl_runtime.py',
                  'scripts/reatoon/osl_sources.py', 'scripts/reatoon/preview_picking.py',
-                 'docs/release_1166.md',
+                 'docs/release_1166.md', 'docs/release_1167.md',
+                 'plug-ins/2025/ReaPencilViewer.exe', 'plug-ins/2025/reaPencilToon.mll',
+                 'scripts/reatoon/live_members.py', 'scripts/reatoon/preview_members.py',
+                 'scripts/reatoon/osl_noise.py', 'scripts/reatoon/proxy_field.py',
+                 'scripts/reatoon/shaders/rtx_osl_noise.hlsli', 'scripts/reatoon/shaders/rtx_proxy_field.hlsli',
+                 'scripts/reatoon/shaders/rtx_osl_eval.dxil', 'scripts/reatoon/shaders/rtx_pathtracer.dxil',
                  'scripts/reatoon/shaders/rtx_pick.hlsl', 'scripts/reatoon/shaders/rtx_pick.dxil',
                  'scripts/reatoon/shaders/rtx_osl_eval.hlsl', 'scripts/reatoon/shaders/rtx_vertex_pages.hlsli'):
     if not (stage / required).is_file():

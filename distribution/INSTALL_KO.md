@@ -1,8 +1,8 @@
-# ReaPencil 1.1.66 설치 및 점검
+# ReaPencil 1.1.67 설치 및 점검
 
 지원 대상: **Windows 64비트 / Maya 2025**. 다른 Maya 버전과 macOS/Linux용 바이너리는 포함하지 않습니다.
 
-OSL을 사용하려면 Maya 2025용 Arnold와 MtoA가 필요합니다. 설치 후 `CHECK.cmd`를 실행하면 설치된 Arnold로 작은 테스트 셰이더를 계산하고 진단 파일에 `checks.osl` 상태를 기록합니다. 사용 방법은 [OSL 안내](docs/release_1166.md)를 참고하세요.
+OSL을 사용하려면 Maya 2025용 Arnold와 MtoA가 필요합니다. 설치 후 `CHECK.cmd`를 실행하면 설치된 Arnold로 작은 테스트 셰이더를 계산하고 진단 파일에 `checks.osl` 상태를 기록합니다. 이번 버전에서 개선한 기능과 지원 범위는 [삭제·실행 취소 및 OSL·스탠드인 변경 내역](docs/release_1167.md)에서 확인할 수 있습니다.
 
 ## 설치
 

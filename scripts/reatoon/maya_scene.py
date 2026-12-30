@@ -52,7 +52,25 @@ def _tag(node, kind):
     cmds.setAttr(node + ".reaToonKind", kind, type="string")
 
 
+def _may_have_tagged_sets():
+    """Fast negative check only. Let Maya resolve actual tags and namespaces."""
+    try:
+        it = om.MItDependencyNodes(om.MFn.kSet)
+        fn = om.MFnDependencyNode()
+        while not it.isDone():
+            fn.setObject(it.thisNode())
+            if fn.hasAttribute("reaToonKind"):
+                return True
+            it.next()
+        return False
+    except (RuntimeError, TypeError, AttributeError, ValueError):
+        # A transient DG change must never suppress discovery.
+        return True
+
+
 def _tagged(kind, node_type=None, include_namespaces=True):
+    if node_type == "objectSet" and kind == "lineSet" and not _may_have_tagged_sets():
+        return []
     nodes = cmds.ls(type=node_type) if node_type else cmds.ls(":*.reaToonKind", objectsOnly=True, recursive=include_namespaces)
     return [n for n in (nodes or [])
             if cmds.attributeQuery("reaToonKind", node=n, exists=True)
@@ -172,7 +190,11 @@ def settings_node(create=False):
 
 
 def load_settings():
-    node = settings_node()
+    return read_settings(settings_node())
+
+
+def read_settings(node):
+    """Read current values from an already resolved settings node."""
     values = _json_attr(node, "reaToonSettingsJson") if node else {}
     if node and cmds.attributeQuery("enabledSmoothMesh", node=node, exists=True):
         values["enabled_smooth_mesh"] = bool(cmds.getAttr(node + ".enabledSmoothMesh"))

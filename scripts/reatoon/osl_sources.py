@@ -258,6 +258,44 @@ def _arnold_noise(prog, node, scene):
     return not isinstance(text, str) or _source_digest(text) not in _brush_sources()
 
 
+def _native_noise(prog):
+    # Simplex remains on the worker/approximation path. The compiler flags
+    # unsupported dimensions, optional arguments and dynamic noise names.
+    return not prog.warnings and all(
+        ((packed >> 19) & 7) in (0, 1, 2, 5) and (packed >> 16) & 3
+        for packed, *_ in prog.instrs if (packed & 255) == vm.OP_NOISE)
+
+
+_HIT_OPS = frozenset((
+    vm.OP_NOP, vm.OP_ASSIGN, vm.OP_ADD, vm.OP_SUB, vm.OP_MUL, vm.OP_DIV,
+    vm.OP_NEG, vm.OP_COMPREF, vm.OP_MAKE_VEC3, vm.OP_ABS, vm.OP_POW,
+    vm.OP_MIN, vm.OP_MAX, vm.OP_CLAMP, vm.OP_MIX, vm.OP_STEP,
+    vm.OP_SMOOTHSTEP, vm.OP_DISTANCE, vm.OP_TRANSFORM_P, vm.OP_CELLNOISE,
+    vm.OP_NOISE, vm.OP_RET,
+))
+
+
+def _hit_compatible(prog, output):
+    """Intersection of the two inline opacity interpreters.
+
+    Only straight-line programs fit the bounded hit loop. The scene extractor
+    also validates the number and type of connected texture probes.
+    """
+    if (not _native_noise(prog) or prog.uses_derivatives or prog.num_regs > 12
+            or len(prog.instrs) > 96 or not prog.output_regs
+            or (output not in prog.output_regs and len(prog.output_regs) != 1)):
+        return False
+    for packed, a, b, c in prog.instrs:
+        op = packed & 255
+        if op not in _HIT_OPS:
+            return False
+        if op == vm.OP_TRANSFORM_P and ((packed >> 16 & 15) > 2 or (packed >> 20 & 15) > 2):
+            return False
+        if any(vm.GLOBAL_BASE + 6 <= arg < vm.CONST_BASE for arg in (a, b, c)):
+            return False
+    return True
+
+
 def resolve(node, scene, include_dirs=(), *, opacity_output=None):
     """Use native GPU code when it preserves all operations. Otherwise ask
     Arnold to execute the complete OSL, including any upstream OSL layers.
@@ -281,8 +319,13 @@ def resolve(node, scene, include_dirs=(), *, opacity_output=None):
                 reason = reason or 'OSL has no register output'
         except (ValueError, TypeError, ArithmeticError, KeyError, IndexError, RuntimeError) as exc:
             reason = str(exc) or type(exc).__name__
-        # Keep 3D noise on the GPU if the UV worker cannot evaluate it.
-        noise_preview = not reason and opacity_output is None and _arnold_noise(prog, node, scene)
+        # Prefer the worker for UV-only masks. A point/camera-dependent
+        # cutout instead needs the true surface at each ray intersection.
+        hit_candidate = not reason and opacity_output is not None and _hit_compatible(prog, opacity_output)
+        # Verified noise forms can be evaluated at the actual surface, including
+        # custom UV programs. Do not wait for an asynchronous 2D bake first.
+        noise_preview = (not reason and opacity_output is None and not _native_noise(prog)
+                         and _arnold_noise(prog, node, scene))
         if noise_preview:
             reason = 'Arnold noise'
         if opacity_output is not None:
@@ -293,6 +336,9 @@ def resolve(node, scene, include_dirs=(), *, opacity_output=None):
         try:
             req = _request(node, source, scene, include_dirs, watch)
         except rt.SceneRequired as exc:
+            if hit_candidate:
+                _status[node] = ('GPU opacity', key)
+                return prog
             if not noise_preview:
                 raise
             reason = f'3D noise · {exc}'

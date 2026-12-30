@@ -519,7 +519,7 @@ class _HlslEmitter:
                 coord = f"float3({self.rd_f(a)}, {self.rd_f(b)}, 0.0f)"
             else:
                 coord = self.rd_v(a)
-            call = f"oslCellNoise3({coord}, {'true' if is_col else 'false'})"
+            call = f"oslNoiseEval({coord}, {dim}u, 2u, {'true' if is_col else 'false'})"
             return [f"{d} = {call}.x;" if sc else f"{d} = {call};"]
         if op == osl_vm.OP_NOISE:
             dim = sub & 3
@@ -531,12 +531,6 @@ class _HlslEmitter:
                 coord = f"float3({self.rd_f(a)}, {self.rd_f(b)}, 0.0f)"
             else:
                 coord = self.rd_v(a)
-            # Ultra-fast inline scalar 2D/3D Perlin path (matches oslNoiseEval bit-for-bit!)
-            if not is_col and kind not in (2, 5) and sc:
-                p_call = f"oslPerlin2(({coord}).xy)" if dim <= 2 else f"oslPerlin3({coord})"
-                if kind in (1, 4):
-                    return [f"{d} = (0.5f + 0.5f * {p_call});"]
-                return [f"{d} = {p_call};"]
             call = f"oslNoiseEval({coord}, {dim}u, {kind}u, {'true' if is_col else 'false'})"
             return [f"{d} = {call}.x;" if sc else f"{d} = {call};"]
         if op == osl_vm.OP_TEXTURE:

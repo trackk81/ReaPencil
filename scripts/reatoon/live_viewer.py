@@ -17,6 +17,7 @@ from maya.api import OpenMaya as om
 from PySide6 import QtCore, QtWidgets
 
 from . import toon_viewport as vp
+from .preview_members import EventMap
 
 _session = None
 
@@ -130,7 +131,9 @@ class Session:
         self.assignment_changed = False
         self.assignment_nodes = {}
         self.mesh_set_changed=False
-        self.mesh_events={}
+        self.mesh_events=EventMap()
+        self.membership=None
+        self.proxy_members_changed=False
         self.samples={}
         self.mesh_sizes={}
         self.direct_mesh=set()
@@ -820,10 +823,25 @@ class Session:
         self.brush_nodes = nodes
         self._dependencies = dependencies
 
+    def _live_settings(self):
+        """Cache node identity only. The values may be edited between polls."""
+        from . import maya_scene
+        marker = getattr(self, '_settings_owner', None)
+        if marker is False:
+            return maya_scene.read_settings(None)
+        if marker is not None and marker.isValid():
+            fn = om.MFnDependencyNode(marker.object())
+            if fn.hasAttribute('reaToonKind') and fn.findPlug('reaToonKind', False).asString() == 'settings':
+                return maya_scene.read_settings(fn.name())
+        name = maya_scene.settings_node()
+        self._settings_owner = (om.MObjectHandle(om.MSelectionList().add(name).getDependNode(0))
+                                if name else False)
+        return maya_scene.read_settings(name)
+
     def update_line_styles(self):
         """Send only the style table. Geometry and camera stay resident in DXR."""
-        from . import line_graph, maya_scene
-        base = maya_scene.load_settings()
+        from . import line_graph
+        base = self._live_settings()
         graph = line_graph.snapshot()
         # objectSet also matches shading groups. Query the tag directly in
         # OpenMaya instead of issuing attributeQuery per SG on every poll.
@@ -1554,8 +1572,12 @@ class Session:
             if not self.direct_mesh.intersection(paths):
                 return
         if attr in ('inMesh','displaySmoothMesh','smoothLevel','useSmoothPreviewForRender','renderSmoothLevel'):
+            key=om.MObjectHandle(node).hashCode()
+            if self.membership and self.shape_dirty.intersection(self.shape_nodes.get(key, ())):
+                if key not in self.membership.history.pending:
+                    self.membership.history.blocked.add(key)
             if self.defer_shape(plug):
-                paths=self.shape_nodes[om.MObjectHandle(node).hashCode()]
+                paths=self.shape_nodes[key]
                 self.history_dirty.update(paths)
                 if attr!='inMesh':
                     self.smooth_dirty.update(paths)
@@ -2251,8 +2273,12 @@ class Session:
                 return
             if node.hasFn(om.MFn.kMesh) and dst.partialName(useLongNames=True)=='inMesh':
                 if om.MFnDependencyNode(src.node()).typeName.startswith('poly') and self.defer_shape(dst):
-                    self.direct_mesh.update(self.shape_nodes[om.MObjectHandle(node).hashCode()])
-                    self.history_dirty.update(self.direct_mesh)
+                    paths=self.shape_nodes[identity]
+                    self.direct_mesh.update(paths)
+                    self.history_dirty.update(paths)
+                    if self.membership:
+                        self.membership.history.connection(identity,om.MObjectHandle(src.node()),
+                            src.partialName(useLongNames=True,useFullAttributePath=True),made)
                 return
             if node.hasFn(om.MFn.kShadingEngine):
                 attr=dst.partialName(useLongNames=True).split('[',1)[0]
@@ -2260,6 +2286,8 @@ class Session:
                     self.assignment_changed=True
                     handle=om.MObjectHandle(src.node())
                     self.assignment_nodes[handle.hashCode()]=handle
+                    self.mesh_events.connection(handle.hashCode(), identity, src.partialName(
+                        useLongNames=True, useFullAttributePath=True), made)
                     self.scene_due=time.monotonic()+.012
                 elif attr in vp._SG_SHADER_PLUGS:
                     sg=om.MFnDependencyNode(node).name()
@@ -2299,13 +2327,29 @@ class Session:
         try:
             for dst in fn.findPlug('output',False).destinations():
                 if dst.node().hasFn(om.MFn.kMesh) and self.defer_shape(dst):
-                    paths=self.shape_nodes[om.MObjectHandle(dst.node()).hashCode()]
+                    identity=om.MObjectHandle(dst.node()).hashCode()
+                    paths=self.shape_nodes[identity]
+                    if self.membership:
+                        self.membership.history.blocked.add(identity)
                     self.direct_mesh.update(paths)
                     self.history_dirty.update(paths)
         except RuntimeError:
             pass
 
+    def _record_membership(self, obj):
+        if not self.mesh_events.observe(om.MObjectHandle(obj)):
+            self.request_scene('ambiguous membership')
+        else:
+            self.scene_due=time.monotonic()+.025
+
     def on_membership(self,obj,*_):
+        # Settings can be a legacy network or a registered plugin node.
+        # Never scan all wildcard plugs on the recurring UI timer.
+        try:
+            if om.MFnDependencyNode(obj).typeName in ('network', 'revToonRenderSettings'):
+                self._settings_owner = None
+        except RuntimeError:
+            pass
         if self.busy or not self.folder:
             return
         try:
@@ -2315,9 +2359,10 @@ class Session:
                 self.camera_members_dirty=True
             elif obj.hasFn(om.MFn.kMesh):
                 self.mesh_set_changed=True
-                handle=om.MObjectHandle(obj)
-                self.mesh_events[handle.hashCode()]=handle
-                self.scene_due=time.monotonic()+.025
+                self._record_membership(obj)
+            elif om.MFnDependencyNode(obj).typeName in ('aiStandIn','gpuCache','mayaUsdProxyShape'):
+                self.proxy_members_changed=True
+                self._record_membership(obj)
             elif (obj.hasFn(om.MFn.kLight) or om.MFnDependencyNode(obj).typeName in
                   (vp._LIGHT_NODE_TYPES | vp._MAYA_LIGHT_TYPES)):
                 handle=om.MObjectHandle(obj)
@@ -2394,12 +2439,28 @@ class Session:
             records.append((path,slots[0],names))
         # The preview compiler preserves bucket indices across edits. Populate
         # new entries independently; leave VP2's own membership invalidation intact.
+        additions={}
         for name in sorted(required):
             if name in vp._active_sgs and name in vp._sg_to_bucket_idx:
                 continue
-            spec=vp.extract_shading_engine(name,include_maya_standard=True)
+            spec=vp.extract_shading_engine(name,uv1_nodes=vp._last_sg_uv1_nodes.get(name),
+                                           include_maya_standard=True)
             if spec is None:
                 return False
+            additions[name]=spec
+        # Undoing a reassignment can reactivate a previously empty OSL
+        # material slot. Repack before copying parameters to the native
+        # buckets, including any later bindings whose index moved.
+        updates=dict(additions)
+        if any(spec.get('_osl_chain') is not None for spec in additions.values()):
+            current=vp._active_bucket_specs()
+            if vp._osl_scene_has_bindings and vp._active_sgs.difference(current):
+                return False
+            order=list(vp._sg_order)
+            order.extend(name for name in additions if name not in vp._sg_to_bucket_idx)
+            current.update(additions)
+            updates.update(vp._sync_osl_bindings_to_cpp(order,current))
+        for name,spec in updates.items():
             idx=vp._sg_to_bucket_idx.get(name)
             if idx is None:
                 idx=len(vp._sg_order)
@@ -2415,11 +2476,14 @@ class Session:
                         return False
                 finally:
                     vp._library.rp_toon_end_materials_only()
+            if name not in additions:
+                continue
             vp._active_sgs.add(name)
             vp._register_sg_upstream(name)
             for pending in (vp._dirty_sgs,vp._dirty_sgs_full,vp._dirty_sgs_has_file,vp._dirty_sgs_has_conn):
                 pending.discard(name)
-            vp._sg_spec_cache[(name,vp._last_include_maya_std,())]=spec
+            uv_key=tuple(sorted(vp._last_sg_uv1_nodes.get(name) or ()))
+            vp._sg_spec_cache[(name,vp._last_include_maya_std,uv_key)]=spec
             vp._reset_cpp_sync_sig()
         for path,slot,names in records:
             index=-2 if path in topology else (-1 if len(names)>1 else vp._sg_to_bucket_idx[names[0]])
@@ -2435,7 +2499,121 @@ class Session:
         self.shape_dirty.difference_update(paths)
         self.history_dirty.difference_update(paths)
         self.smooth_dirty.difference_update(paths)
+        # A successfully patched assignment may undo creation of its old
+        # shading group. Keep the slot, but never ask Maya to compile an
+        # object that has already been removed from the scene.
+        vp._forget_deleted_groups(
+            name for name in vp._dirty_sgs_has_conn & vp._dirty_sgs
+            if (watched := self.look_callbacks.get(self.material_handles.get(name)))
+            and not watched[0].isValid())
         self.watch_materials()
+        return True
+
+    def _route_restored_material(self, route):
+        # Only one unchanged owner with a whole-object material is allowed.
+        path,key,slot,target=route
+        if (not self.assignment_changed or self.assignment_nodes.get(key)!=self.mesh_events[key] or
+                not self.object_slots or self.object_slots.get(path)!=[slot] or
+                self.motion_kinds.get(slot)!=0 or
+                (path in self.direct_mesh and key not in self.membership.history.pending)):
+            return False
+        before=self.busy
+        self.busy=True
+        try:
+            dag=om.MDagPath.getAPathTo(self.mesh_events[key].object())
+            fn=om.MFnMesh(dag)
+            sizes=(fn.numVertices,fn.numPolygons,fn.numEdges)
+            if self.mesh_sizes.get(path,sizes)!=sizes:
+                return False
+            groups,_=fn.getConnectedShaders(dag.instanceNumber())
+            if len(groups)!=1 or om.MObjectHandle(groups[0]).hashCode()!=target:
+                return False
+            name=om.MFnDependencyNode(groups[0]).name()
+            idx=vp._sg_to_bucket_idx.get(name)
+            if idx is not None and (not 0<=idx<len(vp._sg_order) or vp._sg_order[idx]!=name):
+                return False
+            if name not in vp._active_sgs:
+                # Live can see a newly created material before a preview has
+                # compiled it. Use the ordinary SG editor (including OSL) and
+                # publish the membership only after its look is committed.
+                return self._patch_objects({path},set())
+            if idx is None:
+                return False
+            self.send_edit(12,f'{self.first} {self.last}\n{slot} 0 {idx} {path}')
+            self.revision+=1
+            self.mesh_sizes[path]=sizes
+            return True
+        except RuntimeError:
+            return False
+        finally:
+            self.busy=before
+
+    def patch_members(self):
+        # Geometry and material edits still need the usual capture or patch.
+        # Only consume assignment callbacks owned by this exact deletion.
+        if (not self.mesh_events or not self.membership or self.force_scene or
+                self.draft_nodes or self.assignment_nodes.keys() - self.mesh_events.keys()):
+            return False
+        plan=self.membership.plan(self.mesh_events,self.replaced_shapes,cmds.objExists)
+        if plan is None:
+            return False
+        absent,paths=plan
+        changed=absent ^ self.membership.absent
+        assignments=self.mesh_events.assignment_plan(self.membership.detached,changed)
+        route=None
+        if assignments is None:
+            route=self.membership.restored_assignment(self.mesh_events,paths,absent)
+            if route is None:
+                return False
+            assignments=self.membership.detached.copy()
+            del assignments[route[1]]
+        # A Delete plus Undo within one timer tick can leave the entire
+        # membership unchanged. Consume only matched whole-object connections.
+        # A simultaneous reassignment must still go through the object editor.
+        unchanged=self.mesh_events.keys()-changed
+        if unchanged and any(not self.mesh_events.cancelled(key,key in self.assignment_nodes)
+                             for key in unchanged):
+            if not changed:
+                self.proxy_members_changed=False
+            return False
+        history=self.membership.history
+        if any(key in unchanged and path in self.shape_dirty and key not in history.pending
+               for path,key in paths.items()):
+            if not changed:
+                self.proxy_members_changed=False
+            return False
+        if not paths.keys().isdisjoint(self.smooth_dirty):
+            return False
+        detached=history.plan(paths,self.membership.absent,absent,self.history_dirty)
+        if detached is None:
+            return False
+        if route and not self._route_restored_material(route):
+            return False
+        self.membership.publish(absent,self.scene_version,self.atomic_text,
+                                after_look=self.revision if route else 0)
+        # Do this only after a validated mask was committed. Pending set
+        # callbacks still mark the graph dirty without walking millions of faces.
+        if not route:
+            vp._invalidate_patched_sets(self.mesh_events.patched_groups(changed),live=True)
+        self.membership.detached=assignments
+        history.detached=detached
+        history.clear_events()
+        self.history_dirty.difference_update(paths)
+        self.shape_dirty.difference_update(paths)
+        self.direct_mesh.difference_update(paths)
+        if changed:
+            removed={(p,k) for p,k in paths.items() if k in absent}
+            added={(p,k) for p,k in paths.items() if k not in absent}
+            self.members=(self.members - removed) | added
+            self.member_ids.difference_update(k for _,k in removed)
+            self.member_ids.update(k for _,k in added)
+            # Precise vector frames must be redrawn from the actual Maya DAG.
+            self.line_snapshot=self.ink_signature=self.members_patch=None
+            self.ink_cache_revised=True
+            self.trace_sync(f'membership {self.membership.revision} absent={len(absent)} changed={len(changed)}')
+        self.assignment_nodes.clear()
+        self.assignment_changed=self.mesh_set_changed=self.proxy_members_changed=False
+        self.mesh_events.clear()
         return True
 
     def refresh_members(self):
@@ -2459,11 +2637,21 @@ class Session:
             vp._invalidate_lights_only()
             self.changed=True
         if not self.scene_due:
+            if self.membership:
+                self.membership.history.clear_events()
             return False
         if now<self.scene_due or self.ink_io or QtWidgets.QApplication.mouseButtons()!=QtCore.Qt.NoButton:
             return True
         self.scene_due=0
         self.flush_visibility()
+        if self.patch_members():
+            return True
+        if self.membership:
+            self.membership.history.clear_events()
+        if self.proxy_members_changed:
+            self.proxy_members_changed=False
+            self.scene_reason='proxy membership'
+            self.force_scene=True
         # Maya inserts intermediate shapes for construction history. They
         # are not new visible objects and do not require a full DAG walk.
         history_only=False
@@ -2777,12 +2965,24 @@ class Session:
         # Shader edits only change the upstream dependency set. Do not walk
         # the entire DAG or rebuild light histories on every connection.
         names=vp._node_to_sgs.keys()
-        for name in self.material_handles.keys()-names:
+        # Undo can remove a graph and its replacement can reuse all the
+        # same Maya names. The previous callbacks still refer to the old
+        # objects even though the name sets compare equal.
+        stale = self.material_handles.keys() - names
+        for name, identity in self.material_handles.items():
+            entry = self.look_callbacks.get(identity)
+            if entry is None or not entry[0].isValid():
+                stale.add(name)
+        for name in stale:
             identity=self.material_handles.pop(name)
             if identity not in self.light_handles:
                 entry=self.look_callbacks.pop(identity,None)
                 if entry:
-                    om.MMessage.removeCallback(entry[1])
+                    try:
+                        om.MMessage.removeCallback(entry[1])
+                    except RuntimeError:
+                        if entry[0].isValid():
+                            raise
         for name in names-self.material_handles.keys():
             try:
                 node=om.MSelectionList().add(name).getDependNode(0)
@@ -2804,6 +3004,7 @@ class Session:
         self.focus_dirty = True
 
     def watch(self):
+        self._settings_owner = None
         self.clear_focus_targets()
         for cb in self.callbacks:
             om.MMessage.removeCallback(cb)
@@ -2817,6 +3018,8 @@ class Session:
         self.visibility_state.clear()
         self.transform_state={}
         self.transform_pending={}
+        from .live_members import Membership
+        self.membership=Membership(self.scene_dir or self.folder,om)
         self.member_ids={i for _,i in self.members}
         for name in self.object_slots or {}:
             try:
@@ -2963,7 +3166,8 @@ class Session:
             # A removed light can remain in the registry until watch_lights.
             self.light_motion = None
             self.changed = self.lighting_changed = True
-        # Completed AxF imports do not emit a Maya attribute-change event.
+        # AxF imports, OSL worker completion and external source changes
+        # do not emit a Maya attribute-change event.
         if self.async_look!=getattr(vp,"_async_look",0):
             self.async_look=vp._async_look
             self.changed=True

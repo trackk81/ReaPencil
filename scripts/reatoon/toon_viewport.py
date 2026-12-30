@@ -21,6 +21,10 @@ from maya.api import OpenMayaRender as omr
 
 from .texture_budget import estimate_texture, weighted_map, work_budget_bytes
 from .texture_cache import PixelCache
+from .preview_members import Index as _PreviewIndex, consume_invalidated_set, invalidate_queued_sets
+
+_preview_members = _PreviewIndex()
+_members_waiting_for_panel = False
 
 OPTION = 'reaPencilPreviewAiToon'
 SHADOW_OPTION = 'reaPencilPreviewAiToonShadows'
@@ -36,7 +40,7 @@ _plugin = None
 _dirty = True
 _pending_helper = False
 _callbacks = []
-_node_callbacks = []
+_node_callbacks = set()
 _watchers_stale = True
 _tex_cache = {}       # signature -> (tex_id, revision)
 _udim_cache = {}      # signature -> virtual_tex_id (>= 2048)
@@ -95,7 +99,7 @@ _SCALAR_PBR_ATTRS = frozenset((
     'scatterAnisotropy', 'transparent', 'transparentR', 'transparentG', 'transparentB',
     'transparentDepth', 'emissionMode',
 ))
-_watched_node_keys = set()  # MObjectHandle hashCodes already watched
+_watched_node_handles = {}  # hashCode -> [(weak Maya handle, callback IDs)]
 _OSL_GI_FALLBACK_CACHE = {}  # (code_hash, param_vals) -> (base_color, rough, metal)
 _IGNORED_OBJECTSET_ATTRS = frozenset((
     'dagSetMembers', 'dnSetMembers', 'groupNodes', 'partition', 'memberWireframeColor',
@@ -1992,7 +1996,7 @@ def release_gpu(*_, keep_cpu_cache=False):
     _vertex_ramp_targets.clear()
     _last_sg_uv1_nodes.clear()
     _mesh_uv1_cache.clear()
-    _watched_node_keys.clear()
+    _clear_node_watches()
     _reset_cpp_sync_sig()
     _next_tex_id = 0
     _next_udim_id = 0
@@ -2016,18 +2020,35 @@ def _scene_reset(*_):
 def _watch_single_obj(obj):
     """Incrementally attach attribute/set callbacks to one node if not already watched."""
     try:
-        key = om.MObjectHandle(obj).hashCode()
-        if key in _watched_node_keys:
-            return
-        _watched_node_keys.add(key)
-        _node_callbacks.append(om.MNodeMessage.addAttributeChangedCallback(obj, _attr_changed))
-        if om.MFnDependencyNode(obj).typeName in _drag_types:
-            _node_callbacks.append(om.MNodeMessage.addNodeDirtyCallback(obj, _drag_input_dirty))
-        if obj.hasFn(om.MFn.kShadingEngine):
-            snap = _sg_real_members(obj)
-            if snap is not None:
-                _sg_snapshots[key] = snap
-            _node_callbacks.append(om.MObjectSetMessage.addSetMembersModifiedCallback(obj, _on_sg_members_modified))
+        handle = om.MObjectHandle(obj)
+        key = handle.hashCode()
+        records = _watched_node_handles.get(key)
+        if records:
+            # A deleted node can remain alive on the Undo queue. It keeps
+            # its callbacks, but a different node reusing its hash needs
+            # its own. Never treat the hash alone as object identity.
+            for prev, _ in records:
+                if prev.isValid() and prev.object() == obj:
+                    return
+            _sg_snapshots.pop(key, None)
+            for i in range(len(records) - 1, -1, -1):
+                prev, ids = records[i]
+                if not prev.isAlive():
+                    _node_callbacks.difference_update(ids)
+                    _remove_callbacks(ids)
+                    del records[i]
+        ids = [om.MNodeMessage.addAttributeChangedCallback(obj, _attr_changed)]
+        _watched_node_handles.setdefault(key, []).append((handle, ids))
+        try:
+            if om.MFnDependencyNode(obj).typeName in _drag_types:
+                ids.append(om.MNodeMessage.addNodeDirtyCallback(obj, _drag_input_dirty))
+            if obj.hasFn(om.MFn.kShadingEngine):
+                snap = _sg_real_members(obj)
+                if snap is not None:
+                    _sg_snapshots[key] = snap
+                ids.append(om.MObjectSetMessage.addSetMembersModifiedCallback(obj, _on_sg_members_modified))
+        finally:
+            _node_callbacks.update(ids)
     except RuntimeError:
         pass
 
@@ -2072,6 +2093,7 @@ def _node_added(node, *_):
         except RuntimeError:
             pass
         # Adding a mesh does NOT invalidate cached ShadingEngine specs or shader watchers!
+        _preview_members.observe(node)
         _pause_rtx_refine(350)
         _geom_dirty = True
         mark_dirty()
@@ -2097,6 +2119,7 @@ def _node_added(node, *_):
             mark_dirty()
             _invalidate_lights_only()
         elif t in _PROXY_INST_NODE_TYPES:
+            _preview_members.observe(node)
             _pause_rtx_refine(160)
             _mark_proxy_change(t)
         # Newly created shaders / shadingEngines / texture / utility nodes in Hypershade
@@ -2126,6 +2149,7 @@ def _node_removed(node, *_):
                 return
         except RuntimeError:
             pass
+        _preview_members.observe(node)
         _pause_rtx_refine(160)
         _geom_dirty = True
         mark_dirty()
@@ -2148,6 +2172,7 @@ def _node_removed(node, *_):
             mark_dirty()
             _invalidate_lights_only()
         elif t in _PROXY_INST_NODE_TYPES:
+            _preview_members.observe(node)
             _pause_rtx_refine(160)
             _mark_proxy_change(t)
         elif nname in _light_tex_nodes:
@@ -2208,6 +2233,15 @@ def _sync_pending_sg_snapshots(consumed):
     del _pending_sg_handles[:consumed]
 
 
+def _invalidate_patched_sets(groups, *, live=False):
+    if not groups:
+        return
+    from . import viewport
+    viewport._invalidate_patched_targets(groups)
+    if live:
+        invalidate_queued_sets(groups, _pending_sg_handles, _sg_snapshots)
+
+
 def _flush_sg_checks():
     global _sg_flush_scheduled
     _sg_flush_scheduled = False
@@ -2224,6 +2258,9 @@ def _flush_sg_checks():
             if key in seen:
                 continue
             seen.add(key)
+            if consume_invalidated_set(_sg_snapshots, key):
+                changed = True
+                continue
             sg_obj = handle.object()
             if sg_obj.hasFn(om.MFn.kShadingEngine):
                 prev = _sg_snapshots.get(key)
@@ -2289,6 +2326,14 @@ def _attr_changed(msg, plug, other_plug=None, *_):
     try:
         attr_name = plug.partialName(useLongNames=True).split('.')[0].split('[')[0]
         if is_conn:
+            if attr_name == 'dagSetMembers' and _preview_members.om is not None:
+                if other_plug is not None and not other_plug.isNull:
+                    _preview_members.assignment(
+                        other_plug.node(), om.MObjectHandle(plug.node()).hashCode(),
+                        other_plug.partialName(useLongNames=True, useFullAttributePath=True),
+                        bool(msg & om.MNodeMessage.kConnectionMade))
+                else:
+                    _preview_members.other_changes = True
             if attr_name in _IGNORED_CONN_ATTRS:
                 return
         elif attr_name in _IGNORED_ATTRS:
@@ -2422,6 +2467,7 @@ def _attr_changed(msg, plug, other_plug=None, *_):
                 'cacheFileName', 'cacheGeomPath', 'filePath', 'primPath',
                 'inputHierarchy', 'inputPoints', 'visibility', 'primaryVisibility', 'castsShadows',
             ):
+                _preview_members.other_changes = True
                 _mark_proxy_change(ntype)
                 _schedule_vp_refresh(16)
             return
@@ -2479,6 +2525,15 @@ def _remove_callbacks(cb_list):
             pass
 
 
+def _clear_node_watches():
+    # Releasing a panel invalidates its graph. Removing just the handle
+    # registry would stack another copy of each callback when reopened.
+    _remove_callbacks(_node_callbacks)
+    _watched_node_handles.clear()
+    _sg_snapshots.clear()
+    _pending_sg_handles.clear()
+
+
 def _start_scene_callbacks():
     if _callbacks:
         return
@@ -2517,7 +2572,7 @@ def _watch_toon_nodes():
     global _watchers_stale
     if not _node_callbacks:
         _sg_snapshots.clear()
-        _watched_node_keys.clear()
+        _watched_node_handles.clear()
     existing_types = set(cmds.allNodeTypes() or [])
     active_types = [t for t in _TOON_NODE_TYPES if t in existing_types]
     if active_types:
@@ -2550,6 +2605,9 @@ def _bind_abi(lib):
     lib.rp_toon_get_shadows_enabled.restype = c.c_int
     lib.rp_toon_set_shadow_res.argtypes = [c.c_uint]
     lib.rp_toon_set_shadow_res.restype = None
+    if hasattr(lib, 'rp_toon_patch_members'):
+        lib.rp_toon_patch_members.argtypes = [c.c_char_p, c.c_char_p]
+        lib.rp_toon_patch_members.restype = c.c_int
     if hasattr(lib, 'rp_toon_patch_targets'):
         lib.rp_toon_patch_targets.argtypes = [c.c_int, c.c_char_p, c.c_char_p, c.c_char_p]
         lib.rp_toon_patch_targets.restype = c.c_int
@@ -2900,6 +2958,9 @@ def _bind_abi(lib):
             c.c_void_p, c.c_void_p, c.c_void_p,
         ]
         lib.rp_toon_remap_hsv_rgb.restype = None
+    if hasattr(lib, 'rp_toon_filter_proxy_paths'):
+        lib.rp_toon_filter_proxy_paths.argtypes = [c.c_char_p]
+        lib.rp_toon_filter_proxy_paths.restype = c.c_int
     if hasattr(lib, 'rp_toon_scan_scene_meshes'):
         lib.rp_toon_scan_scene_meshes.argtypes = []
         lib.rp_toon_scan_scene_meshes.restype = c.c_char_p
@@ -3075,7 +3136,7 @@ def unregister():
     _stop_rtx_fg_timer()
     _stop_rtx_compile_monitor()
     _remove_callbacks(_callbacks)
-    _remove_callbacks(_node_callbacks)
+    _clear_node_watches()
     _tex_cache.clear()
     _udim_cache.clear()
     _sync_udim_cache.clear()
@@ -11080,7 +11141,15 @@ def _compile_material(sg, shader, uv1_nodes, include_maya_standard, reusable, va
         variants = {}
     _channel_context = (reusable, compiled, variants, shader)
     try:
+        pending = _osl_pending_generation
         spec = _extract_shader_node(shader, uv1_nodes=uv1_nodes, include_maya_standard=include_maya_standard)
+        if pending != _osl_pending_generation and sg not in _dirty_sgs_has_conn:
+            # Keep the last complete OSL evaluation while the new uniform or
+            # UV result is pending. A real disconnect must clear the binding.
+            key = (sg, include_maya_standard, tuple(sorted(uv1_nodes or ())))
+            prior = _sg_spec_cache.get(key)
+            if prior and prior.get('_channel_owner') == shader and prior.get('_osl_chain'):
+                return prior
         if spec is None:
             return None
         independent = rtx_enabled() and spec.get('toon_mode') == 2
@@ -12511,6 +12580,7 @@ _SURFACE_BRANCHES = set(_ARNOLD_EXTRA) | {'aiStandardSurface','aiFlat','aiMixSha
 
 _osl_messages = {}
 _osl_uploaded = {}
+_osl_pending_generation = 0
 
 
 def _osl_upload_runtime(rgba, node, output, key):
@@ -12523,6 +12593,7 @@ def _osl_upload_runtime(rgba, node, output, key):
 
 
 def _invalidate_osl_nodes(nodes):
+    global _async_look
     if _library is None:
         return
     affected = set()
@@ -12535,6 +12606,9 @@ def _invalidate_osl_nodes(nodes):
     _dirty_sgs_full.update(affected)
     _dirty_sgs_has_file.update(affected)
     _dirty_sgs_has_conn.update(affected)
+    # No Maya attribute event is emitted when a worker finishes or an
+    # external .osl file changes. The Live timer consumes this generation.
+    _async_look += 1
     mark_dirty()
     _schedule_vp_refresh(16)
 
@@ -12670,6 +12744,8 @@ def _extract_shader_node(shader, uv1_nodes=None, include_maya_standard=False, de
             if shader in _osl_messages and osl_chain:
                 _osl_notice(shader, 'Updated')
         except osl_runtime.Pending as exc:
+            global _osl_pending_generation
+            _osl_pending_generation += 1
             _osl_notice(shader, f'{exc} · Compiling…')
             osl_chain = None
         except osl_runtime.SceneRequired as exc:
@@ -12849,6 +12925,31 @@ _UNWATCHABLE_NODE_TYPES = frozenset((
     'uvChooser', 'time', 'hyperLayout', 'displayLayer', 'renderLayer',
 ))
 _UNWATCHABLE_SET_NAMES = frozenset(('defaultObjectSet', 'defaultLightSet'))
+
+
+def _forget_deleted_groups(candidates):
+    """Retire missing graphs after a committed edit, retaining stable native slots."""
+    # Never run this in a connection callback. Undo may disconnect a live
+    # shadingEngine and reconnect it to a different surface within the command.
+    removed = {sg for sg in candidates if not cmds.objExists(sg)}
+    if not removed:
+        return
+    for key in tuple(_sg_spec_cache):
+        if key[0] in removed:
+            del _sg_spec_cache[key]
+    for pending in (_active_sgs, _dirty_sgs, _dirty_sgs_full, _dirty_sgs_has_file, _dirty_sgs_has_conn):
+        pending.difference_update(removed)
+    for sg in removed:
+        for state in (_last_sg_uv1_nodes, _channel_edits, _edited_plugs, _animated_sg_inputs,
+                      _vertex_ramp_targets):
+            state.pop(sg, None)
+        for graph, reverse in ((_sg_upstream, _node_to_sgs), (_sg_xform_drivers, _xform_to_sgs)):
+            for node in graph.pop(sg, ()):
+                groups = reverse.get(node)
+                if groups:
+                    groups.discard(sg)
+                    if not groups:
+                        del reverse[node]
 
 
 def _register_sg_upstream(sg):
@@ -13335,7 +13436,9 @@ _last_cpp_sync_sig = None
 
 
 def _reset_cpp_sync_sig():
-    global _last_cpp_sync_sig
+    global _last_cpp_sync_sig, _members_waiting_for_panel
+    _members_waiting_for_panel = False
+    _preview_members.clear()
     _last_cpp_sync_sig = None
 
 
@@ -13438,6 +13541,19 @@ def _patch_pbr_scalar_spec(spec):
     else:
         spec['emission_color'] = (0.0, 0.0, 0.0)
     return True
+
+
+def _active_bucket_specs():
+    """Read the exact UV variant used by each active material slot."""
+    specs = {}
+    for sg in _sg_order:
+        if sg not in _active_sgs:
+            continue
+        uv_key = tuple(sorted(_last_sg_uv1_nodes.get(sg) or ()))
+        spec = _sg_spec_cache.get((sg, _last_include_maya_std, uv_key))
+        if spec is not None:
+            specs[sg] = spec
+    return specs
 
 
 def _sync_osl_bindings_to_cpp(ordered_sgs, sg_specs, bucket_targets=None):
@@ -13573,6 +13689,92 @@ def _target_changes(previous, current):
     return changes
 
 
+def _whole_material_edit(previous, current, extracted):
+    """Prove that only one complete shape changed material, possibly on Undo."""
+    if (not previous or previous[0] != current[0] or previous[2] != current[2]
+            or not len(previous[1]) <= len(current[1]) <= len(previous[1]) + 1):
+        return None
+    empty = ('tombstone',)
+    added, removed, reset = [], [], []
+    for index, (sg, targets, spec) in enumerate(current[1]):
+        if index < len(previous[1]):
+            old_sg, old, old_spec = previous[1][index]
+            if sg != old_sg or _sg_to_bucket_idx.get(sg) != index:
+                return None
+        else:
+            if sg in _sg_to_bucket_idx:
+                return None
+            old, old_spec = (), empty
+        if old == targets and old_spec == spec:
+            continue
+        if sg in _vertex_ramp_targets:
+            return None
+        if old_spec != spec:
+            # A new or retired untextured PBR slot never shifts OSL
+            # bindings or requires per-mesh vertex fields to be rebuilt.
+            if not ((old_spec == empty and not old and targets) or
+                    (spec == empty and not targets and old)):
+                return None
+            material = dict(spec if targets else old_spec)
+            if (material.get('toon_mode') != 2 or 'osl_sig' in material or
+                    material.get('highlight_tex_id', -1) >= 0 or
+                    material.get('disp_tex_id', -1) >= 0):
+                return None
+            reset.append(index)
+        elif not old or not targets:
+            return None
+        before, after = set(old), set(targets)
+        if len(before) != len(old) or len(after) != len(targets) or before == after:
+            return None
+        added.extend((path, index) for path in after - before)
+        removed.extend((path, index) for path in before - after)
+        if len(added) > 1 or len(removed) > 1:
+            return None
+    if not added or (not removed and not reset) or extracted - {current[1][i][0] for i in reset}:
+        return None
+    path, target = added[0]
+    if '.f[' in path or (removed and removed[0][0] != path) or path in current[0]:
+        return None
+    # A leftover component in an otherwise unchanged bucket would turn
+    # this into a face edit. Only the full assignment pass can handle it.
+    for scene, count in ((previous, len(removed)), (current, 1)):
+        if sum(row.partition('.f[')[0] == path for _, rows, _ in scene[1] for row in rows) != count:
+            return None
+    return path, removed[0][1] if removed else None, target, reset
+
+
+def _patch_whole_material(previous, current, extracted, specs, tombstone):
+    plan = _whole_material_edit(previous, current, extracted)
+    if not plan:
+        return None
+    path, source, target, reset = plan
+    encoded = path.encode('utf-8')
+    # Drop first: loadBucketTargets reuses the same native DAG key.
+    if source is not None and not _library.rp_toon_patch_targets(
+            source, previous[1][source][0].encode('utf-8'), b'', encoded):
+        return None
+    for index in reset:
+        sg, targets, _ = current[1][index]
+        spec = specs[sg] if targets else tombstone
+        if spec.get('_osl_chain') is not None:
+            return None
+        if index >= len(previous[1]):
+            if not _push_bucket_to_cpp(sg, spec, '__TOMBSTONE__'):
+                return None
+            _sg_to_bucket_idx[sg] = index
+        else:
+            if not _library.rp_toon_begin_material_update(index):
+                return None
+            try:
+                if not _push_bucket_to_cpp(sg, spec, ''):
+                    return None
+            finally:
+                _library.rp_toon_end_materials_only()
+    if not _library.rp_toon_patch_targets(target, current[1][target][0].encode('utf-8'), encoded, b''):
+        return None
+    return path
+
+
 def _sync_proxy_members(signature):
     global _last_proxy_sig, _last_proxy_sync_time
     if signature != _last_proxy_sig:
@@ -13580,6 +13782,93 @@ def _sync_proxy_members(signature):
         rtx_proxy_loader.sync_proxies_to_cpp(_library, signature=signature)
         _last_proxy_sig = signature
         _last_proxy_sync_time = cmds.currentTime(q=True)
+
+
+def _panel_needs_members():
+    if _live_owner is None:
+        return True
+    # Live has its own object IDs. An active Preview panel still needs
+    # its DAG index, even when Live captured the initial material slots.
+    from . import preview_renderers
+    try:
+        return preview_renderers.any_override_active()
+    except RuntimeError:
+        # A panel can be destroyed while Maya is changing workspaces.
+        return False
+
+
+def _index_members(signature, changed=None):
+    global _members_waiting_for_panel
+    supported = (signature is not None and _library is not None
+                 and hasattr(_library, 'rp_toon_filter_proxy_paths'))
+    _members_waiting_for_panel = supported and not _panel_needs_members()
+    if not supported or _members_waiting_for_panel:
+        _preview_members.clear()
+        return
+    _preview_members.bind(signature, om, changed)
+
+
+def _apply_membership(events):
+    global _dirty, _geom_dirty, _proxy_members_dirty, _last_proxy_sig
+    global _last_cpp_sync_sig, _last_proxy_sync_time
+    if (not events[0] or not _panel_needs_members() or _sky_dirty or _all_sgs_dirty or _dirty_sgs
+            or not _scene_extras_synced or not _last_cpp_sync_sig or _last_proxy_sig is None
+            or _library is None or not hasattr(_library, 'rp_toon_filter_proxy_paths')
+            or not hasattr(_library, 'rp_toon_patch_members')
+            or _last_cpp_sync_sig[2] != _last_proxy_sig):
+        return False
+    consumed = len(_pending_sg_handles)
+    candidate = _preview_members.plan(events, _last_cpp_sync_sig, _vertex_ramp_targets,
+                                      _sg_to_bucket_idx, cmds.objExists)
+    if not candidate:
+        return False
+    absent, edits, signature, mesh_delta, mixed_delta = candidate
+    changed = absent ^ _preview_members.absent
+    detached = events[0].assignment_plan(
+        _preview_members.detached, (key for key in events[0] if _preview_members.owners[key][1] in changed))
+    if detached is None:
+        return False
+    if signature is not _last_cpp_sync_sig:
+        if _proxy_members_dirty and signature[2] == _last_proxy_sig:
+            return False
+        if _geom_dirty and not edits:
+            return False
+    if signature[2] != _last_proxy_sig:
+        paths = '\n'.join(r[0] for r in signature[2])
+        if not _library.rp_toon_filter_proxy_paths(paths.encode('utf8')):
+            return False
+        _last_proxy_sig = signature[2]
+        _last_proxy_sync_time = cmds.currentTime(q=True)
+    if edits:
+        # The validated index refers to the same complete shape, including
+        # all of its face groups. Keep the original native components on Undo.
+        added = {row.partition('.f[')[0] for _, _, extra, _ in edits for row in extra}
+        removed = {path for _, _, _, drop in edits for path in drop}
+        if not _library.rp_toon_patch_members('\n'.join(sorted(added)).encode('utf8'),
+                                              '\n'.join(sorted(removed)).encode('utf8')):
+            _reset_cpp_sync_sig()
+            return False
+        _library.rp_toon_end()
+        for bucket in _last_summary.get('buckets', ()):
+            idx = _sg_to_bucket_idx.get(bucket['shading_engine'])
+            if idx is not None and 0 <= idx < len(signature[1]):
+                bucket['targets'] = len(signature[1][idx][1])
+        _last_summary['toon_meshes'] += mesh_delta
+        _last_summary['mixed_face_meshes'] += mixed_delta
+    if edits:
+        owners = (key for key in events[0] if _preview_members.owners[key][1] in changed)
+        _invalidate_patched_sets(events[0].patched_groups(owners))
+    _preview_members.absent = absent
+    _preview_members.detached = detached
+    _last_cpp_sync_sig = signature
+    _sync_pending_sg_snapshots(consumed)
+    # Mesh and proxy masks can change without rebuilding geometry. Old
+    # reconstruction history would otherwise paint the removed silhouette
+    # into the first frame. A cancelled Delete/Undo keeps its history.
+    if changed and hasattr(_library, 'rp_toon_rtx_reset'):
+        _library.rp_toon_rtx_reset()
+    _proxy_members_dirty = _geom_dirty = _dirty = False
+    return True
 
 
 def _sync_scene(force=False, progress_cb=None):
@@ -13591,6 +13880,9 @@ def _sync_scene(force=False, progress_cb=None):
     if not force and not _dirty:
         return _last_summary
 
+    events = _preview_members.drain()
+    if not force and _apply_membership(events):
+        return _last_summary
     if (_proxy_members_dirty and not force and not _sky_dirty and not _all_sgs_dirty
             and not _dirty_sgs and not _geom_dirty and _scene_extras_synced
             and _last_cpp_sync_sig and _library is not None and _last_proxy_sig is not None
@@ -13600,6 +13892,7 @@ def _sync_scene(force=False, progress_cb=None):
         if not any(r[1] == 'instancer' for r in proxy_sig + _last_proxy_sig):
             _sync_proxy_members(proxy_sig)
             _last_cpp_sync_sig = (_last_cpp_sync_sig[0], _last_cpp_sync_sig[1], proxy_sig)
+            _index_members(_last_cpp_sync_sig, {r[0] for r in proxy_sig})
             _proxy_members_dirty = _dirty = False
             return _last_summary
     # A simultaneous material/light edit must not consume a pending proxy
@@ -13725,16 +14018,7 @@ def _sync_scene(force=False, progress_cb=None):
                 )
                 shifted = []
                 if has_osl_touch:
-                    active_specs_map = {}
-                    for asg in _sg_order:
-                        if asg not in _active_sgs:
-                            continue
-                        auv = _last_sg_uv1_nodes.get(asg)
-                        auvk = tuple(sorted(auv)) if auv else ()
-                        asp = _sg_spec_cache.get((asg, _last_include_maya_std, auvk))
-                        if asp is not None:
-                            active_specs_map[asg] = asp
-                    shifted = _sync_osl_bindings_to_cpp(_sg_order, active_specs_map)
+                    shifted = _sync_osl_bindings_to_cpp(_sg_order, _active_bucket_specs())
                     if osl_fast_only and not shifted:
                         # Pure OSL parameter/probe/overlay drag: GPU OSL params already uploaded
                         # directly via rp_toon_set_osl_data with ZERO material-buffer stall!
@@ -13946,6 +14230,9 @@ def _sync_scene(force=False, progress_cb=None):
         _sync_acescg = None
     _active_sgs.clear()
     _active_sgs.update(used_sgs)
+    # Missing groups cannot be extracted. Leaving one permanently dirty
+    # would disable every subsequent Delete and Undo membership patch.
+    _forget_deleted_groups(_dirty_sgs_has_conn & (_dirty_sgs - used_sgs))
     _dirty_sgs.difference_update(sgs_to_extract)
     for sg in sgs_to_extract:
         _channel_edits.pop(sg, None)
@@ -14087,16 +14374,27 @@ def _sync_scene(force=False, progress_cb=None):
                         bucket['targets'] = len(bucket_targets.get(bucket['shading_engine'], ()))
                     _last_summary.update(toon_meshes=toon_mesh_count, mixed_face_meshes=mixed_mesh_count)
                 _last_cpp_sync_sig = cur_cpp_sig
+                _index_members(cur_cpp_sig, {row.partition('.f[')[0] for _, _, extra, _ in changes for row in extra})
                 _sync_pending_sg_snapshots(consumed_sg_events)
                 _dirty = False
                 return _last_summary
             # A failed slot check is still pending, rebuild all slots below.
 
-    _sg_to_bucket_idx.clear()
-    _vertex_ramp_targets.clear()
+    reassigned = None
+    if (not force and not sky_was_dirty and _scene_extras_synced and _last_cpp_sync_sig
+            and proxy_sig is not None and proxy_sig == _last_proxy_sig
+            and not any(row[1] == 'instancer' for row in proxy_sig)
+            and _library is not None and hasattr(_library, 'rp_toon_patch_targets')
+            and hasattr(_library, 'rp_toon_begin_material_update')
+            and hasattr(_library, 'rp_toon_end_materials_only')):
+        reassigned = _patch_whole_material(_last_cpp_sync_sig, cur_cpp_sig, sgs_to_extract,
+                                           sg_specs, _tombstone_spec)
+    if not reassigned:
+        _sg_to_bucket_idx.clear()
+        _vertex_ramp_targets.clear()
 
     active_buckets = []
-    if _library is not None:
+    if _library is not None and not reassigned:
         # Pack and upload general GPU OSL VM bytecode / params / probes / stages / bindings for active SGs
         _sync_osl_bindings_to_cpp(ordered_sgs, sg_specs, bucket_targets=bucket_targets)
         _library.rp_toon_begin()
@@ -14107,12 +14405,12 @@ def _sync_scene(force=False, progress_cb=None):
         targets = bucket_targets.get(sg) or []
         spec = sg_specs.get(sg)
         if not targets or spec is None:
-            if _library is not None:
+            if _library is not None and not reassigned:
                 if _push_bucket_to_cpp(sg, _tombstone_spec, '__TOMBSTONE__'):
                     _sg_to_bucket_idx[sg] = bucket_slot_idx
                     bucket_slot_idx += 1
             continue
-        if _library is not None:
+        if _library is not None and not reassigned:
             if not _push_bucket_to_cpp(sg, spec, '\n'.join(targets)):
                 continue
             _sg_to_bucket_idx[sg] = bucket_slot_idx
@@ -14160,6 +14458,7 @@ def _sync_scene(force=False, progress_cb=None):
             _scene_extras_synced = True
         _library.rp_toon_end()
         _last_cpp_sync_sig = cur_cpp_sig if proxy_sig is not None and _last_proxy_sig == proxy_sig else None
+        _index_members(_last_cpp_sync_sig, {reassigned} if reassigned else None)
 
     _sync_pending_sg_snapshots(consumed_sg_events)
     _dirty = False
@@ -14178,13 +14477,11 @@ def _sync_scene(force=False, progress_cb=None):
 
 def _scene_has_reapencil_lines():
     try:
-        from . import line_graph, maya_scene, surface_lines
-        if line_graph.list_lines():
-            return True
-        if maya_scene._tagged('lineSet', 'objectSet'):
-            return True
-        if surface_lines.records():
-            return True
+        from . import line_graph, maya_scene
+        # A surface stroke can render only through a Line returned by
+        # list_lines(). Searching every scene plug for orphan bindings is
+        # expensive on edits and cannot add an owner to an empty graph.
+        return bool(line_graph.list_lines() or maya_scene._tagged('lineSet', 'objectSet'))
     except Exception:
         pass
     return False
@@ -14212,6 +14509,10 @@ def on_setup(destination):
         _library.rp_toon_set_alpha_mode(int(alpha_active))
         if _dirty:
             sync()
+        if _members_waiting_for_panel and not _dirty:
+            # Live opened in ordinary VP2, then this panel enabled Preview.
+            # Bind only the latest committed scene, never its pending edits.
+            _index_members(_last_cpp_sync_sig)
 
     helper_ready = viewport.helper_ready()
     if lines_want and not _pending_helper and not helper_ready:

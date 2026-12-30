@@ -33,3 +33,11 @@ THIRD_PARTY_LICENSES/numba-0.61.2/LICENSE
 THIRD_PARTY_LICENSES/numba-0.61.2/LICENSES.third-party
 THIRD_PARTY_LICENSES/llvmlite-0.44.0/LICENSE
 THIRD_PARTY_LICENSES/llvmlite-0.44.0/LICENSE.thirdparty
+
+Open Shading Language
+The CPU and GPU noise implementations in osl_noise.py and rtx_osl_noise.hlsli
+follow the noise algorithms in the Open Shading Language reference header.
+https://github.com/AcademySoftwareFoundation/OpenShadingLanguage/blob/main/src/include/OSL/oslnoise.h
+Copyright (c) 2009-present Contributors to the Open Shading Language project.
+All Rights Reserved. See THIRD_PARTY_LICENSES/OpenShadingLanguage/LICENSE.md
+for the BSD-3-Clause terms.

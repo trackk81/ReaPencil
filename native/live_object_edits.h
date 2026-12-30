@@ -41,7 +41,6 @@ struct ObjectEdits {
     std::map<uint32_t,std::vector<Span>> spans;
     std::map<uint32_t,Patch> edits;
     size_t original[3]{};
-    std::vector<HardEdge> fixed;
     bool expanded=false;
     std::vector<RtxVertRange> retired;
 
@@ -128,7 +127,7 @@ struct ObjectEdits {
                         auto& source=p.instance==~0u?*groups[p.group]:base.instanceMeshes.at(p.instance).geom;
                         uint32_t low=~0u,high=0;
                         for(auto& r:found->second){
-                            auto& ids=r.opaque?source.opaqueIndices:source.nonOpaqueIndices;
+                            auto ids=source.sourceIndices(r.opaque);
                             for(unsigned k=3*r.start;k<3*(r.start+r.size);++k){
                                 low=std::min(low,ids[k]);high=std::max(high,ids[k]);
                             }
@@ -136,7 +135,8 @@ struct ObjectEdits {
                         }
                         if(p.instance==~0u && low<=high){
                             uint32_t start=low;
-                            for(unsigned j=0;j<p.group;++j)start+=uint32_t(groups[j]->vertices.size());
+                            for(unsigned j=0;j<p.group;++j)start+=uint32_t(groups[j]->sourceVertices().size());
+                            source.materialize();
                             retired.push_back({start,high-low+1});
                             for(unsigned j=low;j<=high;++j)source.vertices[j].pos[0]=std::numeric_limits<float>::quiet_NaN();
                         }

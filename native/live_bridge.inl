@@ -1,3 +1,19 @@
+static void captureViewerOsl(){
+    auto& osl=gViewerLook.osl;
+    if(gOslBindings.empty()){
+        osl={};
+        return;
+    }
+    osl.instructions=gOslInstrs;
+    osl.constants=gOslConsts4;
+    osl.params=gOslParams4;
+    osl.probes=gOslProbes;
+    osl.stages=gOslStages;
+    osl.bindings=gOslBindings;
+    // The viewport can reorder its object table after Live opens.
+    collectOslTransforms(viewerObjectPaths,osl.inv,osl.world);
+}
+
 static void viewerImager(){
     auto& i=gViewerLook.imager;
     i.enabled=gRtxImagerEnabled?1.f:0.f;
@@ -60,7 +76,23 @@ static void saveViewerLook(reatoon_rtx::RtxSceneUpload& upload,int revision) {
     gViewerLook.mesh=gRtxMeshLightTris;
     gViewerLook.blockers=gRtxLightBlockers;
     gViewerLook.masks=gRtxLightLinkMasks;
+    captureViewerOsl();
     gViewerLook.sync(gViewerDir,revision,upload,gRtxSkyW,gRtxSkyH,&gRtxSkyRgba);
+    // Only the first complete capture owns these files. Never replace a
+    // later material edit or keep an upload pointer into a released vector.
+    if(revision==0){
+        for(size_t i=0;i<std::min(gTextures.size(),upload.textures.size());++i){
+            auto& slot=gTextures[i];
+            auto& tex=upload.textures[i];
+            if(slot.rtxRgba16f.empty()||tex.rgba16f!=slot.rtxRgba16f.data()||
+               slot.rtxRgba16f.size()!=size_t(tex.width)*tex.height*4u)continue;
+            auto view=live::mapHalfTexture(gViewerDir,i,tex);
+            if(!view)continue;
+            slot.capturedHalf=std::move(view);
+            tex.rgba16f=slot.halfPixels();
+            std::vector<uint16_t>().swap(slot.rtxRgba16f);
+        }
+    }
 }
 
 static reatoon_rtx::RtxFrameParams viewerCamera(const char* camera,double aspect) {
@@ -388,7 +420,7 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
     static std::vector<reatoon_rtx::RtxMaterial> sampleMaterials;
     try {
         if(phase==0||phase==3){sampleMaterials.clear();variantStreams.clear();}
-        if(phase==3){gViewerStaticRecords.clear();gViewerStaticMaterials.clear();viewerGeometry={};gViewerLook={};gViewerExtra.clear();gViewerDir.clear();return "";}
+        if(phase==3){viewerObjectPaths.clear();viewerMovingIds.clear();viewerObjectKeys.clear();gViewerStaticRecords.clear();gViewerStaticMaterials.clear();viewerGeometry={};gViewerLook={};gViewerExtra.clear();gViewerSlots={};gViewerDir.clear();return "";}
         if(phase==8||phase==15){
             // Independent camera stream. Never borrow or refresh mesh bindings.
             live::Stream out(live::Path(folder)/"camera.tmp",false);
@@ -475,9 +507,12 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
             if(!syncRtxSceneFromMaya(MString(panel),false,{})||!std::filesystem::exists(gViewerDir/"base"))
                 throw std::runtime_error("No visible RTX geometry in scene");
             captureCages();
+            viewerMovingIds.clear();
             std::ofstream kinds(gViewerDir/"motionKinds");
             for(size_t id=1;id<viewerObjectKeys.size();++id){
                 auto key=viewerObjectKeys[id];
+                if(gRtxRigidAnimKeys.count(key)||gRtxDynamicMeshKeys.count(key))
+                    viewerMovingIds.push_back(uint32_t(id));
                 kinds<<id<<" "<<(gRtxRigidAnimKeys.count(key)?1:gRtxDynamicMeshKeys.count(key)?2:0)<<"\n";
             }
             // A material reassignment can reuse the motion stream only if the
@@ -531,6 +566,7 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
             std::vector<reatoon_rtx::RtxVertex> prior;
             std::vector<reatoon_rtx::RtxInstanceDesc> priorInstances;
             std::vector<live::HardEdge> priorEdges;
+            std::vector<live::OslPose> poses;
             if(patchFrame){
                 if(variantStreams.count(index))
                     throw std::runtime_error("Nonuniform object layout");
@@ -544,6 +580,7 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
                 live::Stream src(live::framePath(restoreDir.old,index),true);
                 std::vector<reatoon_rtx::RtxFrameParams> unused;
                 src.vec(unused);src.vec(prior);src.vec(priorInstances);src.vec(priorEdges);
+                if(src.hasTail())src.bounded(poses,kMaxRtxLightLinkObjs);
                 if(prior.size()!=gRtxDynVerts.size()||priorInstances.size()<gRtxLiveRigidMeshes.size())
                     throw std::runtime_error("Incompatible object layout");
             }
@@ -583,6 +620,21 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
             }
             if(edge!=priorEdges.size())throw std::runtime_error("Incompatible edge layout");
             out.vec(dynamic);
+            // Static object transforms stay in the look. Only animated meshes
+            // require a per-frame override, in the original object order.
+            // A user can connect their first OSL after the animation was
+            // cached. Keep these sparse transforms even in a plain first look.
+            if(!viewerMovingIds.empty()){
+                poses.resize(viewerMovingIds.size());
+                for(size_t i=0;i<poses.size();++i){
+                    auto& p=poses[i];
+                    const auto id=viewerMovingIds[i];
+                    if(patchFrame&&p.id==id&&!changed.count(viewerObjectKeys.at(id)))continue;
+                    p.id=id;
+                    packOslPose(viewerObjectPaths.at(id),p.inv,p.world);
+                }
+                out.bounded(poses,kMaxRtxLightLinkObjs);
+            }
             out.file.close();
             if(phase==4){
                 auto& variant=variantStreams[index];
@@ -621,10 +673,9 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
                 buildRtxMaterialsAndTextures(u.materials,u.textures);
                 sampleMaterials=u.materials;
             }
+            if(!gViewerSlots.fits(u.materials.size(),!gViewerExtra.empty()))
+                throw std::runtime_error("Material layout changed. Rebuild viewer cache.");
             if(phase==12||phase==14){
-                if(u.materials.size()<gViewerMaterialCount || u.materials.size()>gViewerMaterialCount+128 ||
-                    (!gViewerExtra.empty() && u.materials.size()!=gViewerMaterialCount))
-                    throw std::runtime_error("Material layout changed");
                 auto routes=phase==14?std::vector<int32_t>{}:gViewerLook.routing;
                 if(phase==12)routes.resize(viewerObjectKeys.size(),-1);
                 std::istringstream rows(camera);
@@ -691,12 +742,6 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
                 gViewerLook.routing.swap(routes);
             }
             if(phase==11){
-                // Maya keeps the existing slots, appending new SGs. Proxies
-                // with appended material blocks require a fresh base instead.
-                if(u.materials.size()<gViewerMaterialCount ||
-                   u.materials.size()>gViewerMaterialCount+128 ||
-                   (!gViewerExtra.empty() && u.materials.size()!=gViewerMaterialCount))
-                    throw std::runtime_error("Material layout changed");
                 auto routes=gViewerLook.routing;
                 routes.resize(viewerObjectKeys.size(),-1);
                 for(size_t id=1;id<routes.size();++id){
@@ -706,14 +751,15 @@ extern "C" __declspec(dllexport) const char* rp_live(const wchar_t* folder,const
                 }
                 gViewerLook.routing.swap(routes);
             }
-            if(u.materials.size()!=gViewerMaterialCount && (gViewerLook.routing.empty() ||
-                    u.materials.size()<gViewerMaterialCount || u.materials.size()>gViewerMaterialCount+128))
+            if(u.materials.size()!=gViewerSlots.original && gViewerLook.routing.empty())
                 throw std::runtime_error("Material layout changed. Rebuild viewer cache.");
+            gViewerSlots.pad(u.materials);
             u.materials.insert(u.materials.end(),gViewerExtra.begin(),gViewerExtra.end());
             if(phase==10 || phase==11 || phase==12){
                 // Shader-only edits retain the last complete lighting snapshot.
                 viewerImager();
                 gViewerLook.toon=gRtxActiveToonData;
+                captureViewerOsl();
                 gViewerLook.sync(gViewerDir,index,u,gRtxSkyW,gRtxSkyH,&gRtxSkyRgba);
             }else saveViewerLook(u,index);
         }

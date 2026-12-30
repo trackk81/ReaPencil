@@ -118,7 +118,8 @@ class TestSource(unittest.TestCase):
         prog = rt.make_opacity(req, pixels, upload, 'node', 'mask')
         probes = scene._extract_osl_stage_params('node', prog, {})[1]
         self.assertEqual((probes[0]['samples'], probes[0]['type'], probes[0]['flags']), (7,2,0))
-        self.assertEqual((prog.instrs[0][0] >> 16) & 255, 1)
+        self.assertEqual((prog.instrs[0][0] >> 16) & 255, 0)
+        self.assertEqual(vm.eval_program_cpu(prog, {'Mask': (.2, .5, .8)})['mask'], (.2, .5, .8))
         self.assertEqual(upload.call_args.args[0][2,6,0], 1.)
         self.assertEqual(upload.call_args.args[0][2,1,0], 0.)
         with self.assertRaises(rt.SceneRequired):
@@ -161,6 +162,23 @@ class TestSource(unittest.TestCase):
         fake.cmds.getAttr.return_value = uv
         self.assertTrue(sources._arnold_noise(vm.compile_osl_source(uv),'uv',fake))
         self.assertEqual(rt.make_request([compile_layer(uv)],[('result','color')]).width,512)
+
+    def test_exact_uv_noise_does_not_enqueue_a_worker(self):
+        fake = mock.Mock()
+        fake.cmds.about.return_value = False
+        src = 'shader LiveOSL(output float f=0){ f=noise("uperlin",point(2*u-3,4*v,.5)); }'
+        fake.cmds.getAttr.return_value = src
+        oso = vm.compile_osl_code_to_oso(src)[0]
+        node = 'uvNativeTest'
+        with mock.patch.object(sources, '_read', return_value=(oso, 'uv-exact', ())), \
+             mock.patch.object(sources, '_request', side_effect=AssertionError('unnecessary worker')):
+            try:
+                program = sources.resolve(node, fake)
+                self.assertTrue(sources._native_noise(program))
+                self.assertEqual(sources.status()[node][0], 'GPU')
+            finally:
+                vm._PROGRAM_MEM_CACHE.pop('uv-exact', None)
+                sources._status.pop(node, None)
 
     def test_global_time_is_never_loaded_from_a_zero_filled_gpu_slot(self):
         time_prog = vm.compile_osl_source('shader TT(output float f=0){f=time;}')

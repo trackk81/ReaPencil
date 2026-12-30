@@ -672,6 +672,8 @@ float4 sampleMatTex(int texIdx, float2 uv) {
     return gTextures[NonUniformResourceIndex(texIdx)].SampleLevel(gLinearWrap, uv, 0);
 }
 
+#include "rtx_proxy_field.hlsli"
+
 float4 projParamVec(float4x4 m, uint idx) {
     // Unpacks floats [idx*4 .. idx*4+3] from column-major float4x4 (matches Python mat16[idx*4 : idx*4+4])
     return float4(m[0][idx], m[1][idx], m[2][idx], m[3][idx]);
@@ -1232,46 +1234,8 @@ float evalScalarGraph(uint start, uint end, uint target, float2 uv, uint3 ids, f
 }
 
 // --- Compact Unified OSL / Graph Opacity Evaluator (shared by primary, shadow, bounce, & wavefront rays!) ---
-uint oslOp_HashInt3(int3 p) {
-    uint h = (uint)p.x * 1619u + (uint)p.y * 31337u + (uint)p.z * 6971u + 1013904223u;
-    h = (h ^ (h >> 13u)) * 1274126177u;
-    return h ^ (h >> 16u);
-}
-float oslOp_HashFloat3(int3 p) { return (float)(oslOp_HashInt3(p) & 0x00FFFFFFu) * (1.0f / 16777216.0f); }
-float3 oslOp_CellNoise3(float3 p, bool isCol) {
-    int3 ip = (int3)floor(p);
-    float r = oslOp_HashFloat3(ip);
-    if (!isCol) return float3(r, r, r);
-    return float3(r, oslOp_HashFloat3(ip + int3(17, 31, 53)), oslOp_HashFloat3(ip + int3(67, 89, 113)));
-}
-float oslOp_PerlinGrad(int3 g, float3 d) {
-    uint h = oslOp_HashInt3(g) & 15u;
-    float u = (h < 8u) ? d.x : d.y;
-    float v = (h < 4u) ? d.y : ((h == 12u || h == 14u) ? d.x : d.z);
-    return (((h & 1u) == 0u) ? u : -u) + (((h & 2u) == 0u) ? v : -v);
-}
-float oslOp_Perlin3(float3 p) {
-    int3 ip = (int3)floor(p);
-    float3 f = p - (float3)ip;
-    float3 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
-    float x00 = lerp(oslOp_PerlinGrad(ip + int3(0,0,0), f - float3(0,0,0)), oslOp_PerlinGrad(ip + int3(1,0,0), f - float3(1,0,0)), u.x);
-    float x10 = lerp(oslOp_PerlinGrad(ip + int3(0,1,0), f - float3(0,1,0)), oslOp_PerlinGrad(ip + int3(1,1,0), f - float3(1,1,0)), u.x);
-    float x01 = lerp(oslOp_PerlinGrad(ip + int3(0,0,1), f - float3(0,0,1)), oslOp_PerlinGrad(ip + int3(1,0,1), f - float3(1,0,1)), u.x);
-    float x11 = lerp(oslOp_PerlinGrad(ip + int3(0,1,1), f - float3(0,1,1)), oslOp_PerlinGrad(ip + int3(1,1,1), f - float3(1,1,1)), u.x);
-    return lerp(lerp(x00, x10, u.y), lerp(x01, x11, u.y), u.z);
-}
-float3 oslOp_NoiseEval(float3 p, uint dim, uint kind, bool isCol) {
-    if (kind == 2u || kind == 5u) return oslOp_CellNoise3(p, isCol);
-    bool uns = (kind == 1u || kind == 4u);
-    float3 q = (dim <= 2u) ? float3(p.xy, 0.0f) : p;
-    float v0 = oslOp_Perlin3(q);
-    if (uns) v0 = 0.5f + 0.5f * v0;
-    if (!isCol) return float3(v0, v0, v0);
-    float v1 = oslOp_Perlin3(q + float3(31.7f, 17.3f, 11.1f));
-    float v2 = oslOp_Perlin3(q + float3(63.1f, 47.9f, 29.3f));
-    if (uns) { v1 = 0.5f + 0.5f * v1; v2 = 0.5f + 0.5f * v2; }
-    return float3(v0, v1, v2);
-}
+#include "rtx_osl_noise.hlsli"
+
 float3 oslOp_EvalTex2DProbe(RtxOslProbe pr, float2 uv) {
     int texId = (int)pr.samples;
     if (texId < 0) return float3(1, 1, 1);
@@ -1378,7 +1342,7 @@ float evalOslOpacityStage(RtxOslStage stg, float3 P, float3 N, float3 I, float2 
         float3 res = float3(0, 0, 0);
         [branch]
         switch (op) {
-            case 1u: res = (sub == 1u) ? va : va.xxx; break;
+            case 1u: res = (sub == 1u) ? va.xxx : va; break;
             case 2u: res = va + oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv); break;
             case 3u: res = va - oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv); break;
             case 4u: res = va * oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv); break;
@@ -1403,10 +1367,11 @@ float evalOslOpacityStage(RtxOslStage stg, float3 P, float3 N, float3 I, float2 
                 else res = wp;
                 break;
             }
+            case 58u:
             case 59u: {
                 uint dim = sub & 3u; bool isCol = (((sub >> 2u) & 1u) != 0u); uint kind = (sub >> 3u) & 7u;
                 float3 coord = (dim == 1u) ? float3(va.x, 0, 0) : ((dim == 2u) ? float3(va.x, oslOp_ReadOp(ins.b, regs, stg.paramStart, stg.constStart, ovCnt, ovSlot0, ovVal0, P, N, I, uv).x, 0) : va);
-                res = oslOp_NoiseEval(coord, dim, kind, isCol);
+                res = oslNoiseEval(coord, dim, op == 58u ? 2u : kind, isCol);
                 break;
             }
             case 60u: {
@@ -1450,7 +1415,7 @@ float evalHitOpacity(uint triIdx, uint overrideMatPlus1, float2 bary, float3 ray
                 float gLen = length(gN);
                 float3 hitN = (gLen > 1e-10f) ? (gN / gLen) : float3(0, 1, 0);
                 RtxOslStage stg = gOslStages[cBind.stageStart + cBind.pad];
-                op *= fullOslVm
+                op *= (fullOslVm || (stg.flags & 4u) != 0u)
                     ? evalOslOpacityStage(stg, hitP, hitN, rayDir, uv, o2w, w2o)
                     : evalOslOpacityProbeFast(stg, hitP, hitN, uv, o2w, w2o);
             }
@@ -1925,9 +1890,13 @@ SurfaceHit traceClosest(float3 origin, float3 dir, uint mask, inout uint rng) {
         }
         // Tangent-space normal map perturbation (with mirrored-UV bitangent handedness)
         RtxMaterial m = gMaterials[hit.matId];
+        if ((m.flags & kProxyField) != 0u) {
+            uint3 coords = uint3(v0.uv1Half2, v1.uv1Half2, v2.uv1Half2);
+            hit.uv1 = float2(fieldInput((uint)m.pad2, coords, float3(b0, bary), (float3x3)w2o), -16384.f);
+        }
         // Single-UV vertex fields reserve uv1.y. Carry log2(UV units/pixel)
         // with the hit without changing the shared wavefront buffer stride.
-        if ((m.flags & 1024u) != 0u && abs(hit.uv1.y + 16384.f) < 1.f) {
+        if ((m.flags & (1024u | kProxyField)) != 0u && abs(hit.uv1.y + 16384.f) < 1.f) {
             float4 clip = mul(gViewProj, float4(hit.pos, 1.f));
             float4 dc1 = mul(gViewProj, float4(e1, 0.f));
             float4 dc2 = mul(gViewProj, float4(e2, 0.f));
@@ -2360,12 +2329,20 @@ EvalMat evaluateMaterial(
     float f0c = (em.coatIOR - 1.0f) / max(em.coatIOR + 1.0f, 1e-4f);
     em.coatF0 = f0c * f0c;
     em.emission = graphEmission * m.emissionWeight;
-    if (m.emissionTexIdx >= 0 && m.emissionWeight > 0.0f) {
+    if ((m.flags & kProxyLayers) != 0u && m.emissionWeight > 0.f) {
+        em.emission *= proxyLayers((uint)m.pad2, baseUv, worldPos);
+    } else if (m.emissionTexIdx >= 0 && m.emissionWeight > 0.0f) {
         int emissionMap = m.emissionTexIdx;
         // Keep band boundaries sharp: interpolate the input field across the
         // triangle first, then select its pre-evaluated textured color.
         bool filteredBand = false;
-        if ((m.flags & 1024u) != 0 && uv1.y <= -16383.f && uv1.y >= -16412.f) {
+        if ((m.flags & kProxyField) != 0u) {
+            float3 limits = proxyData((uint)m.pad2, 1, 0).xyz;
+            float4 maps = proxyData((uint)m.pad2, 2, 0);
+            uint band = uv1.x < limits.x ? 0u : uv1.x < limits.y ? 1u : uv1.x < limits.z ? 2u : 3u;
+            emissionMap = (int)maps[band];
+            filteredBand = proxyData((uint)m.pad2, 0, 0).w > 0.f && uv1.y <= -16383.f;
+        } else if ((m.flags & 1024u) != 0 && uv1.y <= -16383.f && uv1.y >= -16412.f) {
             RtxWorldProjLayer bands = gProjLayers[(uint)m.pad2];
             float t = saturate(uv1.x);
             uint band = t < bands.color.x ? 0u : t < bands.color.y ? 1u : t < bands.color.z ? 2u : 3u;

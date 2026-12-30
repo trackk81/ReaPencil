@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -299,12 +300,57 @@ struct RtxVertRange {
     uint32_t vertCount = 0;
 };
 
+template<typename T>
+struct RtxInputSpan {
+    const T* ptr = nullptr;
+    size_t count = 0;
+    const T* data() const { return ptr; }
+    size_t size() const { return count; }
+    const T& operator[](size_t i) const { return ptr[i]; }
+    bool empty() const { return !count; }
+};
+
 struct RtxGeometryGroup {
     std::vector<RtxVertex> vertices;
     std::vector<uint32_t> opaqueIndices;      // triangle indices (3*N)
     std::vector<uint32_t> opaqueTriMats;      // material index per opaque triangle
     std::vector<uint32_t> nonOpaqueIndices;   // alpha-cutout or transparent glass triangles
     std::vector<uint32_t> nonOpaqueTriMats;   // material index per non-opaque triangle
+
+    // A Live snapshot is immutable. Keep the mapped owner alive across moves
+    // and material patches; only topology edits require private vertex storage.
+    struct Snapshot {
+        std::shared_ptr<const uint8_t> owner;
+        RtxInputSpan<RtxVertex> vertices;
+        RtxInputSpan<uint32_t> opaque, transparent;
+    };
+    Snapshot snapshot;
+    RtxInputSpan<RtxVertex> sourceVertices() const {
+        if (snapshot.owner) return snapshot.vertices;
+        return {vertices.data(), vertices.size()};
+    }
+    RtxInputSpan<uint32_t> sourceIndices(bool opaque) const {
+        if (snapshot.owner) return opaque ? snapshot.opaque : snapshot.transparent;
+        const auto& ids = opaque ? opaqueIndices : nonOpaqueIndices;
+        return {ids.data(), ids.size()};
+    }
+    void useSnapshot(const Snapshot& data) {
+        snapshot = data;
+        std::vector<RtxVertex>().swap(vertices);
+        std::vector<uint32_t>().swap(opaqueIndices);
+        std::vector<uint32_t>().swap(nonOpaqueIndices);
+    }
+    void materialize() {
+        if (!snapshot.owner) return;
+        auto copy = [](auto& dst, auto view) {
+            dst.resize(view.size());
+            if (view.size()) std::memcpy(dst.data(), view.data(), view.size()*sizeof(*view.data()));
+        };
+        copy(vertices, snapshot.vertices);
+        copy(opaqueIndices, snapshot.opaque);
+        copy(nonOpaqueIndices, snapshot.transparent);
+        snapshot = {};
+    }
 };
 
 struct RtxInstanceMesh {
@@ -590,6 +636,9 @@ public:
     uint32_t overlayVertexCount() const;
     // Ultra-fast (~0.1ms) TLAS-only update when proxies move or MASH instancers animate (zero BLAS rebuild!)
     bool updateInstances(const std::vector<RtxInstanceDesc>& newInstances);
+    // Set immediately before staging TLAS instances. The original primary
+    // and shadow masks are retained independently of this membership set.
+    void setAbsentStaticObjects(const std::vector<uint32_t>& ids);
     // A synchronous object-mode click, using only the current, completed TLAS.
     // A nonnegative instance index refers to the CPU-side live instance list.
     bool pickSurface(const float ray[24], uint32_t& packedMaterial, int& instance);
